@@ -17,6 +17,7 @@ INSTALL_KERNEL = ["system", "kernel", "set", "--recommended"]
 CONTAINER_STUB = """
 import json
 import os
+from pathlib import Path
 import signal
 import sys
 
@@ -26,15 +27,24 @@ def signal_launcher(signum):
         os.kill(parent, signum)
 
 arguments = sys.argv[1:]
-with open(os.path.join(os.path.dirname(__file__), "calls"), "a") as log:
+root = Path(__file__).parent
+app_root = root / "runtime"
+kernel = app_root / "kernels/default.kernel-arm64"
+with (root / "calls").open("a") as log:
     print(json.dumps(arguments), file=log)
 if arguments == ["system", "status", "--format", "json"]:
     if "INTERRUPT_SETUP" in os.environ:
         signal_launcher(signal.SIGINT)
+    if kernel.exists():
+        print(json.dumps({"status": "running", "paths": {"appRoot": str(app_root)}}))
+        sys.exit(0)
     print(os.environ["STATUS_JSON"])
     sys.exit(int(os.environ["STATUS_CODE"]))
 if arguments[:2] in (["system", "start"], ["system", "kernel"]) and "FAIL_SETUP" in os.environ:
     sys.exit("kernel download failed")
+if arguments == ["system", "start", "--enable-kernel-install"]:
+    kernel.parent.mkdir(parents=True, exist_ok=True)
+    kernel.touch()
 if arguments[0] == "run":
     if "CRASH" in os.environ:
         os.kill(os.getpid(), signal.SIGKILL)
