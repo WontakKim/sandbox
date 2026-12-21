@@ -1,0 +1,86 @@
+import argparse
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import termios
+from uuid import uuid4
+
+
+def prepare_runtime(container: Path) -> None:
+    status = subprocess.run(
+        [container, "system", "status", "--format", "json"], stdout=subprocess.PIPE
+    )
+    try:
+        info = json.loads(status.stdout)
+    except ValueError:
+        raise SystemExit("sbx: cannot read `container system status --format json`") from None
+
+    match status.returncode, info:
+        case 1, {"status": "unregistered" | "not running"}:
+            command = ["start", "--enable-kernel-install"]
+        case 0, {"status": "running", "paths": {"appRoot": str(root)}} if root.startswith("/"):
+            # Container 1.8 has no kernel query; KernelService checks this default symlink.
+            if (Path(root) / "kernels/default.kernel-arm64").exists():
+                return
+            command = ["kernel", "set", "--recommended"]
+        case _:
+            raise SystemExit("sbx: unexpected `container system status`; check Apple Container version")
+
+    result = subprocess.run([container, "system", *command])
+    if result.returncode:
+        raise SystemExit(result.returncode)
+
+
+def on_termination(signum: int, frame) -> None:
+    raise SystemExit(128 + signum)
+
+
+def run_shell(container: Path, workspace: Path) -> int:
+    name = f"sbx-{uuid4().hex}"
+    # Resolve `.` in the child so path characters never enter --mount's grammar.
+    command = [
+        container, "run", "--interactive", "--tty", "--rm", "--name", name,
+        "--platform", "linux/arm64",
+        "--mount", "type=bind,source=.,target=/workspace",
+        "--workdir", "/workspace",
+        "ubuntu:24.04", "/bin/bash",
+    ]
+    terminal = termios.tcgetattr(0) if os.isatty(0) else None
+    try:
+        code = subprocess.run(command, cwd=workspace).returncode
+        if code < 0:
+            raise SystemExit(128 - code)
+        return code
+    except SystemExit:
+        # --rm removes a stopped VM, but losing the TTY client may leave it running.
+        if terminal and os.isatty(0):
+            termios.tcsetattr(0, termios.TCSAFLUSH, terminal)
+        subprocess.run([container, "delete", "--force", name], stdout=subprocess.DEVNULL)
+        raise
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(prog="sbx")
+    parser.add_argument("directory")
+    directory = parser.parse_args().directory
+    try:
+        workspace = Path(directory).expanduser().resolve(strict=True)
+    except (OSError, RuntimeError) as error:
+        parser.error(f"cannot resolve directory: {error}")
+    if not directory or not workspace.is_dir():
+        parser.error(f"not a directory: {directory!r}")
+
+    executable = shutil.which("container")
+    if not executable:
+        raise SystemExit("sbx: install Apple Container: https://github.com/apple/container/releases")
+    container = Path(executable).absolute()
+    for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(signum, on_termination)
+    try:
+        prepare_runtime(container)
+        return run_shell(container, workspace)
+    except OSError as error:
+        raise SystemExit(f"sbx: cannot launch container: {error}") from None
