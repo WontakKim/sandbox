@@ -1,3 +1,4 @@
+import getopt
 import json
 import os
 from pathlib import Path
@@ -6,6 +7,11 @@ import subprocess
 import sys
 import tempfile
 import unittest
+
+
+SYSTEM_STATUS = ["system", "status", "--format", "json"]
+SYSTEM_START = ["system", "start", "--enable-kernel-install"]
+INSTALL_KERNEL = ["system", "kernel", "set", "--recommended"]
 
 
 CONTAINER_STUB = """
@@ -76,7 +82,13 @@ class SandboxTests(unittest.TestCase):
         log = self.root / "calls"
         return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
 
+    def get_actions_after_status(self):
+        calls = self.calls()
+        self.assertEqual(calls[:1], [SYSTEM_STATUS])
+        return [call for call in calls[1:] if call != SYSTEM_STATUS]
+
     def launch(self, *arguments, **environment):
+        (self.root / "calls").unlink(missing_ok=True)
         return subprocess.run(
             [shutil.which("sbx"), *arguments],
             cwd=self.root,
@@ -92,21 +104,42 @@ class SandboxTests(unittest.TestCase):
             timeout=5,
         )
 
+    def assert_sandbox_run(self, run):
+        self.assertEqual(run[0], "run")
+        # Extra options can share host data or override Container's network and resource defaults.
+        try:
+            flags, command = getopt.getopt(
+                run[1:], "itw:", ["interactive", "tty", "rm", "name=", "platform=", "mount=", "workdir="]
+            )
+        except getopt.GetoptError as error:
+            self.fail(str(error))
+        self.assertEqual(command, ["ubuntu:24.04", "/bin/bash"])
+        aliases = {"-i": "--interactive", "-t": "--tty", "-w": "--workdir"}
+        options = {aliases.get(flag, flag): value for flag, value in flags}
+        self.assertEqual(len(options), len(flags), flags)
+        self.assertIn("--interactive", options)
+        self.assertIn("--tty", options)
+        self.assertIn("--rm", options)
+        self.assertIn("--mount", options)
+        self.assertEqual(options.get("--platform"), "linux/arm64")
+        self.assertEqual(options.get("--workdir"), "/workspace")
+        return options
+
     def test_stopped_service_attempts_noninteractive_setup_and_stops_on_failure(self):
         self.install_container()
         result = self.launch(".", STATUS_JSON='{"status":"unregistered"}', STATUS_CODE="1", FAIL_SETUP="1")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("kernel download failed", result.stderr)
         self.assertNotIn("Traceback", result.stderr)
-        self.assertEqual(self.calls()[-1], ["system", "start", "--enable-kernel-install"])
+        self.assertEqual(self.get_actions_after_status(), [SYSTEM_START])
 
     def test_stopped_service_starts_before_running(self):
         self.install_container()
         result = self.launch(self.workspace, STATUS_JSON='{"status":"not running"}', STATUS_CODE="1")
         self.assertEqual(result.returncode, 0, result.stderr)
-        _, start, run = self.calls()
-        self.assertEqual(start, ["system", "start", "--enable-kernel-install"])
-        self.assertEqual(run[0], "run")
+        start, run = self.get_actions_after_status()
+        self.assertEqual(start, SYSTEM_START)
+        self.assert_sandbox_run(run)
 
     def test_kernel_install_failure_prevents_launch(self):
         self.install_container()
@@ -114,15 +147,15 @@ class SandboxTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("kernel download failed", result.stderr)
         self.assertNotIn("Traceback", result.stderr)
-        self.assertEqual(self.calls()[-1], ["system", "kernel", "set", "--recommended"])
+        self.assertEqual(self.get_actions_after_status(), [INSTALL_KERNEL])
 
     def test_running_service_without_kernel_gets_recommended_kernel(self):
         self.install_container()
         result = self.launch(".")
         self.assertEqual(result.returncode, 0, result.stderr)
-        _, install, run = self.calls()
-        self.assertEqual(install, ["system", "kernel", "set", "--recommended"])
-        self.assertEqual(run[0], "run")
+        install, run = self.get_actions_after_status()
+        self.assertEqual(install, INSTALL_KERNEL)
+        self.assert_sandbox_run(run)
 
     def test_unusable_status_does_not_start_or_run(self):
         self.install_container()
@@ -133,14 +166,14 @@ class SandboxTests(unittest.TestCase):
             ('{"status":"running","paths":{"appRoot":""}}', "0"),
         ]:
             with self.subTest(status=status):
-                (self.root / "calls").unlink(missing_ok=True)
                 result = self.launch(".", STATUS_JSON=status, STATUS_CODE=code)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("system status", result.stderr)
                 self.assertNotIn("Traceback", result.stderr)
-                self.assertEqual(self.calls(), [["system", "status", "--format", "json"]])
+                self.assertEqual(self.get_actions_after_status(), [])
 
     def test_rejects_non_directories_before_accessing_container(self):
+        self.install_container()
         (self.root / "file").touch()
         for path in ["", "missing", "file"]:
             with self.subTest(path=path):
@@ -148,6 +181,7 @@ class SandboxTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("directory", result.stderr)
                 self.assertNotIn("Traceback", result.stderr)
+                self.assertEqual(self.calls(), [])
 
     def test_runs_only_selected_directory_without_replacing_existing_kernel(self):
         self.install_container()
@@ -160,42 +194,40 @@ class SandboxTests(unittest.TestCase):
         (self.root / "link").symlink_to(directory)
         result = self.launch("link", CONTAINER_DEFAULT_PLATFORM="linux/amd64", GUEST_EXIT="37")
         self.assertEqual(result.returncode, 37, result.stderr)
-        status, run = self.calls()
-        self.assertEqual(status, ["system", "status", "--format", "json"])
-        self.assertEqual(run[0], "run")
-        self.assertEqual(run[-2:], ["ubuntu:24.04", "/bin/bash"])
-        self.assertIn("--interactive", run)
-        self.assertIn("--tty", run)
-        self.assertIn("--rm", run)
-        self.assertEqual(run[run.index("--platform") + 1], "linux/arm64")
-        self.assertEqual(run[run.index("--workdir") + 1], "/workspace")
-        self.assertEqual(run.count("--mount"), 1)
-        mount = run[run.index("--mount") + 1]
-        options = dict(part.split("=") for part in mount.split(","))
-        source = Path(result.stdout.strip()) / options.pop("source")
+        (run,) = self.get_actions_after_status()
+        options = self.assert_sandbox_run(run)
+        fields = options["--mount"].split(",")
+        mount = dict(field.split("=", 1) for field in fields)
+        self.assertEqual(len(mount), len(fields), fields)
+        source = Path(result.stdout.strip()) / mount.pop("source")
         self.assertEqual(source.resolve(), directory)
-        self.assertEqual(options, {"type": "bind", "target": "/workspace"})
-        for flag in ("--env", "--env-file", "--ssh", "--volume", "--network", "--cpus", "--memory"):
-            self.assertNotIn(flag, run)
+        self.assertEqual(mount, {"type": "bind", "target": "/workspace"})
 
     def test_interrupt_before_launch_exits_without_deleting_anything(self):
         self.install_container()
         result = self.launch(".", INTERRUPT_SETUP="1")
         self.assertEqual(result.returncode, 130, result.stderr)
         self.assertNotIn("Traceback", result.stderr)
-        self.assertEqual(self.calls(), [["system", "status", "--format", "json"]])
+        self.assertEqual(self.calls(), [SYSTEM_STATUS])
+
+    def assert_session_cleanup(self, calls):
+        run, *cleanup = calls
+        name = self.assert_sandbox_run(run).get("--name")
+        self.assertTrue(name)
+        self.assertTrue(cleanup)
+        for request in cleanup:
+            self.assertEqual(request, ["delete", "--force", name])
+        return name
 
     def test_termination_cleans_up_only_the_affected_session(self):
         self.install_container()
         names = set()
         for event, code in [("CRASH", 137), ("CRASH", 137), ("TERMINATE", 143)]:
-            (self.root / "calls").unlink(missing_ok=True)
             result = self.launch(".", **{event: "1"})
             self.assertEqual(result.returncode, code)
-            run, cleanup = self.calls()[-2:]
-            name = run[run.index("--name") + 1]
-            self.assertEqual(cleanup, ["delete", "--force", name])
-            names.add(name)
+            install, *calls = self.get_actions_after_status()
+            self.assertEqual(install, INSTALL_KERNEL)
+            names.add(self.assert_session_cleanup(calls))
         self.assertEqual(len(names), 3)
 
     def launch_with_terminal_loss(self, operation, stderr=subprocess.PIPE):
@@ -223,9 +255,7 @@ class SandboxTests(unittest.TestCase):
             if stderr == subprocess.PIPE:
                 self.assertIn("restore terminal", result.stderr)
                 self.assertNotIn("Traceback", result.stderr)
-            run, cleanup = self.calls()
-            name = run[run.index("--name") + 1]
-            self.assertEqual(cleanup, ["delete", "--force", name])
+            self.assert_session_cleanup(self.calls())
 
     def test_broken_container_reports_launch_error(self):
         executable = self.root / "container"
@@ -244,9 +274,11 @@ class SandboxTests(unittest.TestCase):
         self.assertNotIn("Traceback", result.stderr)
 
     def test_requires_exactly_one_directory(self):
+        self.install_container()
         for arguments in [(), (".", ".")]:
             with self.subTest(arguments=arguments):
                 result = self.launch(*arguments)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("usage: sbx", result.stderr)
                 self.assertIn("directory", result.stderr)
+                self.assertEqual(self.calls(), [])
