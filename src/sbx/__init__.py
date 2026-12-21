@@ -1,4 +1,5 @@
 import argparse
+from contextlib import suppress
 import json
 import os
 from pathlib import Path
@@ -48,7 +49,11 @@ def run_shell(container: Path, workspace: Path) -> int:
         "--workdir", "/workspace",
         "ubuntu:24.04", "/bin/bash",
     ]
-    terminal = termios.tcgetattr(0) if os.isatty(0) else None
+    try:
+        terminal = termios.tcgetattr(0) if os.isatty(0) else None
+    except termios.error as error:
+        raise SystemExit(f"sbx: cannot read terminal settings: {error}") from None
+
     try:
         code = subprocess.run(command, cwd=workspace).returncode
         if code < 0:
@@ -56,9 +61,15 @@ def run_shell(container: Path, workspace: Path) -> int:
         return code
     except SystemExit:
         # --rm removes a stopped VM, but losing the TTY client may leave it running.
-        if terminal and os.isatty(0):
-            termios.tcsetattr(0, termios.TCSAFLUSH, terminal)
-        subprocess.run([container, "delete", "--force", name], stdout=subprocess.DEVNULL)
+        try:
+            if terminal and os.isatty(0):
+                termios.tcsetattr(0, termios.TCSAFLUSH, terminal)
+        except termios.error as error:
+            # Buffered stderr can fail at shutdown and replace the signal exit with 120.
+            with suppress(OSError):
+                os.write(2, f"sbx: cannot restore terminal: {error}\n".encode())
+        finally:
+            subprocess.run([container, "delete", "--force", name], stdout=subprocess.DEVNULL)
         raise
 
 

@@ -39,6 +39,25 @@ if arguments[0] == "run":
 """
 
 
+TERMINAL_LOSS = """
+import errno
+from pathlib import Path
+import sys
+import termios
+from unittest.mock import patch
+
+from sbx import run_shell
+
+error = termios.error(errno.ENOTTY, "Not a tty")
+with (
+    patch("os.isatty", return_value=True),
+    patch("termios.tcgetattr", side_effect=error if sys.argv[1] == "read" else None),
+    patch("termios.tcsetattr", side_effect=error),
+):
+    sys.exit(run_shell(Path.cwd() / "container", Path.cwd()))
+"""
+
+
 class SandboxTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -178,6 +197,35 @@ class SandboxTests(unittest.TestCase):
             self.assertEqual(cleanup, ["delete", "--force", name])
             names.add(name)
         self.assertEqual(len(names), 3)
+
+    def launch_with_terminal_loss(self, operation, stderr=subprocess.PIPE):
+        self.install_container()
+        return subprocess.run(
+            [sys.executable, "-I", "-c", TERMINAL_LOSS, operation],
+            cwd=self.root, env={"CRASH": "1"}, stderr=stderr, text=True, timeout=5,
+        )
+
+    def test_terminal_loss_before_launch(self):
+        result = self.launch_with_terminal_loss("read")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("read terminal", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertEqual(self.calls(), [])
+
+    def test_terminal_loss_during_restore(self):
+        reader, disconnected = os.pipe()
+        self.addCleanup(os.close, disconnected)
+        os.close(reader)
+        for stderr in (subprocess.PIPE, disconnected):
+            (self.root / "calls").unlink(missing_ok=True)
+            result = self.launch_with_terminal_loss("restore", stderr)
+            self.assertEqual(result.returncode, 137, result.stderr)
+            if stderr == subprocess.PIPE:
+                self.assertIn("restore terminal", result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+            run, cleanup = self.calls()
+            name = run[run.index("--name") + 1]
+            self.assertEqual(cleanup, ["delete", "--force", name])
 
     def test_broken_container_reports_launch_error(self):
         executable = self.root / "container"
