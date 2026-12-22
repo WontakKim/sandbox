@@ -54,14 +54,20 @@ Switching images, profile names or project directories selects another disk, but
 
 Run `sbx ls` for the exact ID, image, profile (`profile=NAME` or `none` for no profile), access (`rw`), state, session count and workspace.
 
-- `update` means a different ordinary build or profile variant is recorded. Existing disks keep their original image and command. Reopening a disk doesn't build anything. To switch builds, save anything important from the guest, discard the old disk and run the launch command again.
-- `stale-trust` means the recorded profile has changed or can't be validated. New sessions are blocked, including on a running sandbox. Existing sessions aren't interrupted. Review the profile, then discard and recreate the disk to apply new trust. Stopping alone doesn't remove old CAs.
+- `update` means a different ordinary build or profile variant is recorded. A refreshed ordinary build may still lack the matching CA variant. Existing disks keep their original image and command. Reopening a disk doesn't build anything.
+- `stale-trust` means the recorded profile has changed or can't be validated. New sessions are blocked, including on a running sandbox. Existing sessions aren't interrupted. Stopping alone doesn't remove old CAs.
+
+**Before replacing a disk for either reason**, test the same image and profile shown by `sbx ls`. Replace `-p NAME` with `--no-profile` only if the disk has no profile.
+
+1. [Review the CA profile](#check-local-ca-profiles) if the disk uses one. For a user image, build the exact selection if missing: `sbx build IMAGE -p NAME`.
+2. The host directory is still writable. Test the replacement with `sbx --ephemeral IMAGE -p NAME DIRECTORY`. Specify the image explicitly, even `ubuntu`, to avoid testing stock Bash.
+3. Keep the old disk until the expected agent or shell works and you've saved important guest data elsewhere. Then stop and remove the old disk as described below and repeat the launch without `--ephemeral`.
 
 - `sbx stop ID` stops only an idle sandbox and keeps its disk.
 - `sbx rm ID` permanently discards a stopped guest disk, not the workspace or images. Type the full ID at the terminal prompt. These commands also work after the workspace moves or the image tag disappears.
-- If the launcher was killed or a terminal was lost, the VM may still be running. An `unknown` count isn't proof that the VM is idle. If an uncertain session blocks reuse, close any remaining sessions, then use `sbx stop --recover ID` only if you accept killing unobserved jobs. Recovery requires the full ID at a terminal, no live launchers and proof that every uncertain command started. It stops the VM but keeps the disk.
+- If the launcher was killed or a terminal was lost, the VM may still be running. An `unknown` count isn't proof that the VM is idle. If an uncertain session blocks reuse, close any remaining sessions, then use `sbx stop --recover ID` only if you accept killing unobserved jobs. Recovery requires the full ID at a terminal, no live launchers and a matching marker for each uncertain session. It stops the VM but keeps the disk.
 
-Session tracking relies on fresh per-session markers in guest `/tmp`. Jobs under the same guest user can interfere with these markers. A marker alone never confirms an exit. If ownership, command delivery or a pending create, start, stop or delete cannot be verified, `sbx` blocks reuse. Confirmation cannot cancel a late request. Preserve `~/.sandbox/state` and seek operator assistance rather than removing locks, editing records or forcing deletion.
+A fresh marker in guest `/tmp` indicates that `exec` reached the guest observer, not that the selected agent or shell started or finished. Jobs under the same guest user can interfere with these markers. If ownership, command delivery or a pending create, start, stop or delete cannot be verified, `sbx` blocks reuse. Confirmation cannot cancel a late request. Preserve `~/.sandbox/state` and seek operator assistance rather than removing locks, editing records or forcing deletion.
 
 ## Set local defaults
 
