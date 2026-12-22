@@ -72,3 +72,9 @@ An agent build prepares `sbx/ubuntu:latest` if missing. For the example above, `
 After verification, the local tag is `sbx/<name>:latest`. Leave the unique generation tags and `~/.sandbox/state` in place. `sbx` retains previous generations and refuses to replace unknown or changed tags.
 
 If an interruption leaves a `:latest` update or use of a parent image recorded as pending, `sbx` blocks builds that need that image until it can verify completion. Staging an image without a managed parent leaves no such record. Don't delete state or retag images to bypass the check.
+
+### Build with a CA profile
+
+[Check your profile](#check-local-ca-profiles) first. `sbx build codex -p company` (or `sbx build --profile company codex`) adds those public CAs to a **separate local image**. This works with packaged and compatible user images. It uses the current ordinary build, preparing it only if missing. To refresh the ordinary image first, run `sbx build codex --no-profile`. The profile never changes `sbx/codex:latest` or its parents.
+
+The final layer needs Ubuntu's `update-ca-certificates` and OpenSSL to install and verify the certificates. It can't help earlier downloads or clients that ignore the system trust store. Rebuild the variant after changing certificates or refreshing the ordinary image. Old images and caches can still contain previous certificates.

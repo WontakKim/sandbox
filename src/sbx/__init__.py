@@ -11,11 +11,12 @@ import sys
 import termios
 from uuid import uuid4
 
-from .build import build_image, load_builtin
+from .build import build_image, current_image, load_builtin
 from .definitions import list_images, load_definition
-from .profiles import list_profiles
+from .profiles import capture_profile, list_profiles
 from .settings import BUILTIN_IMAGES
 from .state import state_lock
+from .trust import build_variant
 
 
 def prepare_runtime(container: Path) -> None:
@@ -140,8 +141,15 @@ def main() -> int:
     if sys.argv[1:2] == ["build"]:
         parser = argparse.ArgumentParser(prog="sbx build", allow_abbrev=False)
         parser.add_argument("image", help="packaged or trusted local image name")
-        parser.add_argument("--no-profile", action="store_true", help="build the ordinary image")
-        image = parser.parse_args(sys.argv[2:]).image
+        selection = parser.add_mutually_exclusive_group()
+        selection.add_argument("-p", "--profile", help="build a separate image with this CA profile")
+        selection.add_argument("--no-profile", action="store_true", help="build the ordinary image")
+        options = parser.parse_args(sys.argv[2:])
+        image = options.image
+        try:
+            profile = capture_profile(options.profile) if options.profile is not None else None
+        except (OSError, ValueError) as error:
+            parser.error(f"cannot load profile {options.profile!r}: {error}")
         try:
             definition = load_builtin(image) if image in BUILTIN_IMAGES else load_definition(image)
         except (OSError, ValueError) as error:
@@ -169,7 +177,13 @@ def main() -> int:
             prepare_runtime(container)
         if image:
             with state_lock("images") as state:
-                build_image(container, state, image, definition)
+                if profile is None:
+                    build_image(container, state, image, definition)
+                else:
+                    base = current_image(container, state, image)
+                    if base is None:
+                        base = build_image(container, state, image, definition)
+                    build_variant(container, state, image, base, profile)
             return 0
         workspace, current_identity = resolve_workspace(directory, parser)
         if not os.path.samestat(identity, current_identity):

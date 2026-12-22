@@ -41,7 +41,7 @@ def image(reference, number=1):
     }
 
 
-class BuildTests(unittest.TestCase):
+class BuildCase(unittest.TestCase):
     def setUp(self):
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.state = self.home / ".sandbox/state"
@@ -89,12 +89,7 @@ class BuildTests(unittest.TestCase):
             cwd = Path(options.get("cwd") or ".")
             context = (cwd / args[-1]).resolve()
             staged = context / "Containerfile"
-            if self.expected_files:
-                files = {str(path.relative_to(context)): path.read_bytes() for path in context.rglob("*")
-                         if path != staged and not path.is_dir()}
-                self.assertEqual(files, self.expected_files)
-            else:
-                self.assertEqual(list(context.iterdir()), [staged])
+            self.check_context(context)
             parser = argparse.ArgumentParser(allow_abbrev=False)
             parser.add_argument("-f", "--file", type=Path, default=staged)
             build, _ = parser.parse_known_args(map(os.fspath, args[1:-1]))
@@ -125,6 +120,15 @@ class BuildTests(unittest.TestCase):
             self.fail(args)
         return subprocess.CompletedProcess(command, 0)
 
+    def check_context(self, context):
+        staged = context / "Containerfile"
+        if self.expected_files:
+            files = {str(path.relative_to(context)): path.read_bytes() for path in context.rglob("*")
+                     if path != staged and not path.is_dir()}
+            self.assertEqual(files, self.expected_files)
+        else:
+            self.assertEqual(list(context.iterdir()), [staged])
+
     def tag(self, source, target):
         row = json.loads(json.dumps(self.images[source]))
         row["configuration"]["name"] = "docker.io/" + target
@@ -141,6 +145,8 @@ class BuildTests(unittest.TestCase):
         path.write_bytes(data)
         return path
 
+
+class BuildTests(BuildCase):
     def test_build_and_refresh_trusted_user_recipe(self):
         path = self.write_recipe("dev")
         self.assertEqual(self.build("dev"), 0)
