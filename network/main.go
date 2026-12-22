@@ -20,8 +20,8 @@ import (
 	"gvisor.dev/gvisor/pkg/log"
 )
 
-// /dev is volatile and executable in the VM. Open the file before removing
-// its name, then exec the descriptor so no binary survives bootstrap.
+// /dev is volatile and executable in the VM. Open the binary, unlink it
+// before execution, then exec the open descriptor.
 const bootstrap = `
 umask 077
 dir=$(mktemp -d /dev/sbx-network.XXXXXXXXXX)

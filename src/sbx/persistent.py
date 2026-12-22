@@ -289,6 +289,7 @@ def retained_instance(image: str, workspace: Path, profile: str | None) -> dict 
 
 def launch(
     container: Path, image: str, profile: Profile | None, identity: os.stat_result, checked_workspace: Callable[[], Path],
+    ports: list[int],
 ) -> int:
     workspace = checked_workspace()
     network = network_executable()
@@ -387,7 +388,7 @@ def launch(
             raise
         locks.close()
         try:
-            status = run_guest(container, instance, nonce, terminal)
+            status = run_guest(container, instance, nonce, terminal, ports)
         except ClientNotStarted:
             finish(container, key, instance, nonce)
             raise

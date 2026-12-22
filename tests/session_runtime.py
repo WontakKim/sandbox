@@ -42,6 +42,47 @@ while marker.exists():
 '''
 
 
+WATCH = r'''
+import os, sys, time
+from pathlib import Path
+
+root = Path.home()
+ports = sys.argv[1:]
+while os.read(0, 1):
+    invalid = root / "invalid"
+    if invalid.exists():
+        os.write(2, b"private-marker")
+        os.write(1, invalid.read_bytes())
+        os.read(0, 1)
+        break
+    if (root / "delay").exists():
+        (root / "pending").touch()
+        time.sleep(0.4)
+    listening = (root / "listening").read_text().split()
+    reply = ''.join('4' if port in listening else '0' for port in ports)
+    os.write(1, (reply + '\n').encode())
+'''
+
+
+RELAY = r'''
+import os, sys
+from pathlib import Path
+
+family, port = sys.argv[1:]
+assert family == '4' and port in (Path.home() / 'listening').read_text().split()
+os.write(2, b'private-marker')
+os.write(1, b'OK\n\xff' + port.encode())
+while True:
+    header = sys.stdin.buffer.read(2)
+    assert len(header) == 2
+    size = int.from_bytes(header, 'big')
+    if not size:
+        os.write(1, b'\x00END')
+        break
+    os.write(1, sys.stdin.buffer.read(size))
+'''
+
+
 spawn = subprocess.Popen
 
 
@@ -61,6 +102,14 @@ class Container:
     def client(self, command, **options):
         if str(command[0]) == "/fake/sbx-network":
             return spawn([sys.executable, "-I", "-c", NETWORK, *command[1:]], **options)
+        if command[1:3] == ["exec", "-i"]:
+            name, = [arg for arg in command[3:] if arg.startswith("sbx-")]
+            assert (self.root / ("network-" + name)).exists()
+            assert command[command.index(name) + 1:][:2] == ["/usr/bin/env", "-i"]
+            if "relay" in command:
+                return spawn([sys.executable, "-I", "-c", RELAY, *command[command.index("relay") + 1:]], **options)
+            ports = command[command.index("watch") + 1:]
+            return spawn([sys.executable, "-I", "-c", WATCH, *ports], **options)
         result = self(command)
         return nullcontext(SimpleNamespace(wait=lambda: result.returncode))
 

@@ -6,6 +6,7 @@ import subprocess
 import termios
 
 from .build import check_status
+from .publish import publish_ports
 
 
 # Container also returns 1 for transport failures. The observer alone returns
@@ -84,21 +85,22 @@ class ClientNotStarted(OSError):
     pass
 
 
-def run_guest(container: Path, instance: dict, nonce: str, terminal: tuple) -> int:
+def run_guest(container: Path, instance: dict, nonce: str, terminal: tuple, ports: list[int]) -> int:
     name = instance["id"]
     command = instance["generation"]["identity"]["command"]
     args = [container, "exec", "-it", name, *BASH, OBSERVER, "observer", nonce, *command]
     try:
-        try:
-            child = subprocess.Popen(args)
-        except OSError as error:
-            raise ClientNotStarted(str(error)) from error
-        with child as client:
+        with publish_ports(container, name, ports):
             try:
-                status = client.wait()
-            except (OSError, SystemExit):
-                client.kill()
-                raise
+                child = subprocess.Popen(args)
+            except OSError as error:
+                raise ClientNotStarted(str(error)) from error
+            with child as client:
+                try:
+                    status = client.wait()
+                except (OSError, SystemExit):
+                    client.kill()
+                    raise
     finally:
         restored = restore_terminal(*terminal)
     check_status(status)

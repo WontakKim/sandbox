@@ -15,6 +15,7 @@ from .build import build_image, check_status, current_image, load_builtin, verif
 from .definitions import list_images, load_definition
 from .network import network_executable, start_network
 from .profiles import Profile, capture_profile, list_profiles
+from .publish import publish_ports
 from .runtime import Instance, canonical_path, cleanup_disposable
 from .session_client import read_terminal, restore_terminal
 from .settings import BUILTIN_IMAGES, MANAGEMENT_VERBS, load_defaults, validate_user_name
@@ -96,6 +97,12 @@ def recheck_workspace(directory: str, workspace: Path, identity: os.stat_result,
     current, current_identity = resolve_workspace(directory, parser)
     if current != workspace or not os.path.samestat(identity, current_identity):
         parser.error("workspace directory changed during setup")
+
+
+def parse_port(value: str) -> int:
+    if not (value.isascii() and value.isdecimal() and 1024 <= int(value) <= 65535):
+        raise argparse.ArgumentTypeError("expected a TCP port from 1024 to 65535")
+    return int(value)
 
 
 def add_profile_options(parser: argparse.ArgumentParser) -> None:
@@ -198,6 +205,11 @@ def main() -> int:
             "--ephemeral", action="count", default=0,
             help="use a disposable VM; stock Ubuntu Bash only when no image or profile is selected",
         )
+        parser.add_argument(
+            "--publish", action="append", type=parse_port, metavar="PORT", default=[],
+            help="serve a guest TCP port (1024–65535) on 127.0.0.1 until this terminal exits; "
+                 "any local client can connect; repeat for more ports",
+        )
         parser.add_argument("image", nargs="?", help="ubuntu, claude, codex or a previously built user image")
         parser.add_argument("directory")
         args = sys.argv[1:]
@@ -256,7 +268,7 @@ def main() -> int:
                 recheck_workspace(directory, workspace, identity, parser)
                 return workspace
 
-            return persistent.launch(container, image, profile, identity, checked_workspace)
+            return persistent.launch(container, image, profile, identity, checked_workspace, options.publish)
         terminal = read_terminal()
         network = network_executable()
         generation = None
@@ -299,7 +311,8 @@ def main() -> int:
         if generation is None:
             command.append("--bounding-set=-net_admin")
         guest = generation["identity"]["command"] if generation else ["/bin/bash"]
-        status = run_interactive([*command, "--no-new-privs", "--", *guest], workspace, terminal)
+        with publish_ports(container, instance.name, options.publish):
+            status = run_interactive([*command, "--no-new-privs", "--", *guest], workspace, terminal)
     except OSError as error:
         raise SystemExit(f"sbx: cannot launch container: {error}") from None
     finally:

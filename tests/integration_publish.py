@@ -1,0 +1,102 @@
+"""Opt-in Apple VM check of the real guest monitor and TCP relay."""
+
+import errno
+import json
+import os
+from pathlib import Path
+import shutil
+import socket
+import subprocess
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+from uuid import uuid4
+
+from sbx.publish import publish_ports
+from sbx.runtime import Instance, cleanup_disposable
+
+
+# Send a greeting before reading and a binary reply only after client EOF.
+SERVICE = r'''
+use IO::Socket::INET;
+alarm 20;
+my ($address, $port, $nonce) = @ARGV;
+my $server = IO::Socket::INET->new(LocalAddr=>$address, LocalPort=>$port, Listen=>1, ReuseAddr=>1) or die $!;
+my $client = $server->accept or die $!;
+$client->autoflush(1);
+print $client $nonce;
+my $request = do { local $/; <$client> };
+print $client scalar reverse($request);
+'''
+
+
+class PublishIntegrationTests(unittest.TestCase):
+    def connect(self, address):
+        deadline = time.monotonic() + 8
+        while True:
+            try:
+                return socket.create_connection(address, timeout=5)
+            except ConnectionRefusedError:
+                if time.monotonic() >= deadline:
+                    self.fail(f"no listener appeared at {address}")
+                time.sleep(0.05)
+
+    def wait_for_release(self, address):
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                with socket.socket() as probe:
+                    probe.bind(address)
+                return
+            except OSError as error:
+                if error.errno != errno.EADDRINUSE or time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.05)
+
+    def test_guest_listener_restart_and_binary_half_close(self):
+        executable = shutil.which("container")
+        self.assertIsNotNone(executable, "install Apple Container 1.8.0")
+        container = Path(executable).absolute()
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        home, workspace = root / "home", root / "workspace"
+        home.mkdir()
+        workspace.mkdir()
+        self.enterContext(patch.dict(os.environ, clear=True, HOME=str(home), CFFIXED_USER_HOME=str(home),
+                                     PATH="/usr/bin:/bin", TMPDIR=str(home)))
+        self.assertTrue(subprocess.check_output([container, "--version"]).startswith(b"container CLI version 1.8.0 "))
+        status = json.loads(subprocess.check_output([container, "system", "status", "--format", "json"]))
+        self.assertEqual(status["status"], "running")
+        self.assertTrue((Path(status["paths"]["appRoot"]) / "kernels/default.kernel-arm64").exists())
+        subprocess.run([container, "image", "inspect", "ubuntu:24.04"], stdout=subprocess.DEVNULL, check=True)
+        vm = Instance("sbx-" + uuid4().hex, uuid4().hex, workspace, None)
+        self.assertIsNone(vm.inspect(container))
+        self.addCleanup(self.remove_vm, container, vm)
+        vm.create(container)
+        subprocess.run([container, "start", vm.name], stdin=subprocess.DEVNULL, check=True)
+        self.assertEqual(vm.inspect(container, for_launch=True), "running")
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            address = probe.getsockname()
+        with publish_ports(container, vm.name, [address[1]]):
+            for bind in ("127.0.0.1", "0.0.0.0"):
+                nonce = uuid4().hex
+                command = [container, "exec", "--workdir", "/", "--user", "65534:65534", vm.name,
+                           "/usr/bin/env", "-i", "PATH=/usr/bin:/bin", "/usr/bin/perl", "-e", SERVICE,
+                           bind, str(address[1]), nonce]
+                with subprocess.Popen(command, stdin=subprocess.DEVNULL) as service:
+                    try:
+                        with self.connect(address) as client, client.makefile("rb") as response:
+                            self.assertEqual(response.read(len(nonce)), nonce.encode())
+                            data = bytes(range(256)) * 512
+                            client.sendall(data)
+                            client.shutdown(socket.SHUT_WR)
+                            self.assertEqual(response.read(len(data) + 1), data[::-1])
+                        self.assertEqual(service.wait(timeout=5), 0)
+                    finally:
+                        service.kill()
+                self.wait_for_release(address)
+
+    def remove_vm(self, container, vm):
+        self.assertTrue(cleanup_disposable(container, vm))
+        self.assertIsNone(vm.inspect(container))

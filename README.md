@@ -8,7 +8,7 @@ Each sandbox runs in a Linux ARM64 VM on an Apple Silicon Mac and starts in the 
 
 ## Run
 
-Use macOS 26 or later, [uv](https://docs.astral.sh/uv/) with Python 3.11+, and [Apple Container](https://github.com/apple/container/releases) on your `PATH` (tested with 1.8.0). The first launch may start Container services, install the recommended Linux kernel if missing, and download images. These downloads need internet access; Container keeps its cache and services after you exit.
+Use macOS 26 or later, [uv](https://docs.astral.sh/uv/) with Python 3.11+, and [Apple Container](https://github.com/apple/container/releases) **1.8.0** on your `PATH`. Builds, including first-use builds, require that exact Container version. The first launch may start Container services, install the recommended Linux kernel if missing, and download images. These downloads need internet access; Container keeps its cache and services after you exit.
 
 Before launching, [install the helpers](#install-the-helpers). `uv` installs only the Python CLI. All launches need `sbx-network` and its guest binary, including stock `sbx --ephemeral .`. Builds also need `sbx-builder`. A failed [packaged image build](#build-a-local-image) stops the launch; `sbx` never switches to stock Bash automatically.
 
@@ -40,11 +40,28 @@ For managed images, `sbx` checks the selected build and the new VM's image and m
 
 In disposable mode, exit the agent or close Bash with `exit` or Ctrl+D to remove the VM. Guest files outside `/workspace`, including credentials stored there, are lost. If the launcher is killed, check `container list --all` for a leftover disposable container. Verify ownership before removing only its exact ID. Never remove a persistent `sbx-p-` disk this way.
 
-Both modes use Apple Container's default CPU and memory, but **not its default network**. Each VM uses one [sandbox gateway](#test-the-standalone-network-helper) for outbound IPv4 TCP and UDP, with DNS at `192.168.127.1`. No host ports are published. The gateway blocks connections to the Mac, but other reachable private networks are not isolated. If the helper fails, there's no fallback. Close remaining terminals and restart the project to get a fresh gateway.
+Both modes use Apple Container's default CPU and memory, but **not its default network**. Each VM uses one [sandbox gateway](#test-the-standalone-network-helper) for outbound IPv4 TCP and UDP, with DNS at `192.168.127.1`. No host ports are published by default. Before forwarding, the host checks direct IPv4 destinations against the Mac's current interface addresses and rejects matches. This check doesn't run at connection time or guarantee the Mac is unreachable. Other reachable private networks are not isolated. If the helper fails, there's no fallback. Close remaining terminals and restart the project to get a fresh gateway.
 
 The helper uses guest root for network setup. Interactive commands run with no new privileges. Stock Bash still runs as root, with the added network administration capability removed. Use only trusted images with `/usr/bin/setpriv`, Ubuntu-compatible Bash and coreutils (including `/usr/bin/sleep`).
 
 Run the CLI tests without launching VMs: `uv run python -m unittest discover -s tests -v`.
+
+To test the actual guest port monitor and relay, run `uv run python -m unittest discover -s tests -p integration_publish.py -v` from the checkout. This separate test requires Container 1.8.0 running with its default kernel installed and `ubuntu:24.04` cached. It creates a disposable VM with a temporary workspace, exchanges binary data on Mac loopback and removes the VM.
+
+## Reach a development server from the Mac
+
+Use `--publish PORT` to make a guest TCP service available at `127.0.0.1:PORT` on the Mac. **Any local client can connect, and any process in that VM can serve the requested port.** Treat responses as untrusted. Don't send credentials just because the address is local.
+
+```sh
+sbx --publish 3000 .
+sbx --ephemeral --publish 3000 --publish 5173 .
+```
+
+Start the server on guest localhost or a wildcard address. For example, open `http://127.0.0.1:3000/` on the Mac once an HTTP server is listening on guest port 3000. Use decimal ports from 1024 to 65535. There's no address or port mapping. If the port is busy, `sbx` reports the conflict and retries without replacing the existing listener. Until the port is free, you may reach a different service.
+
+The requesting terminal watches for the service to start, stop or restart. Closing that terminal ends its forwarding even if other terminals keep the project running. You can add forwarding by joining the same project with `--publish`; it doesn't select a different disk. Builds never publish ports.
+
+Forwarding uses the guest's `/usr/bin/perl` with `Socket`, `IO::Handle` and `IO::Select` (included in stock Ubuntu 24.04). If the monitor fails, the shell keeps running without forwarding. This relay is for development: blocked writes can time out, and a client that half-closes its connection has up to 10 seconds to receive the rest of the response.
 
 ## Keep a project sandbox
 
@@ -163,13 +180,14 @@ cd network
 go test ./...
 go build -o "$HOME/.local/bin/sbx-network" .
 CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o "$HOME/.local/bin/sbx-network-guest" ./guest
+cd ..
 ```
 
 ## Test the standalone network helper
 
 `sbx` starts the network helper for builds and launches. To test one VM separately with a trusted Linux ARM64 image such as Ubuntu 24.04, create it with `--network none --dns 192.168.127.1 --cap-add NET_ADMIN`. Use a non-root workload: the capability lets guest root change networking. The helper needs root for TAP setup, then relays as UID/GID 65534 with no new privileges.
 
-For a running VM, run `~/.local/bin/sbx-network /absolute/path/to/container ID` using the exact container ID. Wait for `READY` before using the network. Leave the helper running until the VM stops. It carries Ethernet over a private `container exec -i` stream, without a host listener. The Mac checks outbound IPv4 TCP and UDP destinations before forwarding, blocking host addresses, loopback, link-local and the private `192.168.127.0/24` link except gateway DNS. Other reachable networks, including private networks, are not isolated. IPv6 and fragmented packets are unsupported.
+For a running VM, run `~/.local/bin/sbx-network /absolute/path/to/container ID` using the exact container ID. Wait for `READY` before using the network. Leave the helper running until the VM stops. It carries Ethernet over a private `container exec -i` stream, without a host listener. Before forwarding TCP connection attempts and UDP datagrams, the host checks direct IPv4 destinations against the Mac's current interface addresses. It rejects matches, loopback, link-local and the private `192.168.127.0/24` link except gateway DNS at `192.168.127.1:53`. The check happens before forwarding, not when the gateway opens a socket. It doesn't guarantee the Mac is unreachable. Other reachable networks, including private networks, are not isolated. IPv6 and fragmented packets are unsupported.
 
 ## Design background
 

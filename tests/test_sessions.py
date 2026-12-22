@@ -1,9 +1,11 @@
 from contextlib import chdir, redirect_stderr, redirect_stdout
+import errno
 import fcntl
 import io
 import json
 import os
 from pathlib import Path
+import socket
 import subprocess
 import sys
 import tempfile
@@ -47,6 +49,184 @@ class SessionTests(unittest.TestCase):
         anchor.parent.mkdir(parents=True)
         anchor.write_bytes(CA)
         return anchor
+
+    def test_publish_accepts_only_unprivileged_decimal_launch_ports(self):
+        with patch("shutil.which", return_value=None), self.assertRaisesRegex(SystemExit, "Apple Container"):
+            self.cli("--publish", "1024", "ubuntu", self.workspace, "--publish=65535")
+        for value in ("0", "1023", "65536", "-1", "+3000", "3_000", "３０００", "*:3000", "127.0.0.1:3000", "3000;id"):
+            with self.subTest(value=value), self.assertRaises(SystemExit) as error:
+                self.cli("--ephemeral", self.workspace, "--publish", value)
+            self.assertEqual(error.exception.code, 2)
+        for command in [("build", "ubuntu"), ("ls",)]:
+            with self.assertRaises(SystemExit) as error:
+                self.cli(*command, "--publish", "3000")
+            self.assertEqual(error.exception.code, 2)
+        self.run_container.assert_not_called()
+
+    def available_port(self):
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            return probe.getsockname()[1]
+
+    def wait_for_publication(self, port, active):
+        deadline = time.monotonic() + 4
+        while True:
+            try:
+                with socket.socket() as probe:
+                    probe.bind(("127.0.0.1", port))
+            except OSError as error:
+                if error.errno != errno.EADDRINUSE:
+                    raise
+                if active:
+                    return
+            else:
+                if not active:
+                    return
+            if time.monotonic() > deadline:
+                self.fail(f"port {port} did not become {'busy' if active else 'free'}")
+            time.sleep(0.02)
+
+    def test_ephemeral_publish_tracks_only_requested_live_listeners(self):
+        first, second, private = (self.available_port() for _ in range(3))
+        listening = self.home / "listening"
+        listening.write_text(f"{first} {private}")
+        observed = []
+        listen = socket.socket.listen
+
+        def record_listener(server, *args):
+            observed.append(server.getsockname())
+            listen(server, *args)
+
+        def terminal(args):
+            if args[:2] != ["exec", "-it"]:
+                return
+            self.wait_for_publication(first, True)
+            self.wait_for_publication(second, False)
+            self.wait_for_publication(private, False)
+            listening.write_text(str(second))
+            self.wait_for_publication(first, False)
+            self.wait_for_publication(second, True)
+            listening.write_text(f"{first} {second}")
+            self.wait_for_publication(first, True)
+
+        self.container.before = terminal
+        self.container.status = 37
+        with patch.object(socket.socket, "listen", record_listener):
+            self.assertEqual(self.cli("--publish", first, "--ephemeral", self.workspace, "--publish", second), 37)
+        self.assertEqual(set(observed), {("127.0.0.1", port) for port in (first, second)})
+        self.wait_for_publication(first, False)
+        self.wait_for_publication(second, False)
+
+    def test_publish_conflict_reports_port_and_leaves_owned_listener_alone(self):
+        with socket.create_server(("127.0.0.1", 0)) as canary:
+            canary.settimeout(2)
+            address = canary.getsockname()
+            other = self.available_port()
+            (self.home / "listening").write_text(f"{address[1]} {other}")
+
+            def terminal(args):
+                if args[:2] == ["exec", "-it"]:
+                    self.wait_for_publication(other, True)
+                    with socket.create_connection(address, timeout=2) as client, canary.accept()[0] as server:
+                        server.sendall(b"owned")
+                        self.assertEqual(client.recv(5), b"owned")
+
+            self.container.before = terminal
+            self.assertEqual(self.cli("--ephemeral", "--publish", address[1], "--publish", other, self.workspace), 0)
+            self.assertIn(f"127.0.0.1:{address[1]}", self.errors.getvalue())
+            self.wait_for_publication(other, False)
+
+    def test_publish_rejects_invalid_oversized_or_partial_guest_reports(self):
+        port = self.available_port()
+
+        def terminal(args):
+            if args[:2] != ["exec", "-it"]:
+                return
+            deadline = time.monotonic() + 5
+            while not self.errors.getvalue():
+                if time.monotonic() > deadline:
+                    self.fail("no diagnostic for invalid guest response")
+                time.sleep(0.02)
+
+        self.container.before = terminal
+        listen = socket.socket.listen
+        attempts = []
+
+        def record(server, *args):
+            attempts.append(server.getsockname())
+            listen(server, *args)
+
+        for data in (b"?\n", b"4\nprivate-marker", b"4" * 1048576, b"4"):
+            with self.subTest(length=len(data)), patch.object(socket.socket, "listen", record):
+                attempts.clear()
+                (self.home / "invalid").write_bytes(data)
+                self.assertEqual(self.cli("--ephemeral", self.workspace, "--publish", port), 0)
+                self.assertEqual(attempts, [])
+                self.assertIn("publish", self.errors.getvalue())
+                self.assertNotIn("private-marker", self.errors.getvalue())
+
+    def test_publish_ignores_guest_reply_after_terminal_exit(self):
+        port = self.available_port()
+        (self.home / "listening").write_text(str(port))
+        (self.home / "delay").touch()
+
+        def terminal(args):
+            if args[:2] == ["exec", "-it"]:
+                deadline = time.monotonic() + 3
+                while not (self.home / "pending").exists():
+                    if time.monotonic() > deadline:
+                        self.fail("monitor did not start")
+                    time.sleep(0.01)
+
+        self.container.before = terminal
+        with patch.object(socket.socket, "listen") as listen:
+            self.assertEqual(self.cli("--ephemeral", self.workspace, "--publish", port), 0)
+        listen.assert_not_called()
+
+    def test_publish_relays_binary_streams_in_both_directions_without_exec_noise(self):
+        port = self.available_port()
+        (self.home / "listening").write_text(str(port))
+
+        def terminal(args):
+            if args[:2] != ["exec", "-it"]:
+                return
+            self.wait_for_publication(port, True)
+            with socket.create_connection(("127.0.0.1", port), timeout=3) as client, client.makefile("rb") as response:
+                greeting = b"\xff" + str(port).encode()
+                self.assertEqual(response.read(len(greeting)), greeting)
+                body = bytes(range(256)) * 128
+                client.sendall(body)
+                client.shutdown(socket.SHUT_WR)
+                self.assertEqual(response.read(), body + b"\x00END")
+
+        self.container.before = terminal
+        self.assertEqual(self.cli("--ephemeral", self.workspace, "--publish", port), 0)
+        self.assertNotIn("private-marker", self.errors.getvalue())
+
+    def test_publish_listener_loss_releases_open_clients_before_restart(self):
+        port = self.available_port()
+        listening = self.home / "listening"
+        listening.write_text(str(port))
+
+        def terminal(args):
+            if args[:2] != ["exec", "-it"]:
+                return
+            self.wait_for_publication(port, True)
+            with socket.create_connection(("127.0.0.1", port), timeout=3) as client, client.makefile("rb") as response:
+                greeting = b"\xff" + str(port).encode()
+                self.assertEqual(response.read(len(greeting)), greeting)
+                listening.write_text("")
+                try:
+                    self.assertEqual(response.read(1), b"")
+                except ConnectionResetError:
+                    pass
+            self.wait_for_publication(port, False)
+            listening.write_text(str(port))
+            self.wait_for_publication(port, True)
+
+        self.container.before = terminal
+        self.assertEqual(self.cli("--ephemeral", self.workspace, "--publish", port), 0)
+        self.wait_for_publication(port, False)
 
     def test_default_image_without_profile_resumes_named_disk(self):
         self.create_profile()
@@ -306,6 +486,7 @@ class SessionTests(unittest.TestCase):
         for phrase in (
             "persistent", "default", "ubuntu", "credentials", "writable",
             "--ephemeral", "disposable", "stock", "sbx ls", "sbx stop", "--recover", "sbx rm",
+            "--publish PORT", "127.0.0.1", "until this terminal exits", "any local client can connect",
         ):
             self.assertIn(phrase, help_text)
 
@@ -689,6 +870,56 @@ class SessionTests(unittest.TestCase):
     def finish(self, child, status):
         output = child.communicate(timeout=4)
         self.assertEqual(child.returncode, status, output)
+
+    def test_project_publish_stops_before_guest_controlled_receipt(self):
+        port = self.available_port()
+        (self.home / "listening").write_text(str(port))
+        observed = []
+
+        def terminal(args):
+            if args[:2] == ["exec", "-it"]:
+                self.wait_for_publication(port, True)
+                observed.append("terminal")
+            if args[0] == "exec" and args[-2] == "receipt":
+                with socket.socket() as probe:
+                    probe.bind(("127.0.0.1", port))
+                observed.append("receipt")
+
+        self.container.before = terminal
+        self.assertEqual(self.cli(self.workspace, "--publish", port), 0)
+        self.assertEqual(observed, ["terminal", "receipt"])
+
+    def test_joining_publish_ends_with_its_terminal_not_its_project(self):
+        port = self.available_port()
+        (self.home / "listening").write_text(str(port))
+        first = self.process(self.workspace, WAIT="exec", NAME="first", STATUS="7")
+        original = self.wait_for(first, "first")
+        self.wait_for_publication(port, False)
+        second = self.process("ubuntu", self.workspace, "--publish", str(port), WAIT="exec", NAME="second", STATUS="37")
+        joining = self.wait_for(second, "second")
+        self.wait_for_publication(port, True)
+        self.assertEqual(len(self.calls("create")), 1)
+        self.assertEqual(len(self.calls("start")), 1)
+        joining.unlink()
+        self.finish(second, 37)
+        self.wait_for_publication(port, False)
+        self.assertEqual(self.calls("stop"), [])
+        original.unlink()
+        self.finish(first, 7)
+        self.assertEqual(self.calls("stop"), [["stop", self.calls("start")[0][1]]])
+
+    def test_publish_termination_releases_listener_without_claiming_a_clean_session(self):
+        port = self.available_port()
+        (self.home / "listening").write_text(str(port))
+        child = self.process("--publish", str(port), self.workspace, WAIT="exec")
+        self.wait_for(child, "exec")
+        self.wait_for_publication(port, True)
+        child.terminate()
+        self.finish(child, 143)
+        self.wait_for_publication(port, False)
+        self.assertEqual(self.calls("stop", "delete"), [])
+        self.assertEqual(self.cli("ls"), 0)
+        self.assertIn("unknown", self.output.getvalue())
 
     def test_racing_first_visits_share_vm_and_only_last_exit_stops(self):
         first = self.process("ubuntu", self.workspace, WAIT="exec", NAME="first", STATUS="37")
