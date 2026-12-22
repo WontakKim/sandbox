@@ -53,6 +53,8 @@ Use plain ASCII and uppercase instructions. Start with a single literal `FROM` s
 
 ## Build a local image
 
+The builder needs working DNS, HTTP access to Ubuntu package repositories (`ports.ubuntu.com`) and HTTPS access for agent downloads. If you see `Temporary failure resolving 'ports.ubuntu.com'`, check the builder's DNS. A CA profile won't fix this error. Apple Container may contact registries during resolution. `sbx` never pushes images.
+
 `sbx build IMAGE [--no-profile]` builds or refreshes an ordinary Linux ARM64 image from its packaged recipe. Only `ubuntu`, `claude` and `codex` are supported. These builds don't change what `sbx .` launches. Use `sbx ./build` to open a directory named `build`.
 
 ```sh
@@ -61,6 +63,8 @@ sbx build claude
 sbx build codex
 ```
 
-An agent build prepares `sbx/ubuntu:latest` if missing. To update an existing parent, rebuild `ubuntu` first, then rebuild each agent you need. Apple Container may contact registries during resolution, and package and agent downloads require working DNS and HTTPS inside the builder. `sbx` never pushes images.
+An agent build prepares `sbx/ubuntu:latest` if missing. To update an existing parent, rebuild `ubuntu` first, then rebuild each agent you need.
 
-After verification, the local tag is `sbx/<name>:latest`. Leave the unique generation tags and `~/.sandbox/state` in place. `sbx` retains previous generations and refuses to replace unknown or changed tags. If interrupted, the next build checks for the exact completed operation. If it can't confirm completion, the affected image stays blocked; don't delete state or retag images to bypass the check.
+After verification, the local tag is `sbx/<name>:latest`. Leave the unique generation tags and `~/.sandbox/state` in place. `sbx` retains previous generations and refuses to replace unknown or changed tags.
+
+If an interruption leaves a `:latest` update or use of a parent image recorded as pending, `sbx` blocks builds that need that image until it can verify completion. Staging an image without a managed parent leaves no such record. Don't delete state or retag images to bypass the check.
