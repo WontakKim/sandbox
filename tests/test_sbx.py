@@ -55,6 +55,46 @@ if arguments == ["system", "kernel", "set", "--recommended"]:
         if private.exists():
             private.rename(root / "original-private")
         private.symlink_to(os.environ["LINK_PRIVATE_ROOT"])
+if arguments[0] == os.environ.get("DISAPPEAR_AFTER"):
+    Path(__file__).unlink()
+if arguments[0] == "inspect":
+    calls = [json.loads(line) for line in (root / "calls").read_text().splitlines()]
+    run = next(call for call in calls if call[0] == "run")
+    name = run[run.index("--name") + 1]
+    key, token = run[run.index("--label") + 1].split("=", 1)
+    config = {"id": name, "labels": {key: token}}
+    instance = {"id": name, "configuration": config, "status": {"state": "running"}}
+    scenario = os.environ.get("INSPECT")
+    if scenario == "wrong-token":
+        config["labels"][key] = "not-ours"
+    elif scenario == "no-label":
+        config["labels"] = {}
+    elif scenario == "persistent":
+        config["labels"]["sbx.project"] = "other"
+    elif scenario == "wrong-id":
+        instance["id"] = "other"
+    elif scenario == "wrong-config-id":
+        config["id"] = "other"
+    elif scenario == "duplicate-id":
+        print('[{"id":"other",' + json.dumps(instance)[1:] + ']')
+        sys.exit()
+    elif scenario == "malformed":
+        instance["configuration"] = None
+    elif scenario == "deeply-nested":
+        print("[" * (2 * sys.getrecursionlimit()))
+        sys.exit()
+    elif scenario == "unreadable":
+        print("?")
+        sys.exit()
+    elif scenario == "other-missing":
+        sys.exit("Error: container not found: other")
+    elif scenario == "missing" or (os.environ.get("DELETE") == "race" and ["delete", "--force", name] in calls):
+        sys.exit(f"Error: container not found: {name}")
+    print(json.dumps([instance, instance] if scenario == "multiple" else [instance]))
+    if scenario == "failed":
+        sys.exit("inspection failed")
+if arguments[0] == "delete" and "DELETE" in os.environ:
+    sys.exit("delete failed")
 if arguments[0] == "run":
     if "CRASH" in os.environ:
         os.kill(os.getpid(), signal.SIGKILL)
@@ -134,7 +174,7 @@ class SandboxTests(unittest.TestCase):
         # Extra options can share host data or override Container's network and resource defaults.
         try:
             flags, command = getopt.getopt(
-                run[1:], "itw:", ["interactive", "tty", "rm", "name=", "platform=", "mount=", "workdir="]
+                run[1:], "itw:", ["interactive", "tty", "rm", "name=", "label=", "platform=", "mount=", "workdir="]
             )
         except getopt.GetoptError as error:
             self.fail(str(error))
@@ -314,12 +354,15 @@ class SandboxTests(unittest.TestCase):
 
     def assert_session_cleanup(self, calls):
         run, *cleanup = calls
-        name = self.assert_sandbox_run(run).get("--name")
+        options = self.assert_sandbox_run(run)
+        name = options.get("--name")
         self.assertTrue(name)
-        self.assertTrue(cleanup)
-        for request in cleanup:
-            self.assertEqual(request, ["delete", "--force", name])
-        return name
+        self.assertIn("--label", options)
+        key, token = options["--label"].split("=", 1)
+        self.assertTrue(key and token)
+        self.assertNotIn(token, name)
+        self.assertEqual(cleanup, [["inspect", name], ["delete", "--force", name]])
+        return name, token
 
     def test_termination_cleans_up_only_the_affected_session(self):
         self.install_container()
@@ -328,19 +371,70 @@ class SandboxTests(unittest.TestCase):
 
     def assert_distinct_session_cleanup(self, *arguments):
         names = set()
+        tokens = set()
         for event, code in [("CRASH", 137), ("CRASH", 137), ("TERMINATE", 143)]:
             result = self.launch(*arguments, **{event: "1"})
             self.assertEqual(result.returncode, code)
+            self.assertEqual(result.stderr, "")
             install, *calls = self.get_actions_after_status()
             self.assertEqual(install, INSTALL_KERNEL)
-            names.add(self.assert_session_cleanup(calls))
+            name, token = self.assert_session_cleanup(calls)
+            names.add(name)
+            tokens.add(token)
         self.assertEqual(len(names), 3)
+        self.assertEqual(len(tokens), 3)
 
-    def launch_with_terminal_loss(self, operation, stderr=subprocess.PIPE):
+    def crash(self, **environment):
+        result = self.launch(".", CRASH="1", **environment)
+        self.assertEqual(result.returncode, 137, result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        install, run, *cleanup = self.get_actions_after_status()
+        self.assertEqual(install, INSTALL_KERNEL)
+        return self.assert_sandbox_run(run)["--name"], cleanup, result.stderr
+
+    def test_unverified_container_is_never_deleted(self):
         self.install_container()
+        for scenario in (
+            "wrong-token", "no-label", "persistent", "wrong-id", "wrong-config-id", "malformed",
+            "unreadable", "deeply-nested", "other-missing", "multiple", "duplicate-id", "failed",
+        ):
+            with self.subTest(scenario=scenario):
+                name, cleanup, error = self.crash(INSPECT=scenario)
+                self.assertEqual(cleanup, [["inspect", name]])
+                self.assertIn("cleanup", error)
+                self.assertIn(name, error)
+
+    def test_removed_container_needs_no_cleanup_warning(self):
+        self.install_container()
+        name, cleanup, error = self.crash(INSPECT="missing")
+        self.assertEqual(cleanup, [["inspect", name]])
+        self.assertEqual(error, "")
+        name, cleanup, error = self.crash(DELETE="race")
+        self.assertEqual(cleanup, [["inspect", name], ["delete", "--force", name], ["inspect", name]])
+        self.assertEqual(error, "")
+
+    def test_failed_cleanup_reports_the_surviving_container_without_retry(self):
+        self.install_container()
+        name, cleanup, error = self.crash(DELETE="failed")
+        self.assertEqual(cleanup, [["inspect", name], ["delete", "--force", name], ["inspect", name]])
+        self.assertIn("cleanup", error)
+        self.assertIn(name, error)
+
+    def test_unavailable_cleanup_client_does_not_mask_the_signal(self):
+        for action in ("run", "inspect"):
+            with self.subTest(action=action):
+                self.install_container()
+                name, cleanup, error = self.crash(DISAPPEAR_AFTER=action)
+                self.assertEqual(cleanup, [] if action == "run" else [["inspect", name]])
+                self.assertIn("cleanup", error)
+                self.assertIn(name, error)
+
+    def launch_with_terminal_loss(self, operation, stderr=subprocess.PIPE, **environment):
+        self.install_container()
+        (self.root / "calls").unlink(missing_ok=True)
         return subprocess.run(
             [sys.executable, "-I", "-c", TERMINAL_LOSS, operation],
-            cwd=self.root, env={"HOME": str(self.home), "CRASH": "1"},
+            cwd=self.root, env={"HOME": str(self.home), "CRASH": "1", **environment},
             stderr=stderr, text=True, timeout=5,
         )
 
@@ -356,13 +450,17 @@ class SandboxTests(unittest.TestCase):
         self.addCleanup(os.close, disconnected)
         os.close(reader)
         for stderr in (subprocess.PIPE, disconnected):
-            (self.root / "calls").unlink(missing_ok=True)
             result = self.launch_with_terminal_loss("restore", stderr)
             self.assertEqual(result.returncode, 137, result.stderr)
             if stderr == subprocess.PIPE:
                 self.assertIn("restore terminal", result.stderr)
                 self.assertNotIn("Traceback", result.stderr)
             self.assert_session_cleanup(self.calls())
+
+        result = self.launch_with_terminal_loss("restore", disconnected, DISAPPEAR_AFTER="inspect")
+        self.assertEqual(result.returncode, 137)
+        run, inspect = self.calls()
+        self.assertEqual(inspect, ["inspect", self.assert_sandbox_run(run)["--name"]])
 
     def test_broken_container_reports_launch_error(self):
         executable = self.root / "container"

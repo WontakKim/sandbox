@@ -21,10 +21,46 @@ def canonical_path(workspace: Path) -> Path:
         os.close(fd)
 
 
+def require_unique_keys(pairs: list[tuple[str, object]]) -> dict:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError
+    return fields
+
+
 @dataclass(frozen=True)
-class Instance:
+class ContainerIdentity:
     name: str
     token: str
+
+    def inspect(self, container: Path, *, project: str | None = None) -> str | None:
+        result = subprocess.run([container, "inspect", self.name], stdin=subprocess.DEVNULL, capture_output=True)
+        missing = f"Error: container not found: {self.name}\n".encode()
+        if result.returncode == 1 and not result.stdout and result.stderr == missing:
+            return None
+        if result.returncode < 0:
+            check_status(result.returncode)
+        if result.returncode:
+            raise SystemExit(f"sbx: cannot inspect {self.name}: {result.stderr.decode(errors='replace').strip()}")
+        try:
+            instance, = json.loads(result.stdout, object_pairs_hook=require_unique_keys)
+            state = instance["status"]["state"]
+            if state not in ("running", "stopped") or not self.matches(instance, project):
+                raise ValueError
+            return state
+        except (KeyError, TypeError, ValueError, AttributeError, RecursionError):
+            raise SystemExit(f"sbx: cannot verify container {self.name}") from None
+
+    def matches(self, instance: dict, project: str | None) -> bool:
+        config = instance["configuration"]
+        labels = {"sbx.instance": self.token}
+        if project is not None:
+            labels["sbx.project"] = project
+        return instance["id"] == config["id"] == self.name and config["labels"] == labels
+
+
+@dataclass(frozen=True)
+class Instance(ContainerIdentity):
     workspace: Path
     generation: dict
 
@@ -39,24 +75,6 @@ class Instance:
         if self.inspect(container) != "stopped":
             raise SystemExit(f"sbx: expected a stopped container {self.name}")
 
-    def inspect(self, container: Path, *, project: str | None = None) -> str | None:
-        result = subprocess.run([container, "inspect", self.name], stdin=subprocess.DEVNULL, capture_output=True)
-        missing = f"Error: container not found: {self.name}\n".encode()
-        if result.returncode == 1 and not result.stdout and result.stderr == missing:
-            return None
-        if result.returncode < 0:
-            check_status(result.returncode)
-        if result.returncode:
-            raise SystemExit(f"sbx: cannot inspect {self.name}: {result.stderr.decode(errors='replace').strip()}")
-        try:
-            instance, = json.loads(result.stdout)
-            state = instance["status"]["state"]
-            if state not in ("running", "stopped") or not self.matches(instance, project):
-                raise ValueError
-            return state
-        except (KeyError, TypeError, ValueError, AttributeError):
-            raise SystemExit(f"sbx: cannot verify container {self.name}") from None
-
     def matches(self, instance: dict, project: str | None) -> bool:
         config = instance["configuration"]
         image = config["image"]
@@ -68,14 +86,9 @@ class Instance:
         if not isinstance(entries, list):
             return False
         environment = dict(item.split("=", 1) for item in entries)
-        labels = {"sbx.instance": self.token}
-        if project is None:
-            command = identity["command"]
-        else:
-            labels["sbx.project"] = project
-            command = ["/usr/bin/sleep", "infinity"]
+        command = identity["command"] if project is None else ["/usr/bin/sleep", "infinity"]
         return (
-            instance["id"] == config["id"] == self.name and config["labels"] == labels
+            super().matches(instance, project)
             and image["reference"] in (stage, f"docker.io/{stage}")
             and image["descriptor"]["digest"] == identity["index"]
             and platform["os"] == "linux" and platform["architecture"] == "arm64"
@@ -92,7 +105,7 @@ class Instance:
         )
 
 
-def cleanup_disposable(container: Path, instance: Instance) -> None:
+def cleanup_disposable(container: Path, instance: ContainerIdentity) -> None:
     try:
         if instance.inspect(container) is None:
             return

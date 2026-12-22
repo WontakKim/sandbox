@@ -6,9 +6,13 @@ import tempfile
 import termios
 import unittest
 
+from test_sbx import CONTAINER_STUB
+
 
 RUN_SHELL = """
+import os
 from pathlib import Path
+from subprocess import run
 import sys
 import termios
 from unittest.mock import patch
@@ -19,22 +23,29 @@ failure = sys.argv[1]
 if failure:
     error = termios.error if failure == "termios.tcsetattr" else OSError
     patch(failure, side_effect=error("disconnected")).start()
-raise SystemExit(run_shell(Path.cwd() / "container", Path.cwd()))
+
+# Observe the launcher's TTY, not the cleanup client's redirected stdin.
+def run_client(command, **options):
+    is_blocking = os.get_blocking(0)
+    result = run(command, **options)
+    if command[1] == "delete" and result.returncode == 0:
+        print("cleanup blocking:", is_blocking, file=sys.stderr)
+    return result
+
+with patch("subprocess.run", run_client):
+    raise SystemExit(run_shell(Path.cwd() / "container", Path.cwd()))
 """
 
 
 CRASHING_CLIENT = """
-import signal
 import sys
 import tty
 
-if sys.argv[1] == "delete":
-    print("cleanup blocking:", os.get_blocking(0), file=sys.stderr)
-    sys.exit()
-tty.setraw(0)
-os.set_blocking(0, False)
-os.kill(os.getpid(), signal.SIGKILL)
-"""
+if sys.argv[1] == "run":
+    tty.setraw(0)
+    os.set_blocking(0, False)
+    os.environ["CRASH"] = "1"
+""" + CONTAINER_STUB
 
 
 class TerminalTests(unittest.TestCase):

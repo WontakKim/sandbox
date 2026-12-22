@@ -14,7 +14,7 @@ from . import persistent
 from .build import build_image, current_image, load_builtin, verify_generation
 from .definitions import list_images, load_definition
 from .profiles import capture_profile, list_profiles
-from .runtime import Instance, canonical_path, cleanup_disposable
+from .runtime import ContainerIdentity, Instance, canonical_path, cleanup_disposable
 from .session_client import read_terminal, restore_terminal
 from .settings import BUILTIN_IMAGES, MANAGEMENT_VERBS, validate_user_name
 from .state import state_lock
@@ -64,10 +64,11 @@ def run_interactive(command: list, workspace: Path, settings: tuple[list | None,
 
 def run_shell(container: Path, workspace: Path) -> int:
     name = f"sbx-{uuid4().hex}"
+    token = uuid4().hex
     # Resolve `.` in the child so path characters never enter --mount's grammar.
     command = [
         container, "run", "--interactive", "--tty", "--rm", "--name", name,
-        "--platform", "linux/arm64",
+        "--label", f"sbx.instance={token}", "--platform", "linux/arm64",
         "--mount", "type=bind,source=.,target=/workspace",
         "--workdir", "/workspace",
         "ubuntu:24.04", "/bin/bash",
@@ -77,7 +78,7 @@ def run_shell(container: Path, workspace: Path) -> int:
         return run_interactive(command, workspace, settings)
     except SystemExit:
         # --rm removes a stopped VM, but losing the TTY client may leave it running.
-        subprocess.run([container, "delete", "--force", name], stdout=subprocess.DEVNULL)
+        cleanup_disposable(container, ContainerIdentity(name, token))
         raise
 
 
