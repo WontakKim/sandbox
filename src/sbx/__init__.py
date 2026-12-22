@@ -8,13 +8,14 @@ import signal
 import stat
 import subprocess
 import sys
-import termios
 from uuid import uuid4
 
+from . import persistent
 from .build import build_image, current_image, load_builtin, verify_generation
 from .definitions import list_images, load_definition
 from .profiles import capture_profile, list_profiles
-from .runtime import Instance, cleanup_disposable
+from .runtime import Instance, canonical_path, cleanup_disposable
+from .session_client import read_terminal, restore_terminal
 from .settings import BUILTIN_IMAGES, MANAGEMENT_VERBS, validate_user_name
 from .state import state_lock
 from .trust import build_variant
@@ -47,32 +48,6 @@ def prepare_runtime(container: Path) -> None:
 
 def on_termination(signum: int, frame) -> None:
     raise SystemExit(128 + signum)
-
-
-def restore_terminal(terminal: list | None, is_blocking: bool) -> bool:
-    errors = []
-    try:
-        os.set_blocking(0, is_blocking)
-    except OSError as error:
-        errors.append(error)
-    if terminal is not None:
-        try:
-            termios.tcsetattr(0, termios.TCSAFLUSH, terminal)
-        except termios.error as error:
-            errors.append(error)
-    for error in errors:
-        # Buffered stderr can fail at shutdown and replace the signal exit with 120.
-        with suppress(OSError):
-            os.write(2, f"sbx: cannot restore terminal: {error}\n".encode())
-    return not errors
-
-
-def read_terminal() -> tuple[list | None, bool]:
-    try:
-        terminal = termios.tcgetattr(0) if os.isatty(0) else None
-        return terminal, os.get_blocking(0)
-    except (termios.error, OSError) as error:
-        raise SystemExit(f"sbx: cannot read terminal settings: {error}") from None
 
 
 def run_interactive(command: list, workspace: Path, settings: tuple[list | None, bool]) -> int:
@@ -119,6 +94,7 @@ def resolve_workspace(directory: str, parser: argparse.ArgumentParser) -> tuple[
         if not os.access(workspace, os.X_OK):
             parser.error(f"cannot enter directory: {directory!r}")
 
+        workspace = canonical_path(workspace)
         home = Path.home().resolve(strict=True)
         private_root = None
         with suppress(FileNotFoundError):
@@ -154,8 +130,15 @@ def main() -> int:
             print(name)
         return 0
 
-    is_build = sys.argv[1:2] == ["build"]
-    if is_build:
+    verb = sys.argv[1] if len(sys.argv) > 1 else None
+    if verb in ("ls", "stop", "rm"):
+        parser = argparse.ArgumentParser(prog=f"sbx {verb}", allow_abbrev=False)
+        if verb == "stop":
+            parser.add_argument("--recover", action="store_true", help="confirm stopping uncertain sessions")
+        if verb != "ls":
+            parser.add_argument("id", type=persistent.parse_id, metavar="ID")
+        args = parser.parse_args(sys.argv[2:])
+    elif verb == "build":
         parser = argparse.ArgumentParser(prog="sbx build", allow_abbrev=False)
         parser.add_argument("image", help="packaged or trusted local image name")
         selection = parser.add_mutually_exclusive_group()
@@ -174,11 +157,12 @@ def main() -> int:
     else:
         parser = argparse.ArgumentParser(
             prog="sbx", allow_abbrev=False,
+            description="Specify an image for a persistent project sandbox. A directory alone opens disposable Bash.",
             epilog="Use sbx images to list definitions and build records, sbx profiles to list "
-                   "local CA profiles, or sbx build IMAGE to build a packaged or trusted user image."
+                   "local CA profiles, or sbx build IMAGE to build a packaged or trusted user image. "
+                   "Manage persistent disks with sbx ls, sbx stop [--recover] ID and sbx rm ID."
         )
-        parser.add_argument("--ephemeral", action="count", default=0,
-                            help="run in a disposable VM (required for a named image)")
+        parser.add_argument("--ephemeral", action="count", default=0, help="run in a disposable VM")
         parser.add_argument("image", nargs="?", help="ubuntu, claude, codex or a previously built user image")
         parser.add_argument("directory")
         args = sys.argv[1:]
@@ -190,8 +174,6 @@ def main() -> int:
         if options.ephemeral > 1:
             parser.error("specify --ephemeral only once")
         image = options.image
-        if image is not None and not options.ephemeral:
-            parser.error("specify --ephemeral to launch a named image")
         directory = options.directory
         if not image and directory in MANAGEMENT_VERBS and sys.argv[-2:] != ["--", directory]:
             parser.error(f"reserved command: {directory}; use ./{directory} for a directory")
@@ -213,9 +195,14 @@ def main() -> int:
     instance = None
     code = None
     try:
+        if verb == "ls":
+            return persistent.list_projects(container)
         with state_lock("startup"):
             prepare_runtime(container)
-        if is_build:
+        if verb in ("stop", "rm"):
+            action = "recover" if verb == "stop" and args.recover else verb
+            return persistent.manage(container, action, args.id)
+        if verb == "build":
             with state_lock("images") as state:
                 if profile is None:
                     build_image(container, state, image, definition)
@@ -228,6 +215,12 @@ def main() -> int:
         if not image:
             recheck_workspace(directory, workspace, identity, parser)
             return run_shell(container, workspace)
+        if not options.ephemeral:
+            def checked_workspace() -> Path:
+                recheck_workspace(directory, workspace, identity, parser)
+                return workspace
+
+            return persistent.launch(container, image, identity, checked_workspace)
         with state_lock("images") as state:
             generation = current_image(container, state, image)
             if generation is None:

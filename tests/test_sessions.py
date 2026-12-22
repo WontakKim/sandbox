@@ -1,0 +1,530 @@
+from contextlib import redirect_stderr, redirect_stdout
+import fcntl
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import termios
+import time
+import unittest
+from unittest.mock import patch
+
+import sbx
+from session_runtime import Container
+
+
+class SessionTests(unittest.TestCase):
+    def setUp(self):
+        self.home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.workspace = self.home / "work $HOME ;'x,readonly=1"
+        self.workspace.mkdir()
+        self.enterContext(patch.dict(os.environ, HOME=str(self.home)))
+        self.enterContext(patch("shutil.which", return_value="/fake/container"))
+        self.enterContext(patch("signal.signal"))
+        self.container = Container()
+        self.run_container = self.enterContext(patch("subprocess.run", side_effect=self.container))
+
+    def calls(self, *actions):
+        lines = (self.home / "calls").read_text().splitlines()
+        return [args for line in lines if (args := json.loads(line))[0] in actions]
+
+    def cli(self, *args):
+        self.output = io.StringIO()
+        self.errors = io.StringIO()
+        with (
+            patch("sys.argv", ["sbx", *map(str, args)]), patch("subprocess.Popen", self.container.client),
+            redirect_stdout(self.output), redirect_stderr(self.errors),
+        ):
+            return sbx.main()
+
+    def test_help_distinguishes_persistent_launch_and_disk_management(self):
+        with self.assertRaises(SystemExit):
+            self.cli("--help")
+        help_text = " ".join(self.output.getvalue().split())
+        for phrase in ("persistent", "sbx ls", "sbx stop", "sbx rm"):
+            self.assertIn(phrase, help_text)
+
+    def test_empty_inventory_and_invalid_requests_do_not_prepare_container(self):
+        self.assertEqual(self.cli("ls"), 0)
+        self.assertNotIn("sbx-", self.output.getvalue())
+        for args in (("ls", "."), ("stop",), ("stop", "prefix"), ("rm", "../id"),
+                     ("rm", "--recover", "id"), ("stop", "--rec", "id"), ("ubuntu", ".", ".")):
+            with self.subTest(args=args), self.assertRaises(SystemExit) as error:
+                self.cli(*args)
+            self.assertEqual(error.exception.code, 2)
+        self.run_container.assert_not_called()
+
+    def test_interrupted_create_reserves_generation_before_request_and_blocks_retry(self):
+        def interrupt(args):
+            if args[0] == "create":
+                raise SystemExit(143)
+
+        self.container.before = interrupt
+        with self.assertRaises(SystemExit) as error:
+            self.cli("ubuntu", self.workspace)
+        self.assertEqual(error.exception.code, 143)
+        build, create = self.calls("build", "create")
+        self.assertEqual(create[-2:], [build[build.index("--tag") + 1], "infinity"])
+        self.assertIn("--init", create)
+        self.assertNotIn("--rm", create)
+        self.assertEqual(create[create.index("--entrypoint") + 1], "/usr/bin/sleep")
+        self.assertEqual(create[create.index("--mount") + 1], "type=bind,source=.,target=/workspace")
+        self.assertNotIn(str(self.workspace), " ".join(create))
+        instance = create[create.index("--name") + 1]
+        self.assertEqual(self.cli("ls"), 0)
+        self.assertIn(instance, self.output.getvalue())
+        self.assertIn("create", self.output.getvalue())
+        self.assertIn("unknown", self.output.getvalue())
+        with self.assertRaisesRegex(SystemExit, "create"):
+            self.cli("ubuntu", self.workspace)
+        self.assertEqual(self.calls("create", "start", "delete"), [create])
+
+    def test_persistent_user_image_requires_explicit_build_before_runtime(self):
+        with self.assertRaises(SystemExit):
+            self.cli("studio", self.workspace)
+        self.assertIn("sbx build studio --no-profile", self.errors.getvalue())
+        self.run_container.assert_not_called()
+
+    def test_built_user_command_and_nondefault_absolute_path_survive_recipe_removal(self):
+        recipe = self.home / ".sandbox/images/studio/Containerfile"
+        for directory in (self.home / ".sandbox", recipe.parent.parent, recipe.parent):
+            directory.mkdir(mode=0o700)
+        recipe.write_text('FROM ubuntu:24.04\nUSER sandbox\nCMD ["/bin/bash", "--noprofile"]\n')
+        recipe.chmod(0o600)
+        self.assertEqual(self.cli("build", "studio", "--no-profile"), 0)
+        recipe.unlink()
+        for _ in range(2):
+            self.assertEqual(self.cli("studio", self.workspace), 0)
+        clients = [args for args in self.calls("exec") if args[1] == "-it"]
+        self.assertEqual([args[-2:] for args in clients], [["/bin/bash", "--noprofile"]] * 2)
+        self.assertEqual(len(self.calls("build", "create")), 2)
+
+    def test_user_image_missing_during_setup_must_not_trigger_implicit_build(self):
+        path = self.home / ".sandbox/state/image-studio.json"
+        path.parent.parent.mkdir(mode=0o700)
+        path.parent.mkdir(mode=0o700)
+        path.write_text("{}")
+        path.chmod(0o600)
+
+        def remove_record(args):
+            if args[0] == "system":
+                path.unlink()
+
+        self.container.before = remove_record
+        with self.assertRaisesRegex(SystemExit, "sbx build studio --no-profile"):
+            self.cli("studio", self.workspace)
+        self.assertEqual(self.calls("build", "create", "start"), [])
+
+    def test_different_images_have_separate_disks_and_run_their_own_commands(self):
+        for image in ("codex", "claude", "ubuntu", "codex"):
+            self.assertEqual(self.cli(image, self.workspace), 0)
+        clients = [args for args in self.calls("exec") if args[1] == "-it"]
+        self.assertEqual([args[-1] for args in clients], ["codex", "claude", "/bin/bash", "codex"])
+        self.assertEqual(len({args[2] for args in clients}), 3)
+        self.assertEqual(clients[0][2], clients[-1][2])
+        self.assertEqual(len(self.calls("create")), 3)
+
+    def test_image_locked_through_creation_not_during_interaction(self):
+        observed = []
+
+        def contend(args):
+            if args[0] == "create" or args[:2] == ["exec", "-it"]:
+                with (self.home / ".sandbox/state/images.lock").open() as competitor:
+                    if args[0] == "create":
+                        with self.assertRaises(BlockingIOError):
+                            fcntl.flock(competitor, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                    else:
+                        fcntl.flock(competitor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    observed.append(args[0])
+
+        self.container.before = contend
+        self.assertEqual(self.cli("ubuntu", self.workspace), 0)
+        self.assertEqual(observed, ["create", "exec"])
+
+    def test_guest_exit_one_stops_after_confirmed_status_and_keeps_disk(self):
+        self.container.status = 1
+        self.assertEqual(self.cli("ubuntu", self.workspace), 1)
+        start, client, witness, *cleanup, stop = self.calls("start", "exec", "stop", "delete")
+        instance = start[1]
+        self.assertEqual(client[:4], ["exec", "-it", instance, "/bin/bash"])
+        self.assertEqual(client[-1], "/bin/bash")
+        self.assertEqual(witness[:2], ["exec", instance])
+        self.assertIn(client[-2], witness[-1])
+        self.assertFalse((self.home / client[-2]).exists())
+        self.assertEqual([args[-1] for args in cleanup], [str(Path(witness[-1]).parent)])
+        self.assertEqual(stop, ["stop", instance])
+        self.assertEqual(self.cli("ls"), 0)
+        for field in (instance, "ubuntu", "none", "rw", "stopped", "0", self.workspace.name):
+            self.assertIn(field, self.output.getvalue())
+        self.assertEqual(len(self.calls("build", "create")), 2)
+
+    def test_aliases_and_rebuild_reuse_original_disk_command_and_fresh_sessions(self):
+        alias = self.home / "alias"
+        alias.symlink_to(self.workspace)
+        variant = self.home / self.workspace.name.swapcase()
+        self.assertEqual(self.cli("ubuntu", alias), 0)
+        self.assertEqual(self.cli("build", "ubuntu"), 0)
+        self.assertEqual(self.cli("ls"), 0)
+        self.assertIn("update", self.output.getvalue())
+        for path, code in ((self.workspace, 143), (variant if variant.exists() else alias, 255)):
+            self.container.status = code
+            self.assertEqual(self.cli("ubuntu", path), code)
+        self.assertEqual(len(self.calls("build")), 2)
+        self.assertEqual(len(self.calls("create")), 1)
+        starts = self.calls("start")
+        self.assertEqual(starts, [starts[0]] * 3)
+        clients = [args for args in self.calls("exec") if args[1] == "-it"]
+        self.assertEqual(len({args[-2] for args in clients}), 3)
+        self.assertTrue(all(args[-1] == "/bin/bash" for args in clients))
+
+    def disk(self):
+        path, = self.home.glob("vm-*")
+        return path
+
+    def test_rejects_wrong_runtime_ownership_or_context(self):
+        self.assertEqual(self.cli("ubuntu", self.workspace), 0)
+        original = self.disk().read_text()
+        for key, value in (
+            ("id", "another"), ("configuration.id", "another"), ("configuration.labels", {}),
+            ("configuration.image.reference", "sbx/ubuntu:latest"),
+            ("configuration.image.descriptor.digest", "sha256:" + "e" * 64),
+            ("configuration.mounts", []), ("configuration.useInit", False), ("configuration.ssh", True),
+            ("configuration.publishedPorts", ["8080"]), ("configuration.publishedSockets", ["ssh"]),
+            ("configuration.platform.os", "other"), ("configuration.initProcess.user", {}),
+            ("configuration.initProcess.environment", ["PATH=/usr/bin", "HOME=/root"]),
+            ("configuration.initProcess.environment", ["PATH=/workspace:/usr/bin", "HOME=/home/sandbox"]),
+            ("configuration.initProcess.environment", {"PATH=/opt/bin": 0, "HOME=/home/sandbox": 1}),
+            ("configuration.initProcess.workingDirectory", "/root"),
+            ("configuration.initProcess.executable", "/bin/bash"), ("configuration.initProcess.arguments", []),
+        ):
+            row = json.loads(original)
+            *parts, field = key.split(".")
+            parent = row
+            for part in parts:
+                parent = parent[part]
+            parent[field] = value
+            self.disk().write_text(json.dumps(row))
+            with self.subTest(key=key), self.assertRaises(SystemExit):
+                self.cli("ubuntu", self.workspace)
+        self.assertEqual(len(self.calls("start", "delete")), 1)
+        row = json.loads(original)
+        row["configuration"]["platform"]["variant"] = "v8"
+        self.disk().write_text(json.dumps(row))
+        self.assertEqual(self.cli("ubuntu", self.workspace), 0)
+
+    def test_immutable_stage_is_checked_after_create_and_on_resume(self):
+        self.assertEqual(self.cli("ubuntu", self.workspace), 0)
+        stage, = (p for p in self.home.glob("tag-*") if not p.name.endswith(":latest"))
+        original = stage.read_bytes()
+        stage.unlink()
+        with self.assertRaises(SystemExit):
+            self.cli("ubuntu", self.workspace)
+        self.assertEqual(list((self.home / ".sandbox/state").glob("*.lease")), [])
+        stage.write_bytes(original)
+        second = self.home / "second"
+        second.mkdir()
+
+        def change_stage(args):
+            if args[0] == "create":
+                row = json.loads(original)
+                row["variants"][0]["digest"] = "sha256:" + "9" * 64
+                stage.write_text(json.dumps(row))
+
+        self.container.before = change_stage
+        with self.assertRaises(SystemExit):
+            self.cli("ubuntu", second)
+        self.assertEqual(len(self.calls("start", "delete")), 1)
+        self.assertEqual(len(self.calls("build")), 1)
+
+    def test_rejects_workspace_replacement_before_create_or_resume(self):
+        def replace():
+            self.workspace.rename(self.home / "original")
+            self.workspace.mkdir()
+
+        def during_build(args):
+            if args[0] == "build":
+                replace()
+
+        self.container.before = during_build
+        with self.assertRaises(SystemExit):
+            self.cli("ubuntu", self.workspace)
+        self.assertEqual(self.calls("create", "start"), [])
+        self.container.before = lambda args: None
+        self.assertEqual(self.cli("ubuntu", self.workspace), 0)
+        self.workspace.rename(self.home / "retired")
+        self.workspace.mkdir()
+        with self.assertRaises(SystemExit):
+            self.cli("ubuntu", self.workspace)
+        self.assertEqual(len(self.calls("start")), 1)
+
+    def test_inventory_keeps_id_visible_without_claiming_changed_runtime(self):
+        self.assertEqual(self.cli("ubuntu", self.workspace), 0)
+        row = json.loads(self.disk().read_text())
+        row["configuration"]["mounts"][0]["options"] = ["ro"]
+        self.disk().write_text(json.dumps(row))
+        self.assertNotEqual(self.cli("ls"), 0)
+        self.assertIn(row["id"], self.output.getvalue())
+        self.assertIn("unknown", self.output.getvalue())
+        for action in ("stop", "rm"):
+            with self.assertRaisesRegex(SystemExit, "verify"):
+                self.cli(action, row["id"])
+        self.assertEqual(self.calls("delete"), [])
+
+    def test_inconsistent_id_index_rejects_both_entry_and_management(self):
+        self.assertEqual(self.cli("ubuntu", self.workspace), 0)
+        name = self.calls("start")[0][1]
+        index = self.home / ".sandbox/state" / (name + ".json")
+        row = json.loads(index.read_text())
+        row["token"] = "different"
+        index.write_text(json.dumps(row))
+        for args in (("ubuntu", self.workspace), ("stop", name), ("rm", name)):
+            with self.subTest(args=args), self.assertRaises(SystemExit):
+                self.cli(*args)
+        self.assertEqual(len(self.calls("start", "delete")), 1)
+
+    def test_missing_or_corrupt_record_never_creates_a_second_disk(self):
+        self.assertEqual(self.cli("ubuntu", self.workspace), 0)
+        state = self.home / ".sandbox/state"
+        record, = (p for p in state.glob("*.json") if self.disk().name[3:] in p.read_text())
+        original = json.loads(record.read_text())
+        for value in ({}, {**original, "intent": {}}, {**original, "sessions": None}, None):
+            if value is None:
+                record.unlink()
+            else:
+                record.write_text(json.dumps(value))
+            with self.subTest(value=value is None), self.assertRaises(SystemExit):
+                self.cli("ubuntu", self.workspace)
+        self.assertEqual(len(self.calls("create", "start")), 2)
+
+    def process(self, *args, stdin=subprocess.DEVNULL, **env):
+        code = "import sys; sys.path.insert(0, sys.argv.pop(1)); import session_runtime; session_runtime.run_cli()"
+        child = subprocess.Popen(
+            [sys.executable, "-I", "-c", code, Path(__file__).parent, *args],
+            stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            env={"HOME": str(self.home), **env},
+        )
+        self.addCleanup(child.communicate, timeout=4)
+        self.addCleanup(child.kill)
+        return child
+
+    def test_lost_transport_restores_pty_and_quarantines_even_with_receipt(self):
+        master, terminal = os.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, terminal)
+        settings = termios.tcgetattr(terminal)
+        child = self.process("ubuntu", self.workspace, stdin=terminal, TRANSPORT="-9")
+        _, errors = child.communicate(timeout=5)
+        self.assertEqual(child.returncode, 137, errors)
+        self.assertTrue(os.get_blocking(terminal))
+        self.assertEqual(termios.tcgetattr(terminal), settings)
+        self.assertIn("uncertain", errors)
+        self.assertEqual(self.cli("ls"), 0)
+        self.assertIn("unknown", self.output.getvalue())
+        with self.assertRaisesRegex(SystemExit, "recover"):
+            self.cli("ubuntu", self.workspace)
+        self.assertEqual(self.calls("stop", "delete"), [])
+
+    def wait_for(self, child, name):
+        deadline = time.monotonic() + 4
+        marker = self.home / name
+        while not marker.exists():
+            if child.poll() is not None:
+                self.fail(child.communicate())
+            if time.monotonic() > deadline:
+                self.fail(f"timed out waiting for {name}")
+            time.sleep(0.01)
+        return marker
+
+    def finish(self, child, status):
+        output = child.communicate(timeout=4)
+        self.assertEqual(child.returncode, status, output)
+
+    def test_racing_first_visits_share_vm_and_only_last_exit_stops(self):
+        first = self.process("ubuntu", self.workspace, WAIT="exec", NAME="first", STATUS="37")
+        second = self.process("ubuntu", self.workspace, WAIT="exec", NAME="second", STATUS="1")
+        a = self.wait_for(first, "first")
+        b = self.wait_for(second, "second")
+        self.assertEqual(len(self.calls("build", "create", "start")), 3)
+        self.assertEqual(self.cli("ls"), 0)
+        self.assertIn("running 2", self.output.getvalue())
+        a.unlink()
+        self.finish(first, 37)
+        self.assertEqual(self.calls("stop", "delete"), [])
+        self.assertEqual(self.cli("ls"), 0)
+        self.assertIn("running 1", self.output.getvalue())
+        b.unlink()
+        self.finish(second, 1)
+        self.assertEqual(self.calls("stop", "delete"), [["stop", self.calls("start")[0][1]]])
+
+    def test_stop_failure_reports_cleanup_and_preserves_guest_failure(self):
+        def fail_stop(args):
+            if args[0] == "stop":
+                raise SystemExit(9)
+
+        self.container.before = fail_stop
+        for code in (37, 0):
+            directory = self.home / str(code)
+            directory.mkdir()
+            self.container.status = code
+            with self.subTest(code=code):
+                result = self.cli("ubuntu", directory)
+                self.assertNotEqual(result, 0)
+                if code:
+                    self.assertEqual(result, code)
+                self.assertIn("cleanup", self.errors.getvalue())
+                with self.assertRaisesRegex(SystemExit, "stop"):
+                    self.cli("ubuntu", directory)
+        self.assertEqual(len(self.calls("stop")), 2)
+
+    def test_stop_idle_owned_disk_without_workspace_or_image(self):
+        self.assertEqual(self.cli("ubuntu", self.workspace), 0)
+        row = json.loads(self.disk().read_text())
+        name = row["id"]
+        row["status"]["state"] = "running"
+        self.disk().write_text(json.dumps(row))
+        self.workspace.rename(self.home / "moved")
+        for tag in self.home.glob("tag-*"):
+            tag.unlink()
+        for target in (name[:-1], "sbx-p-" + "0" * 32, "sbx-ephemeral"):
+            with self.subTest(target=target), self.assertRaises(SystemExit):
+                self.cli("stop", target)
+        self.assertEqual(self.cli("stop", name), 0)
+        self.assertEqual(self.cli("stop", name), 0)
+        self.assertEqual(self.calls("stop", "delete"), [["stop", name]] * 2)
+
+    def confirm(self, *args, answer=None, status=0):
+        master, terminal = os.openpty()
+        try:
+            child = self.process(*args, stdin=terminal)
+            os.write(master, ((answer or args[-1]) + "\n").encode())
+            _, stderr = child.communicate(timeout=5)
+            self.assertEqual(child.returncode, status, stderr)
+            self.assertIn(args[-1], stderr)
+        finally:
+            os.close(master)
+            os.close(terminal)
+
+    def test_rm_requires_tty_and_exact_confirmation_never_follows_replacement(self):
+        file = self.workspace / "keep"
+        file.write_text("unchanged")
+        self.assertEqual(self.cli("ubuntu", self.workspace), 0)
+        name = self.calls("start")[0][1]
+        moved = self.workspace.rename(self.home / "moved")
+        with patch("sys.stdin", io.StringIO(name + "\n")), self.assertRaisesRegex(SystemExit, "terminal"):
+            self.cli("rm", name)
+        self.confirm("rm", name, answer="yes", status=1)
+        self.assertEqual(self.calls("delete"), [])
+        self.confirm("rm", name)
+        self.assertEqual(self.cli("ls"), 0)
+        self.assertNotIn(name, self.output.getvalue())
+        moved.rename(self.workspace)
+        self.assertEqual(file.read_text(), "unchanged")
+        self.assertEqual(self.cli("ubuntu", self.workspace), 0)
+        self.assertNotEqual(name, self.calls("start")[-1][1])
+        with self.assertRaisesRegex(SystemExit, "stale"):
+            self.cli("rm", name)
+        self.assertEqual(self.calls("delete"), [["delete", name]])
+
+    def test_recovery_requires_no_live_peer_confirmed_exec_start_and_explicit_consent(self):
+        first = self.process("ubuntu", self.workspace, WAIT="exec", NAME="pending")
+        self.wait_for(first, "pending")
+        self.finish(self.process("ubuntu", self.workspace, TRANSPORT="1"), 1)
+        name = self.calls("start")[0][1]
+        for args in (("stop",), ("stop", "--recover"), ("rm",)):
+            with self.subTest(args=args), self.assertRaisesRegex(SystemExit, "active"):
+                self.cli(*args, name)
+        first.kill()
+        self.finish(first, -9)
+        self.confirm("stop", "--recover", name, status=1)
+        self.assertEqual(self.calls("stop", "delete"), [])
+        nonce = self.calls("exec")[0][-2]
+        self.assertTrue(nonce.isalnum())
+        (self.home / nonce).touch()
+        with patch("sys.stdin", io.StringIO(name + "\n")), self.assertRaisesRegex(SystemExit, "terminal"):
+            self.cli("stop", "--recover", name)
+        self.confirm("stop", "--recover", name)
+        self.assertEqual(self.calls("stop", "delete"), [["stop", name]])
+        self.assertEqual(self.cli("ubuntu", self.workspace), 0)
+        self.assertEqual(self.calls("start"), [["start", name]] * 2)
+
+    def test_arrival_during_last_stop_waits_then_restarts_same_disk(self):
+        leaving = self.process("ubuntu", self.workspace, WAIT="stop", NAME="stopping")
+        barrier = self.wait_for(leaving, "stopping")
+        joining = self.process("ubuntu", self.workspace, WAIT="system", NAME="arrived")
+        self.wait_for(joining, "arrived").unlink()
+        barrier.unlink()
+        self.finish(leaving, 0)
+        self.finish(joining, 0)
+        name = self.calls("start")[0][1]
+        self.assertEqual(self.calls("start", "stop"), [["start", name], ["stop", name]] * 2)
+
+    def test_late_mutation_after_owner_death_never_unblocks_on_status_alone(self):
+        master, terminal = os.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, terminal)
+        for action in ("create", "start", "stop", "delete"):
+            with self.subTest(action=action):
+                directory = self.home / ("project-" + action)
+                directory.mkdir()
+                if action == "delete":
+                    self.assertEqual(self.cli("ubuntu", directory), 0)
+                    name = self.calls("start")[-1][1]
+                    child = self.process("rm", name, stdin=terminal, WAIT=action, NAME=action)
+                    os.write(master, (name + "\n").encode())
+                else:
+                    child = self.process("ubuntu", directory, WAIT=action, NAME=action)
+                self.wait_for(child, action)
+                child.kill()
+                self.finish(child, -9)
+                request = self.calls(action)[-1]
+                name = request[request.index("--name") + 1] if action == "create" else request[-1]
+                for phase in ("pending", "arrived"):
+                    if phase == "arrived":
+                        self.container(["/fake/container", *request], cwd=directory)
+                    before = self.calls("create", "start", "exec", "stop", "delete")
+                    self.assertEqual(self.cli("ls"), 0)
+                    row, = (line for line in self.output.getvalue().splitlines() if name in line)
+                    self.assertIn(action, row)
+                    self.assertIn("unknown", row)
+                    for args in (("ubuntu", directory), ("stop", name), ("stop", "--recover", name), ("rm", name)):
+                        with self.assertRaisesRegex(SystemExit, action):
+                            self.cli(*args)
+                    self.assertEqual(self.calls("create", "start", "exec", "stop", "delete"), before)
+
+    def test_replacement_during_start_rolls_back_only_unlaunched_session(self):
+        def replace(args):
+            if args[0] == "start":
+                self.workspace.rename(self.home / "moved")
+                self.workspace.mkdir()
+
+        self.container.before = replace
+        with self.assertRaises(SystemExit):
+            self.cli("ubuntu", self.workspace)
+        self.assertEqual(self.calls("exec", "delete"), [])
+        self.assertEqual(len(self.calls("stop")), 1)
+
+    def test_client_spawn_failure_is_not_a_pending_guest(self):
+        def fail_spawn(args):
+            if args[:2] == ["exec", "-it"]:
+                raise OSError("client could not start")
+
+        self.container.before = fail_spawn
+        with self.assertRaisesRegex(SystemExit, "client could not start"):
+            self.cli("ubuntu", self.workspace)
+        self.assertEqual(len(self.calls("stop")), 1)
+        self.container.before = lambda args: None
+        self.assertEqual(self.cli("ubuntu", self.workspace), 0)
+        self.assertEqual(len(self.calls("create")), 1)
+        self.assertEqual(list((self.home / ".sandbox/state").glob("*.lease")), [])
+
+    def test_bad_or_hung_receipt_is_not_an_exit(self):
+        for index, receipt in enumerate((b"", b"other 1\n", b"0" * 200, b"hang")):
+            directory = self.home / str(index)
+            directory.mkdir()
+            self.container.receipt = receipt
+            with self.subTest(receipt=receipt), self.assertRaisesRegex(SystemExit, "uncertain"):
+                self.cli("ubuntu", directory)
+        self.assertEqual(self.calls("stop", "delete"), [])

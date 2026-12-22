@@ -1,0 +1,175 @@
+"""Apple CLI boundary double shared by the in-process and competing launchers."""
+
+from contextlib import nullcontext
+import getopt
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+import tty
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import sbx
+
+from test_build import image
+
+
+class Container:
+    def __init__(self):
+        self.root = Path.home()
+        (self.root / "kernels").mkdir(exist_ok=True)
+        (self.root / "kernels/default.kernel-arm64").touch()
+        self.before = lambda args: None
+        self.status = 0
+        self.transport = 0
+        self.receipt = None
+
+    def client(self, command):
+        result = self(command)
+        return nullcontext(SimpleNamespace(wait=lambda: result.returncode))
+
+    def __call__(self, command, **options):
+        executable, *args = map(str, command)
+        assert executable == "/fake/container"
+        with (self.root / "calls").open("a") as log:
+            print(json.dumps(args), file=log)
+        self.before(args)
+
+        def result(value):
+            return subprocess.CompletedProcess(command, 0, json.dumps(value).encode(), b"")
+
+        def missing(kind, name):
+            return subprocess.CompletedProcess(command, 1, b"", f"Error: {kind} not found: {name}\n".encode())
+
+        def option(name):
+            return args[args.index(name) + 1]
+
+        def tag(ref):
+            return self.root / ("tag-" + ref.replace("/", "-"))
+
+        if args == ["system", "status", "--format", "json"]:
+            return result({"status": "running", "paths": {"appRoot": str(self.root)}})
+        if args[:2] == ["image", "inspect"]:
+            path = tag(args[2])
+            return result([json.loads(path.read_text())]) if path.exists() else missing("image", args[2])
+        if args == ["image", "list", "--format", "json"]:
+            return result([json.loads(p.read_text()) for p in self.root.glob("tag-*")])
+        if args[0] == "build":
+            stage = option("--tag")
+            row = image(stage, len(list(self.root.glob("tag-*"))) + 1)
+            agent = stage.split("/")[1].split(":")[0]
+            if agent in ("claude", "codex"):
+                child = row["variants"][0]["config"]
+                parent = json.loads(tag("sbx/ubuntu:latest").read_text())["variants"][0]["config"]
+                child["rootfs"]["diff_ids"] = parent["rootfs"]["diff_ids"] + ["sha256:" + "d" * 64]
+                child["config"]["Cmd"] = [agent]
+            if agent == "studio":
+                startup = row["variants"][0]["config"]["config"]
+                startup["Cmd"] = ["/bin/bash", "--noprofile"]
+                startup["Env"] = ["HOME=/home/sandbox", "PATH=/opt/tools:/bin"]
+            tag(stage).write_text(json.dumps(row))
+            return result(None)
+        if args[:2] == ["image", "tag"]:
+            row = json.loads(tag(args[2]).read_text())
+            row["configuration"]["name"] = "docker.io/" + args[3]
+            tag(args[3]).write_text(json.dumps(row))
+            return result(None)
+        if args == ["list", "--all", "--format", "json"]:
+            return result([json.loads(p.read_text()) for p in self.root.glob("vm-*")])
+        if args[0] == "inspect":
+            path = self.root / ("vm-" + args[1])
+            return result([json.loads(path.read_text())]) if path.exists() else missing("container", args[1])
+        if args[0] == "create":
+            flags, target = getopt.getopt(args[1:], "", [
+                "name=", "label=", "platform=", "init", "entrypoint=", "mount=", "workdir=",
+            ])
+            stage, idle = target
+            labels = dict(value.split("=", 1) for flag, value in flags if flag == "--label")
+            fields = {flag: value for flag, value in flags if flag != "--label"}
+            assert len(fields) + len(labels) == len(flags)
+            assert fields["--platform"] == "linux/arm64"
+            assert fields["--mount"] == "type=bind,source=.,target=/workspace"
+            name = fields["--name"]
+            image_row = json.loads(tag(stage).read_text())
+            source = image_row["configuration"]
+            process = {
+                "executable": fields["--entrypoint"], "arguments": [idle], "terminal": False,
+                "workingDirectory": fields["--workdir"], "user": {"raw": {"userString": "sandbox"}},
+                "environment": image_row["variants"][0]["config"]["config"]["Env"],
+            }
+            config = {
+                "id": name, "labels": labels, "useInit": "--init" in args, "initProcess": process,
+                "platform": {"os": "linux", "architecture": "arm64"}, "readOnly": False,
+                "ssh": False, "publishedSockets": [], "publishedPorts": [],
+                "image": {"reference": source["name"], "descriptor": source["descriptor"]},
+                "mounts": [{"type": {"virtiofs": {}}, "options": [], "destination": "/workspace",
+                            "source": str(Path(options["cwd"]).resolve())}],
+            }
+            with (self.root / ("vm-" + name)).open("x") as file:
+                json.dump({"id": name, "configuration": config, "status": {"state": "stopped"}}, file)
+            return result(name)
+        if args[0] in ("start", "stop", "delete"):
+            action, name = args
+            path = self.root / ("vm-" + name)
+            row = json.loads(path.read_text())
+            assert row["status"]["state"] == ("running" if action == "stop" else "stopped")
+            if action == "delete":
+                path.unlink()
+            else:
+                row["status"]["state"] = "running" if action == "start" else "stopped"
+                path.write_text(json.dumps(row))
+            return result(name)
+        if args[:2] == ["exec", "-it"]:
+            row = json.loads((self.root / ("vm-" + args[2])).read_text())
+            assert row["status"]["state"] == "running"
+            nonce = args[args.index("-c") + 3]
+            assert nonce.isalnum()
+            (self.root / nonce).write_text(f"{nonce} {self.status}\n")
+            return subprocess.CompletedProcess(command, self.transport)
+        if args[0] == "exec" and args[-2] == "receipt":
+            nonce = Path(args[-1]).parent.name.removeprefix("result-")
+            data = (self.root / nonce).read_bytes() if self.receipt is None else self.receipt
+            if data == b"hang":
+                assert options.get("timeout"), "unbounded read of a guest-supplied file"
+                raise subprocess.TimeoutExpired(command, options["timeout"])
+            return subprocess.CompletedProcess(command, 0, data, b"")
+        if args[0] == "exec" and args[-2] == "cleanup":
+            nonce = Path(args[-1]).name.removeprefix("result-")
+            assert nonce.isalnum()
+            (self.root / nonce).unlink()
+            return subprocess.CompletedProcess(command, 0, b"", b"")
+        if args[0] == "exec" and args[-2] == "start":
+            starts = [p.name for p in self.root.iterdir() if len(p.name) == 32 and p.name.startswith(args[-1])]
+            assert not any(nonce in " ".join(args) for nonce in starts)
+            paths = b"".join(f"/tmp/result-{nonce}".encode() for nonce in starts)
+            return subprocess.CompletedProcess(command, 0, paths, b"")
+        raise AssertionError(args)
+
+
+def run_cli():
+    runtime = Container()
+    runtime.status = int(os.environ.get("STATUS", 0))
+    runtime.transport = int(os.environ.get("TRANSPORT", 0))
+
+    def before(args):
+        if args[0] == os.environ.get("WAIT") and (args[0] != "exec" or args[1] == "-it"):
+            marker = runtime.root / os.environ["NAME"]
+            marker.touch()
+            deadline = time.monotonic() + 6
+            while marker.exists():
+                if time.monotonic() > deadline:
+                    raise TimeoutError(marker)
+                time.sleep(0.01)
+        if args[:2] == ["exec", "-it"] and os.isatty(0):
+            tty.setraw(0)
+            os.set_blocking(0, False)
+
+    runtime.before = before
+    with (
+        patch("shutil.which", return_value="/fake/container"),
+        patch("subprocess.run", side_effect=runtime), patch("subprocess.Popen", runtime.client),
+    ):
+        sys.exit(sbx.main())

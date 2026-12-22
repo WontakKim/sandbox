@@ -1,6 +1,6 @@
 # sbx
 
-Open Bash, Claude Code or Codex in a fresh Linux ARM64 VM on an Apple Silicon Mac. Each invocation shares exactly one directory at `/workspace`, where the session starts.
+Open disposable Ubuntu Bash with `sbx .`, or keep a project sandbox with `sbx ubuntu .`, `sbx claude .` or `sbx codex .`. Each runs in a Linux ARM64 VM on an Apple Silicon Mac and starts in the directory shared at `/workspace`.
 
 **The directory is writable, not a copy.** Changes and deletions affect your Mac immediately and survive exit. Choose a project directory without secrets. `sbx` doesn't automatically share your environment, credentials or SSH agent, but files inside the selected directory are accessible to the guest. `sbx` refuses to share `~/.sandbox`, anything inside it or any directory that contains it (including your home), even before first use. `~/.sandbox` must not be a symlink.
 
@@ -20,7 +20,7 @@ sbx ~/Projects/example
 
 With just a directory, `sbx` currently opens disposable Bash in stock Ubuntu 24.04. Request it explicitly with `sbx --ephemeral .` or `sbx . --ephemeral`. Escape command names used as directories, for example `sbx ./ls` or `sbx -- ls`.
 
-To use a managed image instead, specify `--ephemeral` exactly once. First use builds missing packaged images, including any required parent, so the [build requirements](#build-a-local-image) apply. Each example starts a separate VM as the non-root `sandbox` user:
+With an image name, `sbx` [keeps a project sandbox](#keep-a-project-sandbox) unless you specify `--ephemeral`. First use builds missing packaged images, including any required parent, so the [build requirements](#build-a-local-image) apply. Each disposable example starts a separate VM as the non-root `sandbox` user:
 
 ```sh
 sbx --ephemeral ubuntu .   # Bash with the packaged tools
@@ -30,11 +30,27 @@ sbx codex . --ephemeral    # Codex
 
 For a [trusted user image](#inspect-image-definitions-and-build-records), build it explicitly first. For example, run `sbx build codex-java --no-profile`, then `sbx --ephemeral codex-java .`. Launch uses the recorded command from the ordinary build, not a new or edited recipe. Rebuild after changes. Profile variants are currently build-only.
 
-The launcher checks the selected build and the new VM's image and mount before starting the command. It won't switch to stock Bash if verification fails. Sign in to agents inside the guest; guest-local logins disappear with the VM.
+The launcher checks the selected build and the new VM's image and mount before starting the command. It won't switch to stock Bash if verification fails. Sign in to agents inside the guest.
 
-Exit the agent or close Bash with `exit` or Ctrl+D to remove the VM and return to your terminal. Files outside `/workspace` in the VM are disposable. Each session uses Apple Container's default CPU, memory and networking. Guest internet access depends on the host and Container network. If a session is forcibly killed, check `container list --all` for a leftover `sbx-` session before removing only its exact ID.
+In disposable mode, exit the agent or close Bash with `exit` or Ctrl+D to remove the VM. Guest files outside `/workspace`, including guest-local logins, are lost. If killed, check `container list --all` for a leftover disposable container before removing only its exact ID. Never remove a persistent `sbx-p-` disk this way.
 
-Run the CLI tests without launching VMs: `uv run python -m unittest discover -s tests -v`.
+Both modes use Apple Container's default CPU, memory and networking. Guest internet access depends on the host and Container network. Run the CLI tests without launching VMs: `uv run python -m unittest discover -s tests -v`.
+
+## Keep a project sandbox
+
+`sbx IMAGE DIRECTORY` starts a persistent sandbox. Choose `ubuntu` for Bash, `claude` for Claude Code or `codex` for Codex. For a previously built user image, run `sbx codex-java .` with your own image name. Use only trusted images with Ubuntu-compatible Bash, coreutils (including `/usr/bin/sleep`) and writable `/tmp`. **A persistent disk can retain credentials, installed tools and other guest files.**
+
+Open `sbx codex .` in two terminals for two processes on one disk. They share a guest home, running services and temporary files, but each has its own terminal and exit code. Opening a new terminal doesn't reattach to a conversation. The last confirmed exit stops the VM, including background jobs. Reopen it with the same command to start a new process on the retained disk. Switching images or project directories selects another disk, but all writers to the same workspace still share the host files, including `.git`.
+
+### Inspect, recover or discard a disk
+
+Run `sbx ls` for the exact ID, image, profile (`none`), access (`rw`), state, session count and workspace. Use `sbx ./ls` or `sbx -- ls` for a directory named `ls`. An `update` means a different build is recorded. Existing disks keep their original image and command. To switch builds, deliberately discard the old disk and run the launch command again.
+
+- `sbx stop ID` stops only an idle sandbox and keeps its disk.
+- `sbx rm ID` permanently discards a stopped guest disk, not the workspace or images. Type the full ID at the terminal prompt. These commands also work after the workspace moves or the image tag disappears.
+- An `unknown` count can mean a lost terminal or launcher. `sbx stop --recover ID` can stop a running sandbox only after all launchers are gone and every uncertain command is known to have started. Type the full ID only if unobserved jobs may be killed. This keeps the disk.
+
+Session tracking relies on fresh per-session markers in guest `/tmp`. Jobs under the same guest user can interfere with these markers. A marker alone never confirms an exit. If ownership, command delivery or a pending create, start, stop or delete cannot be verified, `sbx` blocks reuse. Confirmation cannot cancel a late request. Preserve `~/.sandbox/state` and seek operator assistance rather than removing locks, editing records or forcing deletion.
 
 ## Check local CA profiles
 

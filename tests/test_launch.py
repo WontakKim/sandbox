@@ -20,6 +20,7 @@ class LaunchTests(BuildCase):
         super().setUp()
         self.workspace = self.home / "project:files,readonly=1 $HOME"
         self.workspace.mkdir()
+        self.alias = self.workspace
         self.created = []
         self.started = []
         self.instance = None
@@ -87,7 +88,7 @@ class LaunchTests(BuildCase):
         self.assertEqual(values["--user"], "sandbox")
         self.assertEqual(values["--workdir"], "/workspace")
         self.assertCountEqual(values["--mount"].split(","), ["type=bind", "source=.", "target=/workspace"])
-        self.assertEqual(options["cwd"], self.workspace)
+        self.assertIn(options["cwd"], (self.workspace, self.alias))
         name = values["--name"]
         key, token = values["--label"].split("=", 1)
         self.assertTrue(key and token and name and token not in name)
@@ -133,6 +134,21 @@ class LaunchTests(BuildCase):
         self.assertEqual(self.deleted, [])
         for name in names:
             self.assertLess(self.calls.index(["inspect", name]), self.calls.index(["start", "--attach", "--interactive", name]))
+
+    def test_case_alias_accepts_physical_mount_source_for_disposable(self):
+        alias = self.workspace.with_name(self.workspace.name.swapcase())
+        if not alias.exists():
+            alias.symlink_to(self.workspace)
+        self.assertTrue(alias.samefile(self.workspace))
+        self.alias = alias
+        # Apple resolves source=. in the child, using the physical cwd spelling.
+        with subprocess.Popen(["/bin/pwd", "-P"], cwd=alias, stdout=subprocess.PIPE) as child:
+            physical, _ = child.communicate(timeout=3)
+            self.assertEqual(child.returncode, 0)
+        self.assertEqual(physical.decode().rstrip("\n"), str(self.workspace))
+        self.assertEqual(self.launch("--ephemeral", "ubuntu", alias), 37)
+        self.assertEqual(len(self.started), 1)
+        self.assertEqual(self.deleted, [])
 
     def test_user_image_requires_an_explicit_build(self):
         self.write_recipe("dev")
@@ -355,7 +371,7 @@ class LaunchTests(BuildCase):
         for args in [
             ("--ephemeral", self.workspace, "--ephemeral"),
             ("--ephemeral", "codex", "--ephemeral", self.workspace),
-            ("codex", self.workspace), ("--ephemeral", "unknown", self.workspace),
+            ("--ephemeral", "unknown", self.workspace),
             ("codex", self.workspace, "extra", "--ephemeral"),
             ("--ephemeral", "codex", self.home), ("--ephemeral", "codex", ""),
             ("--ephemeral", "codex", self.home / "missing"),

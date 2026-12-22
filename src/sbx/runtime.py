@@ -1,11 +1,24 @@
 from contextlib import suppress
 from dataclasses import dataclass
+import fcntl
 import json
 import os
 from pathlib import Path
 import subprocess
 
 from .build import check_status, is_image_path
+
+
+def canonical_path(workspace: Path) -> Path:
+    # Path.resolve preserves alias spelling on case-insensitive APFS volumes,
+    # but Container resolves source=. using the physical child cwd.
+    if not hasattr(fcntl, "F_GETPATH"):
+        return workspace
+    fd = os.open(workspace, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        return Path(os.fsdecode(fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024)).rstrip(b"\0")))
+    finally:
+        os.close(fd)
 
 
 @dataclass(frozen=True)
@@ -26,7 +39,7 @@ class Instance:
         if self.inspect(container) != "stopped":
             raise SystemExit(f"sbx: expected a stopped container {self.name}")
 
-    def inspect(self, container: Path) -> str | None:
+    def inspect(self, container: Path, *, project: str | None = None) -> str | None:
         result = subprocess.run([container, "inspect", self.name], stdin=subprocess.DEVNULL, capture_output=True)
         missing = f"Error: container not found: {self.name}\n".encode()
         if result.returncode == 1 and not result.stdout and result.stderr == missing:
@@ -38,13 +51,13 @@ class Instance:
         try:
             instance, = json.loads(result.stdout)
             state = instance["status"]["state"]
-            if state not in ("running", "stopped") or not self.matches(instance):
+            if state not in ("running", "stopped") or not self.matches(instance, project):
                 raise ValueError
             return state
         except (KeyError, TypeError, ValueError, AttributeError):
             raise SystemExit(f"sbx: cannot verify container {self.name}") from None
 
-    def matches(self, instance: dict) -> bool:
+    def matches(self, instance: dict, project: str | None) -> bool:
         config = instance["configuration"]
         image = config["image"]
         process = config["initProcess"]
@@ -55,16 +68,22 @@ class Instance:
         if not isinstance(entries, list):
             return False
         environment = dict(item.split("=", 1) for item in entries)
+        labels = {"sbx.instance": self.token}
+        if project is None:
+            command = identity["command"]
+        else:
+            labels["sbx.project"] = project
+            command = ["/usr/bin/sleep", "infinity"]
         return (
-            instance["id"] == config["id"] == self.name and config["labels"] == {"sbx.instance": self.token}
+            instance["id"] == config["id"] == self.name and config["labels"] == labels
             and image["reference"] in (stage, f"docker.io/{stage}")
             and image["descriptor"]["digest"] == identity["index"]
             and platform["os"] == "linux" and platform["architecture"] == "arm64"
-            and config["useInit"] is True and process["terminal"] is True
+            and config["useInit"] is True and process["terminal"] is (project is None)
             and process["user"] == {"raw": {"userString": "sandbox"}}
             and len(environment) == len(entries) and environment["HOME"] == "/home/sandbox"
             and all(is_image_path(directory) for directory in environment["PATH"].split(":"))
-            and process["executable"] == identity["command"][0] and process["arguments"] == identity["command"][1:]
+            and process["executable"] == command[0] and process["arguments"] == command[1:]
             and process["workingDirectory"] == "/workspace" and config["readOnly"] is False
             and config["mounts"] == [{
                 "type": {"virtiofs": {}}, "source": str(self.workspace), "destination": "/workspace", "options": [],

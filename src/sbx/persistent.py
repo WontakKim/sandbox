@@ -1,0 +1,334 @@
+from collections.abc import Callable
+from contextlib import ExitStack, suppress
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+from uuid import uuid4
+
+from .build import build_image, check_status, current_image, load_builtin, verify_generation
+from .runtime import Instance
+from .session_client import ClientNotStarted, read_terminal, remove_receipt, run_guest, verify_started
+from .settings import BUILTIN_IMAGES
+from .state import check_private_file, read_state, state_lock, write_state
+
+
+def is_live(state: int, nonce: str) -> bool:
+    fd = os.open(nonce + ".lease", os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=state)
+    try:
+        check_private_file(fd)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+        return False
+    finally:
+        os.close(fd)
+
+
+def fingerprint(value: dict) -> str:
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
+def read_project(state: int, key: str) -> dict | None:
+    record = read_state(state, key)
+    if record is None:
+        return None
+    # Bind even the mutable session list to its key. A truncated or damaged
+    # record must not turn a lost lease into an apparently idle disk.
+    if record.pop("checksum", None) != fingerprint({key: record}):
+        raise SystemExit(f"sbx: corrupt sandbox state for {key}")
+    instance = record["instance"]
+    if read_state(state, instance["id"]) != {"key": key, "token": instance["token"]}:
+        raise SystemExit(f"sbx: inconsistent ownership index for {instance['id']}")
+    return record
+
+
+def save_project(state: int, key: str, record: dict) -> None:
+    write_state(state, key, {**record, "checksum": fingerprint({key: record})})
+
+
+def reserve_id(state: int, key: str, instance: dict) -> None:
+    # Never reuse a disk ID, even after deletion. The subsequent create intent
+    # fsyncs this same directory before the ID can reach Apple Container.
+    fd = os.open(instance["id"] + ".json", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=state)
+    with os.fdopen(fd, "w") as file:
+        check_private_file(fd)
+        json.dump({"key": key, "token": instance["token"]}, file)
+        file.flush()
+        os.fsync(fd)
+
+
+def parse_id(value: str) -> str:
+    if not re.fullmatch(r"sbx-p-[0-9a-f]{32}", value):
+        raise ValueError("expected an exact persistent ID")
+    return value
+
+
+def confirm(name: str, warning: str) -> None:
+    if not sys.stdin.isatty():
+        raise SystemExit(f"sbx: confirmation for {name} requires a terminal")
+    print(f"{warning} Type {name} to confirm: ", end="", file=sys.stderr, flush=True)
+    if sys.stdin.readline() != name + "\n":
+        raise SystemExit("sbx: cancelled")
+
+
+def manage(container: Path, action: str, name: str) -> int:
+    with state_lock("startup") as state:
+        index = read_state(state, name)
+    if not index or not re.fullmatch(r"project-[0-9a-f]{64}", str(index.get("key"))):
+        raise SystemExit(f"sbx: unknown persistent ID {name}")
+    key = index["key"]
+
+    def target(state: int) -> tuple[dict, str]:
+        record = read_project(state, key)
+        if not record or record["instance"]["id"] != name or record["instance"]["token"] != index.get("token"):
+            raise SystemExit(f"sbx: stale persistent ID {name}")
+        if record["intent"]:
+            raise SystemExit(f"sbx: unresolved {record['intent']['operation']} for {name}")
+        status = inspect(container, record["instance"])
+        sessions = record["sessions"]
+        if action == "recover":
+            if any(is_live(state, nonce) for nonce in sessions):
+                raise SystemExit(f"sbx: active sessions on {name}")
+            if not sessions or status != "running":
+                raise SystemExit(f"sbx: no recoverable sessions on {name}")
+        elif sessions:
+            raise SystemExit(f"sbx: active or uncertain sessions on {name}")
+        if action == "rm" and status != "stopped":
+            raise SystemExit(f"sbx: stop {name} before removing it")
+        return record, status
+
+    with state_lock(key) as state:
+        record, status = target(state)
+        if action == "stop":
+            if status == "running":
+                transition(container, state, key, record, "stop")
+            return 0
+    warning = "Stopping may kill unobserved jobs." if action == "recover" else "Permanently discard the guest disk."
+    confirm(name, warning)
+    with state_lock(key) as state:
+        if target(state) != (record, status):
+            raise SystemExit(f"sbx: sandbox changed during confirmation: {name}")
+        if action == "recover":
+            sessions = record["sessions"]
+            verify_started(container, name, sessions)
+            record["sessions"] = []
+            transition(container, state, key, record, "stop")
+            for nonce in sessions:
+                os.unlink(nonce + ".lease", dir_fd=state)
+        else:
+            transition(container, state, key, record, "delete")
+    return 0
+
+
+def begin(state: int, key: str, record: dict, operation: str) -> None:
+    record["intent"] = {"operation": operation, "id": uuid4().hex}
+    save_project(state, key, record)
+
+
+def inspect(container: Path, instance: dict) -> str:
+    project = instance["project"]
+    runtime = Instance(instance["id"], fingerprint(instance), Path(project["workspace"]), instance["generation"])
+    status = runtime.inspect(container, project=fingerprint(project))
+    if status is None:
+        raise SystemExit(f"sbx: missing sandbox {instance['id']}")
+    return status
+
+
+def transition(container: Path, state: int, key: str, record: dict, action: str) -> None:
+    begin(state, key, record, action)
+    complete_transition(container, state, key, record)
+
+
+def complete_transition(container: Path, state: int, key: str, record: dict) -> None:
+    instance = record["instance"]
+    action = record["intent"]["operation"]
+    result = subprocess.run([container, action, instance["id"]], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+    check_status(result.returncode)
+    if action == "delete":
+        name = instance["id"]
+        result = subprocess.run([container, "inspect", name], stdin=subprocess.DEVNULL, capture_output=True)
+        missing = f"Error: container not found: {name}\n".encode()
+        if result.returncode != 1 or result.stdout or result.stderr != missing:
+            raise SystemExit(f"sbx: cannot confirm deletion of {name}")
+        os.unlink(key + ".json", dir_fd=state)
+        os.fsync(state)
+        return
+    expected = "running" if action == "start" else "stopped"
+    if inspect(container, instance) != expected:
+        raise SystemExit(f"sbx: cannot confirm {action} for {instance['id']}")
+    record["intent"] = None
+    save_project(state, key, record)
+
+
+def list_projects(container: Path) -> int:
+    with state_lock("startup") as state:
+        keys = sorted(path[:-5] for path in os.listdir(state) if path.startswith("project-") and path.endswith(".json"))
+    result = 0
+    for key in keys:
+        with state_lock(key) as state:
+            record = read_project(state, key)
+            if record is None:
+                continue
+            instance = record["instance"]
+            project = instance["project"]
+            intent = record["intent"]
+            status = "unresolved-" + intent["operation"] if intent else "unknown"
+            count = "unknown"
+            update = ""
+            try:
+                if not intent:
+                    status = inspect(container, instance)
+                    if all(is_live(state, nonce) for nonce in record["sessions"]):
+                        count = str(len(record["sessions"]))
+                image = read_state(state, "image-" + project["image"]) or {}
+                if image.get("current", instance["generation"]) != instance["generation"]:
+                    update = "update"
+            except (SystemExit, OSError) as error:
+                if isinstance(error, SystemExit) and isinstance(error.code, int):
+                    raise
+                print(error, file=sys.stderr)
+                result = 1
+            print(instance["id"], project["image"], project["profile"] or "none", project["access"],
+                  status, count, json.dumps(project["workspace"]), update)
+    return result
+
+
+def create(container: Path, state: int, key: str, record: dict) -> None:
+    instance = record["instance"]
+    project = fingerprint(instance["project"])
+    listing = subprocess.run([container, "list", "--all", "--format", "json"],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+    check_status(listing.returncode)
+    try:
+        rows = json.loads(listing.stdout)
+        if not isinstance(rows, list):
+            raise ValueError
+        for row in rows:
+            if row["id"] == instance["id"] or row["configuration"]["labels"].get("sbx.project") == project:
+                raise SystemExit(f"sbx: conflicting container {row['id']}; cannot create sandbox")
+    except (AttributeError, KeyError, TypeError, ValueError):
+        raise SystemExit("sbx: cannot verify container inventory") from None
+    reserve_id(state, key, instance)
+    begin(state, key, record, "create")
+    result = subprocess.run([
+        container, "create", "--name", instance["id"], "--label", "sbx.instance=" + fingerprint(instance),
+        "--label", "sbx.project=" + project, "--platform", "linux/arm64", "--init", "--entrypoint", "/usr/bin/sleep",
+        "--mount", "type=bind,source=.,target=/workspace", "--workdir", "/workspace",
+        instance["generation"]["stage"], "infinity",
+    ], cwd=instance["project"]["workspace"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+    check_status(result.returncode)
+    if inspect(container, instance) != "stopped":
+        raise SystemExit(f"sbx: cannot confirm creation of {instance['id']}")
+
+
+def launch(container: Path, image: str, identity: os.stat_result, checked_workspace: Callable[[], Path]) -> int:
+    workspace = checked_workspace()
+    project = {"image": image, "workspace": str(workspace), "profile": None, "access": "rw"}
+    key = "project-" + fingerprint(project)
+    terminal = read_terminal()
+    nonce = uuid4().hex
+    with ExitStack() as resources:
+        locks = resources.enter_context(ExitStack())
+        state = locks.enter_context(state_lock(key))
+        record = read_project(state, key)
+        if record is None:
+            locks.close()
+            state = locks.enter_context(state_lock("images"))
+            generation = current_image(container, state, image)
+            if generation is None:
+                if image not in BUILTIN_IMAGES:
+                    raise SystemExit(f"sbx: no recorded build; run `sbx build {image} --no-profile` first")
+                generation = build_image(container, state, image, load_builtin(image))
+            state = locks.enter_context(state_lock(key))
+            record = read_project(state, key)
+        if checked_workspace() != workspace:
+            raise SystemExit("sbx: workspace path changed during setup")
+        is_new = record is None
+        is_running = False
+        if not is_new:
+            instance = record["instance"]
+            if (instance["project"] != project or instance["device"] != identity.st_dev
+                    or instance["inode"] != identity.st_ino):
+                raise SystemExit(f"sbx: workspace changed for {instance['id']}")
+            if record["intent"]:
+                raise SystemExit(f"sbx: unresolved {record['intent']['operation']} for {instance['id']}")
+            if not all(is_live(state, peer) for peer in record["sessions"]):
+                raise SystemExit(f"sbx: uncertain session; check sbx stop --recover {instance['id']}")
+            is_running = inspect(container, instance) == "running"
+            if not is_running and record["sessions"]:
+                raise SystemExit(f"sbx: sessions on stopped sandbox {instance['id']}")
+            record["sessions"].append(nonce)
+        else:
+            instance = {
+                "id": "sbx-p-" + uuid4().hex, "token": uuid4().hex, "project": project,
+                "device": identity.st_dev, "inode": identity.st_ino, "generation": generation,
+            }
+            record = {"instance": instance, "sessions": [nonce]}
+        fd = os.open(nonce + ".lease", os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=state)
+        resources.callback(os.close, fd)
+        try:
+            check_private_file(fd)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if is_new:
+                create(container, state, key, record)
+            verify_generation(container, image, instance["generation"])
+            if is_running:
+                save_project(state, key, record)
+            else:
+                transition(container, state, key, record, "start")
+        except (OSError, SystemExit):
+            committed = read_project(state, key)
+            if committed is None or nonce not in committed["sessions"]:
+                os.unlink(nonce + ".lease", dir_fd=state)
+            raise
+        try:
+            if checked_workspace() != workspace:
+                raise SystemExit("sbx: workspace path changed during setup")
+        except (SystemExit, OSError):
+            locks.close()
+            finish(container, key, instance, nonce)
+            raise
+        locks.close()
+        try:
+            status = run_guest(container, instance, nonce, terminal)
+        except ClientNotStarted:
+            finish(container, key, instance, nonce)
+            raise
+        except (SystemExit, OSError):
+            with suppress(OSError):
+                os.write(2, f"sbx: uncertain session; check sbx stop --recover {instance['id']}\n".encode())
+            raise
+        try:
+            finish(container, key, instance, nonce, has_receipt=True)
+        except (SystemExit, OSError) as error:
+            with suppress(OSError):
+                print(f"sbx: cleanup failed for {instance['id']}: {error}", file=sys.stderr)
+            return status or (error.code if isinstance(error, SystemExit) and isinstance(error.code, int) else 1)
+        return status
+
+
+def finish(container: Path, key: str, instance: dict, nonce: str, *, has_receipt: bool = False) -> None:
+    with state_lock(key) as state:
+        record = read_project(state, key)
+        if not record or record["instance"] != instance or record["intent"] or nonce not in record["sessions"]:
+            raise SystemExit(f"sbx: session record changed for {instance['id']}")
+        if inspect(container, instance) != "running":
+            raise SystemExit(f"sbx: unexpected stop for {instance['id']}")
+        record["sessions"].remove(nonce)
+        if record["sessions"]:
+            save_project(state, key, record)
+        else:
+            begin(state, key, record, "stop")
+        try:
+            os.unlink(nonce + ".lease", dir_fd=state)
+            if has_receipt:
+                remove_receipt(container, instance["id"], nonce)
+        finally:
+            if not record["sessions"]:
+                complete_transition(container, state, key, record)
