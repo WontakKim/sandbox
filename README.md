@@ -139,6 +139,21 @@ If an interruption leaves a `:latest` update or use of a parent image recorded a
 
 The final layer needs Ubuntu's `update-ca-certificates` and OpenSSL to install and verify the certificates. It can't help earlier downloads or clients that ignore the system trust store. Rebuild the variant after changing certificates or refreshing the ordinary image. Old images and caches can still contain previous certificates.
 
+## Test the standalone network helper
+
+`sbx` does not start this helper. To test one VM with a trusted Linux ARM64 image such as Ubuntu 24.04, create it with `--network none --dns 192.168.127.1 --cap-add NET_ADMIN`. Use a non-root workload: the capability lets guest root change networking. The helper needs root for TAP setup, then relays as UID/GID 65534 with no new privileges.
+
+With Go 1.26 on the Mac, build both binaries together in a trusted directory outside any shared workspace. From this checkout:
+
+```sh
+cd network
+go test ./...
+go build -o "$HOME/.local/bin/sbx-network" .
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o "$HOME/.local/bin/sbx-network-guest" ./guest
+```
+
+For a running VM, run `~/.local/bin/sbx-network /absolute/path/to/container ID` using the exact container ID. Wait for `READY` before using the network. Leave the helper running until the VM stops. It carries Ethernet over a private `container exec -i` stream, without a host listener. The Mac checks outbound IPv4 TCP and UDP destinations before forwarding, blocking host addresses, loopback, link-local and the private `192.168.127.0/24` link except gateway DNS. Other reachable networks, including private networks, are not isolated. IPv6 and fragmented packets are unsupported.
+
 ## Design background
 
 The [original design proposal](docs/design.md) is a snapshot, not the current CLI reference. The choices in this README supersede it: persistence is the default, Python 3.11+ is required, Apple Container may contact registries, and `shell` and `--read-only` are not available.
