@@ -51,7 +51,10 @@ if arguments == ["system", "kernel", "set", "--recommended"]:
         workspace.rename(root / "original")
         workspace.mkdir()
     if "LINK_PRIVATE_ROOT" in os.environ:
-        (Path.home() / ".sandbox").symlink_to(os.environ["LINK_PRIVATE_ROOT"])
+        private = Path.home() / ".sandbox"
+        if private.exists():
+            private.rename(root / "original-private")
+        private.symlink_to(os.environ["LINK_PRIVATE_ROOT"])
 if arguments[0] == "run":
     if "CRASH" in os.environ:
         os.kill(os.getpid(), signal.SIGKILL)
@@ -204,6 +207,7 @@ class SandboxTests(unittest.TestCase):
                 self.assertIn("directory", result.stderr)
                 self.assertNotIn("Traceback", result.stderr)
                 self.assertEqual(self.calls(), [])
+                self.assertFalse((self.home / ".sandbox").exists())
 
     def assert_private_rejection(self, directory):
         result = self.launch(directory)
@@ -235,7 +239,7 @@ class SandboxTests(unittest.TestCase):
     def test_private_tree_distinguishes_siblings_from_filesystem_aliases(self):
         self.install_container()
         private = self.home / ".sandbox"
-        private.mkdir()
+        private.mkdir(mode=0o755)
         for name in (".sandbox-examples", ".SANDBOX"):
             with self.subTest(name=name):
                 sibling = self.home / name
@@ -368,6 +372,7 @@ class SandboxTests(unittest.TestCase):
         self.assertIn("container", result.stderr)
         self.assertIn("install", result.stderr.lower())
         self.assertNotIn("Traceback", result.stderr)
+        self.assertFalse((self.home / ".sandbox").exists())
 
     def test_requires_exactly_one_directory(self):
         self.install_container()

@@ -1,0 +1,184 @@
+import fcntl
+import os
+from pathlib import Path
+import select
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from sbx.state import state_lock
+
+
+CONTAINER = """
+import json
+from pathlib import Path
+import sys
+
+root = Path(__file__).parent
+(root / "called").touch()
+kernel = root / "kernels/default.kernel-arm64"
+action = sys.argv[2] if sys.argv[1] == "system" else sys.argv[1]
+print(action, file=sys.stderr, flush=True)
+sys.stdin.readline()
+if action == "status":
+    if not kernel.parent.exists():
+        print('{"status":"not running"}')
+        sys.exit(1)
+    print(json.dumps({"status": "running", "paths": {"appRoot": str(root)}}))
+elif action in ("start", "kernel"):
+    kernel.parent.mkdir(exist_ok=True)
+    kernel.touch()
+"""
+
+
+class StartupTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.home = self.root / "home"
+        self.home.mkdir()
+        self.private = self.home / ".sandbox"
+        self.state = self.private / "state"
+        self.lock = self.state / "startup.lock"
+        executable = self.root / "container"
+        executable.write_text(f"#!{sys.executable} -I\n" + CONTAINER)
+        executable.chmod(0o755)
+
+    def launch(self, project):
+        workspace = self.root / project
+        workspace.mkdir()
+        process = self.enterContext(subprocess.Popen(
+            [shutil.which("sbx"), "."], cwd=workspace,
+            env={"HOME": str(self.home), "PATH": str(self.root)},
+            stdin=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        ))
+        self.addCleanup(process.kill)
+        return process
+
+    def assert_unsafe_state(self):
+        process = self.launch("project")
+        _, error = process.communicate(timeout=5)
+        self.assertNotEqual(process.returncode, 0, error)
+        self.assertIn(".sandbox", error)
+        self.assertNotIn("Traceback", error)
+        self.assertFalse((self.root / "called").exists())
+        return error
+
+    def test_lock_names_cannot_escape_state(self):
+        with patch.dict(os.environ, HOME=str(self.home)):
+            with self.assertRaises(ValueError), state_lock("../outside"):
+                self.fail("lock escaped state")
+        self.assertFalse((self.private / "outside.lock").exists())
+
+    def test_rejects_symlinked_state_directory(self):
+        self.private.mkdir(mode=0o700)
+        target = self.root / "other"
+        target.mkdir(mode=0o700)
+        self.state.symlink_to(target)
+        self.assert_unsafe_state()
+        self.assertEqual(list(target.iterdir()), [])
+
+    def test_rejects_writable_root_without_changing_it(self):
+        self.private.mkdir()
+        self.private.chmod(0o770)
+        self.assert_unsafe_state()
+        self.assertEqual(stat.S_IMODE(self.private.stat().st_mode), 0o770)
+        self.assertFalse(self.state.exists())
+
+    def create_state_directory(self):
+        self.private.mkdir(mode=0o700)
+        self.state.mkdir(mode=0o700)
+
+    def test_rejects_exposed_state_without_changing_it(self):
+        self.create_state_directory()
+        self.state.chmod(0o750)
+        self.assert_unsafe_state()
+        self.assertEqual(stat.S_IMODE(self.state.stat().st_mode), 0o750)
+        self.assertFalse(self.lock.exists())
+
+    def test_rejects_non_directory_state(self):
+        self.private.mkdir(mode=0o700)
+        self.state.touch(mode=0o600)
+        self.assert_unsafe_state()
+
+    def test_rejects_symlinked_lock(self):
+        self.create_state_directory()
+        target = self.root / "other"
+        target.touch(mode=0o600)
+        self.lock.symlink_to(target)
+        self.assert_unsafe_state()
+        self.assertTrue(self.lock.is_symlink())
+
+    def test_rejects_exposed_lock_without_changing_it(self):
+        self.create_state_directory()
+        self.lock.write_text("untouched")
+        self.lock.chmod(0o640)
+        self.assert_unsafe_state()
+        self.assertEqual(stat.S_IMODE(self.lock.stat().st_mode), 0o640)
+        self.assertEqual(self.lock.read_text(), "untouched")
+
+    def test_rejects_hard_linked_lock(self):
+        self.create_state_directory()
+        target = self.root / "other"
+        target.touch(mode=0o600)
+        self.lock.hardlink_to(target)
+        self.assert_unsafe_state()
+        self.assertTrue(self.lock.samefile(target))
+
+    def test_rejects_fifo_instead_of_lock(self):
+        self.create_state_directory()
+        os.mkfifo(self.lock, 0o600)
+        self.assertIn("regular file", self.assert_unsafe_state())
+        self.assertTrue(self.lock.is_fifo())
+
+    def expect_action(self, process, action):
+        self.assertTrue(select.select([process.stderr], [], [], 5)[0], f"waiting for {action}")
+        self.assertEqual(process.stderr.readline().strip(), action)
+
+    def assert_waiting(self, process):
+        if select.select([process.stderr], [], [], 0.2)[0]:
+            self.fail(f"competing launcher did not wait: {process.stderr.readline()!r}")
+
+    def proceed(self, process):
+        process.stdin.write("\n")
+        process.stdin.flush()
+
+    def test_concurrent_launches_start_service_once(self):
+        self.assert_serialized_setup("start")
+
+    def test_concurrent_launches_install_kernel_once(self):
+        (self.root / "kernels").mkdir()
+        self.assert_serialized_setup("kernel")
+
+    def assert_serialized_setup(self, setup_action):
+        first = self.launch("first")
+        second = self.launch("second")
+        ready, _, _ = select.select([first.stderr, second.stderr], [], [], 5)
+        self.assertTrue(ready)
+        if ready[0] == second.stderr:
+            first, second = second, first
+        self.expect_action(first, "status")
+        self.assert_waiting(second)
+        for path, mode in ((self.private, 0o700), (self.state, 0o700), (self.lock, 0o600)):
+            self.assertEqual(stat.S_IMODE(path.lstat().st_mode), mode)
+        with self.lock.open("r+") as lock:
+            with self.assertRaises(BlockingIOError):
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.proceed(first)
+            self.expect_action(first, setup_action)
+            with self.assertRaises(BlockingIOError):
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assert_waiting(second)
+            self.proceed(first)
+            self.expect_action(first, "run")
+            self.expect_action(second, "status")
+            self.proceed(second)
+            self.expect_action(second, "run")
+            self.assertTrue(os.path.samefile(self.lock, lock.fileno()))
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        for guest in (first, second):
+            self.proceed(guest)
+            self.assertEqual(guest.wait(timeout=5), 0)

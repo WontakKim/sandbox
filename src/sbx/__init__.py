@@ -10,6 +10,8 @@ import subprocess
 import termios
 from uuid import uuid4
 
+from .state import state_lock
+
 
 def prepare_runtime(container: Path) -> None:
     status = subprocess.run(
@@ -129,7 +131,8 @@ def main() -> int:
     for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
         signal.signal(signum, on_termination)
     try:
-        prepare_runtime(container)
+        with state_lock("startup"):
+            prepare_runtime(container)
         workspace, current_identity = resolve_workspace(directory, parser)
         if not os.path.samestat(identity, current_identity):
             parser.error("workspace directory changed during setup")
