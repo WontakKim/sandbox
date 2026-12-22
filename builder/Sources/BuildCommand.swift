@@ -78,7 +78,7 @@ private func stop(_ config: ContainerConfiguration) async throws {
     try await verifyBuilder(client.get(id: config.id), expected: config, status: .stopped)
 }
 
-private func run(_ args: [String]) async throws {
+package func runBuilder(_ args: [String]) async throws {
     guard args.count == 10, args[1] == "build", args[2].hasPrefix("/"), args[3].hasPrefix("/"),
           args[4].wholeMatch(of: /sbx-b-[a-f0-9]{32}/) != nil, args[5].wholeMatch(of: /[a-f0-9]{32}/) != nil,
           let created = Int(args[6]), args[7] == "--tag",
@@ -125,11 +125,4 @@ private func run(_ args: [String]) async throws {
     guard result.rejectedMembers.isEmpty, result.images.map(\.reference) == [stage] else {
         throw BuildError("could not load isolated build: \(stage)")
     }
-}
-
-do {
-    try await run(CommandLine.arguments)
-} catch {
-    FileHandle.standardError.write(Data("sbx-builder: \(error)\n".utf8))
-    exit(1)
 }

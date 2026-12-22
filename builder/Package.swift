@@ -4,7 +4,7 @@ import PackageDescription
 let package = Package(
     name: "SandboxBuilder",
     platforms: [.macOS(.v15)],
-    products: [.executable(name: "sbx-builder", targets: ["SandboxBuilder"])],
+    products: [.executable(name: "sbx-builder", targets: ["SandboxBuilderCommand"])],
     dependencies: [
         .package(url: "https://github.com/apple/container.git", exact: "1.8.0"),
         .package(url: "https://github.com/apple/containerization.git", exact: "0.60.1"),
@@ -12,7 +12,8 @@ let package = Package(
         .package(url: "https://github.com/apple/swift-nio.git", exact: "2.101.3"),
     ],
     targets: [
-        .executableTarget(name: "SandboxBuilder", dependencies: [
+        .executableTarget(name: "SandboxBuilderCommand", dependencies: ["SandboxBuilder"], path: "Command"),
+        .target(name: "SandboxBuilder", dependencies: [
             .product(name: "ContainerAPIClient", package: "container"),
             .product(name: "ContainerImagesService", package: "container"),
             .product(name: "ContainerBuild", package: "container"),
