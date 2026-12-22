@@ -222,6 +222,43 @@ class SandboxTests(unittest.TestCase):
         self.assertEqual(install, INSTALL_KERNEL)
         self.assert_sandbox_run(run)
 
+    def test_clearing_trust_without_an_image_runs_stock_and_ignores_project_and_environment(self):
+        self.install_container()
+        (self.root / ".sandbox").mkdir()
+        (self.root / ".sandbox/config.toml").write_text('default_image = "codex"')
+        for profile in (None, "missing"):
+            if profile:
+                config = self.home / ".sandbox/config.toml"
+                config.parent.mkdir(mode=0o700, exist_ok=True)
+                config.write_text(f'default_profile = "{profile}"')
+                config.chmod(0o600)
+            result = self.launch("--ephemeral", ".", "--no-profile", SBX_DEFAULT_IMAGE="claude")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assert_sandbox_run(self.get_actions_after_status()[-1])
+
+    def test_unsafe_private_root_is_not_reported_as_bad_toml(self):
+        self.install_container()
+        private = self.home / ".sandbox"
+        private.mkdir()
+        private.chmod(0o770)
+        result = self.launch("--ephemeral", ".")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(".sandbox", result.stderr)
+        self.assertIn("writable", result.stderr)
+        self.assertNotIn("syntax", result.stderr)
+        self.assertEqual(self.calls(), [])
+
+    def test_fifo_in_place_of_config_does_not_block_or_start_container(self):
+        self.install_container()
+        private = self.home / ".sandbox"
+        private.mkdir(mode=0o700)
+        os.mkfifo(private / "config.toml", mode=0o600)
+        result = self.launch("--ephemeral", ".")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("config.toml", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertEqual(self.calls(), [])
+
     def test_unusable_status_does_not_start_or_run(self):
         self.install_container()
         for status, code in [

@@ -94,7 +94,7 @@ def _capture_profile(profiles: int, name: str) -> Profile:
 
 @contextmanager
 def open_profiles() -> Iterator[int]:
-    with open_private_directory(Path.home() / ".sandbox") as root:
+    with open_private_directory(Path.home() / ".sandbox", check_entries=False) as root:
         with open_private_directory("profiles", root) as profiles:
             yield profiles
 

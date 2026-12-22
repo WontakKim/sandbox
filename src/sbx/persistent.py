@@ -10,11 +10,12 @@ import subprocess
 import sys
 from uuid import uuid4
 
-from .build import build_image, check_status, current_image, load_builtin, verify_generation
+from .build import check_status, verify_generation
+from .profiles import Profile, capture_profile
 from .runtime import Instance
 from .session_client import ClientNotStarted, read_terminal, remove_receipt, run_guest, verify_started
-from .settings import BUILTIN_IMAGES
 from .state import check_private_file, read_state, state_lock, write_state
+from .trust import current_variant, missing_build, resolve_generation, variant_key, verify_variant
 
 
 def is_live(state: int, nonce: str) -> bool:
@@ -166,6 +167,20 @@ def complete_transition(container: Path, state: int, key: str, record: dict) -> 
     save_project(state, key, record)
 
 
+def has_current_trust(instance: dict) -> bool:
+    name = instance["project"]["profile"]
+    if name is None:
+        return True
+    try:
+        return capture_profile(name).fingerprint == instance["trust"]
+    except (OSError, ValueError):
+        return False
+
+
+def stale_trust(instance: dict) -> SystemExit:
+    return SystemExit(f"sbx: stale trust on {instance['id']}; review the profile and recreate the sandbox")
+
+
 def list_projects(container: Path) -> int:
     with state_lock("startup") as state:
         keys = sorted(path[:-5] for path in os.listdir(state) if path.startswith("project-") and path.endswith(".json"))
@@ -180,22 +195,29 @@ def list_projects(container: Path) -> int:
             intent = record["intent"]
             status = "unresolved-" + intent["operation"] if intent else "unknown"
             count = "unknown"
-            update = ""
+            notices = [] if has_current_trust(instance) else ["stale-trust"]
             try:
                 if not intent:
                     status = inspect(container, instance)
                     if all(is_live(state, nonce) for nonce in record["sessions"]):
                         count = str(len(record["sessions"]))
                 image = read_state(state, "image-" + project["image"]) or {}
-                if image.get("current", instance["generation"]) != instance["generation"]:
-                    update = "update"
+                base = instance.get("base", instance["generation"])
+                if image.get("current", base) != base:
+                    notices.append("update")
+                elif project["profile"]:
+                    variant = variant_key(project["image"], base, instance["trust"])
+                    published = read_state(state, f"trust-{variant}")
+                    if published is not None and published != instance["generation"]:
+                        notices.append("update")
             except (SystemExit, OSError) as error:
                 if isinstance(error, SystemExit) and isinstance(error.code, int):
                     raise
                 print(error, file=sys.stderr)
                 result = 1
-            print(instance["id"], project["image"], project["profile"] or "none", project["access"],
-                  status, count, json.dumps(project["workspace"]), update)
+            profile = f"profile={project['profile']}" if project["profile"] else "none"
+            print(instance["id"], project["image"], profile, project["access"],
+                  status, count, json.dumps(project["workspace"]), *notices)
     return result
 
 
@@ -227,10 +249,28 @@ def create(container: Path, state: int, key: str, record: dict) -> None:
         raise SystemExit(f"sbx: cannot confirm creation of {instance['id']}")
 
 
-def launch(container: Path, image: str, identity: os.stat_result, checked_workspace: Callable[[], Path]) -> int:
+def project_identity(image: str, workspace: Path, profile: str | None) -> tuple[str, dict]:
+    project = {"image": image, "workspace": str(workspace), "profile": profile, "access": "rw"}
+    return "project-" + fingerprint(project), project
+
+
+def retained_instance(image: str, workspace: Path, profile: str | None) -> dict | None:
+    key, _ = project_identity(image, workspace, profile)
+    try:
+        if not (Path.home() / ".sandbox/state" / f"{key}.json").is_file():
+            return None
+        with state_lock(key) as state:
+            record = read_project(state, key)
+            return record["instance"] if record else None
+    except OSError as error:
+        raise SystemExit(f"sbx: cannot check retained disk: {error}") from None
+
+
+def launch(
+    container: Path, image: str, profile: Profile | None, identity: os.stat_result, checked_workspace: Callable[[], Path],
+) -> int:
     workspace = checked_workspace()
-    project = {"image": image, "workspace": str(workspace), "profile": None, "access": "rw"}
-    key = "project-" + fingerprint(project)
+    key, project = project_identity(image, workspace, profile.name if profile else None)
     terminal = read_terminal()
     nonce = uuid4().hex
     with ExitStack() as resources:
@@ -239,14 +279,20 @@ def launch(container: Path, image: str, identity: os.stat_result, checked_worksp
         record = read_project(state, key)
         if record is None:
             locks.close()
-            state = locks.enter_context(state_lock("images"))
-            generation = current_image(container, state, image)
-            if generation is None:
-                if image not in BUILTIN_IMAGES:
-                    raise SystemExit(f"sbx: no recorded build; run `sbx build {image} --no-profile` first")
-                generation = build_image(container, state, image, load_builtin(image))
-            state = locks.enter_context(state_lock(key))
+            images = locks.enter_context(state_lock("images"))
+            # A competing creator may have won while we waited. Keep its lock
+            # for admission, but never hold a project lock through a build.
+            lookup = locks.enter_context(ExitStack())
+            state = lookup.enter_context(state_lock(key))
             record = read_project(state, key)
+            if record is None:
+                lookup.close()
+                selection = resolve_generation(container, images, image, profile)
+                if selection is None:
+                    raise SystemExit(f"sbx: {missing_build(image, profile)}")
+                base, generation = selection
+                state = locks.enter_context(state_lock(key))
+                record = read_project(state, key)
         if checked_workspace() != workspace:
             raise SystemExit("sbx: workspace path changed during setup")
         is_new = record is None
@@ -256,6 +302,8 @@ def launch(container: Path, image: str, identity: os.stat_result, checked_worksp
             if (instance["project"] != project or instance["device"] != identity.st_dev
                     or instance["inode"] != identity.st_ino):
                 raise SystemExit(f"sbx: workspace changed for {instance['id']}")
+            if profile and profile.fingerprint != instance["trust"]:
+                raise stale_trust(instance)
             if record["intent"]:
                 raise SystemExit(f"sbx: unresolved {record['intent']['operation']} for {instance['id']}")
             if not all(is_live(state, peer) for peer in record["sessions"]):
@@ -269,6 +317,9 @@ def launch(container: Path, image: str, identity: os.stat_result, checked_worksp
                 "id": "sbx-p-" + uuid4().hex, "token": uuid4().hex, "project": project,
                 "device": identity.st_dev, "inode": identity.st_ino, "generation": generation,
             }
+            if profile:
+                instance["base"] = base
+                instance["trust"] = profile.fingerprint
             record = {"instance": instance, "sessions": [nonce]}
         fd = os.open(nonce + ".lease", os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=state)
         resources.callback(os.close, fd)
@@ -277,7 +328,13 @@ def launch(container: Path, image: str, identity: os.stat_result, checked_worksp
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             if is_new:
                 create(container, state, key, record)
-            verify_generation(container, image, instance["generation"])
+            if profile is None:
+                verify_generation(container, image, instance["generation"])
+            elif is_new:
+                if current_variant(container, state, image, base, profile) != generation:
+                    raise SystemExit("sbx: trust generation changed during creation")
+            else:
+                verify_variant(container, image, instance["base"], instance["generation"])
             if is_running:
                 save_project(state, key, record)
             else:
@@ -290,6 +347,8 @@ def launch(container: Path, image: str, identity: os.stat_result, checked_worksp
         try:
             if checked_workspace() != workspace:
                 raise SystemExit("sbx: workspace path changed during setup")
+            if not has_current_trust(instance):
+                raise stale_trust(instance)
         except (SystemExit, OSError):
             locks.close()
             finish(container, key, instance, nonce)

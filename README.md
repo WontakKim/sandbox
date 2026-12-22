@@ -1,6 +1,6 @@
 # sbx
 
-Open disposable Ubuntu Bash with `sbx .`, or keep a project sandbox with `sbx ubuntu .`, `sbx claude .` or `sbx codex .`. Each runs in a Linux ARM64 VM on an Apple Silicon Mac and starts in the directory shared at `/workspace`.
+Without configured defaults, open disposable Ubuntu Bash with `sbx .`, or keep a project sandbox with `sbx ubuntu .`, `sbx claude .` or `sbx codex .`. Each runs in a Linux ARM64 VM on an Apple Silicon Mac and starts in the directory shared at `/workspace`.
 
 **The directory is writable, not a copy.** Changes and deletions affect your Mac immediately and survive exit. Choose a project directory without secrets. `sbx` doesn't automatically share your environment, credentials or SSH agent, but files inside the selected directory are accessible to the guest. `sbx` refuses to share `~/.sandbox`, anything inside it or any directory that contains it (including your home), even before first use. `~/.sandbox` must not be a symlink.
 
@@ -18,9 +18,9 @@ sbx ./src
 sbx ~/Projects/example
 ```
 
-With just a directory, `sbx` currently opens disposable Bash in stock Ubuntu 24.04. Request it explicitly with `sbx --ephemeral .` or `sbx . --ephemeral`. Escape command names used as directories, for example `sbx ./ls` or `sbx -- ls`.
+With no image or CA profile selected (including [defaults](#set-local-defaults)), `sbx` opens disposable Bash in stock Ubuntu 24.04. `sbx --ephemeral .` and `sbx . --ephemeral` also use stock Ubuntu in that case. Escape command names used as directories, for example `sbx ./ls` or `sbx -- ls`.
 
-With an image name, `sbx` [keeps a project sandbox](#keep-a-project-sandbox) unless you specify `--ephemeral`. First use builds missing packaged images, including any required parent, so the [build requirements](#build-a-local-image) apply. Each disposable example starts a separate VM as the non-root `sandbox` user:
+Selecting an image or profile, even through defaults, [keeps a project sandbox](#keep-a-project-sandbox) unless you specify `--ephemeral`. First use builds missing packaged images, including any required parent, so the [build requirements](#build-a-local-image) apply. Each disposable example starts a separate VM as the non-root `sandbox` user:
 
 ```sh
 sbx --ephemeral ubuntu .   # Bash with the packaged tools
@@ -28,7 +28,9 @@ sbx claude --ephemeral .   # Claude Code
 sbx codex . --ephemeral    # Codex
 ```
 
-For a [trusted user image](#inspect-image-definitions-and-build-records), build it explicitly first. For example, run `sbx build codex-java --no-profile`, then `sbx --ephemeral codex-java .`. Launch uses the recorded command from the ordinary build, not a new or edited recipe. Rebuild after changes. Profile variants are currently build-only.
+To add [verified public CAs](#check-local-ca-profiles), use `sbx --ephemeral codex -p company .` or `sbx --profile company --ephemeral .`. A profile without an image selects managed `ubuntu`, not stock Ubuntu. When creating a VM from a packaged image, `sbx` builds the selected [profile variant](#build-with-a-ca-profile) if missing. It rechecks the profile before starting your command and refuses to start if trust changed during setup.
+
+For a [trusted user image](#inspect-image-definitions-and-build-records), build the exact selection first. For example, run `sbx build codex-java --no-profile`, then `sbx --ephemeral codex-java --no-profile .`. To add a profile, run `sbx build codex-java -p company`, then `sbx --ephemeral codex-java -p company .`. Launch uses the recorded command, never builds a user recipe and won't substitute an ordinary image for a missing variant.
 
 The launcher checks the selected build and the new VM's image and mount before starting the command. It won't switch to stock Bash if verification fails. Sign in to agents inside the guest.
 
@@ -40,17 +42,33 @@ Both modes use Apple Container's default CPU, memory and networking. Guest inter
 
 `sbx IMAGE DIRECTORY` starts a persistent sandbox. Choose `ubuntu` for Bash, `claude` for Claude Code or `codex` for Codex. For a previously built user image, run `sbx codex-java .` with your own image name. Use only trusted images with Ubuntu-compatible Bash, coreutils (including `/usr/bin/sleep`) and writable `/tmp`. **A persistent disk can retain credentials, installed tools and other guest files.**
 
-Open `sbx codex .` in two terminals for two processes on one disk. They share a guest home, running services and temporary files, but each has its own terminal and exit code. Opening a new terminal doesn't reattach to a conversation. The last confirmed exit stops the VM, including background jobs. Reopen it with the same command to start a new process on the retained disk. Switching images or project directories selects another disk, but all writers to the same workspace still share the host files, including `.git`.
+Open `sbx codex .` in two terminals for two processes on one disk. They share a guest home, running services and temporary files, but each has its own terminal and exit code. Opening a new terminal doesn't reattach to a conversation. The last confirmed exit stops the VM, including background jobs. Reopen it with the same command to start a new process on the retained disk. Switching images, profile names or project directories selects another disk, but all writers to the same workspace still share the host files, including `.git`.
 
 ### Inspect, recover or discard a disk
 
-Run `sbx ls` for the exact ID, image, profile (`none`), access (`rw`), state, session count and workspace. Use `sbx ./ls` or `sbx -- ls` for a directory named `ls`. An `update` means a different build is recorded. Existing disks keep their original image and command. To switch builds, deliberately discard the old disk and run the launch command again.
+Run `sbx ls` for the exact ID, image, profile (`profile=NAME` or `none` for no profile), access (`rw`), state, session count and workspace. Use `sbx ./ls` or `sbx -- ls` for a directory named `ls`.
+
+- `update` means a different ordinary build or profile variant is recorded. Existing disks keep their original image and command. Reopening a disk doesn't build anything. To switch builds, deliberately discard the old disk and run the launch command again.
+- `stale-trust` means the recorded profile has changed or can't be validated. New sessions are blocked, including on a running sandbox. Existing sessions aren't interrupted. Review the profile, then discard and recreate the disk to apply new trust. Stopping alone doesn't remove old CAs.
 
 - `sbx stop ID` stops only an idle sandbox and keeps its disk.
 - `sbx rm ID` permanently discards a stopped guest disk, not the workspace or images. Type the full ID at the terminal prompt. These commands also work after the workspace moves or the image tag disappears.
 - An `unknown` count can mean a lost terminal or launcher. `sbx stop --recover ID` can stop a running sandbox only after all launchers are gone and every uncertain command is known to have started. Type the full ID only if unobserved jobs may be killed. This keeps the disk.
 
 Session tracking relies on fresh per-session markers in guest `/tmp`. Jobs under the same guest user can interfere with these markers. A marker alone never confirms an exit. If ownership, command delivery or a pending create, start, stop or delete cannot be verified, `sbx` blocks reuse. Confirmation cannot cancel a late request. Preserve `~/.sandbox/state` and seek operator assistance rather than removing locks, editing records or forcing deletion.
+
+## Set local defaults
+
+Optionally put either or both settings in `~/.sandbox/config.toml`. You must own this regular file and prevent group and other writes. Don't use links or put secrets in the file. `sbx` doesn't read project or environment defaults.
+
+```toml
+default_image = "codex"
+default_profile = "company"
+```
+
+With these defaults, **`sbx .` opens a persistent Codex disk with the `company` CAs**. `sbx ubuntu .` changes only the image. `sbx --no-profile .` opens a separate Codex disk without adding the profile. `sbx --ephemeral .` runs a fresh disposable VM with both defaults.
+
+`sbx build IMAGE` always takes the image from the command line. Both launch and build use `default_profile` unless you specify `-p NAME`, `--profile NAME` or `--no-profile`. Invalid settings and unavailable selections stop the command. Help, `sbx images`, `sbx profiles`, `sbx ls` and exact-ID management don't require valid defaults. You can stop or discard a disk even if its profile is missing.
 
 ## Check local CA profiles
 
@@ -85,7 +103,7 @@ Use plain ASCII and uppercase instructions. Start with a single literal `FROM` s
 
 For packaged builds, the builder needs working DNS, HTTP access to Ubuntu package repositories (`ports.ubuntu.com`) and HTTPS access for agent downloads. If you see `Temporary failure resolving 'ports.ubuntu.com'`, check the builder's DNS. A CA profile won't fix this error. Apple Container may contact registries during resolution. `sbx` never pushes images.
 
-`sbx build IMAGE [--no-profile]` builds or refreshes an ordinary Linux ARM64 image from a packaged or trusted user recipe. The builder receives a private snapshot of the checked `Containerfile` and only the files named by `COPY`. These files become readable data files (`0644`), not executables. Builds don't change what `sbx .` launches. Use `sbx ./build` to open a directory named `build`.
+`sbx build IMAGE --no-profile` builds or refreshes an ordinary Linux ARM64 image from a packaged or trusted user recipe. You can omit `--no-profile` if you haven't set `default_profile`. The builder receives a private snapshot of the checked `Containerfile` and only the files named by `COPY`. These files become readable data files (`0644`), not executables. Use `sbx ./build` to open a directory named `build`.
 
 For a user image, finish as `USER sandbox` with `HOME=/home/sandbox` and an absolute `PATH`. Inherit the parent's command or set an argument list such as `CMD ["/bin/bash", "--noprofile"]`. Use a program name or absolute path and no `ENTRYPOINT`. Keep the executable and search path outside `/workspace`. `sbx` checks the image metadata, not the contents of the image or whether the program works.
 

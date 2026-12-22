@@ -1,8 +1,10 @@
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 import os
 from pathlib import Path
 import re
+import stat
+import tomllib
 
 
 BUILTIN_IMAGES = ("ubuntu", "claude", "codex")
@@ -26,7 +28,9 @@ def get_file_version(info: os.stat_result) -> tuple[int, ...]:
 
 
 @contextmanager
-def open_private_directory(path: Path | str, parent: int | None = None) -> Iterator[int]:
+def open_private_directory(
+    path: Path | str, parent: int | None = None, *, check_entries: bool = True,
+) -> Iterator[int]:
     if parent is None and not Path(path).is_absolute():
         raise ValueError("HOME must be an absolute directory")
     directory = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
@@ -35,7 +39,47 @@ def open_private_directory(path: Path | str, parent: int | None = None) -> Itera
         validate_private_permissions(path, original)
         yield directory
         current = os.stat(path, dir_fd=parent, follow_symlinks=False)
-        if get_file_version(current) != get_file_version(original):
+        validate_private_permissions(path, current)
+        if not os.path.samestat(original, current) or (
+            check_entries and get_file_version(current) != get_file_version(original)
+        ):
             raise ValueError(f"directory {path!s} changed during capture; retry")
     finally:
         os.close(directory)
+
+
+def load_defaults() -> dict[str, str]:
+    def open_file(path: str, flags: int) -> int:
+        return os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=root)
+
+    with ExitStack() as stack:
+        try:
+            # Another first launch can create state/ while we read config.toml.
+            root = stack.enter_context(open_private_directory(Path.home() / ".sandbox", check_entries=False))
+            info = os.stat("config.toml", dir_fd=root, follow_symlinks=False)
+        except FileNotFoundError:
+            return {}
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError("config.toml must be a regular file without links")
+        validate_private_permissions("config.toml", info)
+        version = get_file_version(info)
+        with open("config.toml", "rb", opener=open_file) as file:
+            if get_file_version(os.fstat(file.fileno())) != version:
+                raise ValueError("config.toml changed during capture; retry")
+            try:
+                defaults = tomllib.load(file)
+            except (ValueError, RecursionError):
+                raise ValueError("expected valid UTF-8 TOML") from None
+        current = os.stat("config.toml", dir_fd=root, follow_symlinks=False)
+        if get_file_version(current) != version:
+            raise ValueError("config.toml changed during capture; retry")
+    for key, name in defaults.items():
+        if key not in ("default_image", "default_profile") or not isinstance(name, str):
+            raise ValueError("expected default_image and/or default_profile names")
+        if key == "default_image" and name in BUILTIN_IMAGES:
+            continue
+        try:
+            validate_user_name(name)
+        except ValueError:
+            raise ValueError(f"invalid name for {key}") from None
+    return defaults

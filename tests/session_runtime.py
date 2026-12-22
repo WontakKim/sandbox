@@ -69,6 +69,11 @@ class Container:
                 parent = json.loads(tag("sbx/ubuntu:latest").read_text())["variants"][0]["config"]
                 child["rootfs"]["diff_ids"] = parent["rootfs"]["diff_ids"] + ["sha256:" + "d" * 64]
                 child["config"]["Cmd"] = [agent]
+            if agent == "sbx-trust":
+                parent = Path(option("--file")).read_text().splitlines()[0].split()[1]
+                config = json.loads(tag(parent).read_text())["variants"][0]["config"]
+                config["rootfs"]["diff_ids"].append("sha256:" + "f" * 64)
+                row["variants"][0]["config"] = config
             if agent == "studio":
                 startup = row["variants"][0]["config"]["config"]
                 startup["Cmd"] = self.studio_command

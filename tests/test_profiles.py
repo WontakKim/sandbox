@@ -99,6 +99,19 @@ class ProfileTests(unittest.TestCase):
                 capture_profile("company")
         self.assertTrue(has_changed)
 
+    def test_another_launcher_can_create_state_during_profile_capture(self):
+        self.create_profile()
+        load = ssl.SSLContext.load_verify_locations
+        state = self.profiles.parent / "state"
+
+        def first_startup(context, *args, **kwargs):
+            load(context, *args, **kwargs)
+            state.mkdir(mode=0o700, exist_ok=True)
+
+        with patch.object(ssl.SSLContext, "load_verify_locations", first_startup):
+            self.assertEqual(capture_profile("company").certificates, (("root.crt", CA),))
+        self.assertTrue(state.is_dir())
+
     def test_rejects_new_certificate_during_capture(self):
         certs = self.create_profile()
         self.assert_churn_rejected(lambda: (certs / "added.crt").write_bytes(CA))

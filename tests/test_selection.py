@@ -1,0 +1,291 @@
+from contextlib import chdir, redirect_stderr, redirect_stdout
+import io
+import os
+import tomllib
+from unittest.mock import patch
+
+from test_build import UBUNTU
+from test_launch import LaunchCase
+from test_profiles import CA
+from test_trust import TrustCase
+
+
+class SelectionTests(LaunchCase, TrustCase):
+    def setUp(self):
+        super().setUp()
+        self.config = self.home / ".sandbox/config.toml"
+
+    def test_help_explains_defaults_even_if_config_is_broken(self):
+        self.config.write_text("private-marker = [")
+        for args in [("--help",), ("build", "--help")]:
+            with self.subTest(args=args), redirect_stdout(io.StringIO()) as output:
+                with self.assertRaises(SystemExit) as help_exit:
+                    self.launch(*args)
+                self.assertEqual(help_exit.exception.code, 0)
+                for term in ("--profile", "--no-profile", "config.toml", "default_profile"):
+                    self.assertIn(term, output.getvalue())
+                self.assertNotIn("private-marker", output.getvalue())
+        self.assertEqual(self.calls, [])
+
+    def test_disposable_default_image_yields_to_an_explicit_image(self):
+        self.config.write_text('default_image = "codex"')
+        self.assertEqual(self.launch(self.workspace, "--ephemeral"), 37)
+        self.assertEqual(self.launch("--ephemeral", "ubuntu", self.workspace), 37)
+        self.assertEqual([command for *_, command in self.created], [["codex"], ["/bin/bash"]])
+
+    def test_build_applies_default_profile_only_to_requested_final_image(self):
+        self.config.write_text('default_image = "other"\ndefault_profile = "company"')
+        self.assertEqual(self.build("claude"), 0)
+        (base, _), (agent, _), (_, recipe) = self.builds
+        self.assertEqual(self.tags, [(base, UBUNTU), (agent, "sbx/claude:latest")])
+        self.assertEqual([list(files.values()) for _, files in self.contexts], [[], [], [CA]])
+        self.assertEqual(recipe.splitlines()[0], f"FROM {agent}".encode())
+        self.assertEqual(self.build("--no-profile", "claude"), 0)
+        self.assertEqual(len(self.builds), 4)
+        self.assertEqual(self.tags[-1], (self.builds[-1][0], "sbx/claude:latest"))
+
+    def test_launch_profile_only_default_and_clear_with_default_image(self):
+        self.config.write_text('default_profile = "company"')
+        self.assertEqual(self.launch("--ephemeral", self.workspace), 37)
+        self.config.write_text('default_image = "claude"\ndefault_profile = "company"')
+        self.assertEqual(self.launch(self.workspace, "--ephemeral"), 37)
+        self.assertEqual(self.launch("--ephemeral", "--no-profile", self.workspace), 37)
+        (_, _), (trusted_base, _), (agent, _), (trusted_agent, _) = self.builds
+        self.assertEqual([stage for _, _, stage, _ in self.created], [trusted_base, trusted_agent, agent])
+
+    def test_missing_defaults_fail_before_runtime_unless_overridden(self):
+        self.config.write_text('default_image = "missing"')
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            self.launch("--ephemeral", self.workspace)
+        self.config.write_text('default_profile = "missing"')
+        for args in [("build", "ubuntu"), ("--ephemeral", self.workspace)]:
+            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                self.launch(*args)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.build("ubuntu", "-p", "company"), 0)
+        self.assertEqual(self.launch("--profile", "company", "--ephemeral", self.workspace), 37)
+        self.assertEqual(len(self.builds), 2)
+        self.assertEqual(self.created[0][2], self.builds[1][0])
+
+    def assert_invalid_config(self):
+        self.calls.clear()
+        for args in [("build", "ubuntu"), ("--ephemeral", "ubuntu", self.workspace)]:
+            with self.subTest(args=args), redirect_stderr(io.StringIO()) as errors:
+                with self.assertRaises(SystemExit):
+                    self.launch(*args)
+                self.assertIn("config.toml", errors.getvalue())
+                self.assertNotIn("private-marker", errors.getvalue())
+        self.assertEqual(self.calls, [])
+
+    def test_malformed_config_is_never_ignored_or_echoed(self):
+        for data in (b"private-marker = [", b"private-marker = '\xff'", b"private-marker = 1\nprivate-marker = 2"):
+            with self.subTest(data=data):
+                self.config.write_bytes(data)
+                self.assert_invalid_config()
+
+    def test_only_valid_image_and_profile_names_are_settings_even_with_cli_overrides(self):
+        for text in (
+            'private-marker = "ubuntu"', '[private-marker]', 'default_image = 1',
+            'default_image = "../private-marker"', 'default_image = "ls"', 'default_image = ""',
+            'default_profile = ["company"]', 'default_profile = "ubuntu"', 'default_profile = "sbx-private-marker"',
+        ):
+            with self.subTest(text=text):
+                self.config.write_text(text)
+                self.assert_invalid_config()
+
+    def test_config_requires_private_ownership_and_regular_unlinked_input(self):
+        self.config.touch()
+        for mode in (0o620, 0o602):
+            with self.subTest(mode=mode):
+                self.config.chmod(mode)
+                self.assert_invalid_config()
+        self.config.chmod(0o600)
+        with self.subTest("owner"), patch("os.getuid", return_value=os.getuid() + 1):
+            self.assert_invalid_config()
+        target = self.home / "other"
+        self.config.rename(target)
+        with self.subTest("hard link"):
+            self.config.hardlink_to(target)
+            self.assert_invalid_config()
+        self.config.unlink()
+        with self.subTest("symlink"):
+            self.config.symlink_to(target)
+            self.assert_invalid_config()
+        with self.subTest("dangling symlink"):
+            target.unlink()
+            self.assert_invalid_config()
+        self.config.unlink()
+        self.config.mkdir()
+        descriptors = set(os.listdir("/dev/fd"))
+        self.assert_invalid_config()
+        self.assertEqual(set(os.listdir("/dev/fd")), descriptors)
+
+    def test_replacement_while_opening_config_rejects_even_valid_new_toml(self):
+        original_open = os.open
+
+        def replace_before_open(path, flags, *args, **kwargs):
+            if os.path.basename(path) == "config.toml":
+                replacement = self.home / "replacement"
+                replacement.write_text('default_image = "codex"')
+                replacement.replace(self.config)
+            return original_open(path, flags, *args, **kwargs)
+
+        self.config.touch()
+        with patch("os.open", side_effect=replace_before_open):
+            self.assert_invalid_config()
+        self.assertEqual(self.config.read_text(), 'default_image = "codex"')
+
+    def test_changes_during_config_capture_are_not_treated_as_missing_defaults(self):
+        load = tomllib.load
+
+        def change_during_parse(file):
+            defaults = load(file)
+            if replace:
+                self.config.unlink()
+            with self.config.open("a") as changed:
+                changed.write("# changed\n")
+            return defaults
+
+        self.config.touch()
+        for replace in (False, True):
+            with self.subTest(replace=replace), patch("tomllib.load", side_effect=change_during_parse):
+                self.assert_invalid_config()
+
+    def test_first_startup_can_create_state_while_another_reads_missing_config(self):
+        original_stat = os.fstat
+        private = self.config.parent.stat()
+        created = False
+
+        def concurrent_startup(fd):
+            nonlocal created
+            info = original_stat(fd)
+            if os.path.samestat(info, private) and not self.state.exists():
+                self.state.mkdir(mode=0o700)
+                created = True
+            return info
+
+        with patch("os.fstat", side_effect=concurrent_startup):
+            self.assertEqual(self.launch("--ephemeral", "ubuntu", self.workspace), 37)
+        self.assertTrue(created)
+
+    def test_invalid_or_repeated_selections_are_rejected_before_runtime(self):
+        for flags in [
+            ("-p",), ("--profile=",), ("--prof", "company"), ("--profile", "missing"),
+            ("-p", "company", "--no-profile"), ("--no-profile", "--no-profile"),
+            ("--profile", "missing", "-p", "company"),
+        ]:
+            for args in [("build", "ubuntu"), ("ubuntu", self.workspace, "--ephemeral")]:
+                with self.subTest(flags=flags, args=args), redirect_stderr(io.StringIO()):
+                    with self.assertRaises(SystemExit):
+                        self.launch(*args, *flags)
+        self.assertEqual(self.calls, [])
+
+    def test_escape_after_profile_options_keeps_the_literal_directory(self):
+        with chdir(self.home):
+            for name in ("--no-profile", "--help", "ls"):
+                (self.home / name).symlink_to(self.workspace)
+                for args in [("-p", "company"), ("ubuntu", "--profile", "company")]:
+                    with self.subTest(name=name, args=args):
+                        self.assertEqual(self.launch(*args, "--ephemeral", "--", name), 37)
+        self.assertEqual(len(self.builds), 2)
+        self.assertEqual([stage for _, _, stage, _ in self.created], [self.builds[-1][0]] * 6)
+
+    def assert_user_variant_required(self):
+        count = len(self.builds)
+        with redirect_stderr(io.StringIO()) as error, self.assertRaises(SystemExit):
+            self.launch("--ephemeral", "dev", "-p", "company", self.workspace)
+        self.assertRegex(error.getvalue(), "sbx build dev (-p|--profile) company")
+        self.assertEqual(len(self.builds), count)
+        self.assertEqual(self.created, [])
+
+    def test_user_variant_never_builds_on_launch_and_gives_the_matching_command(self):
+        self.write_recipe("dev")
+        self.assert_user_variant_required()
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.build("dev", "--no-profile"), 0)
+        self.assert_user_variant_required()
+
+    def test_user_variant_requires_the_current_base_and_profile_but_not_the_recipe(self):
+        recipe = self.write_recipe("dev")
+        self.assertEqual(self.build("dev", "-p", "company"), 0)
+        self.anchor.write_bytes(CA.rstrip())
+        self.assert_user_variant_required()
+        self.anchor.write_bytes(CA)
+        self.assertEqual(self.build("dev", "--no-profile"), 0)
+        self.assert_user_variant_required()
+        self.assertEqual(self.build("dev", "-p", "company"), 0)
+        variant = self.builds[-1][0]
+        recipe.unlink()
+        self.assertEqual(self.launch("--ephemeral", "dev", self.workspace, "-p", "company"), 37)
+        self.assertEqual(len(self.builds), 4)
+        self.assertEqual(self.created[0][2:], (variant, ["/bin/bash"]))
+
+    def test_packaged_agent_reuses_only_the_matching_variant(self):
+        self.assertEqual(self.launch("--profile", "company", "codex", self.workspace, "--ephemeral"), 37)
+        self.assertEqual(self.launch("codex", "-p", "company", "--ephemeral", self.workspace), 37)
+        self.anchor.write_bytes(CA.rstrip())
+        self.assertEqual(self.launch("codex", "--ephemeral", self.workspace, "-p", "company"), 37)
+        self.assertEqual(self.launch("--ephemeral", "--no-profile", "codex", self.workspace), 37)
+        (ubuntu, _), (codex, _), (first, _), (second, _) = self.builds
+        self.assertEqual(self.tags, [(ubuntu, UBUNTU), (codex, "sbx/codex:latest")])
+        self.assertEqual([list(files.values()) for _, files in self.contexts], [[], [], [CA], [CA.rstrip()]])
+        self.assertEqual([stage for _, _, stage, _ in self.created], [first, first, second, codex])
+        self.assertEqual([command for *_, command in self.created], [["codex"]] * 4)
+
+    def test_profile_must_still_match_at_admission(self):
+        def replace_anchor(instance):
+            change()
+
+        self.on_create = replace_anchor
+        changes = {
+            "changed": lambda: self.anchor.write_bytes(CA.rstrip()),
+            "removed": self.anchor.unlink,
+            "invalid": lambda: self.anchor.write_bytes(b"private-marker"),
+            "unsafe": lambda: self.anchor.chmod(0o622),
+        }
+        for reason, change in changes.items():
+            self.anchor.write_bytes(CA)
+            with self.subTest(reason=reason), redirect_stderr(io.StringIO()) as errors:
+                with self.assertRaises(SystemExit) as failure:
+                    self.launch("--ephemeral", self.workspace, "-p", "company")
+                message = errors.getvalue() + str(failure.exception)
+                self.assertIn("profile", message)
+                self.assertNotIn("private-marker", message)
+        self.assertEqual(len(self.created), len(changes))
+        self.assertEqual(self.started, [])
+        self.assertEqual(self.deleted, [name for name, *_ in self.created])
+
+    def test_changed_variant_manifest_blocks_attach_and_cannot_be_reused_or_rebuilt(self):
+        def replace_manifest(instance):
+            stage = self.created[-1][2]
+            self.images[stage]["variants"][0]["digest"] = "sha256:" + "c" * 64
+
+        self.on_create = replace_manifest
+        for _ in range(2):
+            with self.assertRaises(SystemExit):
+                self.launch("--ephemeral", "-p", "company", self.workspace)
+        self.assertEqual(len(self.builds), 2)
+        self.assertEqual(len(self.created), 1)
+        self.assertEqual(self.started, [])
+        self.assertEqual(self.deleted, [self.created[0][0]])
+
+    def test_lost_variant_binding_during_create_blocks_attach_and_cleans_up(self):
+        def lose_binding(instance):
+            stage = self.created[-1][2]
+            record, = [path for path in self.state.glob("*.json") if stage in path.read_text()]
+            record.unlink()
+
+        self.on_create = lose_binding
+        with self.assertRaises(SystemExit):
+            self.launch("--ephemeral", "codex", "--profile", "company", self.workspace)
+        self.assertEqual(self.started, [])
+        self.assertEqual(self.deleted, [self.created[0][0]])
+
+    def test_profile_alone_prepares_and_runs_a_managed_ubuntu_variant(self):
+        self.assertEqual(self.launch("-p", "company", "--ephemeral", self.workspace), 37)
+        (base, _), (variant, recipe) = self.builds
+        self.assertEqual(self.tags, [(base, UBUNTU)])
+        self.assertEqual(recipe.splitlines()[0], f"FROM {base}".encode())
+        self.assertEqual(list(self.contexts[-1][1].values()), [CA])
+        self.assertEqual(self.created[0][2:], (variant, ["/bin/bash"]))
+        self.assertEqual(self.started, [self.created[0][0]])

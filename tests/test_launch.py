@@ -15,7 +15,7 @@ import sbx
 from test_build import BuildCase, USER_RECIPE
 
 
-class LaunchTests(BuildCase):
+class LaunchCase(BuildCase):
     def setUp(self):
         super().setUp()
         self.workspace = self.home / "project:files,readonly=1 $HOME"
@@ -116,6 +116,8 @@ class LaunchTests(BuildCase):
         with patch("sys.argv", ["sbx", *map(str, args)]):
             return sbx.main()
 
+
+class LaunchTests(LaunchCase):
     def test_first_use_builds_parents_once_and_attaches_to_fresh_verified_instances(self):
         for args in [
             ("--ephemeral", "codex", self.workspace), ("codex", "--ephemeral", self.workspace),

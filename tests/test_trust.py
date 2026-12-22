@@ -16,7 +16,7 @@ from test_build import BuildCase, image, UBUNTU, USER_RECIPE
 from test_profiles import CA
 
 
-class TrustTests(BuildCase):
+class TrustCase(BuildCase):
     def setUp(self):
         super().setUp()
         self.addCleanup(os.umask, os.umask(0o022))
@@ -50,6 +50,8 @@ class TrustTests(BuildCase):
                 files[file.name] = file.read_bytes()
         self.contexts.append((context, files))
 
+
+class TrustTests(TrustCase):
     def test_derived_build_uses_only_captured_bytes_and_retained_ordinary_parent(self):
         self.assertEqual(self.build("ubuntu"), 0)
         (parent, _), = self.tags

@@ -13,12 +13,12 @@ from uuid import uuid4
 from . import persistent
 from .build import build_image, current_image, load_builtin, verify_generation
 from .definitions import list_images, load_definition
-from .profiles import capture_profile, list_profiles
+from .profiles import Profile, capture_profile, list_profiles
 from .runtime import ContainerIdentity, Instance, canonical_path, cleanup_disposable
 from .session_client import read_terminal, restore_terminal
-from .settings import BUILTIN_IMAGES, MANAGEMENT_VERBS, validate_user_name
+from .settings import BUILTIN_IMAGES, MANAGEMENT_VERBS, load_defaults, validate_user_name
 from .state import state_lock
-from .trust import build_variant
+from .trust import build_variant, current_variant, missing_build, resolve_generation
 
 
 def prepare_runtime(container: Path) -> None:
@@ -117,6 +117,38 @@ def recheck_workspace(directory: str, workspace: Path, identity: os.stat_result,
         parser.error("workspace directory changed during setup")
 
 
+def add_profile_options(parser: argparse.ArgumentParser) -> None:
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("-p", "--profile", action="append", help="use a separate image with this CA profile")
+    selection.add_argument("--no-profile", dest="profile", action="append_const", const=None,
+                           help="clear default_profile from ~/.sandbox/config.toml for this command")
+
+
+def resolve_selection(
+    parser: argparse.ArgumentParser, options: argparse.Namespace, workspace: Path | None = None,
+) -> tuple[str | None, Profile | None]:
+    if options.profile and len(options.profile) > 1:
+        parser.error("specify a profile option only once")
+    try:
+        defaults = load_defaults()
+    except (OSError, ValueError) as error:
+        parser.error(f"cannot load ~/.sandbox/config.toml: {error}")
+    profile_name = options.profile[0] if options.profile else defaults.get("default_profile")
+    image = options.image if options.image is not None else defaults.get("default_image")
+    if profile_name is None:
+        return image, None
+    if image is None:
+        image = "ubuntu"
+    try:
+        return image, capture_profile(profile_name)
+    except (OSError, ValueError) as error:
+        if workspace is not None and not options.ephemeral:
+            instance = persistent.retained_instance(image, workspace, profile_name)
+            if instance:
+                raise persistent.stale_trust(instance) from None
+        parser.error(f"cannot load profile {profile_name!r}: {error}")
+
+
 def main() -> int:
     if len(sys.argv) > 1 and sys.argv[1] in ("images", "profiles"):
         parser = argparse.ArgumentParser(prog=f"sbx {sys.argv[1]}")
@@ -140,17 +172,14 @@ def main() -> int:
             parser.add_argument("id", type=persistent.parse_id, metavar="ID")
         args = parser.parse_args(sys.argv[2:])
     elif verb == "build":
-        parser = argparse.ArgumentParser(prog="sbx build", allow_abbrev=False)
+        parser = argparse.ArgumentParser(
+            prog="sbx build", allow_abbrev=False,
+            description="Build the named image. A selected CA profile applies only to the final image.",
+        )
         parser.add_argument("image", help="packaged or trusted local image name")
-        selection = parser.add_mutually_exclusive_group()
-        selection.add_argument("-p", "--profile", help="build a separate image with this CA profile")
-        selection.add_argument("--no-profile", action="store_true", help="build the ordinary image")
+        add_profile_options(parser)
         options = parser.parse_args(sys.argv[2:])
-        image = options.image
-        try:
-            profile = capture_profile(options.profile) if options.profile is not None else None
-        except (OSError, ValueError) as error:
-            parser.error(f"cannot load profile {options.profile!r}: {error}")
+        image, profile = resolve_selection(parser, options)
         try:
             definition = load_builtin(image) if image in BUILTIN_IMAGES else load_definition(image)
         except (OSError, ValueError) as error:
@@ -158,32 +187,37 @@ def main() -> int:
     else:
         parser = argparse.ArgumentParser(
             prog="sbx", allow_abbrev=False,
-            description="Specify an image for a persistent project sandbox. A directory alone opens disposable Bash.",
+            description="An image or CA profile selects a persistent project sandbox unless you use --ephemeral. "
+                        "Command-line choices override default_image and default_profile. A profile alone selects "
+                        "managed ubuntu. With neither, run disposable stock Ubuntu Bash.",
             epilog="Use sbx images to list definitions and build records, sbx profiles to list "
                    "local CA profiles, or sbx build IMAGE to build a packaged or trusted user image. "
                    "Manage persistent disks with sbx ls, sbx stop [--recover] ID and sbx rm ID."
         )
+        add_profile_options(parser)
         parser.add_argument("--ephemeral", action="count", default=0, help="run in a disposable VM")
         parser.add_argument("image", nargs="?", help="ubuntu, claude, codex or a previously built user image")
         parser.add_argument("directory")
         args = sys.argv[1:]
         # Python 3.11's intermixed parser drops -- before the first positional.
-        if "--" in args and all(arg.startswith("-") for arg in args[:args.index("--")]):
-            options = parser.parse_args(args)
-        else:
-            options = parser.parse_intermixed_args(args)
+        if "--" in args:
+            start = args.index("--") + 1
+            args[start:] = [f"./{arg}" if arg.startswith("-") else arg for arg in args[start:]]
+        options = parser.parse_intermixed_args(args)
         if options.ephemeral > 1:
             parser.error("specify --ephemeral only once")
-        image = options.image
         directory = options.directory
-        if not image and directory in MANAGEMENT_VERBS and sys.argv[-2:] != ["--", directory]:
+        if options.image is None and directory in MANAGEMENT_VERBS and sys.argv[-2:] != ["--", directory]:
             parser.error(f"reserved command: {directory}; use ./{directory} for a directory")
         workspace, identity = resolve_workspace(directory, parser)
+        image, profile = resolve_selection(parser, options, workspace)
         if image is not None and image not in BUILTIN_IMAGES:
             try:
                 validate_user_name(image)
                 if not (Path.home() / ".sandbox/state" / f"image-{image}.json").is_file():
-                    parser.error(f"no recorded build; run `sbx build {image} --no-profile` first")
+                    name = profile.name if profile else None
+                    if options.ephemeral or persistent.retained_instance(image, workspace, name) is None:
+                        parser.error(missing_build(image, profile))
             except (OSError, ValueError) as error:
                 parser.error(f"cannot select user image {image!r}: {error}")
 
@@ -213,7 +247,7 @@ def main() -> int:
                         base = build_image(container, state, image, definition)
                     build_variant(container, state, image, base, profile)
             return 0
-        if not image:
+        if image is None:
             recheck_workspace(directory, workspace, identity, parser)
             return run_shell(container, workspace)
         if not options.ephemeral:
@@ -221,18 +255,27 @@ def main() -> int:
                 recheck_workspace(directory, workspace, identity, parser)
                 return workspace
 
-            return persistent.launch(container, image, identity, checked_workspace)
+            return persistent.launch(container, image, profile, identity, checked_workspace)
         with state_lock("images") as state:
-            generation = current_image(container, state, image)
-            if generation is None:
-                if image not in BUILTIN_IMAGES:
-                    parser.error(f"no recorded build; run `sbx build {image} --no-profile` first")
-                generation = build_image(container, state, image, load_builtin(image))
+            selection = resolve_generation(container, state, image, profile)
+            if selection is None:
+                parser.error(missing_build(image, profile))
+            base, generation = selection
             recheck_workspace(directory, workspace, identity, parser)
             instance = Instance(f"sbx-{uuid4().hex}", uuid4().hex, workspace, generation)
             instance.create(container)
-            verify_generation(container, image, generation)
+            if profile is None:
+                verify_generation(container, image, base)
+            elif current_variant(container, state, image, base, profile) != generation:
+                raise SystemExit("sbx: trust generation changed during creation")
         recheck_workspace(directory, workspace, identity, parser)
+        if profile is not None:
+            try:
+                current = capture_profile(profile.name)
+            except (OSError, ValueError) as error:
+                parser.error(f"cannot recheck profile for {instance.name}: {error}")
+            if current.fingerprint != profile.fingerprint:
+                parser.error(f"profile changed for {instance.name}; check the profile and retry")
         command = [container, "start", "--attach", "--interactive", instance.name]
         code = run_interactive(command, workspace, read_terminal())
         return code

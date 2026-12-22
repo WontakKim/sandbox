@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 import sbx
 from session_runtime import Container
+from test_profiles import CA
 
 
 class SessionTests(unittest.TestCase):
@@ -39,6 +40,255 @@ class SessionTests(unittest.TestCase):
             redirect_stdout(self.output), redirect_stderr(self.errors),
         ):
             return sbx.main()
+
+    def create_profile(self, name="company"):
+        self.addCleanup(os.umask, os.umask(0o077))
+        anchor = self.home / ".sandbox/profiles" / name / "certs/root.crt"
+        anchor.parent.mkdir(parents=True)
+        anchor.write_bytes(CA)
+        return anchor
+
+    def test_default_image_without_profile_resumes_named_disk(self):
+        self.create_profile()
+        (self.home / ".sandbox/config.toml").write_text('default_image = "codex"')
+        self.assertEqual(self.cli(self.workspace), 0)
+        self.assertEqual(self.cli("codex", self.workspace), 0)
+        self.assertEqual(len(self.calls("create")), 1)
+        clients = [args for args in self.calls("exec") if args[1] == "-it"]
+        self.assertEqual([args[-1] for args in clients], ["codex", "codex"])
+        self.assertEqual(clients[0][2], clients[1][2])
+
+    def test_default_profile_uses_matching_ubuntu_disk_separate_from_unprofiled(self):
+        self.create_profile()
+        (self.home / ".sandbox/config.toml").write_text('default_profile = "company"')
+        self.assertEqual(self.cli(self.workspace), 0)
+        self.assertEqual(self.cli("ubuntu", self.workspace, "--no-profile"), 0)
+        base, variant = self.calls("build")
+        trusted, ordinary = self.calls("create")
+        self.assertEqual(trusted[-2], variant[variant.index("--tag") + 1])
+        self.assertEqual(ordinary[-2], base[base.index("--tag") + 1])
+        self.assertNotEqual(self.calls("start")[0], self.calls("start")[1])
+
+    def test_profiled_disk_verifies_its_own_stage_not_a_newer_build(self):
+        self.create_profile()
+        (self.home / ".sandbox/config.toml").write_text('default_image = "codex"\ndefault_profile = "company"')
+        self.assertEqual(self.cli(self.workspace), 0)
+        create, = self.calls("create")
+        alias = self.home / "link"
+        alias.symlink_to(self.workspace)
+        self.assertEqual(self.cli("build", "codex"), 0)
+        self.assertEqual(self.cli("ls"), 0)
+        self.assertIn("update", self.output.getvalue())
+        self.assertNotIn("stale", self.output.getvalue())
+        self.assertEqual(self.cli("codex", alias, "-p", "company"), 0)
+        self.assertEqual(self.cli("build", "codex", "--no-profile"), 0)
+        self.assertEqual(self.cli(self.workspace), 0)
+        stage = self.home / ("tag-" + create[-2].replace("/", "-"))
+        row = json.loads(stage.read_text())
+        row["variants"][0]["digest"] = "sha256:" + "9" * 64
+        stage.write_text(json.dumps(row))
+        with self.assertRaises(SystemExit):
+            self.cli(self.workspace)
+        self.assertEqual(len(self.calls("build")), 5)
+        self.assertEqual(self.calls("create"), [create])
+        clients = [args for args in self.calls("exec") if args[1] == "-it"]
+        self.assertEqual([(args[2], args[-1]) for args in clients], [(create[create.index("--name") + 1], "codex")] * 3)
+        self.assertEqual(list((self.home / ".sandbox/state").glob("*.lease")), [])
+
+    def assert_stale_profile(self, name):
+        with self.assertRaises(SystemExit) as failure:
+            self.cli("-p", "company", self.workspace)
+        message = self.errors.getvalue() + str(failure.exception)
+        self.assertIn(name, message)
+        self.assertIn("recreate", message)
+        self.assertNotIn("private-marker", message)
+
+    def test_changed_profile_rejects_stopped_disk_without_rebuild_or_replacement(self):
+        anchor = self.create_profile()
+        self.assertEqual(self.cli("-p", "company", self.workspace), 0)
+        name = self.calls("start")[0][1]
+        before = self.calls("build", "create", "start", "exec", "stop", "delete")
+        anchor.write_bytes(CA.rstrip())
+        self.assert_stale_profile(name)
+        self.assertEqual(self.calls("build", "create", "start", "exec", "stop", "delete"), before)
+        self.assertEqual(list((self.home / ".sandbox/state").glob("*.lease")), [])
+
+    def test_profile_inventory_compares_against_ordinary_base_independently_of_trust(self):
+        anchor = self.create_profile()
+        self.assertEqual(self.cli("-p", "company", self.workspace), 0)
+        name = self.calls("start")[0][1]
+        self.assertEqual(self.cli("ls"), 0)
+        self.assertNotIn("update", self.output.getvalue())
+        self.assertEqual(self.cli("build", "ubuntu", "--no-profile"), 0)
+        self.assertEqual(self.cli("ls"), 0)
+        self.assertIn("update", self.output.getvalue())
+        self.assertNotIn("stale", self.output.getvalue())
+        self.assertEqual(self.cli("-p", "company", self.workspace), 0)
+        self.assertEqual(self.calls("start"), [["start", name]] * 2)
+        self.assertEqual(len(self.calls("build")), 3)
+        anchor.write_bytes(CA.rstrip())
+        self.assertEqual(self.cli("ls"), 0)
+        self.assertIn(name, self.output.getvalue())
+        self.assertIn("update", self.output.getvalue())
+        self.assertIn("stale", self.output.getvalue())
+
+    def test_named_none_profile_and_no_profile_are_distinct_in_inventory(self):
+        anchor = self.create_profile("none")
+        self.create_profile()
+        for flags in [("--no-profile",), ("-p", "none"), ("--profile", "company")]:
+            self.assertEqual(self.cli("ubuntu", self.workspace, *flags), 0)
+        plain, named, company = [args[1] for args in self.calls("start")]
+        self.assertEqual(len({plain, named, company}), 3)
+        self.assertEqual(self.cli("ls"), 0)
+        profiles = {fields[0]: fields[2] for fields in map(str.split, self.output.getvalue().splitlines())}
+        self.assertIn("none", profiles[named])
+        self.assertIn("company", profiles[company])
+        self.assertNotEqual(profiles[named], profiles[plain])
+        anchor.unlink()
+        self.assertEqual(self.cli("ls"), 0)
+        self.assertEqual([line.split()[0] for line in self.output.getvalue().splitlines() if "stale" in line], [named])
+
+    def test_unavailable_profile_identifies_retained_disk_before_runtime(self):
+        anchor = self.create_profile()
+        self.assertEqual(self.cli("-p", "company", self.workspace), 0)
+        name = self.calls("start")[0][1]
+        self.run_container.reset_mock()
+        anchor.chmod(0o622)
+        self.assert_stale_profile(name)
+        anchor.chmod(0o600)
+        anchor.write_bytes(b"private-marker")
+        self.assert_stale_profile(name)
+        anchor.unlink()
+        self.assert_stale_profile(name)
+        self.run_container.assert_not_called()
+
+    def test_profile_drift_during_start_rolls_back_only_the_unlaunched_session(self):
+        anchor = self.create_profile()
+
+        def change_at_start(args):
+            if args[0] == "start":
+                anchor.write_bytes(CA.rstrip())
+
+        self.container.before = change_at_start
+        with self.assertRaises(SystemExit) as failure:
+            self.cli("-p", "company", self.workspace)
+        name = self.calls("start")[0][1]
+        self.assertIn(name, str(failure.exception))
+        self.assertEqual(self.calls("exec", "stop", "delete"), [["stop", name]])
+        self.assertEqual(list((self.home / ".sandbox/state").glob("*.lease")), [])
+        self.assert_stale_profile(name)
+        self.assertEqual(len(self.calls("start")), 1)
+
+    def test_user_profile_requires_exact_build_only_for_a_new_disk(self):
+        self.create_profile()
+        recipe = self.home / ".sandbox/images/studio/Containerfile"
+        recipe.parent.mkdir(parents=True)
+        recipe.write_text('FROM ubuntu:24.04\nUSER sandbox\nCMD ["/bin/bash", "--noprofile"]\n')
+        args = ("studio", "-p", "company", self.workspace)
+        for count in (0, 1):
+            if count:
+                self.assertEqual(self.cli("build", "studio", "--no-profile"), 0)
+            with self.assertRaises(SystemExit) as missing:
+                self.cli(*args)
+            self.assertRegex(self.errors.getvalue() + str(missing.exception), "sbx build studio (-p|--profile) company")
+            if not count:
+                self.run_container.assert_not_called()
+            else:
+                self.assertEqual(len(self.calls("build")), 1)
+                self.assertEqual(self.calls("create"), [])
+        self.assertEqual(self.cli("build", "studio", "-p", "company"), 0)
+        self.assertEqual(self.cli(*args), 0)
+        recipe.unlink()
+        (self.home / ".sandbox/state/image-studio.json").unlink()
+        self.assertEqual(self.cli(*args), 0)
+        self.assertEqual(len(self.calls("build", "create")), 3)
+        clients = [args for args in self.calls("exec") if args[1] == "-it"]
+        self.assertEqual([args[-2:] for args in clients], [["/bin/bash", "--noprofile"]] * 2)
+
+    def test_profile_build_releases_the_project_lock_but_create_and_last_stop_hold_it(self):
+        self.create_profile()
+        observed = []
+
+        def contend(args):
+            if args[0] not in ("build", "create", "stop"):
+                return
+            lock, = (self.home / ".sandbox/state").glob("project-*.lock")
+            with lock.open() as competitor:
+                if args[0] == "build":
+                    fcntl.flock(competitor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                else:
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(competitor, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            observed.append(args[0])
+
+        self.container.before = contend
+        self.assertEqual(self.cli("-p", "company", self.workspace), 0)
+        self.assertEqual(observed, ["build", "build", "create", "stop"])
+
+    def test_competing_creator_rechecks_profile_disk_before_preparing_another_variant(self):
+        self.create_profile()
+        images = self.home / ".sandbox/state/images.lock"
+        flock = fcntl.flock
+        won = False
+
+        def competing_launch(fd, operation):
+            nonlocal won
+            if not won and images.exists() and os.path.samefile(fd, images):
+                won = True
+                self.assertEqual(self.cli("-p", "company", self.workspace), 0)
+                self.assertEqual(self.cli("build", "ubuntu", "--no-profile"), 0)
+            return flock(fd, operation)
+
+        with patch("fcntl.flock", side_effect=competing_launch):
+            self.assertEqual(self.cli("-p", "company", self.workspace), 0)
+        self.assertTrue(won)
+        self.assertEqual(len(self.calls("create")), 1)
+        self.assertEqual(len(self.calls("build")), 3)
+        self.assertEqual(self.calls("start")[0], self.calls("start")[1])
+
+    def test_profile_loss_during_join_keeps_running_peer_and_exact_id_management(self):
+        anchor = self.create_profile()
+        first = self.process("-p", "company", self.workspace, WAIT="exec", NAME="first")
+        marker = self.wait_for(first, "first")
+        name = self.calls("start")[0][1]
+
+        def lose_trust(args):
+            if args[0] == "inspect":
+                anchor.unlink(missing_ok=True)
+
+        self.container.before = lose_trust
+        self.assert_stale_profile(name)
+        self.assertEqual(len(self.calls("exec")), 1)
+        self.assertEqual(self.calls("stop", "delete"), [])
+        (self.home / ".sandbox/config.toml").write_text("private-marker = [")
+        self.assertEqual(self.cli("ls"), 0)
+        self.assertIn("running 1", self.output.getvalue())
+        self.assertIn("stale", self.output.getvalue())
+        self.assertNotIn("private-marker", self.output.getvalue() + self.errors.getvalue())
+        marker.unlink()
+        self.finish(first, 0)
+        self.assertEqual(self.calls("stop"), [["stop", name]])
+        self.assertEqual(list((self.home / ".sandbox/state").glob("*.lease")), [])
+        for target in ("sbx-" + "a" * 32, "sbx-p-" + "b" * 32):
+            with self.assertRaises(SystemExit):
+                self.cli("rm", target)
+        self.assertEqual(self.cli("stop", name), 0)
+        self.confirm("rm", name)
+        self.assertEqual(self.calls("delete"), [["delete", name]])
+
+    def test_profile_binding_lost_during_persistent_create_blocks_start(self):
+        self.create_profile()
+
+        def lose_binding(args):
+            if args[0] == "create":
+                record, = (self.home / ".sandbox/state").glob("trust-*.json")
+                record.unlink()
+
+        self.container.before = lose_binding
+        with self.assertRaises(SystemExit):
+            self.cli("ubuntu", self.workspace, "-p", "company")
+        self.assertEqual(len(self.calls("create")), 1)
+        self.assertEqual(self.calls("start", "exec", "delete"), [])
 
     def test_help_distinguishes_persistent_launch_and_disk_management(self):
         with self.assertRaises(SystemExit):
