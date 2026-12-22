@@ -136,8 +136,10 @@ def main() -> int:
         return 0
 
     parser = argparse.ArgumentParser(
-        prog="sbx", epilog="Use sbx images to list image definitions or sbx profiles to list local CA profiles."
+        prog="sbx", allow_abbrev=False,
+        epilog="Use sbx images to list image definitions or sbx profiles to list local CA profiles."
     )
+    parser.add_argument("--ephemeral", action="store_true", help="open Bash in a disposable VM")
     parser.add_argument("directory")
     directory = parser.parse_args().directory
     _, identity = resolve_workspace(directory, parser)

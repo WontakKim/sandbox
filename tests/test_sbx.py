@@ -174,7 +174,7 @@ class SandboxTests(unittest.TestCase):
         self.assertNotIn("Traceback", result.stderr)
         self.assertEqual(self.get_actions_after_status(), [INSTALL_KERNEL])
 
-    def test_running_service_without_kernel_gets_recommended_kernel(self):
+    def test_bare_directory_installs_missing_kernel_and_runs_disposable_bash(self):
         self.install_container()
         result = self.launch(".")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -288,10 +288,13 @@ class SandboxTests(unittest.TestCase):
         directory = self.workspace / "name:other,readonly=1"
         directory.mkdir()
         (self.root / "link").symlink_to(directory)
-        result = self.launch("link", CONTAINER_DEFAULT_PLATFORM="linux/amd64", GUEST_EXIT="37")
-        self.assertEqual(result.returncode, 37, result.stderr)
-        (run,) = self.get_actions_after_status()
-        self.assert_workspace_mount(result, run, directory)
+        (self.root / "--ephemeral").symlink_to(directory)
+        for arguments in [("link",), ("--ephemeral", "link"), ("--", "--ephemeral")]:
+            with self.subTest(arguments=arguments):
+                result = self.launch(*arguments, CONTAINER_DEFAULT_PLATFORM="linux/amd64", GUEST_EXIT="37")
+                self.assertEqual(result.returncode, 37, result.stderr)
+                (run,) = self.get_actions_after_status()
+                self.assert_workspace_mount(result, run, directory)
 
     def assert_workspace_mount(self, result, run, directory):
         options = self.assert_sandbox_run(run)
@@ -320,9 +323,13 @@ class SandboxTests(unittest.TestCase):
 
     def test_termination_cleans_up_only_the_affected_session(self):
         self.install_container()
+        self.assert_distinct_session_cleanup(".")
+        self.assert_distinct_session_cleanup("--ephemeral", ".")
+
+    def assert_distinct_session_cleanup(self, *arguments):
         names = set()
         for event, code in [("CRASH", 137), ("CRASH", 137), ("TERMINATE", 143)]:
-            result = self.launch(".", **{event: "1"})
+            result = self.launch(*arguments, **{event: "1"})
             self.assertEqual(result.returncode, code)
             install, *calls = self.get_actions_after_status()
             self.assertEqual(install, INSTALL_KERNEL)
@@ -374,12 +381,15 @@ class SandboxTests(unittest.TestCase):
         self.assertNotIn("Traceback", result.stderr)
         self.assertFalse((self.home / ".sandbox").exists())
 
-    def test_requires_exactly_one_directory(self):
+    def test_rejects_invalid_launch_arguments_before_accessing_container(self):
         self.install_container()
-        for arguments in [(), (".", ".")]:
+        for arguments in [
+            (), (".", "."), ("--ephemeral",), ("--ephemeral", ".", "."),
+            ("--ephem", "."), (".", "--ephemeral=no"),
+        ]:
             with self.subTest(arguments=arguments):
                 result = self.launch(*arguments)
+                self.assertEqual(self.calls(), [])
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("usage: sbx", result.stderr)
                 self.assertIn("directory", result.stderr)
-                self.assertEqual(self.calls(), [])

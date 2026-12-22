@@ -47,11 +47,11 @@ class StartupTests(unittest.TestCase):
         executable.write_text(f"#!{sys.executable} -I\n" + CONTAINER)
         executable.chmod(0o755)
 
-    def launch(self, project):
+    def launch(self, project, *options):
         workspace = self.root / project
         workspace.mkdir()
         process = self.enterContext(subprocess.Popen(
-            [shutil.which("sbx"), "."], cwd=workspace,
+            [shutil.which("sbx"), ".", *options], cwd=workspace,
             env={"HOME": str(self.home), "PATH": str(self.root)},
             stdin=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         ))
@@ -153,9 +153,12 @@ class StartupTests(unittest.TestCase):
         (self.root / "kernels").mkdir()
         self.assert_serialized_setup("kernel")
 
-    def assert_serialized_setup(self, setup_action):
-        first = self.launch("first")
-        second = self.launch("second")
+    def test_concurrent_ephemeral_launches_start_service_once(self):
+        self.assert_serialized_setup("start", "--ephemeral")
+
+    def assert_serialized_setup(self, setup_action, *options):
+        first = self.launch("first", *options)
+        second = self.launch("second", *options)
         ready, _, _ = select.select([first.stderr, second.stderr], [], [], 5)
         self.assertTrue(ready)
         if ready[0] == second.stderr:

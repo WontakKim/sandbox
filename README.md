@@ -18,6 +18,8 @@ sbx ./src
 sbx ~/Projects/example
 ```
 
+Disposable Bash sessions are currently the default. To request one explicitly, run `sbx --ephemeral .` or `sbx . --ephemeral`.
+
 Type `exit` or press Ctrl+D to remove the VM and return to your terminal. Files outside `/workspace` in the VM are disposable. Each session uses Apple Container's default CPU, memory and networking. Guest internet access depends on the host and Container network. If a session is forcibly killed, check `container list --all` for a leftover `sbx-` session before removing only its exact ID.
 
 Run the CLI tests without launching VMs: `uv run python -m unittest discover -s tests -v`.
