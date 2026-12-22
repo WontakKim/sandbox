@@ -1,0 +1,302 @@
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from sbx.definitions import list_images, load_definition, validate_recipe
+
+
+class DefinitionTests(unittest.TestCase):
+    def setUp(self):
+        self.addCleanup(os.umask, os.umask(0o077))
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name).resolve()
+        self.home = root / "home"
+        self.home.mkdir()
+        self.images = self.home / ".sandbox/images"
+        self.project = root / "project"
+        self.project.mkdir()
+        container = self.project / "container"
+        container.write_text(f"#!{sys.executable} -I\nfrom pathlib import Path\nPath('called').touch()\n")
+        container.chmod(0o755)
+        self.enterContext(patch.dict(os.environ, HOME=str(self.home)))
+
+    def cli(self, *arguments):
+        return subprocess.run(
+            [shutil.which("sbx"), *arguments], cwd=self.project,
+            env={"HOME": str(self.home), "PATH": str(self.project)},
+            capture_output=True, text=True, timeout=5,
+        )
+
+    def test_inventory_uses_packaged_definitions_without_setup(self):
+        local = self.project / "images/untrusted"
+        local.mkdir(parents=True)
+        (local / "Containerfile").write_text("FROM ubuntu:24.04\n")
+        result = self.cli("images")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for name in ("ubuntu", "claude", "codex"):
+            self.assertRegex(result.stdout, rf"packaged\s+{name}\b")
+        self.assertNotIn("untrusted", result.stdout)
+        self.assertFalse((self.project / "called").exists())
+        self.assertFalse(self.images.parent.exists())
+
+    def test_missing_packaged_recipes_are_not_listed_as_available(self):
+        output, errors = StringIO(), StringIO()
+        with (patch("sbx.definitions.PACKAGED", self.project),
+              redirect_stdout(output), redirect_stderr(errors)):
+            self.assertNotEqual(list_images(), 0)
+        self.assertIn("codex", errors.getvalue())
+        self.assertNotIn("packaged codex", output.getvalue())
+
+    def test_images_is_reserved_unless_escaped(self):
+        (self.project / "images").mkdir()
+        called = self.project / "called"
+        self.assertNotEqual(self.cli("images", ".").returncode, 0)
+        self.assertFalse(called.exists())
+        for arguments in (("./images",), ("--", "images")):
+            with self.subTest(arguments=arguments):
+                self.cli(*arguments)
+                self.assertTrue(called.exists())
+                called.unlink()
+
+    def write_recipe(self, name, recipe=b"FROM sbx/codex:latest\n"):
+        directory = self.images / name
+        directory.mkdir(parents=True)
+        path = directory / "Containerfile"
+        path.write_bytes(recipe)
+        return path
+
+    def test_selection_returns_exact_recipe_and_managed_parent(self):
+        recipe = (
+            b"# codex with Java\nFROM sbx/codex:latest\nUSER root\n"
+            b"RUN apt-get update && apt-get install -y --no-install-recommends openjdk-21-jdk \\\n"
+            b"    && rm -rf /var/lib/apt/lists/*\nUSER sandbox\n"
+        )
+        path = self.write_recipe("java", recipe)
+        definition = load_definition("java")
+        path.write_bytes(b"FROM ubuntu:24.04\n")
+        self.assertEqual(definition.recipe, recipe)
+        self.assertEqual(definition.parent, "codex")
+        self.assertEqual(validate_recipe(b"FROM sbx/java:latest\n"), ("java", ()))
+        self.assertEqual(validate_recipe(
+            b"FROM ubuntu:24.04\nRUN useradd --create-home --shell /bin/bash sandbox\n"
+            b'ENV HOME=/home/sandbox\nUSER sandbox\nCMD ["/bin/bash"]\n'
+        ), (None, ()))
+        for name, parent in (("ubuntu", None), ("claude", "ubuntu"), ("codex", "ubuntu")):
+            with self.subTest(name=name):
+                self.assertEqual(load_definition(name).parent, parent)
+
+    def test_only_literal_public_or_logical_parent_is_accepted(self):
+        for source in ("alpine", "ubuntu:24.04", "ghcr.io/org/tool:1.2",
+                       "docker.io/library/ubuntu@sha256:" + "a" * 64):
+            with self.subTest(source=source):
+                self.assertEqual(validate_recipe(f"FROM {source}\n".encode()), (None, ()))
+        for source in (
+            "", "$BASE", "${BASE:-ubuntu}", "'ubuntu'", "ubuntu:24.04 AS stage", "--platform=linux/arm64 ubuntu",
+            "ubuntu # comment", "scratch", "https://example.org/file", "../local", "ubuntu@sha256:abcd",
+            "sbx/ubuntu", "sbx/ubuntu:old", "sbx/sbx-private:latest", "sbx/ls:latest", "sbx/a/b:latest",
+            "sbx/foo:latest@sha256:" + "a" * 64, "sbx/Bad:latest", "sbx/../foo:latest", "SBX/ubuntu:latest",
+            "docker.io/sbx/ubuntu:latest", "index.docker.io/sbx/code:latest", "sbx-stage/build:latest",
+            "docker.io/sbx-private/build:latest", "ubuntu:sbx-candidate", "sbx/ubuntu:sbx-123",
+            "sha256:" + "a" * 64, "a" * 64, "sbx@sha256:" + "a" * 64,
+        ):
+            with self.subTest(source=source), self.assertRaises(ValueError):
+                validate_recipe(f"FROM {source}\n".encode())
+
+    def test_single_stage_grammar_rejects_directives_and_ambiguous_instructions(self):
+        base = b"FROM ubuntu:24.04\n"
+        for prefix in (
+            b"# syntax=docker/dockerfile:1\n", b"  #EsCape = `\n", b"# check=skip=all\n",
+            b"\xef\xbb\xbf", b"ARG BASE=ubuntu\n", b"RUN true\n", b"# hidden\rFROM other\n",
+        ):
+            with self.subTest(prefix=prefix), self.assertRaises(ValueError):
+                validate_recipe(prefix + base)
+        for instruction in (
+            b"FROM another", b"  fRoM another", b"FRO\\\nM another", b"ARG BASE",
+            b"COPY --from=external /file /dest", b"COPY --fr\\\nom=x /file /dest",
+            b"ADD https://example.org/file /dest", b"ONBUILD COPY --from=x /a /b",
+            b"RUN --mount=type=bind,from=x true", b"RUN  --mount=type=secret true",
+            b"RUN \\\n    --mount=type=ssh true", b"RUN --mo\\\nunt=type=cache true",
+            b"RUN <<EOF\ntrue\nEOF", b"RUN true\x00", b"RUN true \\", b"RUN true \\ \nFROM other",
+            b"RUN true \\\n    # comment\nFROM other", b"RUN true\x0bFROM other", b"RUN true\xff",
+            b"RUN true \\\n    FROM sbx/other:latest", b"RUN true \\\n    COPY --from=x /a /b",
+            b"USER $ACTOR", b"CMD $EXEC", b"ENV FOO", b"NOTANINSTRUCTION x",
+        ):
+            with self.subTest(instruction=instruction), self.assertRaises(ValueError):
+                validate_recipe(base + instruction)
+
+    def test_only_explicit_local_copy_files_enter_the_snapshot(self):
+        recipe = b"FROM sbx/ubuntu:latest\nCOPY bin/tool.sh /usr/local/bin/tool\nCOPY config /etc/app/\n"
+        directory = self.write_recipe("local", recipe).parent
+        (directory / "bin").mkdir()
+        tool = directory / "bin/tool.sh"
+        tool.write_bytes(b"contents")
+        (directory / "config").write_bytes(b"\0config")
+        (directory / "unrelated").write_bytes(b"excluded")
+        parent, sources = validate_recipe(recipe)
+        self.assertEqual(parent, "ubuntu")
+        self.assertCountEqual(sources, ("bin/tool.sh", "config"))
+        definition = load_definition("local")
+        tool.unlink()
+        self.assertEqual(definition.recipe, recipe)
+        self.assertEqual(definition.parent, "ubuntu")
+        self.assertEqual(dict(definition.files), {"bin/tool.sh": b"contents", "config": b"\0config"})
+
+    def test_copy_rejects_ambiguous_or_private_sources(self):
+        for arguments in (
+            "../outside /dest", "sub/../../foo /dest", "/etc/passwd /dest", "* /dest", "$VAR /dest",
+            "a/./b /dest", "a//b /dest", "a b /dest", "--chown=root a /dest", '"a" /dest',
+            "a relative", "a /../dest", "a /$DEST", ".ssh/key /dest", "Containerfile /dest",
+            "Containerfile.dockerignore /dest", "https://example.org/file /dest",
+        ):
+            with self.subTest(arguments=arguments), self.assertRaises(ValueError):
+                validate_recipe(f"FROM ubuntu\nCOPY {arguments}\n".encode())
+
+    def test_copy_requires_an_exact_regular_unlinked_file_inside_the_definition(self):
+        path = self.write_recipe("custom")
+        private = self.images.parent / "config.toml"
+        private.write_bytes(b"private")
+        (path.parent / "root").symlink_to(self.images.parent)
+        (path.parent / "link").symlink_to(private)
+        (path.parent / "alias").hardlink_to(private)
+        (path.parent / "folder").mkdir()
+        (path.parent / "Case").touch()
+        for name in ("root/config.toml", "link", "alias", "folder", "missing", "case"):
+            path.write_text(f"FROM ubuntu\nCOPY {name} /dest\n")
+            with self.subTest(name=name), self.assertRaises((ValueError, OSError)):
+                load_definition("custom")
+
+    def test_copy_cannot_follow_a_link_swapped_in_at_open(self):
+        directory = self.write_recipe("custom", b"FROM ubuntu\nCOPY input /dest\n").parent
+        (directory / "input").write_bytes(b"allowed")
+        (self.images.parent / "config.toml").write_bytes(b"private")
+        # Audit hooks are process-wide and cannot be removed.
+        probe = """
+from pathlib import Path
+import sys
+from sbx.definitions import load_definition
+
+source = Path('input')
+def swap(event, args):
+    if event == 'open' and isinstance(args[0], str) and Path(args[0]).name == source.name:
+        source.unlink()
+        source.symlink_to('../../config.toml')
+
+sys.addaudithook(swap)
+try:
+    captured = load_definition('custom')
+except (ValueError, OSError):
+    sys.exit(0 if source.is_symlink() else 1)
+sys.exit(1 if dict(captured.files)['input'] != b'allowed' else 0)
+"""
+        subprocess.run([sys.executable, "-I", "-c", probe], cwd=directory, check=True, timeout=5)
+        self.assertTrue((directory / "input").is_symlink())
+
+    def test_inventory_reports_bad_recipe_and_keeps_good_entries(self):
+        self.write_recipe("good")
+        self.write_recipe("invalid", b"FROM ubuntu\nCOPY --from=external /file /dest\n")
+        result = self.cli("images")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("invalid", result.stderr)
+        self.assertIn("COPY", result.stderr)
+        self.assertNotIn("user invalid", result.stdout)
+        self.assertIn("user good", result.stdout)
+        self.assertFalse((self.project / "called").exists())
+
+    def test_lookup_and_inventory_reject_links_at_every_level(self):
+        recipe = self.write_recipe("linked")
+        for path in (recipe, recipe.parent, self.images, self.images.parent, self.home):
+            with self.subTest(path=path):
+                original = self.project / path.name
+                path.rename(original)
+                path.symlink_to(original)
+                with self.assertRaises((ValueError, OSError)):
+                    load_definition("linked")
+                result = self.cli("images")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertNotIn("user linked", result.stdout)
+            path.unlink()
+            original.rename(path)
+
+    def test_symlink_ancestor_of_home_cannot_redirect_selection(self):
+        self.write_recipe("redirected")
+        alias = self.project / "alias"
+        alias.symlink_to(self.home.parent)
+        with patch.dict(os.environ, HOME=str(alias / self.home.name)), self.assertRaises((ValueError, OSError)):
+            load_definition("redirected")
+
+    def test_relative_home_cannot_turn_the_project_into_a_catalog(self):
+        directory = self.project / ".sandbox/images/project"
+        directory.mkdir(parents=True)
+        (directory / "Containerfile").write_text("FROM ubuntu\n")
+        for home in (".", ""):
+            with self.subTest(home=home):
+                self.home = home
+                result = self.cli("images")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("user project", result.stdout)
+
+    def test_other_accounts_cannot_supply_inputs(self):
+        recipe = self.write_recipe("local", b"FROM ubuntu\nCOPY data/file /dest\n")
+        folder = recipe.parent / "data"
+        folder.mkdir()
+        source = folder / "file"
+        source.touch()
+        for path in (self.images.parent, self.images, recipe.parent, recipe, folder, source):
+            original = path.stat().st_mode
+            for write_bit in (0o020, 0o002):
+                path.chmod(original | write_bit)
+                with self.subTest(path=path, mode=write_bit), self.assertRaises((ValueError, OSError)):
+                    load_definition("local")
+            path.chmod(original)
+        self.assertEqual(load_definition("local").files, (("data/file", b""),))
+
+    def test_missing_and_nonregular_recipes_report_errors_without_blocking(self):
+        for name in ("missing", "pipe", "directory"):
+            (self.images / name).mkdir(parents=True)
+        os.mkfifo(self.images / "pipe/Containerfile")
+        (self.images / "directory/Containerfile").mkdir()
+        result = self.cli("images")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("Traceback", result.stderr)
+        for name in ("missing", "pipe", "directory"):
+            self.assertIn(name, result.stderr)
+
+    def test_lookup_requires_exact_names_inside_the_catalog(self):
+        self.write_recipe("Case")
+        self.write_recipe("../other")
+        for name in ("case", "Case", "../other", str(self.images.parent / "other")):
+            with self.subTest(name=name), self.assertRaises((ValueError, OSError)):
+                load_definition(name)
+
+    def test_inventory_rejects_reserved_or_invalid_names_without_hiding_others(self):
+        invalid = ("ubuntu", "codex", "claude", "images", "profiles", "build", "ls", "shell",
+                   "stop", "rm", "sbx-staging", "Upper", "nodot.", "-a", "a-", "a" * 64, "α")
+        valid = ("0", "code--2", "b" * 63)
+        for name in (*invalid, *valid):
+            self.write_recipe(name)
+        result = self.cli("images")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertRegex(result.stdout, r"packaged\s+ubuntu\b")
+        for name in invalid:
+            self.assertIn(repr(name), result.stderr)
+            self.assertNotIn(f"user {name}\n", result.stdout)
+        for name in valid:
+            self.assertIn(f"user {name}", result.stdout)
+
+    def test_inventory_includes_user_definitions_despite_broken_defaults(self):
+        self.write_recipe("codex-java")
+        (self.images.parent / "config.toml").write_text("[invalid")
+        result = self.cli("images")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertRegex(result.stdout, r"user\s+codex-java\b")
+        self.assertFalse((self.project / "called").exists())

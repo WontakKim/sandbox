@@ -30,3 +30,21 @@ Only use public CA certificates whose source you have verified. A successful che
 
 - Put one or more `.crt` files in `~/.sandbox/profiles/company/certs/`, one PEM CA certificate per file. Replace `company` with up to 63 lowercase ASCII letters, digits or internal hyphens. Command names, `ubuntu`, `claude`, `codex` and names starting with `sbx-` are reserved.
 - Start filenames with a letter or digit and use only ASCII letters, digits, dots, underscores and hyphens. Names must differ by more than case. Use regular files, not links. You must own the files and directories from `~/.sandbox` down; group and others must not have write permission.
+
+## Inspect image definitions
+
+Run `sbx images` to check the `packaged` definitions (`ubuntu`, `claude`, `codex`) and your `user` definitions in `~/.sandbox/images/<name>/Containerfile`. Invalid entries produce diagnostics and a nonzero exit; valid entries still appear. This checks definitions, not built images. It doesn't call Apple Container, read launch defaults or search the project. To open a directory named `images`, use `sbx ./images` or `sbx -- images`.
+
+Use only recipes you trust. Keep credentials and keys out of the image directory. You must own the input files and each directory from `~/.sandbox` down to them. Don't allow group or other write access, links or special files. Names use 1–63 lowercase ASCII letters, digits and internal hyphens. Built-in names, `images`, `profiles`, `build`, `ls`, `shell`, `stop`, `rm` and the `sbx-` prefix are reserved.
+
+For example, save this as `~/.sandbox/images/codex-java/Containerfile` and check for `user codex-java` in `sbx images`:
+
+```dockerfile
+FROM sbx/codex:latest
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends openjdk-21-jdk \
+    && rm -rf /var/lib/apt/lists/*
+USER sandbox
+```
+
+Use plain ASCII and uppercase instructions. Start with a single literal `FROM` such as `ubuntu:24.04` or `sbx/<name>:latest`. The supported subset is shell `RUN` (continue as shown with an indented `&&`), `USER root` or `USER sandbox`, simple `ENV NAME=value`, `CMD ["/bin/bash"]`-style argument lists and `COPY relative/file /absolute/destination`. Each `COPY` selects one regular file inside the same image directory. No hidden paths, globs, options, external sources, parser directives, extra stages or build mounts.

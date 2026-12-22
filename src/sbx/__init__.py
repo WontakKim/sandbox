@@ -11,6 +11,7 @@ import sys
 import termios
 from uuid import uuid4
 
+from .definitions import list_images
 from .profiles import list_profiles
 from .state import state_lock
 
@@ -121,9 +122,11 @@ def resolve_workspace(directory: str, parser: argparse.ArgumentParser) -> tuple[
 
 
 def main() -> int:
-    if sys.argv[1:2] == ["profiles"]:
-        parser = argparse.ArgumentParser(prog="sbx profiles")
+    if len(sys.argv) > 1 and sys.argv[1] in ("images", "profiles"):
+        parser = argparse.ArgumentParser(prog=f"sbx {sys.argv[1]}")
         parser.parse_args(sys.argv[2:])
+        if sys.argv[1] == "images":
+            return list_images()
         try:
             names = list_profiles()
         except (OSError, ValueError) as error:
@@ -132,7 +135,9 @@ def main() -> int:
             print(name)
         return 0
 
-    parser = argparse.ArgumentParser(prog="sbx", epilog="Use sbx profiles to list local CA profiles.")
+    parser = argparse.ArgumentParser(
+        prog="sbx", epilog="Use sbx images to list image definitions or sbx profiles to list local CA profiles."
+    )
     parser.add_argument("directory")
     directory = parser.parse_args().directory
     _, identity = resolve_workspace(directory, parser)
