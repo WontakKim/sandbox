@@ -974,9 +974,14 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(self.calls("start", "stop"), [["start", name], ["stop", name]])
 
     def test_only_live_ready_gateway_admits_a_guest(self):
-        for reply in ("", "READY", "ERROR\n", "READY\nextra", "READY\n"):
-            with self.subTest(reply=reply):
-                child = self.process(self.workspace, NETWORK_REPLY=reply, EXIT_NETWORK="1")
+        for reply, should_exit in (
+            ("", True), ("READY", True), ("READY\n", True),
+            ("ERROR\n", True), ("READY\nextra", True),
+            ("ERROR\n", False), ("READY\nextra", False),
+        ):
+            with self.subTest(reply=reply, should_exit=should_exit):
+                env = {"EXIT_NETWORK": "1"} if should_exit else {}
+                child = self.process(self.workspace, NETWORK_REPLY=reply, **env)
                 _, errors = child.communicate(timeout=5)
                 self.assertNotEqual(child.returncode, 0, errors)
                 self.assertNotIn("Traceback", errors)
