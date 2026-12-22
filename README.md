@@ -50,3 +50,17 @@ USER sandbox
 ```
 
 Use plain ASCII and uppercase instructions. Start with a single literal `FROM` such as `ubuntu:24.04` or `sbx/<name>:latest`. The supported subset is shell `RUN` (continue as shown with an indented `&&`), `USER root` or `USER sandbox`, simple `ENV NAME=value`, `CMD ["/bin/bash"]`-style argument lists and `COPY relative/file /absolute/destination`. Each `COPY` selects one regular file inside the same image directory. No hidden paths, globs, options, external sources, parser directives, extra stages or build mounts.
+
+## Build a local image
+
+`sbx build IMAGE [--no-profile]` builds or refreshes an ordinary Linux ARM64 image from its packaged recipe. Only `ubuntu`, `claude` and `codex` are supported. These builds don't change what `sbx .` launches. Use `sbx ./build` to open a directory named `build`.
+
+```sh
+sbx build ubuntu --no-profile
+sbx build claude
+sbx build codex
+```
+
+An agent build prepares `sbx/ubuntu:latest` if missing. To update an existing parent, rebuild `ubuntu` first, then rebuild each agent you need. Apple Container may contact registries during resolution, and package and agent downloads require working DNS and HTTPS inside the builder. `sbx` never pushes images.
+
+After verification, the local tag is `sbx/<name>:latest`. Leave the unique generation tags and `~/.sandbox/state` in place. `sbx` retains previous generations and refuses to replace unknown or changed tags. If interrupted, the next build checks for the exact completed operation. If it can't confirm completion, the affected image stays blocked; don't delete state or retag images to bypass the check.

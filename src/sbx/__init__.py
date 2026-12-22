@@ -11,8 +11,10 @@ import sys
 import termios
 from uuid import uuid4
 
+from .build import build_image, load_builtin
 from .definitions import list_images
 from .profiles import list_profiles
+from .settings import BUILTIN_IMAGES
 from .state import state_lock
 
 
@@ -135,14 +137,23 @@ def main() -> int:
             print(name)
         return 0
 
-    parser = argparse.ArgumentParser(
-        prog="sbx", allow_abbrev=False,
-        epilog="Use sbx images to list image definitions or sbx profiles to list local CA profiles."
-    )
-    parser.add_argument("--ephemeral", action="store_true", help="open Bash in a disposable VM")
-    parser.add_argument("directory")
-    directory = parser.parse_args().directory
-    _, identity = resolve_workspace(directory, parser)
+    if sys.argv[1:2] == ["build"]:
+        parser = argparse.ArgumentParser(prog="sbx build", allow_abbrev=False)
+        parser.add_argument("image", choices=BUILTIN_IMAGES)
+        parser.add_argument("--no-profile", action="store_true", help="build the ordinary image")
+        image = parser.parse_args(sys.argv[2:]).image
+        definition = load_builtin(image)
+    else:
+        image = None
+        parser = argparse.ArgumentParser(
+            prog="sbx", allow_abbrev=False,
+            epilog="Use sbx images to list definitions, sbx profiles to list local CA profiles, "
+                   "or sbx build IMAGE to build a packaged image."
+        )
+        parser.add_argument("--ephemeral", action="store_true", help="open Bash in a disposable VM")
+        parser.add_argument("directory")
+        directory = parser.parse_args().directory
+        _, identity = resolve_workspace(directory, parser)
 
     executable = shutil.which("container")
     if not executable:
@@ -153,6 +164,10 @@ def main() -> int:
     try:
         with state_lock("startup"):
             prepare_runtime(container)
+        if image:
+            with state_lock("images") as state:
+                build_image(container, state, image, definition)
+            return 0
         workspace, current_identity = resolve_workspace(directory, parser)
         if not os.path.samestat(identity, current_identity):
             parser.error("workspace directory changed during setup")

@@ -1,13 +1,23 @@
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager, suppress
 import fcntl
+import json
 import os
 from pathlib import Path
 import stat
+from uuid import uuid4
+
+
+def check_private_file(fd: int) -> None:
+    info = os.fstat(fd)
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise PermissionError("expected a regular file with exactly one link")
+    if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o600:
+        raise PermissionError("state file must be owned by you with mode 0600")
 
 
 @contextmanager
-def state_lock(name: str) -> Iterator[None]:
+def state_lock(name: str) -> Iterator[int]:
     if "/" in name:
         raise ValueError("lock name cannot contain a path separator")
     with ExitStack() as handles:
@@ -31,12 +41,48 @@ def state_lock(name: str) -> Iterator[None]:
             except FileExistsError:
                 lock = os.open(filename, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
             handles.callback(os.close, lock)
-            info = os.fstat(lock)
-            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-                raise PermissionError("expected a regular file with exactly one link")
-            if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o600:
-                raise PermissionError("lock file must be owned by you with mode 0600")
+            check_private_file(lock)
             fcntl.flock(lock, fcntl.LOCK_EX)
         except OSError as error:
             raise SystemExit(f"sbx: cannot lock ~/.sandbox/state/{name}.lock: {error}") from None
-        yield
+        yield directory
+
+
+def read_state(directory: int, name: str) -> dict | None:
+    if "/" in name:
+        raise ValueError("state name cannot contain a path separator")
+
+    def open_record(path: str, flags: int) -> int:
+        return os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+
+    try:
+        file = open(f"{name}.json", "rb", opener=open_record)
+    except FileNotFoundError:
+        return None
+    with file:
+        check_private_file(file.fileno())
+        try:
+            record = json.load(file)
+            if not isinstance(record, dict):
+                raise ValueError
+            return record
+        except ValueError:
+            raise SystemExit(f"sbx: invalid state for {name}") from None
+
+
+def write_state(directory: int, name: str, record: dict) -> None:
+    if "/" in name:
+        raise ValueError("state name cannot contain a path separator")
+    temporary = f".{uuid4().hex}.tmp"
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory)
+    try:
+        with os.fdopen(fd, "w") as file:
+            check_private_file(fd)
+            json.dump(record, file)
+            file.flush()
+            os.fsync(fd)
+        os.replace(temporary, f"{name}.json", src_dir_fd=directory, dst_dir_fd=directory)
+        os.fsync(directory)
+    finally:
+        with suppress(FileNotFoundError):
+            os.unlink(temporary, dir_fd=directory)
