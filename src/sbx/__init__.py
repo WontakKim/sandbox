@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import shutil
 import signal
+import stat
 import subprocess
 import termios
 from uuid import uuid4
@@ -73,16 +74,37 @@ def run_shell(container: Path, workspace: Path) -> int:
         raise
 
 
+def contains_directory(root: os.stat_result, directory: Path) -> bool:
+    return any(os.path.samestat(root, path.stat()) for path in (directory, *directory.parents))
+
+
+def resolve_workspace(directory: str, parser: argparse.ArgumentParser) -> tuple[Path, os.stat_result]:
+    try:
+        workspace = Path(directory).expanduser().resolve(strict=True)
+        identity = workspace.stat()
+        if not directory or not stat.S_ISDIR(identity.st_mode):
+            parser.error(f"not a directory: {directory!r}")
+
+        home = Path.home().resolve(strict=True)
+        private_root = None
+        with suppress(FileNotFoundError):
+            private_root = (home / ".sandbox").lstat()
+        if private_root and stat.S_ISLNK(private_root.st_mode):
+            parser.error("~/.sandbox must not be a symbolic link")
+        if contains_directory(identity, home) or (
+            private_root and contains_directory(private_root, workspace)
+        ):
+            parser.error("choose a directory that does not overlap ~/.sandbox")
+    except (OSError, RuntimeError) as error:
+        parser.error(f"cannot resolve directory: {error}")
+    return workspace, identity
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(prog="sbx")
     parser.add_argument("directory")
     directory = parser.parse_args().directory
-    try:
-        workspace = Path(directory).expanduser().resolve(strict=True)
-    except (OSError, RuntimeError) as error:
-        parser.error(f"cannot resolve directory: {error}")
-    if not directory or not workspace.is_dir():
-        parser.error(f"not a directory: {directory!r}")
+    _, identity = resolve_workspace(directory, parser)
 
     executable = shutil.which("container")
     if not executable:
@@ -92,6 +114,9 @@ def main() -> int:
         signal.signal(signum, on_termination)
     try:
         prepare_runtime(container)
+        workspace, current_identity = resolve_workspace(directory, parser)
+        if not os.path.samestat(identity, current_identity):
+            parser.error("workspace directory changed during setup")
         return run_shell(container, workspace)
     except OSError as error:
         raise SystemExit(f"sbx: cannot launch container: {error}") from None

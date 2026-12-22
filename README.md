@@ -2,7 +2,7 @@
 
 Open an interactive Bash shell in a fresh Ubuntu 24.04 ARM64 VM on an Apple Silicon Mac. Each invocation shares exactly one directory at `/workspace`, where the shell starts.
 
-**The directory is writable, not a copy.** Changes and deletions affect your Mac immediately and survive exit. Choose a directory without secrets. `sbx` doesn't automatically share your home, environment, credentials or SSH agent, but files inside the selected directory are accessible to the guest.
+**The directory is writable, not a copy.** Changes and deletions affect your Mac immediately and survive exit. Choose a project directory without secrets. `sbx` doesn't automatically share your environment, credentials or SSH agent, but files inside the selected directory are accessible to the guest. `sbx` refuses to share `~/.sandbox`, anything inside it or any directory that contains it (including your home), even before first use. `~/.sandbox` must not be a symlink.
 
 ## Run
 

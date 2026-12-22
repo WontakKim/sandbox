@@ -45,6 +45,13 @@ if arguments[:2] in (["system", "start"], ["system", "kernel"]) and "FAIL_SETUP"
 if arguments == ["system", "start", "--enable-kernel-install"]:
     kernel.parent.mkdir(parents=True, exist_ok=True)
     kernel.touch()
+if arguments == ["system", "kernel", "set", "--recommended"]:
+    if "REPLACE_WORKSPACE" in os.environ:
+        workspace = Path(os.environ["REPLACE_WORKSPACE"])
+        workspace.rename(root / "original")
+        workspace.mkdir()
+    if "LINK_PRIVATE_ROOT" in os.environ:
+        (Path.home() / ".sandbox").symlink_to(os.environ["LINK_PRIVATE_ROOT"])
 if arguments[0] == "run":
     if "CRASH" in os.environ:
         os.kill(os.getpid(), signal.SIGKILL)
@@ -78,7 +85,11 @@ class SandboxTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name).resolve()
+        base = Path(temporary.name).resolve()
+        self.home = base / "home"
+        self.home.mkdir()
+        self.root = base / "cwd"
+        self.root.mkdir()
         self.workspace = self.root / "project's files $HOME"
         self.workspace.mkdir()
         self.running = json.dumps({"status": "running", "paths": {"appRoot": str(self.root)}})
@@ -103,6 +114,7 @@ class SandboxTests(unittest.TestCase):
             [shutil.which("sbx"), *arguments],
             cwd=self.root,
             env={
+                "HOME": str(self.home),
                 "PATH": str(self.root),
                 "TEST_PID": str(os.getpid()),
                 "STATUS_JSON": self.running,
@@ -193,6 +205,76 @@ class SandboxTests(unittest.TestCase):
                 self.assertNotIn("Traceback", result.stderr)
                 self.assertEqual(self.calls(), [])
 
+    def assert_private_rejection(self, directory):
+        result = self.launch(directory)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(".sandbox", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertEqual(self.calls(), [])
+
+    def test_rejects_private_ancestors_before_first_use(self):
+        self.install_container()
+        alias = self.root / "home-link"
+        alias.symlink_to(self.home)
+        for directory in (self.home, self.home.parent, alias):
+            with self.subTest(directory=directory):
+                self.assert_private_rejection(directory)
+                self.assertFalse((self.home / ".sandbox").exists())
+
+    def test_rejects_private_tree_and_aliases(self):
+        self.install_container()
+        private = self.home / ".sandbox"
+        nested = private / "profiles" / "company"
+        nested.mkdir(parents=True)
+        alias = self.root / "profile-link"
+        alias.symlink_to(nested)
+        for directory in (self.home, private, nested, alias):
+            with self.subTest(directory=directory):
+                self.assert_private_rejection(directory)
+
+    def test_private_tree_distinguishes_siblings_from_filesystem_aliases(self):
+        self.install_container()
+        private = self.home / ".sandbox"
+        private.mkdir()
+        for name in (".sandbox-examples", ".SANDBOX"):
+            with self.subTest(name=name):
+                sibling = self.home / name
+                sibling.mkdir(exist_ok=True)
+                if sibling.samefile(private):
+                    self.assert_private_rejection(sibling)
+                else:
+                    result = self.launch(sibling, GUEST_EXIT="37")
+                    self.assertEqual(result.returncode, 37, result.stderr)
+                    self.assert_workspace_mount(result, self.get_actions_after_status()[-1], sibling)
+
+    def test_rejects_dangling_and_live_private_root_links(self):
+        self.install_container()
+        target = self.root / "other"
+        (self.home / ".sandbox").symlink_to(target)
+        with self.subTest("dangling"):
+            self.assert_private_rejection(self.workspace)
+        target.mkdir()
+        with self.subTest("live"):
+            self.assert_private_rejection(self.workspace)
+
+    def test_rejects_replaced_workspace_after_setup(self):
+        self.install_container()
+        result = self.launch(self.workspace, REPLACE_WORKSPACE=str(self.workspace))
+        self.assertFalse(self.workspace.samefile(self.root / "original"))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("directory", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertEqual(self.get_actions_after_status(), [INSTALL_KERNEL])
+
+    def test_rechecks_private_root_after_setup(self):
+        self.install_container()
+        result = self.launch(self.workspace, LINK_PRIVATE_ROOT=str(self.workspace))
+        self.assertTrue((self.home / ".sandbox").samefile(self.workspace))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(".sandbox", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertEqual(self.get_actions_after_status(), [INSTALL_KERNEL])
+
     def test_runs_only_selected_directory_without_replacing_existing_kernel(self):
         self.install_container()
         kernels = self.root / "kernels"
@@ -205,6 +287,9 @@ class SandboxTests(unittest.TestCase):
         result = self.launch("link", CONTAINER_DEFAULT_PLATFORM="linux/amd64", GUEST_EXIT="37")
         self.assertEqual(result.returncode, 37, result.stderr)
         (run,) = self.get_actions_after_status()
+        self.assert_workspace_mount(result, run, directory)
+
+    def assert_workspace_mount(self, result, run, directory):
         options = self.assert_sandbox_run(run)
         fields = options["--mount"].split(",")
         mount = dict(field.split("=", 1) for field in fields)
@@ -244,7 +329,8 @@ class SandboxTests(unittest.TestCase):
         self.install_container()
         return subprocess.run(
             [sys.executable, "-I", "-c", TERMINAL_LOSS, operation],
-            cwd=self.root, env={"CRASH": "1"}, stderr=stderr, text=True, timeout=5,
+            cwd=self.root, env={"HOME": str(self.home), "CRASH": "1"},
+            stderr=stderr, text=True, timeout=5,
         )
 
     def test_terminal_loss_before_launch(self):
