@@ -6,7 +6,7 @@ Open an interactive Bash shell in a fresh Ubuntu 24.04 ARM64 VM on an Apple Sili
 
 ## Run
 
-Use macOS 26 or later, [uv](https://docs.astral.sh/uv/) with Python 3.10+, and [Apple Container](https://github.com/apple/container/releases) on your `PATH` (tested with 1.8.0). The first launch may start Container services, install the recommended Linux kernel if missing, and download images. These downloads need internet access; Container keeps its cache and services after you exit.
+Use macOS 26 or later, [uv](https://docs.astral.sh/uv/) with Python 3.11+, and [Apple Container](https://github.com/apple/container/releases) on your `PATH` (tested with 1.8.0). The first launch may start Container services, install the recommended Linux kernel if missing, and download images. These downloads need internet access; Container keeps its cache and services after you exit.
 
 From this checkout, run `uv run sbx .` or install `sbx` with `uv tool install .`. After local source changes, refresh the installed copy with `uv tool install --reinstall .`. To run `sbx` from any terminal, make sure the executable directory shown by `uv tool dir --bin` is on your `PATH`. Pass one relative or absolute directory:
 
