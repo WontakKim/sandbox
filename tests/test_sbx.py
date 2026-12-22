@@ -200,7 +200,7 @@ class SandboxTests(unittest.TestCase):
 
     def test_stopped_service_starts_before_running(self):
         self.install_container()
-        result = self.launch(self.workspace, STATUS_JSON='{"status":"not running"}', STATUS_CODE="1")
+        result = self.launch("--ephemeral", self.workspace, STATUS_JSON='{"status":"not running"}', STATUS_CODE="1")
         self.assertEqual(result.returncode, 0, result.stderr)
         start, run = self.get_actions_after_status()
         self.assertEqual(start, SYSTEM_START)
@@ -214,9 +214,9 @@ class SandboxTests(unittest.TestCase):
         self.assertNotIn("Traceback", result.stderr)
         self.assertEqual(self.get_actions_after_status(), [INSTALL_KERNEL])
 
-    def test_bare_directory_installs_missing_kernel_and_runs_disposable_bash(self):
+    def test_ephemeral_directory_installs_missing_kernel_and_runs_disposable_bash(self):
         self.install_container()
-        result = self.launch(".")
+        result = self.launch(".", "--ephemeral")
         self.assertEqual(result.returncode, 0, result.stderr)
         install, run = self.get_actions_after_status()
         self.assertEqual(install, INSTALL_KERNEL)
@@ -324,7 +324,7 @@ class SandboxTests(unittest.TestCase):
                 if sibling.samefile(private):
                     self.assert_private_rejection(sibling)
                 else:
-                    result = self.launch(sibling, GUEST_EXIT="37")
+                    result = self.launch("--ephemeral", sibling, GUEST_EXIT="37")
                     self.assertEqual(result.returncode, 37, result.stderr)
                     self.assert_workspace_mount(result, self.get_actions_after_status()[-1], sibling)
 
@@ -366,7 +366,7 @@ class SandboxTests(unittest.TestCase):
         directory.mkdir()
         (self.root / "link").symlink_to(directory)
         (self.root / "--ephemeral").symlink_to(directory)
-        for arguments in [("link",), ("--ephemeral", "link"), ("--", "--ephemeral")]:
+        for arguments in [("--ephemeral", "link"), ("--ephemeral", "--", "--ephemeral")]:
             with self.subTest(arguments=arguments):
                 result = self.launch(*arguments, CONTAINER_DEFAULT_PLATFORM="linux/amd64", GUEST_EXIT="37")
                 self.assertEqual(result.returncode, 37, result.stderr)
@@ -403,14 +403,10 @@ class SandboxTests(unittest.TestCase):
 
     def test_termination_cleans_up_only_the_affected_session(self):
         self.install_container()
-        self.assert_distinct_session_cleanup(".")
-        self.assert_distinct_session_cleanup("--ephemeral", ".")
-
-    def assert_distinct_session_cleanup(self, *arguments):
         names = set()
         tokens = set()
         for event, code in [("CRASH", 137), ("CRASH", 137), ("TERMINATE", 143)]:
-            result = self.launch(*arguments, **{event: "1"})
+            result = self.launch("--ephemeral", ".", **{event: "1"})
             self.assertEqual(result.returncode, code)
             self.assertEqual(result.stderr, "")
             install, *calls = self.get_actions_after_status()
@@ -422,7 +418,7 @@ class SandboxTests(unittest.TestCase):
         self.assertEqual(len(tokens), 3)
 
     def crash(self, **environment):
-        result = self.launch(".", CRASH="1", **environment)
+        result = self.launch("--ephemeral", ".", CRASH="1", **environment)
         self.assertEqual(result.returncode, 137, result.stderr)
         self.assertNotIn("Traceback", result.stderr)
         install, run, *cleanup = self.get_actions_after_status()
@@ -524,7 +520,11 @@ class SandboxTests(unittest.TestCase):
                 with self.subTest(args=args):
                     self.assertNotEqual(self.launch(*args).returncode, 0)
                     self.assertEqual(self.calls(), [])
-        for args in [("./ls",), ("--", "ls"), ("--ephemeral", "--", "ls")]:
+        result = self.launch("shell")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("reserved", result.stderr)
+        self.assertEqual(self.calls(), [])
+        for args in [("--ephemeral", "./ls"), ("--ephemeral", "--", "ls")]:
             with self.subTest(args=args):
                 result = self.launch(*args)
                 self.assertEqual(result.returncode, 0, result.stderr)

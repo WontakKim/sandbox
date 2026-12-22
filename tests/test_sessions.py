@@ -1,4 +1,4 @@
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import chdir, redirect_stderr, redirect_stdout
 import fcntl
 import io
 import json
@@ -50,24 +50,33 @@ class SessionTests(unittest.TestCase):
 
     def test_default_image_without_profile_resumes_named_disk(self):
         self.create_profile()
-        (self.home / ".sandbox/config.toml").write_text('default_image = "codex"')
+        config = self.home / ".sandbox/config.toml"
+        config.write_text('default_image = "codex"')
         self.assertEqual(self.cli(self.workspace), 0)
         self.assertEqual(self.cli("codex", self.workspace), 0)
+        config.write_text('default_image = "codex"\ndefault_profile = "company"')
+        self.assertEqual(self.cli("--no-profile", self.workspace), 0)
         self.assertEqual(len(self.calls("create")), 1)
-        clients = [args for args in self.calls("exec") if args[1] == "-it"]
-        self.assertEqual([args[-1] for args in clients], ["codex", "codex"])
-        self.assertEqual(clients[0][2], clients[1][2])
+        name = self.calls("start")[0][1]
+        self.assertEqual(self.container.guest_commands, [(name, ["codex"])] * 3)
 
     def test_default_profile_uses_matching_ubuntu_disk_separate_from_unprofiled(self):
         self.create_profile()
-        (self.home / ".sandbox/config.toml").write_text('default_profile = "company"')
+        config = self.home / ".sandbox/config.toml"
+        config.write_text('default_profile = "company"')
         self.assertEqual(self.cli(self.workspace), 0)
         self.assertEqual(self.cli("ubuntu", self.workspace, "--no-profile"), 0)
+        self.assertEqual(self.cli("--no-profile", self.workspace), 0)
+        config.write_text("")
+        self.assertEqual(self.cli(self.workspace), 0)
         base, variant = self.calls("build")
         trusted, ordinary = self.calls("create")
         self.assertEqual(trusted[-2], variant[variant.index("--tag") + 1])
         self.assertEqual(ordinary[-2], base[base.index("--tag") + 1])
-        self.assertNotEqual(self.calls("start")[0], self.calls("start")[1])
+        profiled, named, cleared, blank = self.calls("start")
+        self.assertNotEqual(profiled, named)
+        self.assertEqual(cleared, named)
+        self.assertEqual(blank, named)
 
     def test_profiled_disk_verifies_its_own_stage_not_a_newer_build(self):
         self.create_profile()
@@ -294,7 +303,10 @@ class SessionTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             self.cli("--help")
         help_text = " ".join(self.output.getvalue().split())
-        for phrase in ("persistent", "sbx ls", "sbx stop", "sbx rm"):
+        for phrase in (
+            "persistent", "default", "ubuntu", "credentials", "writable",
+            "--ephemeral", "disposable", "stock", "sbx ls", "sbx stop", "--recover", "sbx rm",
+        ):
             self.assertIn(phrase, help_text)
 
     def test_empty_inventory_and_invalid_requests_do_not_prepare_container(self):
@@ -401,7 +413,7 @@ class SessionTests(unittest.TestCase):
 
     def test_guest_exit_one_stops_after_confirmed_status_and_keeps_disk(self):
         self.container.status = 1
-        self.assertEqual(self.cli("ubuntu", self.workspace), 1)
+        self.assertEqual(self.cli(self.workspace), 1)
         start, client, witness, *cleanup, stop = self.calls("start", "exec", "stop", "delete")
         instance = start[1]
         self.assertEqual(client[:4], ["exec", "-it", instance, "/bin/bash"])
@@ -414,7 +426,26 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(self.cli("ls"), 0)
         for field in (instance, "ubuntu", "none", "rw", "stopped", "0", self.workspace.name):
             self.assertIn(field, self.output.getvalue())
+        self.assertEqual(self.cli("ubuntu", self.workspace), 1)
+        self.assertEqual(self.calls("start", "stop", "delete"), [start, stop] * 2)
         self.assertEqual(len(self.calls("build", "create")), 2)
+
+    def test_escaped_commands_and_options_mount_the_named_directory(self):
+        self.container.status = 37
+        with chdir(self.home), patch.dict(os.environ, CONTAINER_DEFAULT_PLATFORM="linux/amd64"):
+            for name in ("ls", "shell", "-project"):
+                Path(name).mkdir()
+            Path("--ephemeral").symlink_to(self.workspace)
+            for args in [
+                ("./ls",), ("--", "ls"), ("./shell",), ("--", "shell"),
+                ("--", "-project"), ("--", "--ephemeral"),
+            ]:
+                with self.subTest(args=args):
+                    self.assertEqual(self.cli(*args), 37)
+                    name = self.calls("start")[-1][1]
+                    row = json.loads(Path("vm-" + name).read_text())
+                    mount, = row["configuration"]["mounts"]
+                    self.assertEqual(mount["source"], str(Path(args[-1]).resolve()))
 
     def test_aliases_and_rebuild_reuse_original_disk_command_and_fresh_sessions(self):
         alias = self.home / "alias"

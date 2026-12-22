@@ -1,12 +1,16 @@
 # sbx
 
-Without configured defaults, open disposable Ubuntu Bash with `sbx .`, or keep a project sandbox with `sbx ubuntu .`, `sbx claude .` or `sbx codex .`. Each runs in a Linux ARM64 VM on an Apple Silicon Mac and starts in the directory shared at `/workspace`.
+**`sbx .` now keeps a project sandbox by default.** The last confirmed exit stops the VM, but the disk can retain credentials, installed tools and other guest files. With no [configured defaults](#set-local-defaults), `sbx DIRECTORY` means `sbx ubuntu DIRECTORY`. For the previous disposable Bash in stock Ubuntu 24.04, use `sbx --ephemeral .` with no image or profile selected.
+
+Each sandbox runs in a Linux ARM64 VM on an Apple Silicon Mac and starts in the directory shared at `/workspace`.
 
 **The directory is writable, not a copy.** Changes and deletions affect your Mac immediately and survive exit. Choose a project directory without secrets. `sbx` doesn't automatically share your environment, credentials or SSH agent, but files inside the selected directory are accessible to the guest. `sbx` refuses to share `~/.sandbox`, anything inside it or any directory that contains it (including your home), even before first use. `~/.sandbox` must not be a symlink.
 
 ## Run
 
 Use macOS 26 or later, [uv](https://docs.astral.sh/uv/) with Python 3.11+, and [Apple Container](https://github.com/apple/container/releases) on your `PATH` (tested with 1.8.0). The first launch may start Container services, install the recommended Linux kernel if missing, and download images. These downloads need internet access; Container keeps its cache and services after you exit.
+
+The first `sbx .` may need to [build the packaged Ubuntu image](#build-a-local-image). The builder needs DNS and HTTP access to Ubuntu repositories, plus HTTPS for agent downloads. On one tested Mac, builder DNS failed even though host DNS worked. A failed build stops the launch; `sbx` never switches to stock Bash automatically.
 
 Concurrent launches take turns checking and preparing Container, not running shells. Leave `~/.sandbox/state/startup.lock` in place, even between runs. You must own `~/.sandbox` and be the only user who can write to it. `sbx` creates `state` (`0700`) and its lock file (`0600`) if missing and refuses links or unsafe permissions instead of changing them.
 
@@ -18,9 +22,9 @@ sbx ./src
 sbx ~/Projects/example
 ```
 
-With no image or CA profile selected (including [defaults](#set-local-defaults)), `sbx` opens disposable Bash in stock Ubuntu 24.04. `sbx --ephemeral .` and `sbx . --ephemeral` also use stock Ubuntu in that case. Escape command names used as directories, for example `sbx ./ls` or `sbx -- ls`.
+No configuration file is required. With a missing or empty `~/.sandbox/config.toml`, `sbx .` opens Bash as the non-root `sandbox` user in managed Ubuntu. Escape command names used as directories with `sbx ./ls` or `sbx -- ls`. For a directory named `--ephemeral`, use `sbx -- --ephemeral`.
 
-Selecting an image or profile, even through defaults, [keeps a project sandbox](#keep-a-project-sandbox) unless you specify `--ephemeral`. First use builds missing packaged images, including any required parent, so the [build requirements](#build-a-local-image) apply. Each disposable example starts a separate VM as the non-root `sandbox` user:
+`sbx` [keeps a project sandbox](#keep-a-project-sandbox) for every image unless you specify `--ephemeral`. With no image or profile selected, `sbx --ephemeral .` (or `sbx . --ephemeral`) skips the managed build. If you select an image or profile, even through defaults, `--ephemeral` gives you a separate disposable VM with the selected tools and trust. First use builds missing packaged images and their required parents:
 
 ```sh
 sbx --ephemeral ubuntu .   # Bash with the packaged tools
@@ -30,30 +34,32 @@ sbx codex . --ephemeral    # Codex
 
 To add [verified public CAs](#check-local-ca-profiles), use `sbx --ephemeral codex -p company .` or `sbx --profile company --ephemeral .`. A profile without an image selects managed `ubuntu`, not stock Ubuntu. When creating a VM from a packaged image, `sbx` builds the selected [profile variant](#build-with-a-ca-profile) if missing. It rechecks the profile before starting your command and refuses to start if trust changed during setup.
 
-For a [trusted user image](#inspect-image-definitions-and-build-records), build the exact selection first. For example, run `sbx build codex-java --no-profile`, then `sbx --ephemeral codex-java --no-profile .`. To add a profile, run `sbx build codex-java -p company`, then `sbx --ephemeral codex-java -p company .`. Launch uses the recorded command, never builds a user recipe and won't substitute an ordinary image for a missing variant.
+For a [trusted user image](#inspect-image-definitions-and-build-records), build the exact selection first. For example, run `sbx build codex-java --no-profile`, then `sbx codex-java --no-profile .` to keep the disk or `sbx --ephemeral codex-java --no-profile .` to discard it on exit. To add a profile, run `sbx build codex-java -p company`, then `sbx codex-java -p company .`. Launch uses the recorded command, never builds a user recipe and won't substitute an ordinary image for a missing variant.
 
-The launcher checks the selected build and the new VM's image and mount before starting the command. It won't switch to stock Bash if verification fails. Sign in to agents inside the guest.
+For managed images, `sbx` checks the selected build and the new VM's image and mount before starting the command. It won't switch to stock Bash if verification fails. Agent authentication and API access have not been verified end to end.
 
-In disposable mode, exit the agent or close Bash with `exit` or Ctrl+D to remove the VM. Guest files outside `/workspace`, including guest-local logins, are lost. If killed, check `container list --all` for a leftover disposable container before removing only its exact ID. Never remove a persistent `sbx-p-` disk this way.
+In disposable mode, exit the agent or close Bash with `exit` or Ctrl+D to remove the VM. Guest files outside `/workspace`, including credentials stored there, are lost. If the launcher is killed, check `container list --all` for a leftover disposable container. Verify ownership before removing only its exact ID. Never remove a persistent `sbx-p-` disk this way.
 
 Both modes use Apple Container's default CPU, memory and networking. Guest internet access depends on the host and Container network. Run the CLI tests without launching VMs: `uv run python -m unittest discover -s tests -v`.
 
 ## Keep a project sandbox
 
-`sbx IMAGE DIRECTORY` starts a persistent sandbox. Choose `ubuntu` for Bash, `claude` for Claude Code or `codex` for Codex. For a previously built user image, run `sbx codex-java .` with your own image name. Use only trusted images with Ubuntu-compatible Bash, coreutils (including `/usr/bin/sleep`) and writable `/tmp`. **A persistent disk can retain credentials, installed tools and other guest files.**
+Use `sbx ubuntu .` for Bash, `sbx claude .` for Claude Code or `sbx codex .` for Codex. Use only trusted images with Ubuntu-compatible Bash, coreutils (including `/usr/bin/sleep`) and writable `/tmp`.
 
-Open `sbx codex .` in two terminals for two processes on one disk. They share a guest home, running services and temporary files, but each has its own terminal and exit code. Opening a new terminal doesn't reattach to a conversation. The last confirmed exit stops the VM, including background jobs. Reopen it with the same command to start a new process on the retained disk. Switching images, profile names or project directories selects another disk, but all writers to the same workspace still share the host files, including `.git`.
+Open `sbx codex .` in two terminals for two processes on one disk. They share a guest home, including any credentials saved there, running services and temporary files. Each has its own terminal and exit code. Opening a new terminal doesn't reattach to a conversation. The last confirmed exit stops the VM, including background jobs. Reopen it with the same command to start a new process on the retained disk.
+
+Switching images, profile names or project directories selects another disk, but all writers to the same workspace still share the host files, including `.git`. Use separate checkouts for independent edits.
 
 ### Inspect, recover or discard a disk
 
-Run `sbx ls` for the exact ID, image, profile (`profile=NAME` or `none` for no profile), access (`rw`), state, session count and workspace. Use `sbx ./ls` or `sbx -- ls` for a directory named `ls`.
+Run `sbx ls` for the exact ID, image, profile (`profile=NAME` or `none` for no profile), access (`rw`), state, session count and workspace.
 
-- `update` means a different ordinary build or profile variant is recorded. Existing disks keep their original image and command. Reopening a disk doesn't build anything. To switch builds, deliberately discard the old disk and run the launch command again.
+- `update` means a different ordinary build or profile variant is recorded. Existing disks keep their original image and command. Reopening a disk doesn't build anything. To switch builds, save anything important from the guest, discard the old disk and run the launch command again.
 - `stale-trust` means the recorded profile has changed or can't be validated. New sessions are blocked, including on a running sandbox. Existing sessions aren't interrupted. Review the profile, then discard and recreate the disk to apply new trust. Stopping alone doesn't remove old CAs.
 
 - `sbx stop ID` stops only an idle sandbox and keeps its disk.
 - `sbx rm ID` permanently discards a stopped guest disk, not the workspace or images. Type the full ID at the terminal prompt. These commands also work after the workspace moves or the image tag disappears.
-- An `unknown` count can mean a lost terminal or launcher. `sbx stop --recover ID` can stop a running sandbox only after all launchers are gone and every uncertain command is known to have started. Type the full ID only if unobserved jobs may be killed. This keeps the disk.
+- If the launcher was killed or a terminal was lost, the VM may still be running. An `unknown` count isn't proof that the VM is idle. If an uncertain session blocks reuse, close any remaining sessions, then use `sbx stop --recover ID` only if you accept killing unobserved jobs. Recovery requires the full ID at a terminal, no live launchers and proof that every uncertain command started. It stops the VM but keeps the disk.
 
 Session tracking relies on fresh per-session markers in guest `/tmp`. Jobs under the same guest user can interfere with these markers. A marker alone never confirms an exit. If ownership, command delivery or a pending create, start, stop or delete cannot be verified, `sbx` blocks reuse. Confirmation cannot cancel a late request. Preserve `~/.sandbox/state` and seek operator assistance rather than removing locks, editing records or forcing deletion.
 
@@ -67,6 +73,8 @@ default_profile = "company"
 ```
 
 With these defaults, **`sbx .` opens a persistent Codex disk with the `company` CAs**. `sbx ubuntu .` changes only the image. `sbx --no-profile .` opens a separate Codex disk without adding the profile. `sbx --ephemeral .` runs a fresh disposable VM with both defaults.
+
+If you set only `default_profile`, `sbx --no-profile .` keeps a managed Ubuntu disk without that profile. `sbx --ephemeral --no-profile .` opens stock Bash instead.
 
 `sbx build IMAGE` always takes the image from the command line. Both launch and build use `default_profile` unless you specify `-p NAME`, `--profile NAME` or `--no-profile`. Invalid settings and unavailable selections stop the command. Help, `sbx images`, `sbx profiles`, `sbx ls` and exact-ID management don't require valid defaults. You can stop or discard a disk even if its profile is missing.
 
@@ -124,3 +132,7 @@ If an interruption leaves a `:latest` update or use of a parent image recorded a
 [Check your profile](#check-local-ca-profiles) first. `sbx build codex -p company` (or `sbx build --profile company codex`) adds those public CAs to a **separate local image**. This works with packaged and compatible user images. It uses the current ordinary build, preparing it only if missing. To refresh the ordinary image first, run `sbx build codex --no-profile`. The profile never changes `sbx/codex:latest` or its parents.
 
 The final layer needs Ubuntu's `update-ca-certificates` and OpenSSL to install and verify the certificates. It can't help earlier downloads or clients that ignore the system trust store. Rebuild the variant after changing certificates or refreshing the ordinary image. Old images and caches can still contain previous certificates.
+
+## Design background
+
+The [original design proposal](docs/design.md) is a snapshot, not the current CLI reference. The choices in this README supersede it: persistence is the default, Python 3.11+ is required, Apple Container may contact registries, and `shell` and `--read-only` are not available.

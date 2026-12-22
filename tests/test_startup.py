@@ -15,15 +15,25 @@ from sbx.state import state_lock
 
 CONTAINER = """
 import json
+import os
 from pathlib import Path
 import sys
 
 root = Path(__file__).parent
 (root / "called").touch()
 kernel = root / "kernels/default.kernel-arm64"
-action = sys.argv[2] if sys.argv[1] == "system" else sys.argv[1]
-print(action, file=sys.stderr, flush=True)
-sys.stdin.readline()
+is_system = sys.argv[1] == "system"
+action = sys.argv[2] if is_system else sys.argv[1]
+if is_system or action == "run" or sys.argv[1:3] == ["exec", "-it"]:
+    print(action, file=sys.stderr, flush=True)
+    sys.stdin.readline()
+if not is_system and action != "run":
+    sys.path.insert(0, os.environ["TESTS"])
+    from session_runtime import Container
+    result = Container()(["/fake/container", *sys.argv[1:]], cwd=Path.cwd())
+    sys.stdout.buffer.write(result.stdout or b"")
+    sys.stderr.buffer.write(result.stderr or b"")
+    sys.exit(result.returncode)
 if action == "status":
     if not kernel.parent.exists():
         print('{"status":"not running"}')
@@ -52,8 +62,9 @@ class StartupTests(unittest.TestCase):
         workspace.mkdir()
         process = self.enterContext(subprocess.Popen(
             [shutil.which("sbx"), ".", *options], cwd=workspace,
-            env={"HOME": str(self.home), "PATH": str(self.root)},
-            stdin=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            env={"HOME": str(self.home), "PATH": str(self.root), "TMPDIR": str(self.root),
+                 "TESTS": str(Path(__file__).parent)},
+            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
         ))
         self.addCleanup(process.kill)
         return process
@@ -135,7 +146,9 @@ class StartupTests(unittest.TestCase):
         self.assertTrue(self.lock.is_fifo())
 
     def expect_action(self, process, action):
-        self.assertTrue(select.select([process.stderr], [], [], 5)[0], f"waiting for {action}")
+        # First use invokes a fresh CLI process per build, verification and VM operation.
+        timeout = 15 if action == "exec" else 5
+        self.assertTrue(select.select([process.stderr], [], [], timeout)[0], f"waiting for {action}")
         self.assertEqual(process.stderr.readline().strip(), action)
 
     def assert_waiting(self, process):
@@ -156,7 +169,12 @@ class StartupTests(unittest.TestCase):
     def test_concurrent_ephemeral_launches_start_service_once(self):
         self.assert_serialized_setup("start", "--ephemeral")
 
+    def test_concurrent_ephemeral_launches_install_kernel_once(self):
+        (self.root / "kernels").mkdir()
+        self.assert_serialized_setup("kernel", "--ephemeral")
+
     def assert_serialized_setup(self, setup_action, *options):
+        interactive = "run" if "--ephemeral" in options else "exec"
         first = self.launch("first", *options)
         second = self.launch("second", *options)
         ready, _, _ = select.select([first.stderr, second.stderr], [], [], 5)
@@ -176,10 +194,10 @@ class StartupTests(unittest.TestCase):
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             self.assert_waiting(second)
             self.proceed(first)
-            self.expect_action(first, "run")
+            self.expect_action(first, interactive)
             self.expect_action(second, "status")
             self.proceed(second)
-            self.expect_action(second, "run")
+            self.expect_action(second, interactive)
             self.assertTrue(os.path.samefile(self.lock, lock.fileno()))
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         for guest in (first, second):

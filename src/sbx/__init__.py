@@ -187,15 +187,32 @@ def main() -> int:
     else:
         parser = argparse.ArgumentParser(
             prog="sbx", allow_abbrev=False,
-            description="An image or CA profile selects a persistent project sandbox unless you use --ephemeral. "
-                        "Command-line choices override default_image and default_profile. A profile alone selects "
-                        "managed ubuntu. With neither, run disposable stock Ubuntu Bash.",
-            epilog="Use sbx images to list definitions and build records, sbx profiles to list "
-                   "local CA profiles, or sbx build IMAGE to build a packaged or trusted user image. "
-                   "Manage persistent disks with sbx ls, sbx stop [--recover] ID and sbx rm ID."
+            formatter_class=argparse.RawDescriptionHelpFormatter,
+            description=(
+                "sbx DIRECTORY is now persistent by default. With no configuration it means\n"
+                "sbx ubuntu DIRECTORY. The last confirmed exit stops the VM, but its disk\n"
+                "can retain credentials. All modes share your writable checkout.\n\n"
+                "Command-line choices override default_image and default_profile.\n"
+                "A profile without an image selects managed Ubuntu."
+            ),
+            epilog=(
+                "First-use builds need DNS and HTTP for Ubuntu, HTTPS for agent downloads.\n"
+                "  sbx images             List image definitions and build records.\n"
+                "  sbx profiles           List local CA profiles.\n"
+                "  sbx build IMAGE        Build a packaged or trusted user image.\n"
+                "  sbx codex-java .       Example after building your own codex-java image.\n\n"
+                "Persistent disks:\n"
+                "  sbx ls                 Show exact IDs and session counts or unknown.\n"
+                "  sbx stop ID            Stop an idle VM and keep its disk.\n"
+                "  sbx stop --recover ID  Recover after launcher loss; may kill unseen jobs.\n"
+                "  sbx rm ID              Permanently discard a stopped disk."
+            ),
         )
         add_profile_options(parser)
-        parser.add_argument("--ephemeral", action="count", default=0, help="run in a disposable VM")
+        parser.add_argument(
+            "--ephemeral", action="count", default=0,
+            help="use a disposable VM; stock Ubuntu Bash only when no image or profile is selected",
+        )
         parser.add_argument("image", nargs="?", help="ubuntu, claude, codex or a previously built user image")
         parser.add_argument("directory")
         args = sys.argv[1:]
@@ -211,6 +228,8 @@ def main() -> int:
             parser.error(f"reserved command: {directory}; use ./{directory} for a directory")
         workspace, identity = resolve_workspace(directory, parser)
         image, profile = resolve_selection(parser, options, workspace)
+        if image is None and not options.ephemeral:
+            image = "ubuntu"
         if image is not None and image not in BUILTIN_IMAGES:
             try:
                 validate_user_name(image)

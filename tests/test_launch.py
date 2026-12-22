@@ -12,7 +12,7 @@ import tty
 from unittest.mock import patch
 
 import sbx
-from test_build import BuildCase, USER_RECIPE
+from test_build import BuildCase, RECIPES, USER_RECIPE
 
 
 class LaunchCase(BuildCase):
@@ -349,15 +349,20 @@ class LaunchTests(LaunchCase):
 
     def test_missing_packaged_image_build_failure_is_not_a_stock_fallback(self):
         self.build_status = 19
+        ubuntu = (RECIPES / "ubuntu/Containerfile").read_bytes()
         for args in [
+            (self.workspace,),
             ("--ephemeral", "ubuntu", self.workspace),
             ("ubuntu", "--ephemeral", self.workspace),
             ("ubuntu", self.workspace, "--ephemeral"),
         ]:
-            with self.subTest(args=args), self.assertRaises(SystemExit) as failure:
-                self.launch(*args)
-            self.assertEqual(failure.exception.code, 19)
-        self.assertEqual(len(self.builds), 3)
+            with self.subTest(args=args):
+                self.builds.clear()
+                with self.assertRaises(SystemExit) as failure:
+                    self.launch(*args)
+                self.assertEqual(failure.exception.code, 19)
+                self.assertEqual([recipe for _, recipe in self.builds], [ubuntu])
+        self.assertFalse(any(call[0] in ("run", "create", "start") for call in self.calls))
 
     def test_workspace_must_be_accessible_before_preparing_an_image(self):
         self.workspace.chmod(0o600)
