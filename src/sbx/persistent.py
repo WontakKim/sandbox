@@ -8,9 +8,11 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 from uuid import uuid4
 
 from .build import check_status, verify_generation
+from .network import network_executable, start_network
 from .profiles import Profile, capture_profile
 from .runtime import Instance
 from .session_client import ClientNotStarted, read_terminal, remove_receipt, run_guest, verify_started
@@ -29,6 +31,27 @@ def is_live(state: int, nonce: str) -> bool:
         return False
     finally:
         os.close(fd)
+
+
+def start_gateway(network: Path, container: Path, state: int, name: str) -> None:
+    fd = os.open(f"network-{name}.lease", os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=state)
+    try:
+        check_private_file(fd)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        # Only sbx-network keeps this descriptor. Its Container client redirects stderr.
+        start_network(network, container, name, errors=fd)
+    finally:
+        os.close(fd)
+
+
+def release_gateway(state: int, name: str) -> None:
+    deadline = time.monotonic() + 5
+    with suppress(FileNotFoundError):
+        while is_live(state, "network-" + name):
+            if time.monotonic() >= deadline:
+                raise SystemExit(f"sbx: network still active after stopping {name}")
+            time.sleep(0.02)
+        os.unlink(f"network-{name}.lease", dir_fd=state)
 
 
 def fingerprint(value: dict) -> str:
@@ -132,10 +155,14 @@ def begin(state: int, key: str, record: dict, operation: str) -> None:
     save_project(state, key, record)
 
 
-def inspect(container: Path, instance: dict) -> str:
+def make_instance(instance: dict) -> Instance:
     project = instance["project"]
-    runtime = Instance(instance["id"], fingerprint(instance), Path(project["workspace"]), instance["generation"])
-    status = runtime.inspect(container, project=fingerprint(project))
+    return Instance(instance["id"], fingerprint(instance), Path(project["workspace"]), instance["generation"],
+                    fingerprint(project))
+
+
+def inspect(container: Path, instance: dict, *, for_launch: bool = False) -> str:
+    status = make_instance(instance).inspect(container, for_launch=for_launch)
     if status is None:
         raise SystemExit(f"sbx: missing sandbox {instance['id']}")
     return status
@@ -163,6 +190,8 @@ def complete_transition(container: Path, state: int, key: str, record: dict) -> 
     expected = "running" if action == "start" else "stopped"
     if inspect(container, instance) != expected:
         raise SystemExit(f"sbx: cannot confirm {action} for {instance['id']}")
+    if action == "stop":
+        release_gateway(state, instance["id"])
     record["intent"] = None
     save_project(state, key, record)
 
@@ -223,7 +252,7 @@ def list_projects(container: Path) -> int:
 
 def create(container: Path, state: int, key: str, record: dict) -> None:
     instance = record["instance"]
-    project = fingerprint(instance["project"])
+    runtime = make_instance(instance)
     listing = subprocess.run([container, "list", "--all", "--format", "json"],
                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
     check_status(listing.returncode)
@@ -232,21 +261,13 @@ def create(container: Path, state: int, key: str, record: dict) -> None:
         if not isinstance(rows, list):
             raise ValueError
         for row in rows:
-            if row["id"] == instance["id"] or row["configuration"]["labels"].get("sbx.project") == project:
+            if row["id"] == runtime.name or row["configuration"]["labels"].get("sbx.project") == runtime.project:
                 raise SystemExit(f"sbx: conflicting container {row['id']}; cannot create sandbox")
     except (AttributeError, KeyError, TypeError, ValueError):
         raise SystemExit("sbx: cannot verify container inventory") from None
     reserve_id(state, key, instance)
     begin(state, key, record, "create")
-    result = subprocess.run([
-        container, "create", "--name", instance["id"], "--label", "sbx.instance=" + fingerprint(instance),
-        "--label", "sbx.project=" + project, "--platform", "linux/arm64", "--init", "--entrypoint", "/usr/bin/sleep",
-        "--mount", "type=bind,source=.,target=/workspace", "--workdir", "/workspace",
-        instance["generation"]["stage"], "infinity",
-    ], cwd=instance["project"]["workspace"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
-    check_status(result.returncode)
-    if inspect(container, instance) != "stopped":
-        raise SystemExit(f"sbx: cannot confirm creation of {instance['id']}")
+    runtime.create(container)
 
 
 def project_identity(image: str, workspace: Path, profile: str | None) -> tuple[str, dict]:
@@ -270,6 +291,7 @@ def launch(
     container: Path, image: str, profile: Profile | None, identity: os.stat_result, checked_workspace: Callable[[], Path],
 ) -> int:
     workspace = checked_workspace()
+    network = network_executable()
     key, project = project_identity(image, workspace, profile.name if profile else None)
     terminal = read_terminal()
     nonce = uuid4().hex
@@ -308,7 +330,9 @@ def launch(
                 raise SystemExit(f"sbx: unresolved {record['intent']['operation']} for {instance['id']}")
             if not all(is_live(state, peer) for peer in record["sessions"]):
                 raise SystemExit(f"sbx: uncertain session; check sbx stop --recover {instance['id']}")
-            is_running = inspect(container, instance) == "running"
+            is_running = inspect(container, instance, for_launch=True) == "running"
+            if is_running and not is_live(state, "network-" + instance["id"]):
+                raise SystemExit(f"sbx: network unavailable for {instance['id']}")
             if not is_running and record["sessions"]:
                 raise SystemExit(f"sbx: sessions on stopped sandbox {instance['id']}")
             record["sessions"].append(nonce)
@@ -345,10 +369,18 @@ def launch(
                 os.unlink(nonce + ".lease", dir_fd=state)
             raise
         try:
+            if inspect(container, instance, for_launch=True) != "running":
+                raise SystemExit(f"sbx: unexpected stop for {instance['id']}")
             if checked_workspace() != workspace:
                 raise SystemExit("sbx: workspace path changed during setup")
+            if not is_running:
+                start_gateway(network, container, state, instance["id"])
+                if checked_workspace() != workspace:
+                    raise SystemExit("sbx: workspace path changed during setup")
             if not has_current_trust(instance):
                 raise stale_trust(instance)
+            if not is_live(state, "network-" + instance["id"]):
+                raise SystemExit(f"sbx: network unavailable for {instance['id']}")
         except (SystemExit, OSError):
             locks.close()
             finish(container, key, instance, nonce)

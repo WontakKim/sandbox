@@ -10,7 +10,7 @@ Each sandbox runs in a Linux ARM64 VM on an Apple Silicon Mac and starts in the 
 
 Use macOS 26 or later, [uv](https://docs.astral.sh/uv/) with Python 3.11+, and [Apple Container](https://github.com/apple/container/releases) on your `PATH` (tested with 1.8.0). The first launch may start Container services, install the recommended Linux kernel if missing, and download images. These downloads need internet access; Container keeps its cache and services after you exit.
 
-Before the first `sbx .`, [install the build helpers](#install-the-build-helpers). `uv` installs only the Python CLI. A failed [packaged image build](#build-a-local-image) stops the launch; `sbx` never switches to stock Bash automatically.
+Before launching, [install the helpers](#install-the-helpers). `uv` installs only the Python CLI. All launches need `sbx-network` and its guest binary, including stock `sbx --ephemeral .`. Builds also need `sbx-builder`. A failed [packaged image build](#build-a-local-image) stops the launch; `sbx` never switches to stock Bash automatically.
 
 Concurrent launches take turns checking and preparing Container, not running shells. Leave `~/.sandbox/state/startup.lock` in place, even between runs. You must own `~/.sandbox` and be the only user who can write to it. `sbx` creates `state` (`0700`) and its lock file (`0600`) if missing and refuses links or unsafe permissions instead of changing them.
 
@@ -40,11 +40,17 @@ For managed images, `sbx` checks the selected build and the new VM's image and m
 
 In disposable mode, exit the agent or close Bash with `exit` or Ctrl+D to remove the VM. Guest files outside `/workspace`, including credentials stored there, are lost. If the launcher is killed, check `container list --all` for a leftover disposable container. Verify ownership before removing only its exact ID. Never remove a persistent `sbx-p-` disk this way.
 
-Both modes use Apple Container's default CPU, memory and networking. Guest internet access depends on the host and Container network. Run the CLI tests without launching VMs: `uv run python -m unittest discover -s tests -v`.
+Both modes use Apple Container's default CPU and memory, but **not its default network**. Each VM uses one [sandbox gateway](#test-the-standalone-network-helper) for outbound IPv4 TCP and UDP, with DNS at `192.168.127.1`. No host ports are published. The gateway blocks connections to the Mac, but other reachable private networks are not isolated. If the helper fails, there's no fallback. Close remaining terminals and restart the project to get a fresh gateway.
+
+The helper uses guest root for network setup. Interactive commands run with no new privileges. Stock Bash still runs as root, with the added network administration capability removed. Use only trusted images with `/usr/bin/setpriv`, Ubuntu-compatible Bash and coreutils (including `/usr/bin/sleep`).
+
+Run the CLI tests without launching VMs: `uv run python -m unittest discover -s tests -v`.
 
 ## Keep a project sandbox
 
-Use `sbx ubuntu .` for Bash, `sbx claude .` for Claude Code or `sbx codex .` for Codex. Use only trusted images with Ubuntu-compatible Bash, coreutils (including `/usr/bin/sleep`) and writable `/tmp`.
+Use `sbx ubuntu .` for Bash, `sbx claude .` for Claude Code or `sbx codex .` for Codex. Project images also need writable `/tmp`.
+
+Disks created with the old default network cannot start or accept new sessions. `sbx` won't reconfigure or delete them automatically. Use `sbx ls` to identify the disk and [follow the replacement steps below](#inspect-recover-or-discard-a-disk) only after saving any important guest data.
 
 Open `sbx codex .` in two terminals for two processes on one disk. They share a guest home, including any credentials saved there, running services and temporary files. Each has its own terminal and exit code. Opening a new terminal doesn't reattach to a conversation. The last confirmed exit stops the VM, including background jobs. Reopen it with the same command to start a new process on the retained disk.
 
@@ -115,7 +121,7 @@ Use plain ASCII and uppercase instructions. Start with a single literal `FROM` s
 
 ## Build a local image
 
-Builds require [the helpers below](#install-the-build-helpers) and Apple Container **1.8.0**. `sbx` uses Apple's pinned 0.13.3 builder shim in a separate `sbx-b-…` VM, not the shared `container build` VM. The shim has full capabilities inside its VM, with no host mounts or SSH forwarding. `RUN` uses the [sandbox gateway](#test-the-standalone-network-helper), with DNS at `192.168.127.1` and no fallback to the default network. Packaged builds need HTTP access to Ubuntu repositories and HTTPS for agent downloads. Apple's host services may contact registries to resolve and fetch images. `sbx` never pushes images.
+Builds require [the helpers below](#install-the-helpers) and Apple Container **1.8.0**. `sbx` uses Apple's pinned 0.13.3 builder shim in a separate `sbx-b-…` VM, not the shared `container build` VM. The shim has full capabilities inside its VM, with no host mounts or SSH forwarding. `RUN` uses the [sandbox gateway](#test-the-standalone-network-helper), with DNS at `192.168.127.1` and no fallback to the default network. Packaged builds need HTTP access to Ubuntu repositories and HTTPS for agent downloads. Apple's host services may contact registries to resolve and fetch images. `sbx` never pushes images.
 
 Builds take turns using one private cache per `~/.sandbox`. The builder normally stops after each build; its disk retains cache data, potentially including copied files and certificates. A killed build can leave it running. If `sbx` reports a busy or mismatched builder, don't edit `~/.sandbox/state/builder.json` or remove containers by prefix. Check the exact ID and ownership and confirm no builds are active before stopping a leftover builder.
 
@@ -141,7 +147,7 @@ If an interruption leaves a `:latest` update or use of a parent image recorded a
 
 The final layer needs Ubuntu's `update-ca-certificates` and OpenSSL to install and verify the certificates. It can't help earlier downloads or clients that ignore the system trust store. Rebuild the variant after changing certificates or refreshing the ordinary image. Old images and caches can still contain previous certificates.
 
-## Install the build helpers
+## Install the helpers
 
 With Swift 6.2 or later and Go 1.26, run these commands from a trusted checkout. Choose a trusted binary directory outside any shared workspace. Keep the two network binaries together and put `sbx-builder`, `sbx-network` and `container` on `PATH`.
 
@@ -157,7 +163,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o "$HOME/.local/bin/sbx-network-
 
 ## Test the standalone network helper
 
-`sbx` starts the network helper for builds. To test one VM separately with a trusted Linux ARM64 image such as Ubuntu 24.04, create it with `--network none --dns 192.168.127.1 --cap-add NET_ADMIN`. Use a non-root workload: the capability lets guest root change networking. The helper needs root for TAP setup, then relays as UID/GID 65534 with no new privileges.
+`sbx` starts the network helper for builds and launches. To test one VM separately with a trusted Linux ARM64 image such as Ubuntu 24.04, create it with `--network none --dns 192.168.127.1 --cap-add NET_ADMIN`. Use a non-root workload: the capability lets guest root change networking. The helper needs root for TAP setup, then relays as UID/GID 65534 with no new privileges.
 
 For a running VM, run `~/.local/bin/sbx-network /absolute/path/to/container ID` using the exact container ID. Wait for `READY` before using the network. Leave the helper running until the VM stops. It carries Ethernet over a private `container exec -i` stream, without a host listener. The Mac checks outbound IPv4 TCP and UDP destinations before forwarding, blocking host addresses, loopback, link-local and the private `192.168.127.0/24` link except gateway DNS. Other reachable networks, including private networks, are not isolated. IPv6 and fragmented packets are unsupported.
 

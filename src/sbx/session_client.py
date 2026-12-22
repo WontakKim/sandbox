@@ -20,7 +20,7 @@ printf '%s %s\n' "$nonce" "$code" > "$folder/staging" && /bin/mv -T -- "$folder/
 exit 0'''
 
 
-BASH = ["/bin/bash", "--noprofile", "--norc", "-p", "-c"]
+BASH = ["/usr/bin/setpriv", "--no-new-privs", "--", "/bin/bash", "--noprofile", "--norc", "-p", "-c"]
 
 
 def observe(container: Path, name: str, script: str, purpose: str, argument: str) -> bytes:

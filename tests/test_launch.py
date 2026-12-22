@@ -12,6 +12,7 @@ import tty
 from unittest.mock import patch
 
 import sbx
+from session_runtime import NETWORK, spawn
 from test_build import BuildCase, RECIPES, USER_RECIPE
 
 
@@ -23,6 +24,8 @@ class LaunchCase(BuildCase):
         self.alias = self.workspace
         self.created = []
         self.started = []
+        self.commands = []
+        self.on_boot = lambda instance: None
         self.instance = None
         self.on_create = lambda instance: None
         self.inspection = None
@@ -42,12 +45,14 @@ class LaunchCase(BuildCase):
 
     def container(self, command, **options):
         _, action, *args = command
-        if action not in ("create", "inspect", "start", "delete"):
+        if action not in ("create", "inspect", "start", "exec", "delete"):
             return super().container(command, **options)
         self.calls.append([action, *args])
         if action == "delete":
             self.assertEqual(args, ["--force", self.created[-1][0]])
             self.deleted.append(args[1])
+            if not self.delete_status:
+                (self.home / ("network-" + args[1])).unlink(missing_ok=True)
             if self.auto_remove_during_delete:
                 self.instance = None
                 return subprocess.CompletedProcess(command, 1, b"", b"already removed")
@@ -55,13 +60,21 @@ class LaunchCase(BuildCase):
         if action == "start":
             with (self.state / "images.lock").open() as competitor:
                 fcntl.flock(competitor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            self.assertEqual(args, ["--attach", "--interactive", self.instance["id"]])
+            self.assertEqual(args, [self.instance["id"]])
             self.started.append(self.instance["id"])
-            if self.on_start:
-                return subprocess.CompletedProcess(command, self.on_start())
-            self.instance = None
-            return subprocess.CompletedProcess(command, 37)
+            self.instance["status"]["state"] = "running"
+            self.on_boot(self.instance)
+            return subprocess.CompletedProcess(command, 0)
+        if action == "exec":
+            name = self.instance["id"]
+            self.assertEqual(self.instance["status"]["state"], "running")
+            self.assertEqual(args[:5], ["-it", name, "/usr/bin/setpriv", "--no-new-privs", "--"])
+            self.assertTrue((self.home / ("network-" + name)).exists())
+            self.commands.append(args[5:])
+            return subprocess.CompletedProcess(command, self.on_start() if self.on_start else 37)
         if action == "inspect":
+            if not self.created:
+                return subprocess.CompletedProcess(command, 1, b"", f"Error: container not found: {args[0]}\n".encode())
             self.assertEqual(args, [self.created[-1][0]])
             with (self.state / "images.lock").open() as competitor:
                 try:
@@ -78,12 +91,18 @@ class LaunchCase(BuildCase):
             fcntl.flock(competitor, fcntl.LOCK_SH | fcntl.LOCK_NB)
         flags, (stage, *argv) = getopt.getopt(args, "itu:w:", [
             "tty", "interactive", "init", "rm", "name=", "label=", "platform=", "mount=", "workdir=", "user=",
+            "entrypoint=", "network=", "dns=", "cap-add=",
         ])
         aliases = {"-i": "--interactive", "-t": "--tty", "-u": "--user", "-w": "--workdir"}
         values = {aliases.get(key, key): value for key, value in flags}
         self.assertEqual(len(flags), len(values))
-        for flag in ("--init", "--interactive", "--tty", "--rm"):
-            self.assertIn(flag, values)
+        self.assertEqual(values.get("--network"), "none")
+        self.assertEqual(values.get("--dns"), "192.168.127.1")
+        self.assertEqual(values.get("--cap-add"), "NET_ADMIN")
+        self.assertIn("--init", values)
+        self.assertNotIn("--tty", values)
+        self.assertNotIn("--interactive", values)
+        self.assertEqual([values["--entrypoint"], *argv], ["/usr/bin/sleep", "infinity"])
         self.assertEqual(values["--platform"], "linux/arm64")
         self.assertEqual(values["--user"], "sandbox")
         self.assertEqual(values["--workdir"], "/workspace")
@@ -92,17 +111,19 @@ class LaunchCase(BuildCase):
         name = values["--name"]
         key, token = values["--label"].split("=", 1)
         self.assertTrue(key and token and name and token not in name)
-        self.created.append((name, token, stage, argv))
-        # Apple Container 1.8 inspect, omitting unrelated resources and network defaults.
+        self.created.append((name, token, stage))
+        # Apple Container 1.8 inspect, omitting unrelated resources.
         self.instance = {
-            "id": name, "status": {"state": "stopped"},
+            "id": name, "status": {"state": "stopped", "networks": []},
             "configuration": {
                 "id": name, "labels": {key: token}, "useInit": True,
+                "networks": [], "capAdd": ["CAP_NET_ADMIN"], "capDrop": [],
+                "dns": {"nameservers": ["192.168.127.1"], "options": [], "searchDomains": []},
                 "image": {"reference": "docker.io/" + stage, "descriptor": self.images[stage]["configuration"]["descriptor"].copy()},
                 "platform": {"os": "linux", "architecture": "arm64"},
                 "initProcess": {
-                    "executable": argv[0], "arguments": argv[1:], "workingDirectory": "/workspace",
-                    "user": {"raw": {"userString": "sandbox"}}, "terminal": True,
+                    "executable": values["--entrypoint"], "arguments": argv, "workingDirectory": "/workspace",
+                    "user": {"raw": {"userString": "sandbox"}}, "terminal": False,
                     "environment": ["PATH=/usr/bin", "HOME=/home/sandbox"],
                 },
                 "mounts": [{"type": {"virtiofs": {}}, "source": str(self.workspace), "destination": "/workspace", "options": []}],
@@ -112,8 +133,14 @@ class LaunchCase(BuildCase):
         status = self.on_create(self.instance)
         return subprocess.CompletedProcess(command, status or 0, (name + "\n").encode())
 
+    def gateway(self, command, **options):
+        self.assertEqual(list(map(str, command)), ["/fake/sbx-network", "/fake/container", self.started[-1]])
+        self.assertEqual(self.calls[-1], ["inspect", self.started[-1]])
+        self.helper = spawn([sys.executable, "-I", "-c", NETWORK, *command[1:]], **options)
+        return self.helper
+
     def launch(self, *args):
-        with patch("sys.argv", ["sbx", *map(str, args)]):
+        with patch("sys.argv", ["sbx", *map(str, args)]), patch("subprocess.Popen", self.gateway):
             return sbx.main()
 
 
@@ -126,16 +153,16 @@ class LaunchTests(LaunchCase):
             self.assertEqual(self.launch(*args), 37)
         self.assertEqual([alias for _, alias in self.tags], ["sbx/ubuntu:latest", "sbx/codex:latest", "sbx/claude:latest"])
         ubuntu, codex, claude = [stage for stage, _ in self.tags]
-        names, tokens, stages, commands = zip(*self.created)
+        names, tokens, stages = zip(*self.created)
         self.assertEqual(stages, (codex, codex, claude, ubuntu))
-        self.assertEqual(commands, (["codex"], ["codex"], ["claude"], ["/bin/bash"]))
+        self.assertEqual(self.commands, [["codex"], ["codex"], ["claude"], ["/bin/bash"]])
         self.assertEqual(len(set(names)), 4)
         self.assertEqual(len(set(tokens)), 4)
         self.assertEqual(self.inspected_under_lock, set(names))
         self.assertEqual(self.started, list(names))
-        self.assertEqual(self.deleted, [])
+        self.assertEqual(self.deleted, list(names))
         for name in names:
-            self.assertLess(self.calls.index(["inspect", name]), self.calls.index(["start", "--attach", "--interactive", name]))
+            self.assertLess(self.calls.index(["inspect", name]), self.calls.index(["start", name]))
 
     def test_case_alias_accepts_physical_mount_source_for_disposable(self):
         alias = self.workspace.with_name(self.workspace.name.swapcase())
@@ -150,7 +177,7 @@ class LaunchTests(LaunchCase):
         self.assertEqual(physical.decode().rstrip("\n"), str(self.workspace))
         self.assertEqual(self.launch("--ephemeral", "ubuntu", alias), 37)
         self.assertEqual(len(self.started), 1)
-        self.assertEqual(self.deleted, [])
+        self.assertEqual(self.deleted, self.started)
 
     def test_user_image_requires_an_explicit_build(self):
         self.write_recipe("dev")
@@ -170,7 +197,8 @@ class LaunchTests(LaunchCase):
         recipe.unlink()
         self.assertEqual(self.launch("dev", "--ephemeral", self.workspace), 37)
         self.assertEqual(len(self.builds), 1)
-        self.assertEqual(self.created[0][2:], (self.tags[0][0], ["/bin/bash", "--noprofile", "-i"]))
+        self.assertEqual(self.created[0][2], self.tags[0][0])
+        self.assertEqual(self.commands, [["/bin/bash", "--noprofile", "-i"]])
 
     def test_user_generation_lost_during_setup_is_not_rebuilt(self):
         self.write_recipe("dev")
@@ -214,7 +242,7 @@ class LaunchTests(LaunchCase):
             ("process", {"environment": ["HOME=/home/sandbox", "PATH=/bin:/workspace/tools"]}),
             ("process", {"environment": ["HOME=/home/sandbox", "PATH=/usr/bin::/bin"]}),
             ("process", {"executable": "sh"}), ("process", {"arguments": ["-c", "id"]}),
-            ("process", {"terminal": False}), ("process", {"workingDirectory": "/"}),
+            ("process", {"terminal": True}), ("process", {"workingDirectory": "/"}),
             ("mount", {"source": str(self.home)}), ("mount", {"destination": "/tmp"}),
             ("mount", {"type": {"volume": {}}}), ("mount", {"options": ["ro"]}),
             ("config", {"ssh": True}), ("config", {"publishedSockets": [{}]}),
@@ -223,6 +251,21 @@ class LaunchTests(LaunchCase):
             with self.subTest(section=section, change=change), self.assertRaises(SystemExit):
                 self.launch("ubuntu", "--ephemeral", self.workspace)
         self.assertEqual(self.started, [])
+
+    def test_disposable_network_drift_blocks_gateway_and_command(self):
+        for phase in ("create", "boot"):
+            def change_network(instance):
+                instance["status"]["networks"] = [{"network": "default"}]
+
+            self.on_create = change_network if phase == "create" else lambda instance: None
+            self.on_boot = change_network if phase == "boot" else lambda instance: None
+            with self.subTest(phase=phase):
+                with self.assertRaisesRegex(SystemExit, "network"):
+                    self.launch("--ephemeral", "ubuntu", self.workspace)
+                self.assertEqual(len(self.started), int(phase == "boot"))
+                self.assertFalse((self.home / "calls").exists())
+                self.assertEqual(self.commands, [])
+                self.assertEqual(self.deleted[-1], self.created[-1][0])
 
     def test_extra_mount_blocks_start(self):
         def add_mount(instance):
@@ -309,7 +352,14 @@ class LaunchTests(LaunchCase):
         self.assertEqual(self.deleted, [name for name, *_ in self.created])
 
     def test_already_removed_guest_has_no_false_cleanup_warning(self):
+        def remove_guest():
+            (self.home / ("network-" + self.instance["id"])).unlink()
+            self.instance = None
+            return 37
+
+        self.on_start = remove_guest
         self.assertEqual(self.launch("ubuntu", "--ephemeral", self.workspace), 37)
+        self.assertEqual(self.deleted, [])
         self.on_start = lambda: 37
         self.auto_remove_during_delete = True
         self.assertEqual(self.launch("ubuntu", "--ephemeral", self.workspace), 37)
@@ -326,6 +376,15 @@ class LaunchTests(LaunchCase):
         self.assertEqual(failure.exception.code, 17)
         self.assertEqual(self.started, [])
         self.assertEqual(self.deleted, [])
+
+    def test_failed_cleanup_after_guest_success_returns_failure(self):
+        self.delete_status = 1
+        self.on_start = lambda: 0
+        self.assertNotEqual(self.launch("ubuntu", "--ephemeral", self.workspace), 0)
+        self.assertEqual(self.deleted, [self.instance["id"]])
+        self.assertIsNotNone(self.helper.poll(), "gateway still running after failed deletion")
+        self.errors.seek(0)
+        self.assertIn(self.instance["id"], self.errors.read().decode())
 
     def test_failed_cleanup_reports_the_leftover_without_hiding_guest_status(self):
         self.delete_status = 1
@@ -346,6 +405,7 @@ class LaunchTests(LaunchCase):
             self.launch("--ephemeral", "codex", self.workspace)
         self.assertEqual(interrupted.exception.code, 130)
         self.assertEqual(self.deleted, [])
+        self.assertIsNotNone(self.helper.poll(), "gateway still running after ownership changed")
 
     def test_missing_packaged_image_build_failure_is_not_a_stock_fallback(self):
         self.build_status = 19

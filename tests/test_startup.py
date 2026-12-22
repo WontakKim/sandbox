@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from sbx.state import state_lock
+from test_sbx import install_network
 
 
 CONTAINER = """
@@ -23,10 +24,10 @@ root = Path(__file__).parent
 kernel = root / "kernels/default.kernel-arm64"
 is_system = sys.argv[1] == "system"
 action = sys.argv[2] if is_system else sys.argv[1]
-if is_system or action == "run" or sys.argv[1:3] == ["exec", "-it"]:
+if is_system or sys.argv[1:3] == ["exec", "-it"]:
     print(action, file=sys.stderr, flush=True)
     sys.stdin.readline()
-if not is_system and action != "run":
+if not is_system:
     sys.path.insert(0, tests)
     from session_runtime import Container
     result = Container()(["/fake/" + Path(sys.argv[0]).name, *sys.argv[1:]], cwd=Path.cwd())
@@ -55,8 +56,8 @@ class StartupTests(unittest.TestCase):
         executable = self.root / "container"
         executable.write_text(f"#!{sys.executable} -I\ntests = {str(Path(__file__).parent)!r}\n" + CONTAINER)
         executable.chmod(0o755)
-        for name in ("sbx-builder", "sbx-network"):
-            (self.root / name).symlink_to(executable)
+        (self.root / "sbx-builder").symlink_to(executable)
+        install_network(self.root)
 
     def launch(self, project, *options):
         workspace = self.root / project
@@ -174,7 +175,6 @@ class StartupTests(unittest.TestCase):
         self.assert_serialized_setup("kernel", "--ephemeral")
 
     def assert_serialized_setup(self, setup_action, *options):
-        interactive = "run" if "--ephemeral" in options else "exec"
         first = self.launch("first", *options)
         second = self.launch("second", *options)
         ready, _, _ = select.select([first.stderr, second.stderr], [], [], 5)
@@ -194,10 +194,10 @@ class StartupTests(unittest.TestCase):
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             self.assert_waiting(second)
             self.proceed(first)
-            self.expect_action(first, interactive)
+            self.expect_action(first, "exec")
             self.expect_action(second, "status")
             self.proceed(second)
-            self.expect_action(second, interactive)
+            self.expect_action(second, "exec")
             self.assertTrue(os.path.samefile(self.lock, lock.fileno()))
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         for guest in (first, second):

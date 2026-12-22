@@ -4,20 +4,20 @@ import subprocess
 import sys
 import tempfile
 import termios
+import textwrap
 import unittest
 
-from test_sbx import CONTAINER_STUB
+from test_sbx import CONTAINER_SETUP, install_network
 
 
 RUN_SHELL = """
 import os
-from pathlib import Path
 from subprocess import run
 import sys
 import termios
 from unittest.mock import patch
 
-from sbx import run_shell
+from sbx import main
 
 failure = sys.argv[1]
 if failure:
@@ -32,20 +32,18 @@ def run_client(command, **options):
         print("cleanup blocking:", is_blocking, file=sys.stderr)
     return result
 
-with patch("subprocess.run", run_client):
-    raise SystemExit(run_shell(Path.cwd() / "container", Path.cwd()))
+with patch("subprocess.run", run_client), patch("sbx.prepare_runtime"):
+    sys.argv = ["sbx", "--ephemeral", "work"]
+    raise SystemExit(main())
 """
 
 
 CRASHING_CLIENT = """
-import sys
 import tty
-
-if sys.argv[1] == "run":
-    tty.setraw(0)
-    os.set_blocking(0, False)
-    os.environ["CRASH"] = "1"
-""" + CONTAINER_STUB
+tty.setraw(0)
+os.set_blocking(0, False)
+os.kill(os.getpid(), signal.SIGKILL)
+"""
 
 
 class TerminalTests(unittest.TestCase):
@@ -56,13 +54,21 @@ class TerminalTests(unittest.TestCase):
 
     def launch(self, client, failure=""):
         with tempfile.TemporaryDirectory() as directory:
-            executable = Path(directory) / "container"
-            executable.write_text(f"#!{sys.executable} -I\nimport os\n" + client)
+            root = Path(directory).resolve()
+            (root / "work").mkdir()
+            install_network(root)
+            executable = root / "container"
+            stub = CONTAINER_SETUP + 'if arguments[0] == "exec":\n' + textwrap.indent(client, "    ")
+            executable.write_text(f"#!{sys.executable} -I\n" + stub)
             executable.chmod(0o755)
-            return subprocess.run(
+            result = subprocess.run(
                 [sys.executable, "-I", "-c", RUN_SHELL, failure],
-                cwd=directory, stdin=self.terminal, capture_output=True, text=True, timeout=5,
+                cwd=root, env={"HOME": str(root), "PATH": str(root)},
+                stdin=self.terminal, capture_output=True, text=True, timeout=5,
             )
+            if failure == "os.get_blocking":
+                self.assertFalse((root / "calls").exists(), "unexpected Container call before terminal validation")
+            return result
 
     def test_unreadable_blocking_mode_prevents_launch(self):
         result = self.launch("import sys\nprint('called', file=sys.stderr)", failure="os.get_blocking")

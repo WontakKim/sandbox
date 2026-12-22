@@ -416,7 +416,10 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(self.cli(self.workspace), 1)
         start, client, witness, *cleanup, stop = self.calls("start", "exec", "stop", "delete")
         instance = start[1]
-        self.assertEqual(client[:4], ["exec", "-it", instance, "/bin/bash"])
+        self.assertEqual(client[:3], ["exec", "-it", instance])
+        confined_bash = ["/usr/bin/setpriv", "--no-new-privs", "--", "/bin/bash"]
+        self.assertEqual(client[3:7], confined_bash)
+        self.assertEqual(witness[2:6], confined_bash)
         self.assertEqual(client[-1], "/bin/bash")
         self.assertEqual(witness[:2], ["exec", instance])
         self.assertIn(client[-2], witness[-1])
@@ -498,6 +501,10 @@ class SessionTests(unittest.TestCase):
             ("configuration.image.descriptor.digest", "sha256:" + "e" * 64),
             ("configuration.mounts", []), ("configuration.useInit", False), ("configuration.ssh", True),
             ("configuration.publishedPorts", ["8080"]), ("configuration.publishedSockets", ["ssh"]),
+            ("configuration.networks", [{"network": "default"}]), ("status.networks", [{}]),
+            ("configuration.capAdd", []), ("configuration.capAdd", ["CAP_NET_ADMIN", "CAP_SYS_ADMIN"]),
+            ("configuration.capDrop", ["CAP_NET_ADMIN"]), ("configuration.dns.nameservers", ["8.8.8.8"]),
+            ("configuration.dns.searchDomains", ["private"]), ("configuration.dns.options", ["rotate"]),
             ("configuration.platform.os", "other"), ("configuration.initProcess.user", {}),
             ("configuration.initProcess.environment", ["PATH=/usr/bin", "HOME=/root"]),
             ("configuration.initProcess.environment", ["PATH=/workspace:/usr/bin", "HOME=/home/sandbox"]),
@@ -519,6 +526,42 @@ class SessionTests(unittest.TestCase):
         row["configuration"]["platform"]["variant"] = "v8"
         self.disk().write_text(json.dumps(row))
         self.assertEqual(self.cli("ubuntu", self.workspace), 0)
+
+    def test_unexpected_nic_at_creation_or_start_blocks_setup_and_guest(self):
+        for phase in ("stopped", "running"):
+            workspace = self.home / phase
+            workspace.mkdir()
+
+            def add_nic(args):
+                if args[0] == "inspect":
+                    disk = self.home / ("vm-" + args[1])
+                    row = json.loads(disk.read_text())
+                    if row["status"]["state"] == phase:
+                        row["status"]["networks"] = [{"network": "default"}]
+                        disk.write_text(json.dumps(row))
+
+            self.container.before = add_nic
+            with self.subTest(phase=phase):
+                with self.assertRaises(SystemExit):
+                    self.cli(workspace)
+                self.assertEqual(self.calls("exec", "network", "delete"), [])
+                self.assertEqual(len(self.calls("start")), int(phase == "running"))
+
+    def test_legacy_network_disk_blocks_launch_but_allows_confirmed_removal(self):
+        self.assertEqual(self.cli(self.workspace), 0)
+        row = json.loads(self.disk().read_text())
+        name = row["id"]
+        row["configuration"].update(networks=[{"network": "default"}], capAdd=[])
+        del row["configuration"]["dns"]
+        self.disk().write_text(json.dumps(row))
+        before = self.calls("create", "start", "stop", "exec", "delete")
+        with self.assertRaisesRegex(SystemExit, name):
+            self.cli(self.workspace)
+        self.assertEqual(self.calls("create", "start", "stop", "exec", "delete"), before)
+        self.assertEqual(self.cli("ls"), 0)
+        self.assertIn(name, self.output.getvalue())
+        self.confirm("rm", name)
+        self.assertEqual(self.calls("delete"), [["delete", name]])
 
     def test_immutable_stage_is_checked_after_create_and_on_resume(self):
         self.assertEqual(self.cli("ubuntu", self.workspace), 0)
@@ -663,6 +706,106 @@ class SessionTests(unittest.TestCase):
         b.unlink()
         self.finish(second, 1)
         self.assertEqual(self.calls("stop", "delete"), [["stop", self.calls("start")[0][1]]])
+
+    def test_termination_while_waiting_for_gateway_stops_without_a_pending_session(self):
+        (self.home / "hold-network").touch()
+        child = self.process(self.workspace, WAIT="start")
+        self.wait_for(child, "start").unlink()
+        name = self.calls("start")[0][1]
+        self.wait_for(child, "network-" + name)
+        child.terminate()
+        self.finish(child, 143)
+        self.assertEqual(self.calls("exec", "stop", "delete"), [["stop", name]])
+        self.assertEqual(list((self.home / ".sandbox/state").glob("*.lease")), [])
+
+    def test_workspace_replacement_while_awaiting_gateway_prevents_exec(self):
+        hold = self.home / "hold-network"
+        hold.touch()
+        child = self.process(self.workspace, WAIT="start")
+        self.wait_for(child, "start").unlink()
+        name = self.calls("start")[0][1]
+        self.wait_for(child, "network-" + name)
+        self.workspace.rename(self.home / "original")
+        self.workspace.mkdir()
+        hold.unlink()
+        _, errors = child.communicate(timeout=5)
+        self.assertNotEqual(child.returncode, 0, errors)
+        self.assertIn("directory", errors)
+        self.assertEqual(self.calls("exec", "stop", "delete"), [["stop", name]])
+
+    def test_missing_network_binary_does_not_start_a_retained_vm(self):
+        self.assertEqual(self.cli(self.workspace), 0)
+        name = self.calls("start")[0][1]
+        with patch("shutil.which", side_effect=lambda tool: None if tool == "sbx-network" else f"/fake/{tool}"):
+            with self.assertRaisesRegex(SystemExit, "sbx-network"):
+                self.cli(self.workspace)
+            self.assertEqual(self.cli("stop", name), 0)
+        self.assertEqual(self.calls("start", "stop"), [["start", name], ["stop", name]])
+
+    def test_only_live_ready_gateway_admits_a_guest(self):
+        for reply in ("", "READY", "ERROR\n", "READY\nextra", "READY\n"):
+            with self.subTest(reply=reply):
+                child = self.process(self.workspace, NETWORK_REPLY=reply, EXIT_NETWORK="1")
+                _, errors = child.communicate(timeout=5)
+                self.assertNotEqual(child.returncode, 0, errors)
+                self.assertNotIn("Traceback", errors)
+                self.assertIn("network", errors)
+                self.assertEqual(self.calls("exec", "delete"), [])
+                self.assertEqual(len(self.calls("start")), len(self.calls("stop")))
+                self.assertEqual(list((self.home / ".sandbox/state").glob("*.lease")), [])
+        self.assertEqual(self.cli(self.workspace), 0)
+        self.assertEqual(len(self.calls("create")), 1)
+
+    def test_one_ready_gateway_survives_first_terminal_until_last_stop(self):
+        first = self.process(self.workspace, WAIT="exec", NAME="first")
+        a = self.wait_for(first, "first")
+        name = self.calls("start")[0][1]
+        gateway = ["network", "/fake/container", name]
+        self.assertEqual(self.calls("network", "exec")[0], gateway)
+        second = self.process(self.workspace, WAIT="exec", NAME="second")
+        b = self.wait_for(second, "second")
+        a.unlink()
+        self.finish(first, 0)
+        self.assertEqual(self.cli(self.workspace), 0)
+        self.assertEqual(self.calls("network", "stop"), [gateway])
+        b.unlink()
+        self.finish(second, 0)
+        self.assertEqual(self.cli(self.workspace), 0)
+        self.assertEqual(self.calls("network", "stop"), [gateway, ["stop", name]] * 2)
+
+    def disconnect_gateway(self, name):
+        gateway = self.home / ("network-" + name)
+        pid = int(gateway.read_text())
+        gateway.unlink()
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.01)
+        else:
+            self.fail("gateway did not exit")
+
+    def test_missing_gateway_blocks_join_without_changing_running_peer(self):
+        first = self.process(self.workspace, WAIT="exec", NAME="first")
+        marker = self.wait_for(first, "first")
+        name = self.calls("start")[0][1]
+
+        def during_verification(args):
+            if args[:2] == ["image", "inspect"]:
+                self.container.before = lambda args: None
+                self.disconnect_gateway(name)
+
+        self.container.before = during_verification
+        before = self.calls("start", "network", "exec", "stop", "delete")
+        for phase in ("during verification", "already missing"):
+            with self.subTest(phase=phase), self.assertRaisesRegex(SystemExit, "network"):
+                self.cli(self.workspace)
+            self.assertEqual(self.calls("start", "network", "exec", "stop", "delete"), before)
+        marker.unlink()
+        self.finish(first, 0)
+        self.assertEqual(self.calls("stop"), [["stop", name]])
 
     def test_stop_failure_reports_cleanup_and_preserves_guest_failure(self):
         for code, state in ((37, "running"), (0, "running"), (37, "stopped"), (0, "stopped")):

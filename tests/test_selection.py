@@ -31,7 +31,7 @@ class SelectionTests(LaunchCase, TrustCase):
         self.config.write_text('default_image = "codex"')
         self.assertEqual(self.launch(self.workspace, "--ephemeral"), 37)
         self.assertEqual(self.launch("--ephemeral", "ubuntu", self.workspace), 37)
-        self.assertEqual([command for *_, command in self.created], [["codex"], ["/bin/bash"]])
+        self.assertEqual(self.commands, [["codex"], ["/bin/bash"]])
 
     def test_build_applies_default_profile_only_to_requested_final_image(self):
         self.config.write_text('default_image = "other"\ndefault_profile = "company"')
@@ -51,7 +51,7 @@ class SelectionTests(LaunchCase, TrustCase):
         self.assertEqual(self.launch(self.workspace, "--ephemeral"), 37)
         self.assertEqual(self.launch("--ephemeral", "--no-profile", self.workspace), 37)
         (_, _), (trusted_base, _), (agent, _), (trusted_agent, _) = self.builds
-        self.assertEqual([stage for _, _, stage, _ in self.created], [trusted_base, trusted_agent, agent])
+        self.assertEqual([stage for _, _, stage in self.created], [trusted_base, trusted_agent, agent])
 
     def test_missing_defaults_fail_before_runtime_unless_overridden(self):
         self.config.write_text('default_image = "missing"')
@@ -192,7 +192,7 @@ class SelectionTests(LaunchCase, TrustCase):
                     with self.subTest(name=name, args=args):
                         self.assertEqual(self.launch(*args, "--ephemeral", "--", name), 37)
         self.assertEqual(len(self.builds), 2)
-        self.assertEqual([stage for _, _, stage, _ in self.created], [self.builds[-1][0]] * 6)
+        self.assertEqual([stage for _, _, stage in self.created], [self.builds[-1][0]] * 6)
 
     def assert_user_variant_required(self):
         count = len(self.builds)
@@ -222,7 +222,8 @@ class SelectionTests(LaunchCase, TrustCase):
         recipe.unlink()
         self.assertEqual(self.launch("--ephemeral", "dev", self.workspace, "-p", "company"), 37)
         self.assertEqual(len(self.builds), 4)
-        self.assertEqual(self.created[0][2:], (variant, ["/bin/bash"]))
+        self.assertEqual(self.created[0][2], variant)
+        self.assertEqual(self.commands, [["/bin/bash"]])
 
     def test_packaged_agent_reuses_only_the_matching_variant(self):
         self.assertEqual(self.launch("--profile", "company", "codex", self.workspace, "--ephemeral"), 37)
@@ -233,8 +234,8 @@ class SelectionTests(LaunchCase, TrustCase):
         (ubuntu, _), (codex, _), (first, _), (second, _) = self.builds
         self.assertEqual(self.tags, [(ubuntu, UBUNTU), (codex, "sbx/codex:latest")])
         self.assertEqual([list(files.values()) for _, files in self.contexts], [[], [], [CA], [CA.rstrip()]])
-        self.assertEqual([stage for _, _, stage, _ in self.created], [first, first, second, codex])
-        self.assertEqual([command for *_, command in self.created], [["codex"]] * 4)
+        self.assertEqual([stage for _, _, stage in self.created], [first, first, second, codex])
+        self.assertEqual(self.commands, [["codex"]] * 4)
 
     def test_profile_must_still_match_at_admission(self):
         def replace_anchor(instance):
@@ -258,6 +259,28 @@ class SelectionTests(LaunchCase, TrustCase):
         self.assertEqual(len(self.created), len(changes))
         self.assertEqual(self.started, [])
         self.assertEqual(self.deleted, [name for name, *_ in self.created])
+
+    def test_gateway_loss_during_final_profile_check_blocks_the_command(self):
+        from sbx.profiles import capture_profile
+
+        def disconnect(name):
+            if hasattr(self, "helper"):
+                self.helper.kill()
+                self.helper.wait(timeout=2)
+            return capture_profile(name)
+
+        with patch("sbx.capture_profile", side_effect=disconnect), self.assertRaisesRegex(SystemExit, "network"):
+            self.launch("--ephemeral", "-p", "company", self.workspace)
+        self.assertEqual(self.commands, [])
+        self.assertEqual(self.deleted, [self.created[0][0]])
+
+    def test_disposable_profile_drift_during_boot_blocks_the_command(self):
+        self.on_boot = lambda instance: self.anchor.write_bytes(CA.rstrip())
+        with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()) as error:
+            self.launch("--ephemeral", "-p", "company", self.workspace)
+        self.assertIn("profile", error.getvalue())
+        self.assertEqual(self.commands, [])
+        self.assertEqual(self.deleted, [self.created[0][0]])
 
     def test_changed_variant_manifest_blocks_attach_and_cannot_be_reused_or_rebuilt(self):
         def replace_manifest(instance):
@@ -291,5 +314,6 @@ class SelectionTests(LaunchCase, TrustCase):
         self.assertEqual(self.tags, [(base, UBUNTU)])
         self.assertEqual(recipe.splitlines()[0], f"FROM {base}".encode())
         self.assertEqual(list(self.contexts[-1][1].values()), [CA])
-        self.assertEqual(self.created[0][2:], (variant, ["/bin/bash"]))
+        self.assertEqual(self.created[0][2], variant)
+        self.assertEqual(self.commands, [["/bin/bash"]])
         self.assertEqual(self.started, [self.created[0][0]])

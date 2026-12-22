@@ -8,13 +8,15 @@ import sys
 import tempfile
 import unittest
 
+from session_runtime import NETWORK
+
 
 SYSTEM_STATUS = ["system", "status", "--format", "json"]
 SYSTEM_START = ["system", "start", "--enable-kernel-install"]
 INSTALL_KERNEL = ["system", "kernel", "set", "--recommended"]
 
 
-CONTAINER_STUB = """
+CONTAINER_SETUP = """
 import json
 import os
 from pathlib import Path
@@ -55,17 +57,37 @@ if arguments == ["system", "kernel", "set", "--recommended"]:
         if private.exists():
             private.rename(root / "original-private")
         private.symlink_to(os.environ["LINK_PRIVATE_ROOT"])
-if arguments[0] == os.environ.get("DISAPPEAR_AFTER"):
+calls = [json.loads(line) for line in (root / "calls").read_text().splitlines()]
+launched = any(call[0] == "exec" for call in calls)
+if launched and arguments[0] == os.environ.get("DISAPPEAR_AFTER"):
     Path(__file__).unlink()
+if arguments[0] == "create":
+    (root / "source").write_text(os.getcwd())
 if arguments[0] == "inspect":
-    calls = [json.loads(line) for line in (root / "calls").read_text().splitlines()]
-    run = next(call for call in calls if call[0] == "run")
+    run = next(call for call in calls if call[0] == "create")
     name = run[run.index("--name") + 1]
     key, token = run[run.index("--label") + 1].split("=", 1)
-    config = {"id": name, "labels": {key: token}}
-    instance = {"id": name, "configuration": config, "status": {"state": "running"}}
-    scenario = os.environ.get("INSPECT")
-    if scenario == "wrong-token":
+    config = {
+        "id": name, "labels": {key: token}, "useInit": True,
+        "platform": {"os": "linux", "architecture": "arm64"},
+        "image": {"reference": "docker.io/library/ubuntu:24.04", "descriptor": {"digest": "sha256:" + "a" * 64}},
+        "initProcess": {"executable": "/usr/bin/sleep", "arguments": ["infinity"], "terminal": False,
+                        "workingDirectory": "/workspace", "environment": ["PATH=/usr/bin"],
+                        "user": {"raw": {"userString": "0:0"}}},
+        "mounts": [{"type": {"virtiofs": {}}, "options": [], "destination": "/workspace",
+                    "source": (root / "source").read_text()}],
+        "ssh": False, "publishedSockets": [], "publishedPorts": [], "readOnly": False,
+        "networks": [], "capAdd": ["CAP_NET_ADMIN"], "capDrop": [],
+        "dns": {"nameservers": ["192.168.127.1"], "options": [], "searchDomains": []},
+    }
+    state = "running" if ["start", name] in calls else "stopped"
+    instance = {"id": name, "configuration": config, "status": {"state": state, "networks": []}}
+    scenario = os.environ.get("INSPECT") if launched else os.environ.get("BEFORE_EXEC")
+    if scenario == "nic":
+        config["networks"] = [{"network": "default"}]
+    elif scenario == "running-nic" and state == "running":
+        instance["status"]["networks"] = [{}]
+    elif scenario == "wrong-token":
         config["labels"][key] = "not-ours"
     elif scenario == "no-label":
         config["labels"] = {}
@@ -93,35 +115,48 @@ if arguments[0] == "inspect":
     print(json.dumps([instance, instance] if scenario == "multiple" else [instance]))
     if scenario == "failed":
         sys.exit("inspection failed")
-if arguments[0] == "delete" and "DELETE" in os.environ:
-    sys.exit("delete failed")
-if arguments[0] == "run":
+if arguments[0] == "delete":
+    (Path.home() / ("network-" + arguments[-1])).unlink(missing_ok=True)
+    if "DELETE" in os.environ:
+        sys.exit("delete failed")
+"""
+
+CONTAINER_STUB = CONTAINER_SETUP + """
+if arguments[0] == "exec":
+    assert (Path.home() / ("network-" + arguments[2])).exists()
     if "CRASH" in os.environ:
         os.kill(os.getpid(), signal.SIGKILL)
     if "TERMINATE" in os.environ:
         signal_launcher(signal.SIGTERM)
-    print(os.getcwd())
+    print((root / "source").read_text())
     sys.exit(int(os.environ.get("GUEST_EXIT", "0")))
 """
 
 
 TERMINAL_LOSS = """
 import errno
-from pathlib import Path
 import sys
 import termios
 from unittest.mock import patch
 
-from sbx import run_shell
+from sbx import main
 
 error = termios.error(errno.ENOTTY, "Not a tty")
 with (
+    patch("sbx.prepare_runtime"),
     patch("os.isatty", return_value=True),
     patch("termios.tcgetattr", side_effect=error if sys.argv[1] == "read" else None),
     patch("termios.tcsetattr", side_effect=error),
 ):
-    sys.exit(run_shell(Path.cwd() / "container", Path.cwd()))
+    sys.argv = ["sbx", "--ephemeral", "."]
+    sys.exit(main())
 """
+
+
+def install_network(root):
+    helper = root / "sbx-network"
+    helper.write_text(f"#!{sys.executable} -I\n" + NETWORK)
+    helper.chmod(0o755)
 
 
 class SandboxTests(unittest.TestCase):
@@ -138,6 +173,7 @@ class SandboxTests(unittest.TestCase):
         self.running = json.dumps({"status": "running", "paths": {"appRoot": str(self.root)}})
 
     def install_container(self):
+        install_network(self.root)
         executable = self.root / "container"
         executable.write_text(f"#!{sys.executable} -I\n" + CONTAINER_STUB)
         executable.chmod(0o755)
@@ -170,21 +206,21 @@ class SandboxTests(unittest.TestCase):
         )
 
     def assert_sandbox_run(self, run):
-        self.assertEqual(run[0], "run")
-        # Extra options can share host data or override Container's network and resource defaults.
-        try:
-            flags, command = getopt.getopt(
-                run[1:], "itw:", ["interactive", "tty", "rm", "name=", "label=", "platform=", "mount=", "workdir="]
-            )
-        except getopt.GetoptError as error:
-            self.fail(str(error))
-        self.assertEqual(command, ["ubuntu:24.04", "/bin/bash"])
-        aliases = {"-i": "--interactive", "-t": "--tty", "-w": "--workdir"}
-        options = {aliases.get(flag, flag): value for flag, value in flags}
+        self.assertEqual(run[0], "create")
+        # Extra options can share host data or override the isolated network.
+        flags, command = getopt.getopt(run[1:], "", [
+            "init", "name=", "label=", "platform=", "mount=", "workdir=", "user=", "entrypoint=",
+            "network=", "dns=", "cap-add=",
+        ])
+        self.assertEqual(command, ["ubuntu:24.04", "infinity"])
+        options = dict(flags)
         self.assertEqual(len(options), len(flags), flags)
-        self.assertIn("--interactive", options)
-        self.assertIn("--tty", options)
-        self.assertIn("--rm", options)
+        self.assertEqual(options["--entrypoint"], "/usr/bin/sleep")
+        self.assertEqual(options["--user"], "0:0")
+        self.assertEqual(options["--network"], "none")
+        self.assertEqual(options["--dns"], "192.168.127.1")
+        self.assertEqual(options["--cap-add"], "NET_ADMIN")
+        self.assertIn("--init", options)
         self.assertIn("--mount", options)
         self.assertEqual(options.get("--platform"), "linux/arm64")
         self.assertEqual(options.get("--workdir"), "/workspace")
@@ -202,9 +238,9 @@ class SandboxTests(unittest.TestCase):
         self.install_container()
         result = self.launch("--ephemeral", self.workspace, STATUS_JSON='{"status":"not running"}', STATUS_CODE="1")
         self.assertEqual(result.returncode, 0, result.stderr)
-        start, run = self.get_actions_after_status()
+        start, *calls = self.get_actions_after_status()
         self.assertEqual(start, SYSTEM_START)
-        self.assert_sandbox_run(run)
+        self.assert_session_cleanup(calls)
 
     def test_kernel_install_failure_prevents_launch(self):
         self.install_container()
@@ -218,9 +254,9 @@ class SandboxTests(unittest.TestCase):
         self.install_container()
         result = self.launch(".", "--ephemeral")
         self.assertEqual(result.returncode, 0, result.stderr)
-        install, run = self.get_actions_after_status()
+        install, *calls = self.get_actions_after_status()
         self.assertEqual(install, INSTALL_KERNEL)
-        self.assert_sandbox_run(run)
+        self.assert_session_cleanup(calls)
 
     def test_clearing_trust_without_an_image_runs_stock_and_ignores_project_and_environment(self):
         self.install_container()
@@ -234,7 +270,33 @@ class SandboxTests(unittest.TestCase):
                 config.chmod(0o600)
             result = self.launch("--ephemeral", ".", "--no-profile", SBX_DEFAULT_IMAGE="claude")
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assert_sandbox_run(self.get_actions_after_status()[-1])
+            self.assert_session_cleanup(self.get_actions_after_status()[1:])
+
+    def test_stock_refuses_missing_or_broken_gateway_without_a_fallback(self):
+        self.install_container()
+        (self.root / "sbx-network").unlink()
+        result = self.launch("--ephemeral", ".")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("sbx-network", result.stderr)
+        self.assertEqual(self.get_actions_after_status(), [INSTALL_KERNEL])
+        self.install_container()
+        result = self.launch("--ephemeral", ".", NETWORK_REPLY="NO\n")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("network", result.stderr)
+        _, create, *actions = self.get_actions_after_status()
+        name = self.assert_sandbox_run(create)["--name"]
+        self.assertEqual(actions, [["inspect", name], ["start", name], ["inspect", name],
+                                   ["inspect", name], ["delete", "--force", name]])
+
+    def test_stock_rejects_nic_before_network_setup(self):
+        self.install_container()
+        for phase in ("nic", "running-nic"):
+            with self.subTest(phase=phase):
+                result = self.launch("--ephemeral", ".", BEFORE_EXEC=phase)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("network", result.stderr)
+                self.assertFalse((self.home / "calls").exists())
+                self.assertFalse(any(args[0] in ("run", "exec") for args in self.calls()))
 
     def test_unsafe_private_root_is_not_reported_as_bad_toml(self):
         self.install_container()
@@ -326,7 +388,7 @@ class SandboxTests(unittest.TestCase):
                 else:
                     result = self.launch("--ephemeral", sibling, GUEST_EXIT="37")
                     self.assertEqual(result.returncode, 37, result.stderr)
-                    self.assert_workspace_mount(result, self.get_actions_after_status()[-1], sibling)
+                    self.assert_workspace_mount(result, self.get_actions_after_status()[1:], sibling)
 
     def test_rejects_dangling_and_live_private_root_links(self):
         self.install_container()
@@ -370,11 +432,11 @@ class SandboxTests(unittest.TestCase):
             with self.subTest(arguments=arguments):
                 result = self.launch(*arguments, CONTAINER_DEFAULT_PLATFORM="linux/amd64", GUEST_EXIT="37")
                 self.assertEqual(result.returncode, 37, result.stderr)
-                (run,) = self.get_actions_after_status()
-                self.assert_workspace_mount(result, run, directory)
+                self.assert_workspace_mount(result, self.get_actions_after_status(), directory)
 
-    def assert_workspace_mount(self, result, run, directory):
-        options = self.assert_sandbox_run(run)
+    def assert_workspace_mount(self, result, calls, directory):
+        self.assert_session_cleanup(calls)
+        options = self.assert_sandbox_run(calls[0])
         fields = options["--mount"].split(",")
         mount = dict(field.split("=", 1) for field in fields)
         self.assertEqual(len(mount), len(fields), fields)
@@ -389,8 +451,8 @@ class SandboxTests(unittest.TestCase):
         self.assertNotIn("Traceback", result.stderr)
         self.assertEqual(self.calls(), [SYSTEM_STATUS])
 
-    def assert_session_cleanup(self, calls):
-        run, *cleanup = calls
+    def assert_session(self, calls):
+        run, *actions = calls
         options = self.assert_sandbox_run(run)
         name = options.get("--name")
         self.assertTrue(name)
@@ -398,6 +460,16 @@ class SandboxTests(unittest.TestCase):
         key, token = options["--label"].split("=", 1)
         self.assertTrue(key and token)
         self.assertNotIn(token, name)
+        self.assertEqual(actions[:4], [
+            ["inspect", name], ["start", name], ["inspect", name],
+            ["exec", "-it", name, "/usr/bin/setpriv", "--bounding-set=-net_admin", "--no-new-privs", "--", "/bin/bash"],
+        ])
+        helpers = [json.loads(line) for line in (self.home / "calls").read_text().splitlines()]
+        self.assertEqual(helpers[-1], ["network", str(self.root / "container"), name])
+        return name, token, actions[4:]
+
+    def assert_session_cleanup(self, calls):
+        name, token, cleanup = self.assert_session(calls)
         self.assertEqual(cleanup, [["inspect", name], ["delete", "--force", name]])
         return name, token
 
@@ -421,9 +493,10 @@ class SandboxTests(unittest.TestCase):
         result = self.launch("--ephemeral", ".", CRASH="1", **environment)
         self.assertEqual(result.returncode, 137, result.stderr)
         self.assertNotIn("Traceback", result.stderr)
-        install, run, *cleanup = self.get_actions_after_status()
+        install, *calls = self.get_actions_after_status()
         self.assertEqual(install, INSTALL_KERNEL)
-        return self.assert_sandbox_run(run)["--name"], cleanup, result.stderr
+        name, _, cleanup = self.assert_session(calls)
+        return name, cleanup, result.stderr
 
     def test_unverified_container_is_never_deleted(self):
         self.install_container()
@@ -454,11 +527,11 @@ class SandboxTests(unittest.TestCase):
         self.assertIn(name, error)
 
     def test_unavailable_cleanup_client_does_not_mask_the_signal(self):
-        for action in ("run", "inspect"):
+        for action in ("exec", "inspect"):
             with self.subTest(action=action):
                 self.install_container()
                 name, cleanup, error = self.crash(DISAPPEAR_AFTER=action)
-                self.assertEqual(cleanup, [] if action == "run" else [["inspect", name]])
+                self.assertEqual(cleanup, [] if action == "exec" else [["inspect", name]])
                 self.assertIn("cleanup", error)
                 self.assertIn(name, error)
 
@@ -467,7 +540,7 @@ class SandboxTests(unittest.TestCase):
         (self.root / "calls").unlink(missing_ok=True)
         return subprocess.run(
             [sys.executable, "-I", "-c", TERMINAL_LOSS, operation],
-            cwd=self.root, env={"HOME": str(self.home), "CRASH": "1", **environment},
+            cwd=self.root, env={"HOME": str(self.home), "PATH": str(self.root), "CRASH": "1", **environment},
             stderr=stderr, text=True, timeout=5,
         )
 
@@ -492,8 +565,8 @@ class SandboxTests(unittest.TestCase):
 
         result = self.launch_with_terminal_loss("restore", disconnected, DISAPPEAR_AFTER="inspect")
         self.assertEqual(result.returncode, 137)
-        run, inspect = self.calls()
-        self.assertEqual(inspect, ["inspect", self.assert_sandbox_run(run)["--name"]])
+        name, _, cleanup = self.assert_session(self.calls())
+        self.assertEqual(cleanup, [["inspect", name]])
 
     def test_broken_container_reports_launch_error(self):
         executable = self.root / "container"
@@ -528,7 +601,7 @@ class SandboxTests(unittest.TestCase):
             with self.subTest(args=args):
                 result = self.launch(*args)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assert_workspace_mount(result, self.calls()[-1], self.root / "ls")
+                self.assert_workspace_mount(result, self.get_actions_after_status()[1:], self.root / "ls")
 
     def test_rejects_invalid_launch_arguments_before_accessing_container(self):
         self.install_container()

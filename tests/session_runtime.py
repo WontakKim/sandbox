@@ -17,6 +17,34 @@ import sbx
 from test_build import image
 
 
+NETWORK = r'''
+import json, os, sys, time
+from pathlib import Path
+
+container, name = sys.argv[1:]
+root = Path.home()
+assert Path(container).is_absolute()
+assert os.getsid(0) == os.getpid()
+assert os.path.samefile(0, os.devnull)
+with (root / "calls").open("a") as calls:
+    print(json.dumps(["network", container, name]), file=calls)
+marker = root / ("network-" + name)
+with marker.open("x") as file:
+    print(os.getpid(), file=file)
+while (root / "hold-network").exists():
+    time.sleep(0.01)
+reply = os.environ.get("NETWORK_REPLY", "READY\n")
+os.write(1, reply.encode())
+if "EXIT_NETWORK" in os.environ:
+    os._exit(0)
+while marker.exists():
+    time.sleep(0.01)
+'''
+
+
+spawn = subprocess.Popen
+
+
 class Container:
     def __init__(self):
         self.root = Path.home()
@@ -30,7 +58,9 @@ class Container:
         self.transport = 0
         self.receipt = None
 
-    def client(self, command):
+    def client(self, command, **options):
+        if str(command[0]) == "/fake/sbx-network":
+            return spawn([sys.executable, "-I", "-c", NETWORK, *command[1:]], **options)
         result = self(command)
         return nullcontext(SimpleNamespace(wait=lambda: result.returncode))
 
@@ -93,31 +123,47 @@ class Container:
         if args[0] == "create":
             flags, target = getopt.getopt(args[1:], "", [
                 "name=", "label=", "platform=", "init", "entrypoint=", "mount=", "workdir=",
+                "network=", "dns=", "cap-add=", "user=",
             ])
             stage, idle = target
             labels = dict(value.split("=", 1) for flag, value in flags if flag == "--label")
             fields = {flag: value for flag, value in flags if flag != "--label"}
             assert len(fields) + len(labels) == len(flags)
             assert fields["--platform"] == "linux/arm64"
+            assert fields.get("--network") == "none"
+            assert fields.get("--dns") == "192.168.127.1"
+            assert fields.get("--cap-add") == "NET_ADMIN"
             assert fields["--mount"] == "type=bind,source=.,target=/workspace"
             name = fields["--name"]
-            image_row = json.loads(tag(stage).read_text())
+            if stage == "ubuntu:24.04":
+                image_row = image("library/ubuntu:24.04", 1)
+                assert fields["--user"] == "0:0"
+            else:
+                image_row = json.loads(tag(stage).read_text())
             source = image_row["configuration"]
             process = {
                 "executable": fields["--entrypoint"], "arguments": [idle], "terminal": False,
-                "workingDirectory": fields["--workdir"], "user": {"raw": {"userString": "sandbox"}},
+                "workingDirectory": fields["--workdir"], "user": {"raw": {"userString": fields.get("--user", "sandbox")}},
                 "environment": image_row["variants"][0]["config"]["config"]["Env"],
             }
             config = {
                 "id": name, "labels": labels, "useInit": "--init" in args, "initProcess": process,
                 "platform": {"os": "linux", "architecture": "arm64"}, "readOnly": False,
                 "ssh": False, "publishedSockets": [], "publishedPorts": [],
+                "networks": [], "capAdd": ["CAP_NET_ADMIN"], "capDrop": [],
+                "dns": {"nameservers": ["192.168.127.1"], "options": [], "searchDomains": []},
                 "image": {"reference": source["name"], "descriptor": source["descriptor"]},
                 "mounts": [{"type": {"virtiofs": {}}, "options": [], "destination": "/workspace",
                             "source": str(Path(options["cwd"]).resolve())}],
             }
             with (self.root / ("vm-" + name)).open("x") as file:
-                json.dump({"id": name, "configuration": config, "status": {"state": "stopped"}}, file)
+                json.dump({"id": name, "configuration": config, "status": {"state": "stopped", "networks": []}}, file)
+            return result(name)
+        if args[:2] == ["delete", "--force"]:
+            name = args[2]
+            assert not name.startswith("sbx-p-")
+            (self.root / ("vm-" + name)).unlink()
+            (self.root / ("network-" + name)).unlink(missing_ok=True)
             return result(name)
         if args[0] in ("start", "stop", "delete"):
             action, name = args
@@ -128,6 +174,8 @@ class Container:
                 row["status"]["state"] = self.failed_stop_state
                 path.write_text(json.dumps(row))
                 return subprocess.CompletedProcess(command, 9)
+            if action == "stop":
+                (self.root / ("network-" + name)).unlink(missing_ok=True)
             if action == "delete":
                 path.unlink()
             else:
@@ -137,6 +185,9 @@ class Container:
         if args[:2] == ["exec", "-it"]:
             row = json.loads((self.root / ("vm-" + args[2])).read_text())
             assert row["status"]["state"] == "running"
+            if row["configuration"]["image"]["reference"] == "docker.io/library/ubuntu:24.04":
+                assert args[3:] == ["/usr/bin/setpriv", "--bounding-set=-net_admin", "--no-new-privs", "--", "/bin/bash"]
+                return subprocess.CompletedProcess(command, self.status)
             nonce, *guest_command = args[args.index("-c") + 3:]
             assert nonce.isalnum()
             self.guest_commands.append((args[2], guest_command))

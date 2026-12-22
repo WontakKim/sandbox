@@ -1,5 +1,5 @@
 import argparse
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 import json
 import os
 from pathlib import Path
@@ -11,10 +11,11 @@ import sys
 from uuid import uuid4
 
 from . import persistent
-from .build import build_image, current_image, load_builtin, verify_generation
+from .build import build_image, check_status, current_image, load_builtin, verify_generation
 from .definitions import list_images, load_definition
+from .network import network_executable, start_network
 from .profiles import Profile, capture_profile, list_profiles
-from .runtime import ContainerIdentity, Instance, canonical_path, cleanup_disposable
+from .runtime import Instance, canonical_path, cleanup_disposable
 from .session_client import read_terminal, restore_terminal
 from .settings import BUILTIN_IMAGES, MANAGEMENT_VERBS, load_defaults, validate_user_name
 from .state import state_lock
@@ -60,26 +61,6 @@ def run_interactive(command: list, workspace: Path, settings: tuple[list | None,
     if code == 0 and not is_restored:
         return 1
     return code
-
-
-def run_shell(container: Path, workspace: Path) -> int:
-    name = f"sbx-{uuid4().hex}"
-    token = uuid4().hex
-    # Resolve `.` in the child so path characters never enter --mount's grammar.
-    command = [
-        container, "run", "--interactive", "--tty", "--rm", "--name", name,
-        "--label", f"sbx.instance={token}", "--platform", "linux/arm64",
-        "--mount", "type=bind,source=.,target=/workspace",
-        "--workdir", "/workspace",
-        "ubuntu:24.04", "/bin/bash",
-    ]
-    settings = read_terminal()
-    try:
-        return run_interactive(command, workspace, settings)
-    except SystemExit:
-        # --rm removes a stopped VM, but losing the TTY client may leave it running.
-        cleanup_disposable(container, ContainerIdentity(name, token))
-        raise
 
 
 def contains_directory(root: os.stat_result, directory: Path) -> bool:
@@ -247,7 +228,7 @@ def main() -> int:
     for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
         signal.signal(signum, on_termination)
     instance = None
-    code = None
+    helper = None
     try:
         if verb == "ls":
             return persistent.list_projects(container)
@@ -266,40 +247,61 @@ def main() -> int:
                         base = build_image(container, state, image, definition)
                     build_variant(container, state, image, base, profile)
             return 0
-        if image is None:
-            recheck_workspace(directory, workspace, identity, parser)
-            return run_shell(container, workspace)
         if not options.ephemeral:
             def checked_workspace() -> Path:
                 recheck_workspace(directory, workspace, identity, parser)
                 return workspace
 
             return persistent.launch(container, image, profile, identity, checked_workspace)
-        with state_lock("images") as state:
-            selection = resolve_generation(container, state, image, profile)
-            if selection is None:
-                parser.error(missing_build(image, profile))
-            base, generation = selection
+        terminal = read_terminal()
+        network = network_executable()
+        generation = None
+        with state_lock("images") if image else nullcontext() as state:
+            if image:
+                selection = resolve_generation(container, state, image, profile)
+                if selection is None:
+                    parser.error(missing_build(image, profile))
+                base, generation = selection
             recheck_workspace(directory, workspace, identity, parser)
             instance = Instance(f"sbx-{uuid4().hex}", uuid4().hex, workspace, generation)
             instance.create(container)
+            if image:
+                if profile is None:
+                    verify_generation(container, image, base)
+                elif current_variant(container, state, image, base, profile) != generation:
+                    raise SystemExit("sbx: trust generation changed during creation")
+
+        def check_admission() -> None:
+            recheck_workspace(directory, workspace, identity, parser)
             if profile is None:
-                verify_generation(container, image, base)
-            elif current_variant(container, state, image, base, profile) != generation:
-                raise SystemExit("sbx: trust generation changed during creation")
-        recheck_workspace(directory, workspace, identity, parser)
-        if profile is not None:
+                return
             try:
                 current = capture_profile(profile.name)
             except (OSError, ValueError) as error:
                 parser.error(f"cannot recheck profile for {instance.name}: {error}")
             if current.fingerprint != profile.fingerprint:
                 parser.error(f"profile changed for {instance.name}; check the profile and retry")
-        command = [container, "start", "--attach", "--interactive", instance.name]
-        code = run_interactive(command, workspace, read_terminal())
-        return code
+
+        check_admission()
+        result = subprocess.run([container, "start", instance.name], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+        check_status(result.returncode)
+        if instance.inspect(container, for_launch=True) != "running":
+            raise SystemExit(f"sbx: expected a running container {instance.name}")
+        helper = start_network(network, container, instance.name)
+        check_admission()
+        if helper.poll() is not None:
+            raise SystemExit(f"sbx: network unavailable for {instance.name}")
+        command = [container, "exec", "-it", instance.name, "/usr/bin/setpriv"]
+        if generation is None:
+            command.append("--bounding-set=-net_admin")
+        guest = generation["identity"]["command"] if generation else ["/bin/bash"]
+        status = run_interactive([*command, "--no-new-privs", "--", *guest], workspace, terminal)
     except OSError as error:
         raise SystemExit(f"sbx: cannot launch container: {error}") from None
     finally:
-        if instance is not None and code != 0:
-            cleanup_disposable(container, instance)
+        if instance is not None:
+            cleaned = cleanup_disposable(container, instance)
+            if not cleaned and helper is not None:
+                helper.kill()
+                helper.wait()
+    return status or int(not cleaned)
