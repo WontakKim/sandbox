@@ -1,0 +1,11 @@
+FROM sbx/ubuntu:latest
+
+USER root
+RUN curl -fsSL --proto '=https' -o /tmp/claude https://downloads.claude.ai/claude-code-releases/2.1.352/linux-arm64/claude \
+    && echo 'c8cb45c2b0d99c8ff8c8d5c82bee3164a367da500de74635afb656278edf8588  /tmp/claude' | sha256sum -c - \
+    && install -m 0755 /tmp/claude /usr/local/bin/claude \
+    && rm /tmp/claude
+
+USER sandbox
+RUN command -v claude
+CMD ["claude"]

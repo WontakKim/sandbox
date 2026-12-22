@@ -1,0 +1,12 @@
+FROM ubuntu:24.04
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends bash ca-certificates coreutils curl git \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --create-home --shell /bin/bash sandbox
+
+ENV HOME=/home/sandbox
+USER sandbox
+# The idle process must stay alive until stopped; timeout returns 124 on expiry.
+RUN test -w "$HOME" && (timeout 1 /usr/bin/sleep infinity; test "$?" = 124)
+CMD ["/bin/bash"]
