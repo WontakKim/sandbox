@@ -40,6 +40,24 @@ def on_termination(signum: int, frame) -> None:
     raise SystemExit(128 + signum)
 
 
+def restore_terminal(terminal: list | None, is_blocking: bool) -> bool:
+    errors = []
+    try:
+        os.set_blocking(0, is_blocking)
+    except OSError as error:
+        errors.append(error)
+    if terminal is not None:
+        try:
+            termios.tcsetattr(0, termios.TCSAFLUSH, terminal)
+        except termios.error as error:
+            errors.append(error)
+    for error in errors:
+        # Buffered stderr can fail at shutdown and replace the signal exit with 120.
+        with suppress(OSError):
+            os.write(2, f"sbx: cannot restore terminal: {error}\n".encode())
+    return not errors
+
+
 def run_shell(container: Path, workspace: Path) -> int:
     name = f"sbx-{uuid4().hex}"
     # Resolve `.` in the child so path characters never enter --mount's grammar.
@@ -52,25 +70,23 @@ def run_shell(container: Path, workspace: Path) -> int:
     ]
     try:
         terminal = termios.tcgetattr(0) if os.isatty(0) else None
-    except termios.error as error:
+        is_blocking = os.get_blocking(0)
+    except (termios.error, OSError) as error:
         raise SystemExit(f"sbx: cannot read terminal settings: {error}") from None
 
     try:
-        code = subprocess.run(command, cwd=workspace).returncode
+        try:
+            code = subprocess.run(command, cwd=workspace).returncode
+        finally:
+            is_restored = restore_terminal(terminal, is_blocking)
         if code < 0:
             raise SystemExit(128 - code)
+        if code == 0 and not is_restored:
+            return 1
         return code
     except SystemExit:
         # --rm removes a stopped VM, but losing the TTY client may leave it running.
-        try:
-            if terminal and os.isatty(0):
-                termios.tcsetattr(0, termios.TCSAFLUSH, terminal)
-        except termios.error as error:
-            # Buffered stderr can fail at shutdown and replace the signal exit with 120.
-            with suppress(OSError):
-                os.write(2, f"sbx: cannot restore terminal: {error}\n".encode())
-        finally:
-            subprocess.run([container, "delete", "--force", name], stdout=subprocess.DEVNULL)
+        subprocess.run([container, "delete", "--force", name], stdout=subprocess.DEVNULL)
         raise
 
 
