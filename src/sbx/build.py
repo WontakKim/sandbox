@@ -9,6 +9,7 @@ import time
 from uuid import uuid4
 
 from .definitions import FILE_NAME, Definition, load_definition
+from .profiles import Profile
 from .settings import BUILTIN_IMAGES, validate_user_name
 from .state import read_state, write_state
 
@@ -167,7 +168,10 @@ def current_image(container: Path, state: int, name: str) -> dict | None:
     return current
 
 
-def build_stage(container: Path, state: int, stage: str, context: str, parent: tuple[str, dict] | None = None) -> None:
+def build_stage(
+    container: Path, state: int, stage: str, context: str, parent: tuple[str, dict] | None = None,
+    *, download_ca: bytes | None = None,
+) -> None:
     """Use one private cache under the images lock, never Apple's shared builder."""
     builder = shutil.which("sbx-builder")
     network = shutil.which("sbx-network")
@@ -192,13 +196,16 @@ def build_stage(container: Path, state: int, stage: str, context: str, parent: t
     if parent:
         name, generation = parent
         write_state(state, f"image-{name}", {"current": generation, "consumer": stage})
-    result = subprocess.run(command, env=env, stdin=subprocess.DEVNULL)
+    stdin = subprocess.DEVNULL if download_ca is None else None
+    result = subprocess.run(command, env=env, input=download_ca, stdin=stdin)
     if parent and result.returncode >= 0:
         write_state(state, f"image-{name}", {"current": generation})
     check_status(result.returncode)
 
 
-def build_image(container: Path, state: int, name: str, definition: Definition) -> dict:
+def build_image(
+    container: Path, state: int, name: str, definition: Definition, *, download_profile: Profile | None = None,
+) -> dict:
     latest = f"sbx/{name}:latest"
     previous = current_image(container, state, name)
     parent = None
@@ -222,7 +229,11 @@ def build_image(container: Path, state: int, name: str, definition: Definition) 
                 file.write(data)
                 # COPY installs root-owned files. The context itself remains private (0700).
                 os.fchmod(file.fileno(), 0o644)
-        build_stage(container, state, stage, context, (definition.parent, parent) if parent else None)
+        download_ca = None
+        if download_profile and name in ("claude", "codex") and previous is None:
+            download_ca = b"\n".join(data for _, data in download_profile.certificates)
+        build_stage(container, state, stage, context, (definition.parent, parent) if parent else None,
+                    download_ca=download_ca)
     identity = image_identity(inspect_image(container, stage), stage, name)
     if parent:
         if current_image(container, state, definition.parent) != parent:

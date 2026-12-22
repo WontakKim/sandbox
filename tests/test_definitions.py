@@ -93,6 +93,26 @@ class DefinitionTests(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertEqual(load_definition(name).parent, parent)
 
+    def test_only_packaged_agents_can_mount_download_cas_for_a_pinned_download(self):
+        for agent, archive, install in (("claude", "/tmp/claude", "install "), ("codex", "/tmp/codex.tar.gz", "tar ")):
+            with self.subTest(agent=agent):
+                recipe = load_definition(agent).recipe
+                text = recipe.decode()
+                self.assertEqual(text.count("--mount="), 1)
+                self.assertEqual(text.count("curl "), 1)
+                self.assertIn("RUN --mount=type=secret,id=sbx-download-ca ", text)
+                self.assertIn("/run/secrets/sbx-download-ca", text)
+                self.assertIn("--cacert", text)
+                self.assertIn("--capath /etc/ssl/certs", text)
+                self.assertIn("curl -fsSL --proto '=https'", text)
+                self.assertNotIn("--insecure", text)
+                self.assertIn(f"-o {archive} https://", text)
+                self.assertRegex(text, rf"&& echo '[a-f0-9]{{64}}  {archive}' \| sha256sum -c -")
+                self.assertLess(text.index("sha256sum"), text.index(install))
+                self.write_recipe(f"{agent}-extension", recipe)
+                with self.assertRaises(ValueError):
+                    load_definition(f"{agent}-extension")
+
     def test_only_literal_public_or_logical_parent_is_accepted(self):
         for source in ("alpine", "ubuntu:24.04", "ghcr.io/org/tool:1.2",
                        "docker.io/library/ubuntu@sha256:" + "a" * 64):

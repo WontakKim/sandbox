@@ -52,18 +52,18 @@ class TrustCase(BuildCase):
 
 
 class TrustTests(TrustCase):
+    def replace_after_capture(self, command, **options):
+        if command[1] == "system":
+            self.anchor.write_bytes(b"replaced")
+        return self.container(command, **options)
+
     def test_derived_build_uses_only_captured_bytes_and_retained_ordinary_parent(self):
         self.assertEqual(self.build("ubuntu"), 0)
         (parent, _), = self.tags
         second = CA.replace(b"\n", b"\r\n")
         (self.certs / "other.crt").write_bytes(second)
 
-        def replace_after_capture(command, **options):
-            if command[1] == "system":
-                self.anchor.write_bytes(b"replaced")
-            return self.container(command, **options)
-
-        with patch("subprocess.run", side_effect=replace_after_capture):
+        with patch("subprocess.run", side_effect=self.replace_after_capture):
             self.assertEqual(self.build("ubuntu", "-p", "company"), 0)
         self.assertEqual(self.tags, [(parent, UBUNTU)])
         (_, ordinary), (context, certificates) = self.contexts
@@ -139,7 +139,14 @@ class TrustTests(TrustCase):
             self.lookup(company)
 
     def test_missing_agent_prepares_only_ordinary_parents(self):
-        self.assertEqual(self.build("--profile", "company", "codex"), 0)
+        first = CA.rstrip().replace(b"\n", b"\r\n")
+        (self.certs / "first.crt").write_bytes(first)
+        self.expected_downloads["sbx/codex"] = first + b"\n" + CA
+
+        with patch("subprocess.run", side_effect=self.replace_after_capture):
+            self.assertEqual(self.build("--profile", "company", "codex"), 0)
+        self.assertCountEqual(self.contexts[-1][1].values(), [first, CA])
+        self.anchor.write_bytes(CA)
         self.assertEqual(self.build("-p", "company", "codex"), 0)
         self.assertEqual([target for _, target in self.tags], [UBUNTU, "sbx/codex:latest"])
         self.assertEqual([bool(files) for _, files in self.contexts], [False, False, True, True])
@@ -147,6 +154,20 @@ class TrustTests(TrustCase):
         self.assertNotEqual(first, second)
         for _, recipe in self.builds[2:]:
             self.assertEqual(recipe.splitlines()[0], f"FROM {codex}".encode())
+
+    def test_user_extension_and_its_missing_agent_parent_receive_no_download_cas(self):
+        self.write_recipe("extension", b"FROM sbx/claude:latest\nRUN true\n")
+
+        def inherit(stage):
+            if stage.startswith("sbx/extension:"):
+                self.tag("sbx/claude:latest", stage)
+            else:
+                self.inherit_base(stage)
+
+        self.on_build = inherit
+        self.assertEqual(self.build("extension", "-p", "company"), 0)
+        self.assertEqual([target for _, target in self.tags], [UBUNTU, "sbx/claude:latest", "sbx/extension:latest"])
+        self.assertEqual([list(files.values()) for _, files in self.contexts], [[], [], [], [CA]])
 
     def test_user_variant_requires_the_original_command_arguments_and_search_path(self):
         self.write_recipe("dev", USER_RECIPE.replace(b'"/bin/bash"]', b'"/bin/bash", "--noprofile"]'))

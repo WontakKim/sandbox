@@ -71,7 +71,7 @@ def _iter_instructions(recipe: bytes) -> Iterator[str]:
         raise ValueError("unfinished RUN continuation")
 
 
-def validate_recipe(recipe: bytes) -> tuple[str | None, tuple[str, ...]]:
+def validate_recipe(recipe: bytes, *, can_mount_download_ca: bool = False) -> tuple[str | None, tuple[str, ...]]:
     """Return the managed parent (None for public bases) and relative COPY sources."""
     instructions = _iter_instructions(recipe)
     first = next(instructions, "")
@@ -85,6 +85,9 @@ def validate_recipe(recipe: bytes) -> tuple[str | None, tuple[str, ...]]:
                 raise ValueError("COPY cannot select the recipe or its ignore file")
             sources.append(match[1])
             continue
+        if can_mount_download_ca and line.startswith("RUN --mount=type=secret,id=sbx-download-ca "):
+            line = "RUN " + line.split(" ", 2)[2]
+            can_mount_download_ca = False
         if re.match(r"RUN [a-zA-Z0-9_/]", line) and "<<" not in line:
             continue
         if line in ("USER root", "USER sandbox"):
@@ -154,7 +157,7 @@ def load_definition(name: str) -> Definition:
         raise ValueError(f"unknown image {name!r}")
     directory = root / name
     recipe = _read_input(directory, "Containerfile")
-    parent, sources = validate_recipe(recipe)
+    parent, sources = validate_recipe(recipe, can_mount_download_ca=name in ("claude", "codex"))
     files = tuple((source, _read_input(directory, source)) for source in sources)
     return Definition(recipe, parent, files)
 

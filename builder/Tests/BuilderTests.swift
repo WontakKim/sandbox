@@ -22,6 +22,25 @@ private let image = ImageDescription(
     #expect(throws: BuildError.self) { try verifyShim(reference: "other:latest", manifests: [official]) }
 }
 
+@Test func downloadSecretsAreOnlyForOrdinaryAgentStages() throws {
+    let bundle = Data("first\nsecond\n".utf8)
+    let suffix = String(repeating: "a", count: 32)
+    func secrets(_ name: String, _ input: Data) throws -> [String: Data] {
+        let pipe = Pipe()
+        try pipe.fileHandleForWriting.write(contentsOf: input)
+        try pipe.fileHandleForWriting.close()
+        return try downloadSecrets(from: pipe.fileHandleForReading, stage: "sbx/\(name):\(suffix)")
+    }
+    for name in ["claude", "codex"] {
+        #expect(try secrets(name, bundle) == ["sbx-download-ca": bundle])
+        #expect(try secrets(name, Data()).isEmpty)
+    }
+    for name in ["ubuntu", "codex-java", "sbx-trust"] {
+        #expect(throws: BuildError.self) { try secrets(name, bundle) }
+        #expect(try secrets(name, Data()).isEmpty)
+    }
+}
+
 @Test func networkRequiresExactBoundedAcknowledgement() throws {
     let pipe = Pipe()
     let reader = pipe.fileHandleForReading

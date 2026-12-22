@@ -22,7 +22,7 @@ class SelectionTests(LaunchCase, TrustCase):
                 with self.assertRaises(SystemExit) as help_exit:
                     self.launch(*args)
                 self.assertEqual(help_exit.exception.code, 0)
-                for term in ("--profile", "--no-profile", "config.toml", "default_profile"):
+                for term in ("--profile", "--no-profile", "config.toml", "default_profile", "pinned", "parents"):
                     self.assertIn(term, output.getvalue())
                 self.assertNotIn("private-marker", output.getvalue())
         self.assertEqual(self.calls, [])
@@ -35,6 +35,7 @@ class SelectionTests(LaunchCase, TrustCase):
 
     def test_build_applies_default_profile_only_to_requested_final_image(self):
         self.config.write_text('default_image = "other"\ndefault_profile = "company"')
+        self.expected_downloads["sbx/claude"] = CA
         self.assertEqual(self.build("claude"), 0)
         (base, _), (agent, _), (_, recipe) = self.builds
         self.assertEqual(self.tags, [(base, UBUNTU), (agent, "sbx/claude:latest")])
@@ -48,6 +49,7 @@ class SelectionTests(LaunchCase, TrustCase):
         self.config.write_text('default_profile = "company"')
         self.assertEqual(self.launch("--ephemeral", self.workspace), 37)
         self.config.write_text('default_image = "claude"\ndefault_profile = "company"')
+        self.expected_downloads["sbx/claude"] = CA
         self.assertEqual(self.launch(self.workspace, "--ephemeral"), 37)
         self.assertEqual(self.launch("--ephemeral", "--no-profile", self.workspace), 37)
         (_, _), (trusted_base, _), (agent, _), (trusted_agent, _) = self.builds
@@ -226,6 +228,7 @@ class SelectionTests(LaunchCase, TrustCase):
         self.assertEqual(self.commands, [["/bin/bash"]])
 
     def test_packaged_agent_reuses_only_the_matching_variant(self):
+        self.expected_downloads["sbx/codex"] = CA
         self.assertEqual(self.launch("--profile", "company", "codex", self.workspace, "--ephemeral"), 37)
         self.assertEqual(self.launch("codex", "-p", "company", "--ephemeral", self.workspace), 37)
         self.anchor.write_bytes(CA.rstrip())
@@ -303,6 +306,7 @@ class SelectionTests(LaunchCase, TrustCase):
             record.unlink()
 
         self.on_create = lose_binding
+        self.expected_downloads["sbx/codex"] = CA
         with self.assertRaises(SystemExit):
             self.launch("--ephemeral", "codex", "--profile", "company", self.workspace)
         self.assertEqual(self.started, [])

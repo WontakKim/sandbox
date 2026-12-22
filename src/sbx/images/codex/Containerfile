@@ -1,7 +1,9 @@
 FROM sbx/ubuntu:latest
 
 USER root
-RUN curl -fsSL --proto '=https' -o /tmp/codex.tar.gz https://releases.openai.com/codex/releases/0.179.0/codex-package-aarch64-unknown-linux-musl.tar.gz \
+RUN --mount=type=secret,id=sbx-download-ca ca=/run/secrets/sbx-download-ca \
+    && if [ ! -f "$ca" ]; then ca=/etc/ssl/certs/ca-certificates.crt; fi \
+    && curl -fsSL --proto '=https' --cacert "$ca" --capath /etc/ssl/certs -o /tmp/codex.tar.gz https://releases.openai.com/codex/releases/0.179.0/codex-package-aarch64-unknown-linux-musl.tar.gz \
     && echo '2e03124a73bd05e332fca1d82beccdcdc05890ec3629fba919aa4044bec7d179  /tmp/codex.tar.gz' | sha256sum -c - \
     && mkdir -p /opt/codex \
     && tar --no-same-owner -xzf /tmp/codex.tar.gz -C /opt/codex \

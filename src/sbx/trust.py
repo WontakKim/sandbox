@@ -113,7 +113,7 @@ def resolve_generation(container: Path, state: int, name: str, profile: Profile 
     if base is None:
         if name not in BUILTIN_IMAGES:
             return None
-        base = build_image(container, state, name, load_builtin(name))
+        base = build_image(container, state, name, load_builtin(name), download_profile=profile)
     if profile is None:
         return base, base
     generation = current_variant(container, state, name, base, profile)

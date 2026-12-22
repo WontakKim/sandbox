@@ -143,9 +143,13 @@ If an interruption leaves a `:latest` update or use of a parent image recorded a
 
 ### Build with a CA profile
 
-[Check your profile](#check-local-ca-profiles) first. `sbx build codex -p company` (or `sbx build --profile company codex`) adds those public CAs to a **separate local image**. This works with packaged and compatible user images. It uses the current ordinary build, preparing it only if missing. To refresh the ordinary image first, run `sbx build codex --no-profile`. The profile never changes `sbx/codex:latest` or its parents.
+[Check your profile](#check-local-ca-profiles) first. `sbx build codex -p company` (or `sbx build --profile company codex`) installs those public CAs in a **separate local image**. This works with packaged and compatible user images. It reuses the ordinary build if available. To refresh the ordinary image first, run `sbx build codex --no-profile`.
 
-The final layer needs Ubuntu's `update-ca-certificates` and OpenSSL to install and verify the certificates. It can't help earlier downloads or clients that ignore the system trust store. Rebuild the variant after changing certificates or refreshing the ordinary image. Old images and caches can still contain previous certificates.
+If you select `claude` or `codex` directly and its ordinary image is missing, both `sbx build` and first launch also use the selected profile for that agent's HTTPS download. The download step mounts the CAs as a temporary BuildKit secret alongside Ubuntu's public roots. It verifies TLS and the pinned SHA-256 before installation. The profile stays out of the ordinary build context and image, so the same ordinary build can be reused with another profile or none.
+
+Parent builds and user recipes never receive this secret. If an extension needs a missing agent parent behind a TLS proxy, build the agent directly with the appropriate profile first. Without a profile, downloads use only Ubuntu's roots. `sbx` doesn't import host trust or bypass verification.
+
+The separate image needs Ubuntu's `update-ca-certificates` and OpenSSL to install and verify the certificates. Clients that ignore the system trust store may need their own setup. Rebuild the variant after changing certificates or refreshing the ordinary image. Old images and caches can still contain previous certificates.
 
 ## Install the helpers
 

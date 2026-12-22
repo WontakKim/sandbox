@@ -54,6 +54,7 @@ class BuildCase(unittest.TestCase):
         self.builder_calls = []
         self.builds = []
         self.expected_files = {}
+        self.expected_downloads = {}
         self.build_status = 0
         self.tags = []
         self.images = {}
@@ -85,7 +86,14 @@ class BuildCase(unittest.TestCase):
             self.assertNotIn("--push", args)
             self.assertEqual(args[6], "--tag")
             self.assertEqual(len(args), 9)
-            self.assertEqual(options["stdin"], subprocess.DEVNULL)
+            bundle = self.expected_downloads.pop(args[7].split(":")[0], None)
+            if bundle is None:
+                self.assertEqual(options["stdin"], subprocess.DEVNULL)
+                self.assertIsNone(options.get("input"))
+            else:
+                self.assertTrue(options.get("input") == bundle, "missing or incorrect download CA bundle")
+                self.assertIsNone(options.get("stdin"))
+            self.assertFalse("CERTIFICATE" in repr((command, options["env"])), "certificate in arguments or environment")
             self.assertNotIn("SSH_AUTH_SOCK", options["env"])
             self.assertNotIn("API_TOKEN", options["env"])
             self.builder_calls.append(list(map(str, args)))
