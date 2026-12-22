@@ -23,7 +23,10 @@ class Container:
         (self.root / "kernels").mkdir(exist_ok=True)
         (self.root / "kernels/default.kernel-arm64").touch()
         self.before = lambda args: None
+        self.studio_command = ["/bin/bash", "--noprofile"]
+        self.guest_commands = []
         self.status = 0
+        self.failed_stop_state = None
         self.transport = 0
         self.receipt = None
 
@@ -68,7 +71,7 @@ class Container:
                 child["config"]["Cmd"] = [agent]
             if agent == "studio":
                 startup = row["variants"][0]["config"]["config"]
-                startup["Cmd"] = ["/bin/bash", "--noprofile"]
+                startup["Cmd"] = self.studio_command
                 startup["Env"] = ["HOME=/home/sandbox", "PATH=/opt/tools:/bin"]
             tag(stage).write_text(json.dumps(row))
             return result(None)
@@ -116,6 +119,10 @@ class Container:
             path = self.root / ("vm-" + name)
             row = json.loads(path.read_text())
             assert row["status"]["state"] == ("running" if action == "stop" else "stopped")
+            if action == "stop" and self.failed_stop_state is not None:
+                row["status"]["state"] = self.failed_stop_state
+                path.write_text(json.dumps(row))
+                return subprocess.CompletedProcess(command, 9)
             if action == "delete":
                 path.unlink()
             else:
@@ -125,8 +132,9 @@ class Container:
         if args[:2] == ["exec", "-it"]:
             row = json.loads((self.root / ("vm-" + args[2])).read_text())
             assert row["status"]["state"] == "running"
-            nonce = args[args.index("-c") + 3]
+            nonce, *guest_command = args[args.index("-c") + 3:]
             assert nonce.isalnum()
+            self.guest_commands.append((args[2], guest_command))
             (self.root / nonce).write_text(f"{nonce} {self.status}\n")
             return subprocess.CompletedProcess(command, self.transport)
         if args[0] == "exec" and args[-2] == "receipt":
@@ -155,8 +163,8 @@ def run_cli():
     runtime.transport = int(os.environ.get("TRANSPORT", 0))
 
     def before(args):
-        if args[0] == os.environ.get("WAIT") and (args[0] != "exec" or args[1] == "-it"):
-            marker = runtime.root / os.environ["NAME"]
+        if args[0] in os.environ.get("WAIT", "").split() and (args[0] != "exec" or args[1] == "-it"):
+            marker = runtime.root / os.environ.get("NAME", args[0])
             marker.touch()
             deadline = time.monotonic() + 6
             while marker.exists():

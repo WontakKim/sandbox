@@ -88,13 +88,18 @@ class SessionTests(unittest.TestCase):
         self.assertIn("sbx build studio --no-profile", self.errors.getvalue())
         self.run_container.assert_not_called()
 
-    def test_built_user_command_and_nondefault_absolute_path_survive_recipe_removal(self):
+    def build_studio(self, command):
         recipe = self.home / ".sandbox/images/studio/Containerfile"
         for directory in (self.home / ".sandbox", recipe.parent.parent, recipe.parent):
-            directory.mkdir(mode=0o700)
-        recipe.write_text('FROM ubuntu:24.04\nUSER sandbox\nCMD ["/bin/bash", "--noprofile"]\n')
+            directory.mkdir(mode=0o700, exist_ok=True)
+        recipe.write_text(f"FROM ubuntu:24.04\nUSER sandbox\nCMD {json.dumps(command)}\n")
         recipe.chmod(0o600)
+        self.container.studio_command = command
         self.assertEqual(self.cli("build", "studio", "--no-profile"), 0)
+        return recipe
+
+    def test_built_user_command_and_nondefault_absolute_path_survive_recipe_removal(self):
+        recipe = self.build_studio(["/bin/bash", "--noprofile"])
         recipe.unlink()
         for _ in range(2):
             self.assertEqual(self.cli("studio", self.workspace), 0)
@@ -179,6 +184,25 @@ class SessionTests(unittest.TestCase):
         clients = [args for args in self.calls("exec") if args[1] == "-it"]
         self.assertEqual(len({args[-2] for args in clients}), 3)
         self.assertTrue(all(args[-1] == "/bin/bash" for args in clients))
+
+    def test_rebuild_changes_command_only_for_new_disks(self):
+        original = ["/bin/bash", "--noprofile"]
+        refreshed = ["/bin/sh", "-i"]
+        self.build_studio(original)
+        self.assertEqual(self.cli("studio", self.workspace), 0)
+        original_id = json.loads(self.disk().read_text())["id"]
+
+        self.build_studio(refreshed)
+        fresh = self.home / "fresh"
+        fresh.mkdir()
+        self.assertEqual(self.cli("studio", fresh), 0)
+        self.assertEqual(self.cli("studio", self.workspace), 0)
+
+        first, (fresh_id, command), resumed = self.container.guest_commands
+        self.assertEqual(first, (original_id, original))
+        self.assertNotEqual(fresh_id, original_id)
+        self.assertEqual(command, refreshed)
+        self.assertEqual(resumed, (original_id, original))
 
     def disk(self):
         path, = self.home.glob("vm-*")
@@ -360,24 +384,25 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(self.calls("stop", "delete"), [["stop", self.calls("start")[0][1]]])
 
     def test_stop_failure_reports_cleanup_and_preserves_guest_failure(self):
-        def fail_stop(args):
-            if args[0] == "stop":
-                raise SystemExit(9)
-
-        self.container.before = fail_stop
-        for code in (37, 0):
-            directory = self.home / str(code)
+        for code, state in ((37, "running"), (0, "running"), (37, "stopped"), (0, "stopped")):
+            directory = self.home / f"{code}-{state}"
             directory.mkdir()
             self.container.status = code
-            with self.subTest(code=code):
+            self.container.failed_stop_state = state
+            with self.subTest(code=code, state=state):
                 result = self.cli("ubuntu", directory)
                 self.assertNotEqual(result, 0)
                 if code:
                     self.assertEqual(result, code)
                 self.assertIn("cleanup", self.errors.getvalue())
+                name = self.calls("start")[-1][1]
+                self.assertEqual(self.cli("ls"), 0)
+                row, = (line for line in self.output.getvalue().splitlines() if name in line)
+                self.assertRegex(row, r"\bstop\b")
+                self.assertIn("unknown", row)
                 with self.assertRaisesRegex(SystemExit, "stop"):
                     self.cli("ubuntu", directory)
-        self.assertEqual(len(self.calls("stop")), 2)
+        self.assertEqual(len(self.calls("stop")), 4)
 
     def test_stop_idle_owned_disk_without_workspace_or_image(self):
         self.assertEqual(self.cli("ubuntu", self.workspace), 0)
@@ -451,14 +476,25 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(self.calls("start"), [["start", name]] * 2)
 
     def test_arrival_during_last_stop_waits_then_restarts_same_disk(self):
-        leaving = self.process("ubuntu", self.workspace, WAIT="stop", NAME="stopping")
-        barrier = self.wait_for(leaving, "stopping")
-        joining = self.process("ubuntu", self.workspace, WAIT="system", NAME="arrived")
-        self.wait_for(joining, "arrived").unlink()
-        barrier.unlink()
-        self.finish(leaving, 0)
-        self.finish(joining, 0)
+        leaving = self.process("ubuntu", self.workspace, WAIT="exec stop")
+        running = self.wait_for(leaving, "exec")
         name = self.calls("start")[0][1]
+        state = self.home / ".sandbox/state"
+        key = json.loads((state / f"{name}.json").read_text())["key"]
+        lock = state / f"{key}.lock"
+        with lock.open() as competitor:
+            running.unlink()
+            stopping = self.wait_for(leaving, "stop")
+            self.assertTrue(os.path.samefile(competitor.fileno(), lock))
+            with self.assertRaises(BlockingIOError):
+                fcntl.flock(competitor, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            joining = self.process("ubuntu", self.workspace, WAIT="system", NAME="arrived")
+            self.wait_for(joining, "arrived").unlink()
+            stopping.unlink()
+            self.finish(leaving, 0)
+            self.finish(joining, 0)
+            self.assertTrue(os.path.samefile(competitor.fileno(), lock))
+            fcntl.flock(competitor, fcntl.LOCK_SH | fcntl.LOCK_NB)
         self.assertEqual(self.calls("start", "stop"), [["start", name], ["stop", name]] * 2)
 
     def test_late_mutation_after_owner_death_never_unblocks_on_status_alone(self):
