@@ -1,6 +1,8 @@
+from contextlib import contextmanager
 import os
 import shutil
 import ssl
+import stat
 import subprocess
 import tempfile
 import unittest
@@ -32,6 +34,27 @@ KoZIzj0EAwIDSAAwRQIhALcEI47LQPF3WJAwDkhrUoCxUNi0bjVsZwMvYxaH9vyh
 AiAmWf77NLmxreSppH7MESZQOQ6zjPTQrJFtkhzCfPnpXQ==
 -----END CERTIFICATE-----
 """
+
+
+@contextmanager
+def simulate_owner(path, uid):
+    target = path.stat()
+
+    def with_owner(read_stat):
+        def get_status(*args, **kwargs):
+            info = read_stat(*args, **kwargs)
+            if not os.path.samestat(info, target):
+                return info
+            fields = list(info)
+            fields[stat.ST_UID] = uid
+            # The tuple alone omits nanosecond timestamps used to detect changes during capture.
+            metadata = {name: getattr(info, name) for name in dir(info) if name.startswith("st_")}
+            return os.stat_result(fields, metadata)
+
+        return get_status
+
+    with patch("os.stat", with_owner(os.stat)), patch("os.fstat", with_owner(os.fstat)):
+        yield
 
 
 class ProfileTests(unittest.TestCase):
@@ -134,7 +157,10 @@ class ProfileTests(unittest.TestCase):
 
     def test_rejects_trust_material_controlled_by_other_users(self):
         certs = self.create_profile()
-        for path in (self.profiles.parent, self.profiles, certs.parent, certs, certs / "root.crt"):
+        root = certs / "root.crt"
+        with simulate_owner(root, os.getuid()):
+            self.assertEqual(capture_profile("company").certificates, (("root.crt", CA),))
+        for path in (self.profiles.parent, self.profiles, certs.parent, certs, root):
             mode = path.stat().st_mode
             for permission in (0o020, 0o002):
                 with self.subTest(path=path, permission=permission):
@@ -144,8 +170,9 @@ class ProfileTests(unittest.TestCase):
                             capture_profile("company")
                     finally:
                         path.chmod(mode)
-        with patch("os.getuid", return_value=os.getuid() + 1), self.assertRaises(ValueError):
-            capture_profile("company")
+            with self.subTest("foreign owner", path=path), simulate_owner(path, os.getuid() + 1):
+                with self.assertRaises(ValueError):
+                    capture_profile("company")
 
     def test_certificates_must_be_regular_files_without_external_aliases(self):
         certs = self.create_profile()

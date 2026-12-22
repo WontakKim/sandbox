@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 from test_build import UBUNTU
 from test_launch import LaunchCase
-from test_profiles import CA
+from test_profiles import CA, simulate_owner
 from test_trust import TrustCase
 
 
@@ -100,8 +100,12 @@ class SelectionTests(LaunchCase, TrustCase):
                 self.config.chmod(mode)
                 self.assert_invalid_config()
         self.config.chmod(0o600)
-        with self.subTest("owner"), patch("os.getuid", return_value=os.getuid() + 1):
-            self.assert_invalid_config()
+        with simulate_owner(self.config, os.getuid()):
+            self.assertEqual(self.launch("build", "ubuntu"), 0)
+            self.assertEqual(self.launch("--ephemeral", "ubuntu", self.workspace), 37)
+        for path in (self.config.parent, self.config):
+            with self.subTest("foreign owner", path=path), simulate_owner(path, os.getuid() + 1):
+                self.assert_invalid_config()
         target = self.home / "other"
         self.config.rename(target)
         with self.subTest("hard link"):
