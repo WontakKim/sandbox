@@ -1,3 +1,4 @@
+import argparse
 from contextlib import redirect_stderr, redirect_stdout
 import fcntl
 import io
@@ -80,9 +81,15 @@ class BuildTests(unittest.TestCase):
             self.assertEqual(args[args.index("--platform") + 1], "linux/arm64")
             self.assertIsNone(options.get("stdout"))
             self.assertIsNone(options.get("stderr"))
-            context = Path(args[-1])
-            recipe = context / "Containerfile"
-            self.assertEqual(list(context.iterdir()), [recipe])
+            cwd = Path(options.get("cwd") or ".")
+            context = (cwd / args[-1]).resolve()
+            staged = context / "Containerfile"
+            self.assertEqual(list(context.iterdir()), [staged])
+            parser = argparse.ArgumentParser(allow_abbrev=False)
+            parser.add_argument("-f", "--file", type=Path, default=staged)
+            build, _ = parser.parse_known_args(map(os.fspath, args[1:-1]))
+            recipe = cwd / build.file
+            self.assertEqual(recipe.resolve(), staged)
             self.assertEqual(stat.S_IMODE(context.stat().st_mode), 0o700)
             self.assertEqual(stat.S_IMODE(recipe.stat().st_mode), 0o600)
             stage = args[args.index("--tag") + 1]
@@ -220,7 +227,7 @@ class BuildTests(unittest.TestCase):
                 locks = [p for p in self.state.glob("*.lock") if p.name != "startup.lock"]
                 self.assertEqual(len(locks), 1)
                 with locks[0].open() as competitor, self.assertRaises(BlockingIOError):
-                    fcntl.flock(competitor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(competitor, fcntl.LOCK_SH | fcntl.LOCK_NB)
             return self.container(command, **options)
 
         with patch("subprocess.run", side_effect=check_locks):
