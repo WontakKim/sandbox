@@ -381,6 +381,20 @@ class SandboxTests(unittest.TestCase):
         self.assertNotIn("Traceback", result.stderr)
         self.assertFalse((self.home / ".sandbox").exists())
 
+    def test_management_verbs_as_directories_require_an_escape(self):
+        self.install_container()
+        for verb in ("ls", "shell", "stop", "rm", "images", "profiles", "build"):
+            (self.root / verb).mkdir()
+            for args in [(verb, "--ephemeral"), ("--ephemeral", verb)]:
+                with self.subTest(args=args):
+                    self.assertNotEqual(self.launch(*args).returncode, 0)
+                    self.assertEqual(self.calls(), [])
+        for args in [("./ls",), ("--", "ls"), ("--ephemeral", "--", "ls")]:
+            with self.subTest(args=args):
+                result = self.launch(*args)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assert_workspace_mount(result, self.calls()[-1], self.root / "ls")
+
     def test_rejects_invalid_launch_arguments_before_accessing_container(self):
         self.install_container()
         for arguments in [

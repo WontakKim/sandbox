@@ -1,6 +1,6 @@
 # sbx
 
-Open an interactive Bash shell in a fresh Ubuntu 24.04 ARM64 VM on an Apple Silicon Mac. Each invocation shares exactly one directory at `/workspace`, where the shell starts.
+Open Bash, Claude Code or Codex in a fresh Linux ARM64 VM on an Apple Silicon Mac. Each invocation shares exactly one directory at `/workspace`, where the session starts.
 
 **The directory is writable, not a copy.** Changes and deletions affect your Mac immediately and survive exit. Choose a project directory without secrets. `sbx` doesn't automatically share your environment, credentials or SSH agent, but files inside the selected directory are accessible to the guest. `sbx` refuses to share `~/.sandbox`, anything inside it or any directory that contains it (including your home), even before first use. `~/.sandbox` must not be a symlink.
 
@@ -18,9 +18,21 @@ sbx ./src
 sbx ~/Projects/example
 ```
 
-Disposable Bash sessions are currently the default. To request one explicitly, run `sbx --ephemeral .` or `sbx . --ephemeral`.
+With just a directory, `sbx` currently opens disposable Bash in stock Ubuntu 24.04. Request it explicitly with `sbx --ephemeral .` or `sbx . --ephemeral`. Escape command names used as directories, for example `sbx ./ls` or `sbx -- ls`.
 
-Type `exit` or press Ctrl+D to remove the VM and return to your terminal. Files outside `/workspace` in the VM are disposable. Each session uses Apple Container's default CPU, memory and networking. Guest internet access depends on the host and Container network. If a session is forcibly killed, check `container list --all` for a leftover `sbx-` session before removing only its exact ID.
+To use a managed image instead, specify `--ephemeral` exactly once. First use builds missing packaged images, including any required parent, so the [build requirements](#build-a-local-image) apply. Each example starts a separate VM as the non-root `sandbox` user:
+
+```sh
+sbx --ephemeral ubuntu .   # Bash with the packaged tools
+sbx claude --ephemeral .   # Claude Code
+sbx codex . --ephemeral    # Codex
+```
+
+For a [trusted user image](#inspect-image-definitions-and-build-records), build it explicitly first. For example, run `sbx build codex-java --no-profile`, then `sbx --ephemeral codex-java .`. Launch uses the recorded command from the ordinary build, not a new or edited recipe. Rebuild after changes. Profile variants are currently build-only.
+
+The launcher checks the selected build and the new VM's image and mount before starting the command. It won't switch to stock Bash if verification fails. Sign in to agents inside the guest; guest-local logins disappear with the VM.
+
+Exit the agent or close Bash with `exit` or Ctrl+D to remove the VM and return to your terminal. Files outside `/workspace` in the VM are disposable. Each session uses Apple Container's default CPU, memory and networking. Guest internet access depends on the host and Container network. If a session is forcibly killed, check `container list --all` for a leftover `sbx-` session before removing only its exact ID.
 
 Run the CLI tests without launching VMs: `uv run python -m unittest discover -s tests -v`.
 

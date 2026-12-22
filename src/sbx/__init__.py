@@ -11,10 +11,11 @@ import sys
 import termios
 from uuid import uuid4
 
-from .build import build_image, current_image, load_builtin
+from .build import build_image, current_image, load_builtin, verify_generation
 from .definitions import list_images, load_definition
 from .profiles import capture_profile, list_profiles
-from .settings import BUILTIN_IMAGES
+from .runtime import Instance, cleanup_disposable
+from .settings import BUILTIN_IMAGES, MANAGEMENT_VERBS, validate_user_name
 from .state import state_lock
 from .trust import build_variant
 
@@ -66,6 +67,26 @@ def restore_terminal(terminal: list | None, is_blocking: bool) -> bool:
     return not errors
 
 
+def read_terminal() -> tuple[list | None, bool]:
+    try:
+        terminal = termios.tcgetattr(0) if os.isatty(0) else None
+        return terminal, os.get_blocking(0)
+    except (termios.error, OSError) as error:
+        raise SystemExit(f"sbx: cannot read terminal settings: {error}") from None
+
+
+def run_interactive(command: list, workspace: Path, settings: tuple[list | None, bool]) -> int:
+    try:
+        code = subprocess.run(command, cwd=workspace).returncode
+    finally:
+        is_restored = restore_terminal(*settings)
+    if code < 0:
+        raise SystemExit(128 - code)
+    if code == 0 and not is_restored:
+        return 1
+    return code
+
+
 def run_shell(container: Path, workspace: Path) -> int:
     name = f"sbx-{uuid4().hex}"
     # Resolve `.` in the child so path characters never enter --mount's grammar.
@@ -76,22 +97,9 @@ def run_shell(container: Path, workspace: Path) -> int:
         "--workdir", "/workspace",
         "ubuntu:24.04", "/bin/bash",
     ]
+    settings = read_terminal()
     try:
-        terminal = termios.tcgetattr(0) if os.isatty(0) else None
-        is_blocking = os.get_blocking(0)
-    except (termios.error, OSError) as error:
-        raise SystemExit(f"sbx: cannot read terminal settings: {error}") from None
-
-    try:
-        try:
-            code = subprocess.run(command, cwd=workspace).returncode
-        finally:
-            is_restored = restore_terminal(terminal, is_blocking)
-        if code < 0:
-            raise SystemExit(128 - code)
-        if code == 0 and not is_restored:
-            return 1
-        return code
+        return run_interactive(command, workspace, settings)
     except SystemExit:
         # --rm removes a stopped VM, but losing the TTY client may leave it running.
         subprocess.run([container, "delete", "--force", name], stdout=subprocess.DEVNULL)
@@ -108,6 +116,8 @@ def resolve_workspace(directory: str, parser: argparse.ArgumentParser) -> tuple[
         identity = workspace.stat()
         if not directory or not stat.S_ISDIR(identity.st_mode):
             parser.error(f"not a directory: {directory!r}")
+        if not os.access(workspace, os.X_OK):
+            parser.error(f"cannot enter directory: {directory!r}")
 
         home = Path.home().resolve(strict=True)
         private_root = None
@@ -124,6 +134,12 @@ def resolve_workspace(directory: str, parser: argparse.ArgumentParser) -> tuple[
     return workspace, identity
 
 
+def recheck_workspace(directory: str, workspace: Path, identity: os.stat_result, parser: argparse.ArgumentParser) -> None:
+    current, current_identity = resolve_workspace(directory, parser)
+    if current != workspace or not os.path.samestat(identity, current_identity):
+        parser.error("workspace directory changed during setup")
+
+
 def main() -> int:
     if len(sys.argv) > 1 and sys.argv[1] in ("images", "profiles"):
         parser = argparse.ArgumentParser(prog=f"sbx {sys.argv[1]}")
@@ -138,7 +154,8 @@ def main() -> int:
             print(name)
         return 0
 
-    if sys.argv[1:2] == ["build"]:
+    is_build = sys.argv[1:2] == ["build"]
+    if is_build:
         parser = argparse.ArgumentParser(prog="sbx build", allow_abbrev=False)
         parser.add_argument("image", help="packaged or trusted local image name")
         selection = parser.add_mutually_exclusive_group()
@@ -155,16 +172,37 @@ def main() -> int:
         except (OSError, ValueError) as error:
             parser.error(f"cannot load user image {image!r}: {error}")
     else:
-        image = None
         parser = argparse.ArgumentParser(
             prog="sbx", allow_abbrev=False,
             epilog="Use sbx images to list definitions and build records, sbx profiles to list "
                    "local CA profiles, or sbx build IMAGE to build a packaged or trusted user image."
         )
-        parser.add_argument("--ephemeral", action="store_true", help="open Bash in a disposable VM")
+        parser.add_argument("--ephemeral", action="count", default=0,
+                            help="run in a disposable VM (required for a named image)")
+        parser.add_argument("image", nargs="?", help="ubuntu, claude, codex or a previously built user image")
         parser.add_argument("directory")
-        directory = parser.parse_args().directory
-        _, identity = resolve_workspace(directory, parser)
+        args = sys.argv[1:]
+        # Python 3.11's intermixed parser drops -- before the first positional.
+        if "--" in args and all(arg.startswith("-") for arg in args[:args.index("--")]):
+            options = parser.parse_args(args)
+        else:
+            options = parser.parse_intermixed_args(args)
+        if options.ephemeral > 1:
+            parser.error("specify --ephemeral only once")
+        image = options.image
+        if image is not None and not options.ephemeral:
+            parser.error("specify --ephemeral to launch a named image")
+        directory = options.directory
+        if not image and directory in MANAGEMENT_VERBS and sys.argv[-2:] != ["--", directory]:
+            parser.error(f"reserved command: {directory}; use ./{directory} for a directory")
+        workspace, identity = resolve_workspace(directory, parser)
+        if image is not None and image not in BUILTIN_IMAGES:
+            try:
+                validate_user_name(image)
+                if not (Path.home() / ".sandbox/state" / f"image-{image}.json").is_file():
+                    parser.error(f"no recorded build; run `sbx build {image} --no-profile` first")
+            except (OSError, ValueError) as error:
+                parser.error(f"cannot select user image {image!r}: {error}")
 
     executable = shutil.which("container")
     if not executable:
@@ -172,10 +210,12 @@ def main() -> int:
     container = Path(executable).absolute()
     for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
         signal.signal(signum, on_termination)
+    instance = None
+    code = None
     try:
         with state_lock("startup"):
             prepare_runtime(container)
-        if image:
+        if is_build:
             with state_lock("images") as state:
                 if profile is None:
                     build_image(container, state, image, definition)
@@ -185,9 +225,25 @@ def main() -> int:
                         base = build_image(container, state, image, definition)
                     build_variant(container, state, image, base, profile)
             return 0
-        workspace, current_identity = resolve_workspace(directory, parser)
-        if not os.path.samestat(identity, current_identity):
-            parser.error("workspace directory changed during setup")
-        return run_shell(container, workspace)
+        if not image:
+            recheck_workspace(directory, workspace, identity, parser)
+            return run_shell(container, workspace)
+        with state_lock("images") as state:
+            generation = current_image(container, state, image)
+            if generation is None:
+                if image not in BUILTIN_IMAGES:
+                    parser.error(f"no recorded build; run `sbx build {image} --no-profile` first")
+                generation = build_image(container, state, image, load_builtin(image))
+            recheck_workspace(directory, workspace, identity, parser)
+            instance = Instance(f"sbx-{uuid4().hex}", uuid4().hex, workspace, generation)
+            instance.create(container)
+            verify_generation(container, image, generation)
+        recheck_workspace(directory, workspace, identity, parser)
+        command = [container, "start", "--attach", "--interactive", instance.name]
+        code = run_interactive(command, workspace, read_terminal())
+        return code
     except OSError as error:
         raise SystemExit(f"sbx: cannot launch container: {error}") from None
+    finally:
+        if instance is not None and code != 0:
+            cleanup_disposable(container, instance)
