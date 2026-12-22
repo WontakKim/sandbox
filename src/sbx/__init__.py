@@ -7,9 +7,11 @@ import shutil
 import signal
 import stat
 import subprocess
+import sys
 import termios
 from uuid import uuid4
 
+from .profiles import list_profiles
 from .state import state_lock
 
 
@@ -119,7 +121,18 @@ def resolve_workspace(directory: str, parser: argparse.ArgumentParser) -> tuple[
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(prog="sbx")
+    if sys.argv[1:2] == ["profiles"]:
+        parser = argparse.ArgumentParser(prog="sbx profiles")
+        parser.parse_args(sys.argv[2:])
+        try:
+            names = list_profiles()
+        except (OSError, ValueError) as error:
+            parser.error(f"cannot list profiles: {error}")
+        for name in names:
+            print(name)
+        return 0
+
+    parser = argparse.ArgumentParser(prog="sbx", epilog="Use sbx profiles to list local CA profiles.")
     parser.add_argument("directory")
     directory = parser.parse_args().directory
     _, identity = resolve_workspace(directory, parser)

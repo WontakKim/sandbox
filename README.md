@@ -21,3 +21,12 @@ sbx ~/Projects/example
 Type `exit` or press Ctrl+D to remove the VM and return to your terminal. Files outside `/workspace` in the VM are disposable. Each session uses Apple Container's default CPU, memory and networking. Guest internet access depends on the host and Container network. If a session is forcibly killed, check `container list --all` for a leftover `sbx-` session before removing only its exact ID.
 
 Run the CLI tests without launching VMs: `uv run python -m unittest discover -s tests -v`.
+
+## Check local CA profiles
+
+`sbx profiles` validates local profiles and prints one name per line, without starting Container, displaying certificates or adding trust. No profiles means no output. If any profile is invalid, fix the reported problem and rerun the command. To open a directory named `profiles`, use `sbx ./profiles` or `sbx -- profiles`.
+
+Only use public CA certificates whose source you have verified. A successful check does not establish that a CA is trustworthy. Never put private keys, credentials or other files in a profile.
+
+- Put one or more `.crt` files in `~/.sandbox/profiles/company/certs/`, one PEM CA certificate per file. Replace `company` with up to 63 lowercase ASCII letters, digits or internal hyphens. Command names, `ubuntu`, `claude`, `codex` and names starting with `sbx-` are reserved.
+- Start filenames with a letter or digit and use only ASCII letters, digits, dots, underscores and hyphens. Names must differ by more than case. Use regular files, not links. You must own the files and directories from `~/.sandbox` down; group and others must not have write permission.
