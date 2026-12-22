@@ -40,9 +40,29 @@ private func prepare(id: String, token: String, created: Int) async throws -> Co
     return config
 }
 
-private func exportImage(
-    config: ContainerConfiguration, stage: String, context: URL, directory: URL, secrets: [String: Data]
-) async throws {
+struct BuildRequest {
+    let stage: String
+    private let context: URL
+    private let secrets: [String: Data]
+
+    init(stage: String, contextPath: String, input: FileHandle) throws {
+        secrets = try downloadSecrets(from: input, stage: stage)
+        self.stage = "docker.io/" + stage
+        context = URL(fileURLWithPath: contextPath)
+    }
+
+    func configuration(buildID: String) throws -> Builder.BuildConfig {
+        Builder.BuildConfig(
+            buildID: buildID, contentStore: RemoteContentStoreClient(), buildArgs: [], secrets: secrets, ssh: "",
+            contextDir: context.path, dockerfile: try Data(contentsOf: context.appendingPathComponent("Containerfile")),
+            dockerignore: nil, labels: [], noCache: false, platforms: [platform], terminal: nil, tags: [stage],
+            target: "", quiet: false, exports: [try Builder.BuildExport(from: "type=oci")],
+            cacheIn: [], cacheOut: [], pull: false, containerSystemConfig: system
+        )
+    }
+}
+
+private func exportImage(config: ContainerConfiguration, request: BuildRequest, directory: URL) async throws {
     let id = config.id
     let buildID = UUID().uuidString
     let guest = "/var/lib/container-builder-shim/exports/\(buildID)"
@@ -55,14 +75,7 @@ private func exportImage(
     let builder = try await Builder(socket: socket, group: MultiThreadedEventLoopGroup.singleton,
                                     logger: Logger(label: "sbx-builder"))
     _ = try await builder.info()
-    let build = Builder.BuildConfig(
-        buildID: buildID, contentStore: RemoteContentStoreClient(), buildArgs: [], secrets: secrets, ssh: "",
-        contextDir: context.path, dockerfile: try Data(contentsOf: context.appendingPathComponent("Containerfile")),
-        dockerignore: nil, labels: [], noCache: false, platforms: [platform], terminal: nil, tags: [stage],
-        target: "", quiet: false, exports: [try Builder.BuildExport(from: "type=oci")],
-        cacheIn: [], cacheOut: [], pull: false, containerSystemConfig: system
-    )
-    try await builder.build(build)
+    try await builder.build(request.configuration(buildID: buildID))
     try await verifyBuilder(client.get(id: id), expected: config, status: .running)
     try await client.copyOut(id: id, source: guest + "/out.tar", destination: directory.appendingPathComponent("out.tar").path)
     let cleanup = try await client.createProcess(
@@ -87,9 +100,8 @@ package func runBuilder(_ args: [String]) async throws {
           args[8].wholeMatch(of: #/sbx/[a-z0-9-]+:(?:[0-9a-f]{64}-)?[0-9a-f]{32}/#) != nil else {
         throw BuildError("expected a private builder invocation from sbx")
     }
-    let secrets = try downloadSecrets(from: .standardInput, stage: args[8])
-    let stage = "docker.io/" + args[8]
-    let context = URL(fileURLWithPath: args[9])
+    let request = try BuildRequest(stage: args[8], contextPath: args[9], input: .standardInput)
+    let stage = request.stage
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
     defer { try? FileManager.default.removeItem(at: directory) }
@@ -112,7 +124,7 @@ package func runBuilder(_ args: [String]) async throws {
         try network.run()
         try waitForNetwork(output.fileHandleForReading, timeout: 35)
         guard network.isRunning else { throw BuildError("sbx-network exited during setup") }
-        try await exportImage(config: config, stage: stage, context: context, directory: directory, secrets: secrets)
+        try await exportImage(config: config, request: request, directory: directory)
         guard network.isRunning else { throw BuildError("sbx-network exited during build") }
     } catch {
         try await stop(config)

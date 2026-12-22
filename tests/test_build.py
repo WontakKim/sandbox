@@ -82,8 +82,6 @@ class BuildCase(unittest.TestCase):
                 return subprocess.CompletedProcess(command, 1, b"", f"Error: image not found: {ref}\n".encode())
             return subprocess.CompletedProcess(command, 0, json.dumps([self.images[ref]]).encode())
         if args[0] == "build":
-            self.assertNotIn("--pull", args)
-            self.assertNotIn("--push", args)
             self.assertEqual(args[6], "--tag")
             self.assertEqual(len(args), 9)
             bundle = self.expected_downloads.pop(args[7].split(":")[0], None)

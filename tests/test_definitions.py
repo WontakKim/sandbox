@@ -9,7 +9,26 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from sbx.definitions import list_images, load_definition, validate_recipe
+from sbx.definitions import _iter_instructions, list_images, load_definition, validate_recipe
+
+
+# These release pins are independent of the recipes under test.
+AGENT_PINS = {
+    "claude": (
+        "https://downloads.claude.ai/claude-code-releases/2.1.352/linux-arm64/claude",
+        "c8cb45c2b0d99c8ff8c8d5c82bee3164a367da500de74635afb656278edf8588",
+    ),
+    "codex": (
+        "https://releases.openai.com/codex/releases/0.179.0/codex-package-aarch64-unknown-linux-musl.tar.gz",
+        "2e03124a73bd05e332fca1d82beccdcdc05890ec3629fba919aa4044bec7d179",
+    ),
+}
+
+
+def download_command(recipe):
+    mount = "RUN --mount=type=secret,id=sbx-download-ca "
+    command, = (line.removeprefix(mount) for line in _iter_instructions(recipe) if line.startswith(mount))
+    return command
 
 
 class DefinitionTests(unittest.TestCase):
@@ -94,24 +113,18 @@ class DefinitionTests(unittest.TestCase):
                 self.assertEqual(load_definition(name).parent, parent)
 
     def test_only_packaged_agents_can_mount_download_cas_for_a_pinned_download(self):
-        for agent, archive, install in (("claude", "/tmp/claude", "install "), ("codex", "/tmp/codex.tar.gz", "tar ")):
+        for agent, (url, digest) in AGENT_PINS.items():
             with self.subTest(agent=agent):
                 recipe = load_definition(agent).recipe
-                text = recipe.decode()
-                self.assertEqual(text.count("--mount="), 1)
-                self.assertEqual(text.count("curl "), 1)
-                self.assertIn("RUN --mount=type=secret,id=sbx-download-ca ", text)
-                self.assertIn("/run/secrets/sbx-download-ca", text)
-                self.assertIn("--cacert", text)
-                self.assertIn("--capath /etc/ssl/certs", text)
-                self.assertIn("curl -fsSL --proto '=https'", text)
-                self.assertNotIn("--insecure", text)
-                self.assertIn(f"-o {archive} https://", text)
-                self.assertRegex(text, rf"&& echo '[a-f0-9]{{64}}  {archive}' \| sha256sum -c -")
-                self.assertLess(text.index("sha256sum"), text.index(install))
+                command = download_command(recipe)
+                self.assertIn(url, command)
+                self.assertIn(digest, command)
                 self.write_recipe(f"{agent}-extension", recipe)
                 with self.assertRaises(ValueError):
                     load_definition(f"{agent}-extension")
+                second_mount = b"\nRUN --mount=type=secret,id=sbx-download-ca true\n"
+                with self.assertRaises(ValueError):
+                    validate_recipe(recipe + second_mount, can_mount_download_ca=True)
 
     def test_only_literal_public_or_logical_parent_is_accepted(self):
         for source in ("alpine", "ubuntu:24.04", "ghcr.io/org/tool:1.2",

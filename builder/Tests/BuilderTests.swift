@@ -22,22 +22,55 @@ private let image = ImageDescription(
     #expect(throws: BuildError.self) { try verifyShim(reference: "other:latest", manifests: [official]) }
 }
 
+@Test func appleBuildUsesCheckedContextAndLocalOCIExport() throws {
+    let context = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: context, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(at: context) }
+    let recipe = Data("FROM sbx/ubuntu:latest\n# checked \(UUID().uuidString)\n".utf8)
+    try recipe.write(to: context.appendingPathComponent("Containerfile"))
+    let stage = "sbx/codex:" + String(repeating: "b", count: 32)
+    let buildID = UUID().uuidString
+    let request = try BuildRequest(stage: stage, contextPath: context.path, input: .nullDevice)
+    let build = try request.configuration(buildID: buildID)
+    #expect(build.buildID == buildID)
+    #expect(build.contextDir == context.path)
+    #expect(build.dockerfile == recipe)
+    #expect(build.dockerignore == nil)
+    #expect(build.tags == ["docker.io/" + stage])
+    #expect(build.platforms == [Platform(arch: "arm64", os: "linux", variant: "v8")])
+    #expect(!build.pull)
+    #expect(build.exports.map(\.type) == ["oci"])
+    #expect(build.exports.allSatisfy { $0.destination == nil && $0.additionalFields.isEmpty })
+    #expect(build.cacheIn.isEmpty && build.cacheOut.isEmpty)
+    #expect(build.ssh.isEmpty)
+}
+
 @Test func downloadSecretsAreOnlyForOrdinaryAgentStages() throws {
+    let context = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: context, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(at: context) }
+    try Data("FROM sbx/ubuntu:latest\n".utf8).write(to: context.appendingPathComponent("Containerfile"))
     let bundle = Data("first\nsecond\n".utf8)
     let suffix = String(repeating: "a", count: 32)
-    func secrets(_ name: String, _ input: Data) throws -> [String: Data] {
+    func secrets(_ stage: String, _ input: Data) throws -> [String: Data] {
         let pipe = Pipe()
         try pipe.fileHandleForWriting.write(contentsOf: input)
         try pipe.fileHandleForWriting.close()
-        return try downloadSecrets(from: pipe.fileHandleForReading, stage: "sbx/\(name):\(suffix)")
+        let request = try BuildRequest(stage: stage, contextPath: context.path, input: pipe.fileHandleForReading)
+        let build = try request.configuration(buildID: UUID().uuidString)
+        #expect(build.buildArgs.isEmpty && build.labels.isEmpty)
+        return build.secrets
     }
     for name in ["claude", "codex"] {
-        #expect(try secrets(name, bundle) == ["sbx-download-ca": bundle])
-        #expect(try secrets(name, Data()).isEmpty)
+        let stage = "sbx/\(name):\(suffix)"
+        #expect(try secrets(stage, bundle) == ["sbx-download-ca": bundle])
+        #expect(try secrets(stage, Data()).isEmpty)
     }
-    for name in ["ubuntu", "codex-java", "sbx-trust"] {
-        #expect(throws: BuildError.self) { try secrets(name, bundle) }
-        #expect(try secrets(name, Data()).isEmpty)
+    let key = String(repeating: "b", count: 64)
+    for stage in ["sbx/ubuntu:\(suffix)", "sbx/codex-java:\(suffix)", "sbx/sbx-trust:\(suffix)",
+                  "sbx/sbx-trust:\(key)-\(suffix)", "sbx/codex:\(key)-\(suffix)"] {
+        #expect(throws: BuildError.self) { try secrets(stage, bundle) }
+        #expect(try secrets(stage, Data()).isEmpty)
     }
 }
 
