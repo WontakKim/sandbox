@@ -48,7 +48,7 @@ Run the CLI tests without launching VMs: `uv run python -m unittest discover -s 
 
 To test the actual guest port monitor and relay, run `uv run python -m unittest discover -s tests -p integration_publish.py -v` from the checkout. This separate test requires Container 1.8.0 running with its default kernel installed and `ubuntu:24.04` cached. It creates a disposable VM with a temporary workspace, exchanges binary data on Mac loopback and removes the VM.
 
-To test both packaged agent downloads offline, run `uv run --offline --frozen python -I -m unittest discover -s tests -p integration_download.py -v` with the same Container prerequisites. The test runs the download steps in a disposable VM with no network or host mounts. It substitutes local fixtures for HTTPS responses and checks CA selection, checksum failures and installation without running either agent.
+To test both packaged agent downloads offline, run `uv run --offline --frozen python -I -m unittest discover -s tests -p integration_download.py -v` with the same Container prerequisites plus the cached default init image `ghcr.io/apple/containerization/vminit:0.60.1`. The test runs the download steps in a disposable VM with no network or host mounts. It substitutes local fixtures for HTTPS responses and checks CA selection, checksum failures and installation without running either agent.
 
 ## Reach a development server from the Mac
 
