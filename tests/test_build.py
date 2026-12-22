@@ -249,10 +249,16 @@ class BuildTests(BuildCase):
 
     def test_user_child_consumes_only_the_verified_user_parent(self):
         self.write_recipe("base")
-        self.write_recipe("child", b"FROM sbx/base:latest\n")
+        recipe = b"FROM sbx/base:latest\n"
+        self.write_recipe("child", recipe)
         parent = "sbx/base:latest"
         self.assertEqual(self.build("base"), 0)
-        self.on_build = lambda stage: self.tag(parent, stage)
+
+        def inherit_parent(stage):
+            self.assertEqual(self.builds[-1][1], recipe)
+            self.tag(parent, stage)
+
+        self.on_build = inherit_parent
         self.assertEqual(self.build("child"), 0)
         self.images[parent] = image(parent, 99)
         with self.assertRaisesRegex(SystemExit, parent):
@@ -261,10 +267,12 @@ class BuildTests(BuildCase):
         self.assertEqual([target for _, target in self.tags], [parent, "sbx/child:latest"])
 
     def test_user_extension_prepares_missing_packaged_chain_and_inherits_agent_command(self):
-        self.write_recipe("java", b"FROM sbx/codex:latest\nENV LANGUAGE=java\n")
+        recipe = b"FROM sbx/codex:latest\nENV LANGUAGE=java\n"
+        self.write_recipe("java", recipe)
 
         def inherit_agent(stage):
             if stage.startswith("sbx/java:"):
+                self.assertEqual(self.builds[-1][1], recipe)
                 self.tag("sbx/codex:latest", stage)
 
         self.on_build = inherit_agent
