@@ -2,8 +2,10 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 from tempfile import TemporaryDirectory
+import time
 from uuid import uuid4
 
 from .definitions import FILE_NAME, Definition, load_definition
@@ -165,6 +167,37 @@ def current_image(container: Path, state: int, name: str) -> dict | None:
     return current
 
 
+def build_stage(container: Path, state: int, stage: str, context: str, parent: tuple[str, dict] | None = None) -> None:
+    """Use one private cache under the images lock, never Apple's shared builder."""
+    builder = shutil.which("sbx-builder")
+    network = shutil.which("sbx-network")
+    if not builder or not network:
+        raise SystemExit("sbx: install sbx-builder and sbx-network on PATH before building")
+    owner = read_state(state, "builder")
+    if owner is None:
+        owner = {"id": f"sbx-b-{uuid4().hex}", "token": uuid4().hex, "created": int(time.time())}
+        write_state(state, "builder", owner)
+    elif not (
+        set(owner) == {"id", "token", "created"}
+        and isinstance(owner["id"], str) and re.fullmatch(r"sbx-b-[a-f0-9]{32}", owner["id"])
+        and isinstance(owner["token"], str) and re.fullmatch(r"[a-f0-9]{32}", owner["token"])
+        and type(owner["created"]) is int and owner["created"] > 0
+    ):
+        raise SystemExit("sbx: invalid builder ownership record")
+    command = [
+        Path(builder).absolute(), "build", container, Path(network).absolute(),
+        owner["id"], owner["token"], str(owner["created"]), "--tag", stage, context,
+    ]
+    env = {key: os.environ[key] for key in ("HOME", "CFFIXED_USER_HOME", "TMPDIR") if key in os.environ}
+    if parent:
+        name, generation = parent
+        write_state(state, f"image-{name}", {"current": generation, "consumer": stage})
+    result = subprocess.run(command, env=env, stdin=subprocess.DEVNULL)
+    if parent and result.returncode >= 0:
+        write_state(state, f"image-{name}", {"current": generation})
+    check_status(result.returncode)
+
+
 def build_image(container: Path, state: int, name: str, definition: Definition) -> dict:
     latest = f"sbx/{name}:latest"
     previous = current_image(container, state, name)
@@ -189,15 +222,7 @@ def build_image(container: Path, state: int, name: str, definition: Definition) 
                 file.write(data)
                 # COPY installs root-owned files. The context itself remains private (0700).
                 os.fchmod(file.fileno(), 0o644)
-        if parent:
-            write_state(state, f"image-{definition.parent}", {"current": parent, "consumer": stage})
-        result = subprocess.run([
-            container, "build", "--platform", "linux/arm64", "--tag", stage,
-            "--file", path, context,
-        ], stdin=subprocess.DEVNULL)
-        if parent and result.returncode >= 0:
-            write_state(state, f"image-{definition.parent}", {"current": parent})
-        check_status(result.returncode)
+        build_stage(container, state, stage, context, (definition.parent, parent) if parent else None)
     identity = image_identity(inspect_image(container, stage), stage, name)
     if parent:
         if current_image(container, state, definition.parent) != parent:

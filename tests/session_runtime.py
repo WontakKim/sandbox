@@ -36,7 +36,7 @@ class Container:
 
     def __call__(self, command, **options):
         executable, *args = map(str, command)
-        assert executable == "/fake/container"
+        assert executable == ("/fake/sbx-builder" if args[0] == "build" else "/fake/container")
         with (self.root / "calls").open("a") as log:
             print(json.dumps(args), file=log)
         self.before(args)
@@ -70,7 +70,7 @@ class Container:
                 child["rootfs"]["diff_ids"] = parent["rootfs"]["diff_ids"] + ["sha256:" + "d" * 64]
                 child["config"]["Cmd"] = [agent]
             if agent == "sbx-trust":
-                parent = Path(option("--file")).read_text().splitlines()[0].split()[1]
+                parent = (Path(args[-1]) / "Containerfile").read_text().splitlines()[0].split()[1]
                 config = json.loads(tag(parent).read_text())["variants"][0]["config"]
                 config["rootfs"]["diff_ids"].append("sha256:" + "f" * 64)
                 row["variants"][0]["config"] = config
@@ -182,7 +182,7 @@ def run_cli():
 
     runtime.before = before
     with (
-        patch("shutil.which", return_value="/fake/container"),
+        patch("shutil.which", side_effect=lambda name: f"/fake/{name}"),
         patch("subprocess.run", side_effect=runtime), patch("subprocess.Popen", runtime.client),
     ):
         sys.exit(sbx.main())

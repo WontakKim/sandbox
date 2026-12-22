@@ -71,6 +71,8 @@ class TrustTests(TrustCase):
         self.assertFalse(context.exists())
         self.assertCountEqual(certificates.values(), [CA, second])
         stage, data = self.builds[-1]
+        self.assertEqual([call[call.index("--tag") + 1] for call in self.builder_calls], [parent, stage])
+        self.assertEqual(self.builder_calls[0][1:6], self.builder_calls[1][1:6])
         self.assertFalse(stage.startswith("sbx/ubuntu:"))
         recipe = data.decode()
         self.assertTrue(recipe.startswith(f"FROM {parent}\n"))

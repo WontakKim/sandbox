@@ -15,7 +15,6 @@ from sbx.state import state_lock
 
 CONTAINER = """
 import json
-import os
 from pathlib import Path
 import sys
 
@@ -28,9 +27,9 @@ if is_system or action == "run" or sys.argv[1:3] == ["exec", "-it"]:
     print(action, file=sys.stderr, flush=True)
     sys.stdin.readline()
 if not is_system and action != "run":
-    sys.path.insert(0, os.environ["TESTS"])
+    sys.path.insert(0, tests)
     from session_runtime import Container
-    result = Container()(["/fake/container", *sys.argv[1:]], cwd=Path.cwd())
+    result = Container()(["/fake/" + Path(sys.argv[0]).name, *sys.argv[1:]], cwd=Path.cwd())
     sys.stdout.buffer.write(result.stdout or b"")
     sys.stderr.buffer.write(result.stderr or b"")
     sys.exit(result.returncode)
@@ -54,16 +53,17 @@ class StartupTests(unittest.TestCase):
         self.state = self.private / "state"
         self.lock = self.state / "startup.lock"
         executable = self.root / "container"
-        executable.write_text(f"#!{sys.executable} -I\n" + CONTAINER)
+        executable.write_text(f"#!{sys.executable} -I\ntests = {str(Path(__file__).parent)!r}\n" + CONTAINER)
         executable.chmod(0o755)
+        for name in ("sbx-builder", "sbx-network"):
+            (self.root / name).symlink_to(executable)
 
     def launch(self, project, *options):
         workspace = self.root / project
         workspace.mkdir()
         process = self.enterContext(subprocess.Popen(
             [shutil.which("sbx"), ".", *options], cwd=workspace,
-            env={"HOME": str(self.home), "PATH": str(self.root), "TMPDIR": str(self.root),
-                 "TESTS": str(Path(__file__).parent)},
+            env={"HOME": str(self.home), "PATH": str(self.root), "TMPDIR": str(self.root)},
             stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
         ))
         self.addCleanup(process.kill)

@@ -23,7 +23,7 @@ class SessionTests(unittest.TestCase):
         self.workspace = self.home / "work $HOME ;'x,readonly=1"
         self.workspace.mkdir()
         self.enterContext(patch.dict(os.environ, HOME=str(self.home)))
-        self.enterContext(patch("shutil.which", return_value="/fake/container"))
+        self.enterContext(patch("shutil.which", side_effect=lambda name: f"/fake/{name}"))
         self.enterContext(patch("signal.signal"))
         self.container = Container()
         self.run_container = self.enterContext(patch("subprocess.run", side_effect=self.container))

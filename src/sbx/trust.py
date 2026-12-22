@@ -2,11 +2,10 @@ from hashlib import sha256
 import os
 from pathlib import Path
 import re
-import subprocess
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
-from .build import build_image, check_status, current_image, image_identity, inspect_image, load_builtin, verify_layers
+from .build import build_image, build_stage, current_image, image_identity, inspect_image, load_builtin, verify_layers
 from .profiles import Profile
 from .settings import BUILTIN_IMAGES
 from .state import read_state, write_state
@@ -92,13 +91,8 @@ def build_variant(container: Path, state: int, name: str, base: dict, profile: P
             f"&& openssl verify -partial_chain -trusted /etc/ssl/certs/ca-certificates.crt {pattern}\n"
             "USER sandbox\n"
         )
-        path = directory / "Containerfile"
-        _write_input(path, recipe.encode())
-        result = subprocess.run([
-            container, "build", "--platform", PLATFORM, "--tag", stage,
-            "--file", path, context,
-        ], stdin=subprocess.DEVNULL)
-        check_status(result.returncode)
+        _write_input(directory / "Containerfile", recipe.encode())
+        build_stage(container, state, stage, context)
     identity = _variant_identity(container, name, base, stage)
     if current_image(container, state, name) != base:
         raise SystemExit(f"sbx: ordinary image changed: {name}")

@@ -1,4 +1,3 @@
-import argparse
 from contextlib import redirect_stderr, redirect_stdout
 import fcntl
 import io
@@ -48,10 +47,11 @@ class BuildCase(unittest.TestCase):
         (self.home / "kernels").mkdir()
         (self.home / "kernels/default.kernel-arm64").touch()
         self.enterContext(patch.dict(os.environ, HOME=str(self.home)))
-        self.enterContext(patch("shutil.which", return_value="/fake/container"))
+        self.enterContext(patch("shutil.which", side_effect=lambda name: f"/fake/{name}"))
         self.enterContext(patch("signal.signal"))
         self.enterContext(patch("subprocess.run", side_effect=self.container))
         self.calls = []
+        self.builder_calls = []
         self.builds = []
         self.expected_files = {}
         self.build_status = 0
@@ -64,7 +64,7 @@ class BuildCase(unittest.TestCase):
 
     def container(self, command, **options):
         executable, *args = command
-        self.assertEqual(str(executable), "/fake/container")
+        self.assertEqual(str(executable), "/fake/sbx-builder" if args[0] == "build" else "/fake/container")
         self.calls.append(args)
         if args == ["system", "status", "--format", "json"]:
             result = {"status": "running", "paths": {"appRoot": str(self.home)}}
@@ -83,18 +83,17 @@ class BuildCase(unittest.TestCase):
         if args[0] == "build":
             self.assertNotIn("--pull", args)
             self.assertNotIn("--push", args)
-            self.assertEqual(args[args.index("--platform") + 1], "linux/arm64")
+            self.assertEqual(args[6], "--tag")
+            self.assertEqual(len(args), 9)
+            self.assertEqual(options["stdin"], subprocess.DEVNULL)
+            self.assertNotIn("SSH_AUTH_SOCK", options["env"])
+            self.assertNotIn("API_TOKEN", options["env"])
+            self.builder_calls.append(list(map(str, args)))
             self.assertIsNone(options.get("stdout"))
             self.assertIsNone(options.get("stderr"))
-            cwd = Path(options.get("cwd") or ".")
-            context = (cwd / args[-1]).resolve()
-            staged = context / "Containerfile"
+            context = Path(args[-1]).resolve()
+            recipe = context / "Containerfile"
             self.check_context(context)
-            parser = argparse.ArgumentParser(allow_abbrev=False)
-            parser.add_argument("-f", "--file", type=Path, default=staged)
-            build, _ = parser.parse_known_args(map(os.fspath, args[1:-1]))
-            recipe = cwd / build.file
-            self.assertEqual(recipe.resolve(), staged)
             self.assertEqual(stat.S_IMODE(context.stat().st_mode), 0o700)
             self.assertEqual(stat.S_IMODE(recipe.stat().st_mode), 0o600)
             stage = args[args.index("--tag") + 1]
@@ -147,6 +146,39 @@ class BuildCase(unittest.TestCase):
 
 
 class BuildTests(BuildCase):
+    def test_builds_use_a_private_builder_with_no_host_secrets(self):
+        with patch.dict(os.environ, SSH_AUTH_SOCK="private", API_TOKEN="private"):
+            self.assertEqual(self.build("ubuntu"), 0)
+            self.assertEqual(self.build("ubuntu"), 0)
+        self.assertEqual(len(self.builder_calls), 2)
+        first, second = self.builder_calls
+        self.assertEqual(first[1:3], ["/fake/container", "/fake/sbx-network"])
+        self.assertRegex(first[3], r"^sbx-b-[a-f0-9]{32}$")
+        self.assertRegex(first[4], r"^[a-f0-9]{32}$")
+        self.assertEqual(first[1:6], second[1:6])
+        self.assertNotEqual(self.builds[0][0], self.builds[1][0])
+
+    def test_missing_helpers_cannot_fall_back_or_pin_a_parent(self):
+        self.assertEqual(self.build("ubuntu"), 0)
+        for missing in ("sbx-builder", "sbx-network"):
+            with self.subTest(missing=missing), patch("shutil.which", side_effect=lambda name: (
+                None if name == missing else f"/fake/{name}"
+            )), self.assertRaisesRegex(SystemExit, missing):
+                self.build("codex")
+        self.assertEqual(len(self.builds), 1)
+        self.assertEqual(self.build("ubuntu"), 0)
+
+    def test_invalid_builder_record_cannot_select_a_different_container(self):
+        self.assertEqual(self.build("ubuntu"), 0)
+        path = self.state / "builder.json"
+        owner = json.loads(path.read_bytes())
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        for change in ({"id": "buildkit"}, {"token": ""}, {"created": "invalid"}):
+            path.write_text(json.dumps(owner | change))
+            with self.subTest(change=change), self.assertRaisesRegex(SystemExit, "builder"):
+                self.build("ubuntu")
+        self.assertEqual(len(self.builds), 1)
+
     def test_build_and_refresh_trusted_user_recipe(self):
         path = self.write_recipe("dev")
         self.assertEqual(self.build("dev"), 0)
@@ -358,7 +390,7 @@ class BuildTests(BuildCase):
 
     def test_inventory_does_not_report_an_unsafe_or_invalid_record_as_a_build(self):
         self.assertEqual(self.build("ubuntu"), 0)
-        record, = self.state.glob("*.json")
+        record, = self.state.glob("image-*.json")
         self.calls.clear()
         for change in ("directory", "file", "invalid"):
             self.state.chmod(0o755 if change == "directory" else 0o700)
@@ -535,7 +567,7 @@ class BuildTests(BuildCase):
 
     def test_unsafe_ownership_record_cannot_authorize_replacement(self):
         self.assertEqual(self.build("ubuntu"), 0)
-        record, = self.state.glob("*.json")
+        record, = self.state.glob("image-*.json")
         record.chmod(0o644)
         with self.assertRaisesRegex(SystemExit, "0600"):
             self.build("ubuntu")
@@ -547,7 +579,7 @@ class BuildTests(BuildCase):
 
     def test_directory_instead_of_ownership_record_does_not_leak_handles(self):
         self.assertEqual(self.build("ubuntu"), 0)
-        record, = self.state.glob("*.json")
+        record, = self.state.glob("image-*.json")
         record.unlink()
         record.mkdir()
         before = set(os.listdir("/dev/fd"))
@@ -625,7 +657,7 @@ class BuildTests(BuildCase):
         self.on_tag = lambda source, target: 1
         with self.assertRaises(SystemExit):
             self.build("ubuntu")
-        path, = self.state.glob("*.json")
+        path, = self.state.glob("image-*.json")
         pending = json.loads(path.read_bytes())
         self.tag(UBUNTU, pending["candidate"]["stage"])
         pending["candidate"]["identity"] = pending["previous"]["identity"]
@@ -711,7 +743,7 @@ class BuildTests(BuildCase):
         with self.assertRaises(SystemExit):
             self.build("ubuntu")
         self.tag(*self.tags[-1])
-        path, = self.state.glob("*.json")
+        path, = self.state.glob("image-*.json")
         pending = json.loads(path.read_bytes())
         pending["previous"] = {}
         path.write_text(json.dumps(pending))

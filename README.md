@@ -10,7 +10,7 @@ Each sandbox runs in a Linux ARM64 VM on an Apple Silicon Mac and starts in the 
 
 Use macOS 26 or later, [uv](https://docs.astral.sh/uv/) with Python 3.11+, and [Apple Container](https://github.com/apple/container/releases) on your `PATH` (tested with 1.8.0). The first launch may start Container services, install the recommended Linux kernel if missing, and download images. These downloads need internet access; Container keeps its cache and services after you exit.
 
-The first `sbx .` may need to [build the packaged Ubuntu image](#build-a-local-image). The builder needs DNS and HTTP access to Ubuntu repositories, plus HTTPS for agent downloads. On one tested Mac, builder DNS failed even though host DNS worked. A failed build stops the launch; `sbx` never switches to stock Bash automatically.
+Before the first `sbx .`, [install the build helpers](#install-the-build-helpers). `uv` installs only the Python CLI. A failed [packaged image build](#build-a-local-image) stops the launch; `sbx` never switches to stock Bash automatically.
 
 Concurrent launches take turns checking and preparing Container, not running shells. Leave `~/.sandbox/state/startup.lock` in place, even between runs. You must own `~/.sandbox` and be the only user who can write to it. `sbx` creates `state` (`0700`) and its lock file (`0600`) if missing and refuses links or unsafe permissions instead of changing them.
 
@@ -115,7 +115,9 @@ Use plain ASCII and uppercase instructions. Start with a single literal `FROM` s
 
 ## Build a local image
 
-For packaged builds, the builder needs working DNS, HTTP access to Ubuntu package repositories (`ports.ubuntu.com`) and HTTPS access for agent downloads. If you see `Temporary failure resolving 'ports.ubuntu.com'`, check the builder's DNS. A CA profile won't fix this error. Apple Container may contact registries during resolution. `sbx` never pushes images.
+Builds require [the helpers below](#install-the-build-helpers) and Apple Container **1.8.0**. `sbx` uses Apple's pinned 0.13.3 builder shim in a separate `sbx-b-…` VM, not the shared `container build` VM. The shim has full capabilities inside its VM, with no host mounts or SSH forwarding. `RUN` uses the [sandbox gateway](#test-the-standalone-network-helper), with DNS at `192.168.127.1` and no fallback to the default network. Packaged builds need HTTP access to Ubuntu repositories and HTTPS for agent downloads. Apple's host services may contact registries to resolve and fetch images. `sbx` never pushes images.
+
+Builds take turns using one private cache per `~/.sandbox`. The builder normally stops after each build; its disk retains cache data, potentially including copied files and certificates. A killed build can leave it running. If `sbx` reports a busy or mismatched builder, don't edit `~/.sandbox/state/builder.json` or remove containers by prefix. Check the exact ID and ownership and confirm no builds are active before stopping a leftover builder.
 
 `sbx build IMAGE --no-profile` builds or refreshes an ordinary Linux ARM64 image from a packaged or trusted user recipe. You can omit `--no-profile` if you haven't set `default_profile`. The builder receives a private snapshot of the checked `Containerfile` and only the files named by `COPY`. These files become readable data files (`0644`), not executables. Use `sbx ./build` to open a directory named `build`.
 
@@ -139,18 +141,23 @@ If an interruption leaves a `:latest` update or use of a parent image recorded a
 
 The final layer needs Ubuntu's `update-ca-certificates` and OpenSSL to install and verify the certificates. It can't help earlier downloads or clients that ignore the system trust store. Rebuild the variant after changing certificates or refreshing the ordinary image. Old images and caches can still contain previous certificates.
 
-## Test the standalone network helper
+## Install the build helpers
 
-`sbx` does not start this helper. To test one VM with a trusted Linux ARM64 image such as Ubuntu 24.04, create it with `--network none --dns 192.168.127.1 --cap-add NET_ADMIN`. Use a non-root workload: the capability lets guest root change networking. The helper needs root for TAP setup, then relays as UID/GID 65534 with no new privileges.
-
-With Go 1.26 on the Mac, build both binaries together in a trusted directory outside any shared workspace. From this checkout:
+With Swift 6.2 or later and Go 1.26, run these commands from a trusted checkout. Choose a trusted binary directory outside any shared workspace. Keep the two network binaries together and put `sbx-builder`, `sbx-network` and `container` on `PATH`.
 
 ```sh
+mkdir -p "$HOME/.local/bin"
+swift build --package-path builder --scratch-path dist/builder --force-resolved-versions -c release --product sbx-builder
+install -m 755 dist/builder/release/sbx-builder "$HOME/.local/bin/sbx-builder"
 cd network
 go test ./...
 go build -o "$HOME/.local/bin/sbx-network" .
 CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o "$HOME/.local/bin/sbx-network-guest" ./guest
 ```
+
+## Test the standalone network helper
+
+`sbx` starts the network helper for builds. To test one VM separately with a trusted Linux ARM64 image such as Ubuntu 24.04, create it with `--network none --dns 192.168.127.1 --cap-add NET_ADMIN`. Use a non-root workload: the capability lets guest root change networking. The helper needs root for TAP setup, then relays as UID/GID 65534 with no new privileges.
 
 For a running VM, run `~/.local/bin/sbx-network /absolute/path/to/container ID` using the exact container ID. Wait for `READY` before using the network. Leave the helper running until the VM stops. It carries Ethernet over a private `container exec -i` stream, without a host listener. The Mac checks outbound IPv4 TCP and UDP destinations before forwarding, blocking host addresses, loopback, link-local and the private `192.168.127.0/24` link except gateway DNS. Other reachable networks, including private networks, are not isolated. IPv6 and fragmented packets are unsupported.
 
