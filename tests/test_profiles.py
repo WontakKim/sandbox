@@ -45,10 +45,10 @@ def simulate_owner(path, uid):
             info = read_stat(*args, **kwargs)
             if not os.path.samestat(info, target):
                 return info
-            fields = list(info)
+            # The pickle arguments preserve nanosecond timestamps without duplicating tuple fields.
+            values, metadata = info.__reduce__()[1]
+            fields = list(values)
             fields[stat.ST_UID] = uid
-            # The tuple alone omits nanosecond timestamps used to detect changes during capture.
-            metadata = {name: getattr(info, name) for name in dir(info) if name.startswith("st_")}
             return os.stat_result(fields, metadata)
 
         return get_status
