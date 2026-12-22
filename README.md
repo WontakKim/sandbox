@@ -33,9 +33,11 @@ Only use public CA certificates whose source you have verified. A successful che
 - Put one or more `.crt` files in `~/.sandbox/profiles/company/certs/`, one PEM CA certificate per file. Replace `company` with up to 63 lowercase ASCII letters, digits or internal hyphens. Command names, `ubuntu`, `claude`, `codex` and names starting with `sbx-` are reserved.
 - Start filenames with a letter or digit and use only ASCII letters, digits, dots, underscores and hyphens. Names must differ by more than case. Use regular files, not links. You must own the files and directories from `~/.sandbox` down; group and others must not have write permission.
 
-## Inspect image definitions
+## Inspect image definitions and build records
 
-Run `sbx images` to check the `packaged` definitions (`ubuntu`, `claude`, `codex`) and your `user` definitions in `~/.sandbox/images/<name>/Containerfile`. Invalid entries produce diagnostics and a nonzero exit; valid entries still appear. This checks definitions, not built images. It doesn't call Apple Container, read launch defaults or search the project. To open a directory named `images`, use `sbx ./images` or `sbx -- images`.
+`sbx images` checks `packaged` definitions (`ubuntu`, `claude`, `codex`) and `user` definitions in `~/.sandbox/images/<name>/Containerfile`. Invalid definitions produce diagnostics and a nonzero exit; valid entries still appear. To open a directory named `images`, use `sbx ./images` or `sbx -- images`.
+
+`recorded <name>` means `sbx` recorded a published ordinary build, even if you later removed its definition. `pending <name>` means publication hasn't been confirmed. Neither tells you whether the image is still available or matches the current recipe. This offline check doesn't call Apple Container, read launch defaults or update state.
 
 Use only recipes you trust. Keep credentials and keys out of the image directory. You must own the input files and each directory from `~/.sandbox` down to them. Don't allow group or other write access, links or special files. Names use 1–63 lowercase ASCII letters, digits and internal hyphens. Built-in names, `images`, `profiles`, `build`, `ls`, `shell`, `stop`, `rm` and the `sbx-` prefix are reserved.
 
@@ -53,9 +55,11 @@ Use plain ASCII and uppercase instructions. Start with a single literal `FROM` s
 
 ## Build a local image
 
-The builder needs working DNS, HTTP access to Ubuntu package repositories (`ports.ubuntu.com`) and HTTPS access for agent downloads. If you see `Temporary failure resolving 'ports.ubuntu.com'`, check the builder's DNS. A CA profile won't fix this error. Apple Container may contact registries during resolution. `sbx` never pushes images.
+For packaged builds, the builder needs working DNS, HTTP access to Ubuntu package repositories (`ports.ubuntu.com`) and HTTPS access for agent downloads. If you see `Temporary failure resolving 'ports.ubuntu.com'`, check the builder's DNS. A CA profile won't fix this error. Apple Container may contact registries during resolution. `sbx` never pushes images.
 
-`sbx build IMAGE [--no-profile]` builds or refreshes an ordinary Linux ARM64 image from its packaged recipe. Only `ubuntu`, `claude` and `codex` are supported. These builds don't change what `sbx .` launches. Use `sbx ./build` to open a directory named `build`.
+`sbx build IMAGE [--no-profile]` builds or refreshes an ordinary Linux ARM64 image from a packaged or trusted user recipe. The builder receives a private snapshot of the checked `Containerfile` and only the files named by `COPY`. These files become readable data files (`0644`), not executables. Builds don't change what `sbx .` launches. Use `sbx ./build` to open a directory named `build`.
+
+For a user image, finish as `USER sandbox` with `HOME=/home/sandbox` and an absolute `PATH`. Inherit the parent's command or set an argument list such as `CMD ["/bin/bash", "--noprofile"]`. Use a program name or absolute path and no `ENTRYPOINT`. Keep the executable and search path outside `/workspace`. `sbx` checks the image metadata, not the contents of the image or whether the program works.
 
 ```sh
 sbx build ubuntu --no-profile
@@ -63,7 +67,7 @@ sbx build claude
 sbx build codex
 ```
 
-An agent build prepares `sbx/ubuntu:latest` if missing. To update an existing parent, rebuild `ubuntu` first, then rebuild each agent you need.
+An agent build prepares `sbx/ubuntu:latest` if missing. For the example above, `sbx build codex-java` prepares missing packaged parents (`ubuntu`, then `codex`) before building the extension. If a recipe starts with `FROM sbx/dev:latest` and `dev` is a user image, run `sbx build dev --no-profile` first. `sbx` never builds a user parent automatically. To update a parent, rebuild it first and then rebuild the images that use it.
 
 After verification, the local tag is `sbx/<name>:latest`. Leave the unique generation tags and `~/.sandbox/state` in place. `sbx` retains previous generations and refuses to replace unknown or changed tags.
 

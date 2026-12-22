@@ -12,7 +12,7 @@ import termios
 from uuid import uuid4
 
 from .build import build_image, load_builtin
-from .definitions import list_images
+from .definitions import list_images, load_definition
 from .profiles import list_profiles
 from .settings import BUILTIN_IMAGES
 from .state import state_lock
@@ -139,16 +139,19 @@ def main() -> int:
 
     if sys.argv[1:2] == ["build"]:
         parser = argparse.ArgumentParser(prog="sbx build", allow_abbrev=False)
-        parser.add_argument("image", choices=BUILTIN_IMAGES)
+        parser.add_argument("image", help="packaged or trusted local image name")
         parser.add_argument("--no-profile", action="store_true", help="build the ordinary image")
         image = parser.parse_args(sys.argv[2:]).image
-        definition = load_builtin(image)
+        try:
+            definition = load_builtin(image) if image in BUILTIN_IMAGES else load_definition(image)
+        except (OSError, ValueError) as error:
+            parser.error(f"cannot load user image {image!r}: {error}")
     else:
         image = None
         parser = argparse.ArgumentParser(
             prog="sbx", allow_abbrev=False,
-            epilog="Use sbx images to list definitions, sbx profiles to list local CA profiles, "
-                   "or sbx build IMAGE to build a packaged image."
+            epilog="Use sbx images to list definitions and build records, sbx profiles to list "
+                   "local CA profiles, or sbx build IMAGE to build a packaged or trusted user image."
         )
         parser.add_argument("--ephemeral", action="store_true", help="open Bash in a disposable VM")
         parser.add_argument("directory")

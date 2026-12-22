@@ -15,6 +15,10 @@ import sbx
 
 
 UBUNTU = "sbx/ubuntu:latest"
+USER_RECIPE = (
+    b"FROM ubuntu:24.04\nRUN useradd --create-home --shell /bin/bash sandbox\n"
+    b'ENV HOME=/home/sandbox\nUSER sandbox\nCMD ["/bin/bash"]\n'
+)
 RECIPES = Path(sbx.__file__).parent / "images"
 
 
@@ -49,6 +53,7 @@ class BuildTests(unittest.TestCase):
         self.enterContext(patch("subprocess.run", side_effect=self.container))
         self.calls = []
         self.builds = []
+        self.expected_files = {}
         self.build_status = 0
         self.tags = []
         self.images = {}
@@ -84,7 +89,12 @@ class BuildTests(unittest.TestCase):
             cwd = Path(options.get("cwd") or ".")
             context = (cwd / args[-1]).resolve()
             staged = context / "Containerfile"
-            self.assertEqual(list(context.iterdir()), [staged])
+            if self.expected_files:
+                files = {str(path.relative_to(context)): path.read_bytes() for path in context.rglob("*")
+                         if path != staged and not path.is_dir()}
+                self.assertEqual(files, self.expected_files)
+            else:
+                self.assertEqual(list(context.iterdir()), [staged])
             parser = argparse.ArgumentParser(allow_abbrev=False)
             parser.add_argument("-f", "--file", type=Path, default=staged)
             build, _ = parser.parse_known_args(map(os.fspath, args[1:-1]))
@@ -123,6 +133,229 @@ class BuildTests(unittest.TestCase):
     def build(self, *args):
         with patch("sys.argv", ["sbx", "build", *args]):
             return sbx.main()
+
+    def write_recipe(self, name, data=USER_RECIPE):
+        self.addCleanup(os.umask, os.umask(0o077))
+        path = self.home / ".sandbox/images" / name / "Containerfile"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        return path
+
+    def test_build_and_refresh_trusted_user_recipe(self):
+        path = self.write_recipe("dev")
+        self.assertEqual(self.build("dev"), 0)
+        updated = USER_RECIPE + b"ENV PROJECT=demo\n"
+        path.write_bytes(updated)
+        self.assertEqual(self.build("--no-profile", "dev"), 0)
+        self.assertEqual([recipe for _, recipe in self.builds], [USER_RECIPE, updated])
+        self.assertEqual([target for _, target in self.tags], ["sbx/dev:latest"] * 2)
+
+    def test_user_preflight_rejects_bad_recipe_and_missing_input_before_setup(self):
+        for data in (b"FROM $BASE", b"FROM ubuntu\nCOPY missing /tool"):
+            self.write_recipe("dev", data)
+            with self.subTest(data=data), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                self.build("dev")
+        self.assertEqual(self.calls, [])
+
+    def test_user_target_cannot_replace_unowned_image(self):
+        self.write_recipe("dev")
+        target = "sbx/dev:latest"
+        self.images[target] = image(target)
+        with self.assertRaisesRegex(SystemExit, target):
+            self.build("dev")
+        self.assertEqual(self.builds, [])
+
+    def test_user_command_arguments_are_recorded_intact(self):
+        recipe = USER_RECIPE.replace(b'"/bin/bash"]', b'"/bin/bash", "--noprofile"]')
+        self.write_recipe("dev", recipe)
+        command = ["/bin/bash", "--noprofile"]
+        self.on_build = lambda stage: self.images[stage]["variants"][0]["config"]["config"].update(Cmd=command)
+        self.assertEqual(self.build("dev"), 0)
+        with sbx.state_lock("images") as state:
+            generation = sbx.build.current_image(Path("/fake/container"), state, "dev")
+        self.assertEqual(generation["identity"]["command"], command)
+
+    def test_unexpected_command_cannot_replace_an_explicit_user_command(self):
+        self.write_recipe("dev", USER_RECIPE + b'CMD ["/bin/bash", "--noprofile"]\n')
+        with self.assertRaisesRegex(SystemExit, "command"):
+            self.build("dev")
+        self.assertEqual(self.tags, [])
+
+    def test_user_startup_refuses_invalid_arguments_or_workspace_executables(self):
+        reference = "sbx/dev:latest"
+        for command in (None, [], "bash", [""], ["bash", 0], ["bash", "a\x00b"],
+                        ["./tool"], ["/"], ["/usr/"], ["/workspace/tool"], ["/usr/../workspace/tool"]):
+            row = image(reference)
+            row["variants"][0]["config"]["config"]["Cmd"] = command
+            with self.subTest(command=command), self.assertRaisesRegex(SystemExit, reference):
+                sbx.build.image_identity(row, reference, "dev")
+
+    def test_user_image_needs_sandbox_home_and_an_unambiguous_image_path(self):
+        home = "HOME=/home/sandbox"
+        self.write_recipe("dev")
+        for fields in (
+            {"User": "root"}, {"Entrypoint": ["bash"]}, {"Env": ["PATH=/bin"]},
+            {"Env": [home]}, {"Env": [home, "PATH="]}, {"Env": [home, "PATH=.:/bin"]},
+            {"Env": [home, "PATH=/bin:"]}, {"Env": [home, "PATH=/workspace/bin:/bin"]},
+            {"Env": [home, "PATH=/bin", "PATH=/usr/bin"]},
+            {"Env": [home, "PATH=/bin\x00x"]}, {"Env": [home, "PATH=/bin", "PATH"]},
+        ):
+            self.on_build = lambda stage: self.images[stage]["variants"][0]["config"]["config"].update(fields)
+            with self.subTest(fields=fields), self.assertRaisesRegex(SystemExit, "sbx/dev:"):
+                self.build("dev")
+        self.assertEqual(self.tags, [])
+
+    def test_user_context_contains_only_the_preflight_snapshot(self):
+        recipe = USER_RECIPE + b"COPY data/a /tmp/a\nCOPY data/b /tmp/b\n"
+        path = self.write_recipe("dev", recipe)
+        (path.parent / "data").mkdir()
+        self.expected_files = {"data/a": b"first", "data/b": b"\0second"}
+        for name, data in self.expected_files.items():
+            (path.parent / name).write_bytes(data)
+        (path.parent / "data/other").touch()
+        (path.parent / ".dockerignore").write_text("*")
+
+        def change_inputs(command, **options):
+            if command[1] == "system":
+                path.write_bytes(b"FROM $CHANGED")
+                (path.parent / "data/a").write_bytes(b"changed")
+                (path.parent / "data/b").unlink()
+            if command[1] == "build":
+                for name in self.expected_files:
+                    self.assertTrue((Path(command[-1]) / name).stat().st_mode & stat.S_IROTH)
+            return self.container(command, **options)
+
+        with patch("subprocess.run", side_effect=change_inputs):
+            self.assertEqual(self.build("dev"), 0)
+        self.assertEqual(self.builds[0][1], recipe)
+        context, = [Path(call[-1]) for call in self.calls if call[0] == "build"]
+        self.assertFalse(context.exists())
+
+    def test_user_parent_requires_an_explicit_ordinary_build(self):
+        self.write_recipe("base")
+        self.write_recipe("child", b"FROM sbx/base:latest\n")
+        with self.assertRaisesRegex(SystemExit, "sbx build base --no-profile"):
+            self.build("child")
+        self.images["sbx/base:latest"] = image("sbx/base:latest")
+        with self.assertRaisesRegex(SystemExit, "unowned"):
+            self.build("child")
+        self.assertEqual(self.builds, [])
+
+    def test_user_child_consumes_only_the_verified_user_parent(self):
+        self.write_recipe("base")
+        self.write_recipe("child", b"FROM sbx/base:latest\n")
+        parent = "sbx/base:latest"
+        self.assertEqual(self.build("base"), 0)
+        self.on_build = lambda stage: self.tag(parent, stage)
+        self.assertEqual(self.build("child"), 0)
+        self.images[parent] = image(parent, 99)
+        with self.assertRaisesRegex(SystemExit, parent):
+            self.build("child")
+        self.assertEqual(len(self.builds), 2)
+        self.assertEqual([target for _, target in self.tags], [parent, "sbx/child:latest"])
+
+    def test_user_extension_prepares_missing_packaged_chain_and_inherits_agent_command(self):
+        self.write_recipe("java", b"FROM sbx/codex:latest\nENV LANGUAGE=java\n")
+
+        def inherit_agent(stage):
+            if stage.startswith("sbx/java:"):
+                self.tag("sbx/codex:latest", stage)
+
+        self.on_build = inherit_agent
+        self.assertEqual(self.build("java"), 0)
+        self.assertEqual([target for _, target in self.tags], [UBUNTU, "sbx/codex:latest", "sbx/java:latest"])
+        with sbx.state_lock("images") as state:
+            generation = sbx.build.current_image(Path("/fake/container"), state, "java")
+        self.assertEqual(generation["identity"]["command"], ["codex"])
+
+        def wrong_command(stage):
+            inherit_agent(stage)
+            self.images[stage]["variants"][0]["config"]["config"]["Cmd"] = ["/bin/bash"]
+
+        self.on_build = wrong_command
+        with self.assertRaisesRegex(SystemExit, "command"):
+            self.build("java")
+        self.assertEqual(len(self.tags), 3)
+
+    def test_lost_user_build_pins_its_parent_until_the_exact_output_appears(self):
+        parent = "sbx/base:latest"
+        self.write_recipe("base")
+        self.write_recipe("child", b"FROM sbx/base:latest\n")
+        self.assertEqual(self.build("base"), 0)
+
+        def interrupt(stage):
+            del self.images[stage]
+            raise SystemExit(143)
+
+        self.on_build = interrupt
+        with self.assertRaisesRegex(SystemExit, "143"):
+            self.build("child")
+        self.on_build = lambda stage: None
+        stage = self.builds[-1][0]
+        with self.assertRaisesRegex(SystemExit, stage):
+            self.build("base")
+        self.images[stage] = image(stage, 99)
+        with self.assertRaisesRegex(SystemExit, "parent layers"):
+            self.build("base")
+        self.tag(parent, stage)
+        self.assertEqual(self.build("base"), 0)
+        self.assertEqual([target for _, target in self.tags], [parent, parent])
+
+    def inventory(self):
+        with patch("sys.argv", ["sbx", "images"]), redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(sbx.main(), 0)
+        return output.getvalue().splitlines()
+
+    def test_inventory_distinguishes_records_from_definitions_without_using_the_runtime(self):
+        self.write_recipe("dev")
+        self.write_recipe("unbuilt")
+        self.assertEqual(self.build("ubuntu"), 0)
+        self.assertEqual(self.build("dev"), 0)
+        self.images.clear()
+        self.calls.clear()
+        (self.home / ".sandbox/config.toml").write_text("[invalid")
+        (self.state / "images.lock").unlink()
+        before = {path: path.read_bytes() for path in self.state.iterdir()}
+        lines = self.inventory()
+        self.assertIn("user dev", lines)
+        self.assertIn("user unbuilt", lines)
+        self.assertIn("recorded dev", lines)
+        self.assertIn("recorded ubuntu", lines)
+        self.assertNotIn("recorded unbuilt", lines)
+        self.assertEqual({path: path.read_bytes() for path in self.state.iterdir()}, before)
+        self.assertEqual(self.calls, [])
+
+    def test_inventory_keeps_orphan_records_and_never_promotes_pending_publication(self):
+        directory = self.write_recipe("dev").parent
+        self.assertEqual(self.build("dev"), 0)
+        self.on_tag = lambda source, target: 1
+        with self.assertRaises(SystemExit):
+            self.build("ubuntu")
+        directory.rename(self.home / "retired")
+        before = {path: path.read_bytes() for path in self.state.iterdir()}
+        self.calls.clear()
+        lines = self.inventory()
+        self.assertIn("recorded dev", lines)
+        self.assertNotIn("user dev", lines)
+        self.assertNotIn("recorded ubuntu", lines)
+        self.assertIn("pending ubuntu", lines)
+        self.assertEqual({path: path.read_bytes() for path in self.state.iterdir()}, before)
+        self.assertEqual(self.calls, [])
+
+    def test_inventory_does_not_report_an_unsafe_or_invalid_record_as_a_build(self):
+        self.assertEqual(self.build("ubuntu"), 0)
+        record, = self.state.glob("*.json")
+        self.calls.clear()
+        for change in ("directory", "file", "invalid"):
+            self.state.chmod(0o755 if change == "directory" else 0o700)
+            record.chmod(0o644 if change == "file" else 0o600)
+            if change == "invalid":
+                record.write_text('{"current": null}')
+            with (self.subTest(change=change), patch("sys.argv", ["sbx", "images"]),
+                  redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO())):
+                self.assertNotEqual(sbx.main(), 0)
+                self.assertNotIn("recorded ubuntu", output.getvalue())
+        self.assertEqual(self.calls, [])
 
     def test_help_includes_build_alongside_inventory_commands(self):
         with patch("sys.argv", ["sbx", "--help"]), redirect_stdout(io.StringIO()) as output, self.assertRaises(SystemExit):

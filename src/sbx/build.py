@@ -6,7 +6,8 @@ import subprocess
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
-from .definitions import Definition, load_definition
+from .definitions import FILE_NAME, Definition, load_definition
+from .settings import BUILTIN_IMAGES, validate_user_name
 from .state import read_state, write_state
 
 
@@ -55,8 +56,36 @@ def inspect_image(container: Path, reference: str) -> dict | None:
     raise SystemExit(f"sbx: inconsistent image information for {reference}")
 
 
+def is_image_path(value: str) -> bool:
+    path = Path(value)
+    return path.anchor == "/" and ".." not in path.parts and not path.is_relative_to("/workspace")
+
+
+def get_session_command(startup: dict, name: str) -> list[str]:
+    env = startup["Env"]
+    if not isinstance(env, list) or any("=" not in item or "\0" in item for item in env):
+        raise ValueError
+    home, = [item for item in env if item.startswith("HOME=")]
+    path, = [item.removeprefix("PATH=") for item in env if item.startswith("PATH=")]
+    if home != "HOME=/home/sandbox" or startup["User"] != "sandbox":
+        raise ValueError
+    if not all(is_image_path(directory) for directory in path.split(":")):
+        raise ValueError
+    command = startup["Cmd"]
+    if startup.get("Entrypoint") not in (None, []) or not isinstance(command, list) or not command:
+        raise ValueError
+    if not all(re.fullmatch(r"[a-zA-Z0-9_./-]+", arg) for arg in command):
+        raise ValueError
+    if not re.fullmatch(FILE_NAME, os.path.basename(command[0])):
+        raise ValueError
+    if "/" in command[0] and not is_image_path(command[0]):
+        raise ValueError
+    if name in BUILTIN_IMAGES and command != ["/bin/bash" if name == "ubuntu" else name]:
+        raise ValueError
+    return command
+
+
 def image_identity(row: dict | None, reference: str, name: str) -> dict:
-    command = ["/bin/bash" if name == "ubuntu" else name]
     try:
         index = row["configuration"]["descriptor"]["digest"]
         variant, = row["variants"]
@@ -73,13 +102,7 @@ def image_identity(row: dict | None, reference: str, name: str) -> dict:
         for platform in (variant["platform"], config):
             if platform["architecture"] != "arm64" or platform["os"] != "linux":
                 raise ValueError
-        if not isinstance(startup["Env"], list):
-            raise ValueError
-        home = [item for item in startup["Env"] if item.startswith("HOME=")]
-        if home != ["HOME=/home/sandbox"] or startup["User"] != "sandbox":
-            raise ValueError
-        if startup.get("Entrypoint") not in (None, []) or startup["Cmd"] != command:
-            raise ValueError
+        command = get_session_command(startup, name)
         return {"index": index, "manifest": manifest, "layers": layers, "command": command}
     except (KeyError, TypeError, AttributeError, ValueError):
         raise SystemExit(f"sbx: missing or incompatible Linux ARM64 sandbox image: {reference}") from None
@@ -127,9 +150,14 @@ def current_image(container: Path, state: int, name: str) -> dict | None:
         # A lost launcher can leave a client resolving FROM. Its unique output proves
         # consumption finished, but never authorizes publication of that child.
         child = record["consumer"]
-        match = re.fullmatch(r"sbx/(claude|codex):[0-9a-f]{32}", str(child))
-        if name != "ubuntu" or not match:
+        match = re.fullmatch(r"sbx/([^:]+):[0-9a-f]{32}", str(child))
+        if not match:
             raise SystemExit(f"sbx: invalid consumer of {latest}")
+        if name != "ubuntu" or match[1] not in ("claude", "codex"):
+            try:
+                validate_user_name(match[1])
+            except ValueError:
+                raise SystemExit(f"sbx: invalid consumer of {latest}") from None
         output = image_identity(inspect_image(container, child), child, match[1])
         verify_layers(identity, output, child)
     if pending or "consumer" in record:
@@ -144,6 +172,8 @@ def build_image(container: Path, state: int, name: str, definition: Definition) 
     if definition.parent:
         parent = current_image(container, state, definition.parent)
         if parent is None:
+            if definition.parent not in BUILTIN_IMAGES:
+                raise SystemExit(f"sbx: missing parent; run `sbx build {definition.parent} --no-profile` first")
             parent = build_image(container, state, definition.parent, load_builtin(definition.parent))
     stage = f"sbx/{name}:{uuid4().hex}"
     if inspect_image(container, stage) is not None:
@@ -152,20 +182,32 @@ def build_image(container: Path, state: int, name: str, definition: Definition) 
         path = Path(context) / "Containerfile"
         with os.fdopen(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as file:
             file.write(definition.recipe)
+        for source, data in definition.files:
+            target = Path(context) / source
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with target.open("xb") as file:
+                file.write(data)
+                # COPY installs root-owned files. The context itself remains private (0700).
+                os.fchmod(file.fileno(), 0o644)
         if parent:
-            write_state(state, "image-ubuntu", {"current": parent, "consumer": stage})
+            write_state(state, f"image-{definition.parent}", {"current": parent, "consumer": stage})
         result = subprocess.run([
             container, "build", "--platform", "linux/arm64", "--tag", stage,
             "--file", path, context,
         ], stdin=subprocess.DEVNULL)
         if parent and result.returncode >= 0:
-            write_state(state, "image-ubuntu", {"current": parent})
+            write_state(state, f"image-{definition.parent}", {"current": parent})
         check_status(result.returncode)
     identity = image_identity(inspect_image(container, stage), stage, name)
     if parent:
-        if current_image(container, state, "ubuntu") != parent:
-            raise SystemExit(f"sbx: cannot verify parent sbx/ubuntu:latest for {stage}")
+        if current_image(container, state, definition.parent) != parent:
+            raise SystemExit(f"sbx: cannot verify parent sbx/{definition.parent}:latest for {stage}")
         verify_layers(parent["identity"], identity, stage)
+    command = definition.get_command()
+    if command is None and parent:
+        command = parent["identity"]["command"]
+    if command and identity["command"] != command:
+        raise SystemExit(f"sbx: unexpected startup command for {stage}")
     if current_image(container, state, name) != previous:
         raise SystemExit(f"sbx: binding changed for {latest}")
     # An identical alias cannot prove a delayed tag request has completed.

@@ -1,12 +1,16 @@
 from collections.abc import Iterator
 from dataclasses import dataclass
+import json
 import os
 from pathlib import Path
 import re
 import stat
 import sys
 
-from .settings import BUILTIN_IMAGES, get_file_version, validate_private_permissions, validate_user_name
+from .settings import (
+    BUILTIN_IMAGES, get_file_version, open_private_directory, validate_private_permissions, validate_user_name,
+)
+from .state import read_state
 
 
 PACKAGED = Path(__file__).parent / "images"
@@ -19,6 +23,13 @@ class Definition:
     recipe: bytes
     parent: str | None
     files: tuple[tuple[str, bytes], ...]
+
+    def get_command(self) -> list[str] | None:
+        command = None
+        for line in _iter_instructions(self.recipe):
+            if line.startswith("CMD "):
+                command = json.loads(line.removeprefix("CMD "))
+        return command
 
 
 def _get_parent(source: str) -> str | None:
@@ -101,14 +112,17 @@ def _check_directory(path: Path) -> Path:
     return path
 
 
-def _get_user_images() -> Path:
+def _get_root() -> Path:
     home = Path(os.environ.get("HOME", ""))
     if not home.is_absolute() or ".." in home.parts:
         raise ValueError("HOME must be an absolute directory")
     if any(path.is_symlink() for path in (home, *home.parents)):
         raise ValueError("HOME must not contain symlinks")
-    root = _check_directory(home / ".sandbox")
-    return _check_directory(root / "images")
+    return _check_directory(home / ".sandbox")
+
+
+def _get_user_images() -> Path:
+    return _check_directory(_get_root() / "images")
 
 
 def _read_input(directory: Path, source: str) -> bytes:
@@ -145,6 +159,26 @@ def load_definition(name: str) -> Definition:
     return Definition(recipe, parent, files)
 
 
+def _list_image_records() -> None:
+    with open_private_directory(_get_root() / "state") as directory:
+        if stat.S_IMODE(os.fstat(directory).st_mode) != 0o700:
+            raise PermissionError("state directory must have mode 0700")
+        for filename in sorted(os.listdir(directory)):
+            record_name = re.fullmatch(r"image-(.+)\.json", filename)
+            if not record_name:
+                continue
+            name = record_name[1]
+            if name not in BUILTIN_IMAGES:
+                validate_user_name(name)
+            match read_state(directory, f"image-{name}"):
+                case {"current": {"stage": str(), "identity": dict()}}:
+                    print("recorded", name)
+                case {"candidate": {"stage": str(), "identity": dict()}}:
+                    print("pending", name)
+                case _:
+                    raise ValueError(f"invalid image record for {name}")
+
+
 def list_images() -> int:
     status = 0
     try:
@@ -166,4 +200,11 @@ def list_images() -> int:
                 status = 1
                 continue
             print(origin, name)
+    try:
+        _list_image_records()
+    except FileNotFoundError:
+        return status
+    except (OSError, ValueError) as error:
+        print(f"sbx: cannot list image records: {error}", file=sys.stderr)
+        status = 1
     return status
