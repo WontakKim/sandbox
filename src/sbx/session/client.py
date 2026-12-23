@@ -2,8 +2,8 @@ from pathlib import Path
 import re
 import subprocess
 
+from ..runtime.process import check_status, restore_terminal
 from .publish import publish_ports
-from .runtime.process import check_status, restore_terminal
 
 
 # Container also returns 1 for transport failures. The observer alone returns

@@ -143,7 +143,7 @@ from sbx import main
 
 error = termios.error(errno.ENOTTY, "Not a tty")
 with (
-    patch("sbx.prepare_runtime"),
+    patch("sbx.session.launch.prepare_runtime"),
     patch("os.isatty", return_value=True),
     patch("termios.tcgetattr", side_effect=error if sys.argv[1] == "read" else None),
     patch("termios.tcsetattr", side_effect=error),

@@ -1,0 +1,144 @@
+import argparse
+import sys
+
+from .image.inventory import get_image_inventory
+from .image.selection import build_selected_image, load_build_definition
+from .profiles import list_profiles
+from .session import persistent
+from .session.launch import get_container, launch, resolve_selection
+from .settings import MANAGEMENT_VERBS
+from .state import state_lock
+
+
+def parse_port(value: str) -> int:
+    if not (value.isascii() and value.isdecimal() and 1024 <= int(value) <= 65535):
+        raise argparse.ArgumentTypeError("expected a TCP port from 1024 to 65535")
+    return int(value)
+
+
+def add_profile_options(parser: argparse.ArgumentParser) -> None:
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument(
+        "-p", "--profile", action="append",
+        help="use a separate image with these CAs; if the selected claude or codex image is missing, "
+             "also trust them for its pinned HTTPS download, never for parents or user recipes",
+    )
+    selection.add_argument("--no-profile", dest="profile", action="append_const", const=None,
+                           help="clear default_profile from ~/.sandbox/config.toml for this command")
+
+
+def list_images() -> int:
+    rows, status = get_image_inventory()
+    rows.insert(0, ("NAME", "SOURCE", "STATUS"))
+    name_width = max(len(name) for name, _, _ in rows)
+    source_width = max(len(source) for _, source, _ in rows)
+    for name, source, state in rows:
+        print(f"{name:<{name_width}}  {source:<{source_width}}  {state}")
+    return status
+
+
+def main() -> int:
+    if len(sys.argv) > 1 and sys.argv[1] in ("images", "profiles"):
+        parser = argparse.ArgumentParser(prog=f"sbx {sys.argv[1]}")
+        if sys.argv[1] == "images":
+            parser.description = (
+                "List ordinary images. 'built' means the local sbx/<name>:latest tag exists, not that it can launch. "
+                "An absent tag is 'missing' for a recorded build or 'not built' otherwise. "
+                "'pending' means publication or use as a parent is unconfirmed. 'unknown' means the check failed."
+            )
+        parser.parse_args(sys.argv[2:])
+        if sys.argv[1] == "images":
+            return list_images()
+        try:
+            names = list_profiles()
+        except (OSError, ValueError) as error:
+            parser.error(f"cannot list profiles: {error}")
+        for name in names:
+            print(name)
+        return 0
+
+    verb = sys.argv[1] if len(sys.argv) > 1 else None
+    if verb in ("ls", "stop", "rm"):
+        parser = argparse.ArgumentParser(prog=f"sbx {verb}", allow_abbrev=False)
+        if verb == "stop":
+            parser.add_argument("--recover", action="store_true", help="confirm stopping uncertain sessions")
+        if verb != "ls":
+            parser.add_argument("id", type=persistent.parse_id, metavar="ID")
+        args = parser.parse_args(sys.argv[2:])
+    elif verb == "build":
+        parser = argparse.ArgumentParser(
+            prog="sbx build", allow_abbrev=False,
+            description="Build the named image. A selected CA profile reuses the ordinary build if available.",
+        )
+        parser.add_argument("image", help="packaged or trusted local image name")
+        add_profile_options(parser)
+        options = parser.parse_args(sys.argv[2:])
+        image, profile = resolve_selection(options.image, options.profile, parser.error)
+        try:
+            definition = load_build_definition(image)
+        except (OSError, ValueError) as error:
+            parser.error(f"cannot load user image {image!r}: {error}")
+    else:
+        parser = argparse.ArgumentParser(
+            prog="sbx", allow_abbrev=False,
+            formatter_class=argparse.RawDescriptionHelpFormatter,
+            description=(
+                "sbx DIRECTORY is now persistent by default. With no configuration it means\n"
+                "sbx ubuntu DIRECTORY. The last confirmed exit stops the VM, but its disk\n"
+                "can retain credentials. All modes share your writable checkout.\n\n"
+                "Command-line choices override default_image and default_profile.\n"
+                "A profile without an image selects managed Ubuntu."
+            ),
+            epilog=(
+                "First-use builds need DNS and HTTP for Ubuntu, HTTPS for agent downloads.\n"
+                "  sbx images             List image sources and local tag status.\n"
+                "  sbx profiles           List local CA profiles.\n"
+                "  sbx build IMAGE        Build a packaged or trusted user image.\n"
+                "  sbx codex-java .       Example after building your own codex-java image.\n\n"
+                "Persistent disks:\n"
+                "  sbx ls                 Show exact IDs and session counts or unknown.\n"
+                "  sbx stop ID            Stop an idle VM and keep its disk.\n"
+                "  sbx stop --recover ID  Recover after launcher loss; may kill unseen jobs.\n"
+                "  sbx rm ID              Permanently discard a stopped disk."
+            ),
+        )
+        add_profile_options(parser)
+        parser.add_argument(
+            "--ephemeral", action="count", default=0,
+            help="use a disposable VM; stock Ubuntu Bash only when no image or profile is selected",
+        )
+        parser.add_argument(
+            "--publish", action="append", type=parse_port, metavar="PORT", default=[],
+            help="serve a guest TCP port (1024–65535) on 127.0.0.1 until this terminal exits; "
+                 "any local client can connect; repeat for more ports",
+        )
+        parser.add_argument("image", nargs="?", help="ubuntu, claude, codex or a previously built user image")
+        parser.add_argument("directory")
+        args = sys.argv[1:]
+        # Python 3.11's intermixed parser drops -- before the first positional.
+        if "--" in args:
+            start = args.index("--") + 1
+            args[start:] = [f"./{arg}" if arg.startswith("-") else arg for arg in args[start:]]
+        options = parser.parse_intermixed_args(args)
+        if options.ephemeral > 1:
+            parser.error("specify --ephemeral only once")
+        directory = options.directory
+        if options.image is None and directory in MANAGEMENT_VERBS and sys.argv[-2:] != ["--", directory]:
+            parser.error(f"reserved command: {directory}; use ./{directory} for a directory")
+        return launch(
+            directory, options.image, options.profile, options.publish,
+            is_ephemeral=bool(options.ephemeral), on_error=parser.error,
+        )
+
+    container = get_container(should_prepare=verb != "ls")
+    try:
+        if verb == "ls":
+            return persistent.list_projects(container)
+        if verb in ("stop", "rm"):
+            action = "recover" if verb == "stop" and args.recover else verb
+            return persistent.manage(container, action, args.id)
+        with state_lock("images") as state:
+            build_selected_image(container, state, image, definition, profile)
+        return 0
+    except OSError as error:
+        raise SystemExit(f"sbx: cannot launch container: {error}") from None

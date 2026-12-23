@@ -10,15 +10,16 @@ import sys
 import time
 from uuid import uuid4
 
-from .image.generations import has_image_update, verify_generation
-from .image.selection import missing_build, resolve_generation
-from .image.trust import current_variant, has_variant_update, verify_variant
-from .profiles import Profile, capture_profile
-from .runtime.container import Instance, run_transition
-from .runtime.network import network_executable, start_network
-from .runtime.process import read_terminal
-from .session_client import ClientNotStarted, remove_receipt, run_guest, verify_started
-from .state import check_private_file, read_state, state_lock, write_state
+from ..image.generations import has_image_update, verify_generation
+from ..image.selection import missing_build, resolve_generation
+from ..image.trust import has_variant_update, verify_variant
+from ..profiles import Profile
+from ..runtime.container import Instance, run_transition
+from ..runtime.network import network_executable, start_network
+from ..runtime.process import read_terminal
+from ..state import check_private_file, read_state, state_lock, write_state
+from .client import ClientNotStarted, remove_receipt, run_guest, verify_started
+from .verification import has_matching_profile, verify_created_generation
 
 
 def is_live(state: int, nonce: str) -> bool:
@@ -196,7 +197,7 @@ def has_current_trust(instance: dict) -> bool:
     if name is None:
         return True
     try:
-        return capture_profile(name).fingerprint == instance["trust"]
+        return has_matching_profile(name, instance["trust"])
     except (OSError, ValueError):
         return False
 
@@ -335,11 +336,11 @@ def launch(
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             if is_new:
                 create(container, state, key, record)
-            if profile is None:
+                verify_created_generation(
+                    container, state, image, instance.get("base", instance["generation"]), generation, profile,
+                )
+            elif profile is None:
                 verify_generation(container, image, instance["generation"])
-            elif is_new:
-                if current_variant(container, state, image, base, profile) != generation:
-                    raise SystemExit("sbx: trust generation changed during creation")
             else:
                 verify_variant(container, image, instance["base"], instance["generation"])
             if is_running:

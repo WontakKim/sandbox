@@ -32,7 +32,7 @@ def run_client(command, **options):
         print("cleanup blocking:", is_blocking, file=sys.stderr)
     return result
 
-with patch("subprocess.run", run_client), patch("sbx.prepare_runtime"):
+with patch("subprocess.run", run_client), patch("sbx.session.launch.prepare_runtime"):
     sys.argv = ["sbx", "--ephemeral", "work"]
     raise SystemExit(main())
 """

@@ -272,7 +272,10 @@ class SelectionTests(LaunchCase, TrustCase):
                 self.helper.wait(timeout=2)
             return capture_profile(name)
 
-        with patch("sbx.capture_profile", side_effect=disconnect), self.assertRaisesRegex(SystemExit, "network"):
+        with (
+            patch("sbx.session.verification.capture_profile", side_effect=disconnect),
+            self.assertRaisesRegex(SystemExit, "network"),
+        ):
             self.launch("--ephemeral", "-p", "company", self.workspace)
         self.assertEqual(self.commands, [])
         self.assertEqual(self.deleted, [self.created[0][0]])

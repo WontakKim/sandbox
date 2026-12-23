@@ -10,7 +10,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from sbx import list_images
+from sbx.cli import list_images
 from sbx.image.definitions import _iter_instructions, load_definition, validate_recipe
 
 
