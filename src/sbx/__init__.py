@@ -7,8 +7,10 @@ import sys
 from uuid import uuid4
 
 from . import persistent
-from .build import build_image, current_image, load_builtin, verify_generation
-from .definitions import list_images, load_definition
+from .image.generations import has_user_image_record, verify_generation
+from .image.inventory import get_image_inventory
+from .image.selection import build_selected_image, load_build_definition, missing_build, resolve_generation
+from .image.trust import current_variant
 from .profiles import Profile, capture_profile, list_profiles
 from .publish import publish_ports
 from .runtime.container import (
@@ -16,9 +18,8 @@ from .runtime.container import (
 )
 from .runtime.network import network_executable, start_network
 from .runtime.process import install_signal_handlers, read_terminal, run_interactive
-from .settings import BUILTIN_IMAGES, MANAGEMENT_VERBS, load_defaults, validate_user_name
+from .settings import BUILTIN_IMAGES, MANAGEMENT_VERBS, load_defaults
 from .state import state_lock
-from .trust import build_variant, current_variant, missing_build, resolve_generation
 
 
 def contains_directory(root: os.stat_result, directory: Path) -> bool:
@@ -98,6 +99,16 @@ def resolve_selection(
         parser.error(f"cannot load profile {profile_name!r}: {error}")
 
 
+def list_images() -> int:
+    rows, status = get_image_inventory()
+    rows.insert(0, ("NAME", "SOURCE", "STATUS"))
+    name_width = max(len(name) for name, _, _ in rows)
+    source_width = max(len(source) for _, source, _ in rows)
+    for name, source, state in rows:
+        print(f"{name:<{name_width}}  {source:<{source_width}}  {state}")
+    return status
+
+
 def main() -> int:
     if len(sys.argv) > 1 and sys.argv[1] in ("images", "profiles"):
         parser = argparse.ArgumentParser(prog=f"sbx {sys.argv[1]}")
@@ -136,7 +147,7 @@ def main() -> int:
         options = parser.parse_args(sys.argv[2:])
         image, profile = resolve_selection(parser, options)
         try:
-            definition = load_builtin(image) if image in BUILTIN_IMAGES else load_definition(image)
+            definition = load_build_definition(image)
         except (OSError, ValueError) as error:
             parser.error(f"cannot load user image {image!r}: {error}")
     else:
@@ -192,8 +203,7 @@ def main() -> int:
             image = "ubuntu"
         if image is not None and image not in BUILTIN_IMAGES:
             try:
-                validate_user_name(image)
-                if not (Path.home() / ".sandbox/state" / f"image-{image}.json").is_file():
+                if not has_user_image_record(image):
                     name = profile.name if profile else None
                     if options.ephemeral or persistent.retained_instance(image, workspace, name) is None:
                         parser.error(missing_build(image, profile))
@@ -214,13 +224,7 @@ def main() -> int:
             return persistent.manage(container, action, args.id)
         if verb == "build":
             with state_lock("images") as state:
-                if profile is None:
-                    build_image(container, state, image, definition)
-                else:
-                    base = current_image(container, state, image)
-                    if base is None:
-                        base = build_image(container, state, image, definition, download_profile=profile)
-                    build_variant(container, state, image, base, profile)
+                build_selected_image(container, state, image, definition, profile)
             return 0
         if not options.ephemeral:
             def checked_workspace() -> Path:

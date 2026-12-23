@@ -10,14 +10,15 @@ import sys
 import time
 from uuid import uuid4
 
-from .build import verify_generation
+from .image.generations import has_image_update, verify_generation
+from .image.selection import missing_build, resolve_generation
+from .image.trust import current_variant, has_variant_update, verify_variant
 from .profiles import Profile, capture_profile
 from .runtime.container import Instance, run_transition
 from .runtime.network import network_executable, start_network
 from .runtime.process import read_terminal
 from .session_client import ClientNotStarted, remove_receipt, run_guest, verify_started
 from .state import check_private_file, read_state, state_lock, write_state
-from .trust import current_variant, missing_build, resolve_generation, variant_key, verify_variant
 
 
 def is_live(state: int, nonce: str) -> bool:
@@ -224,15 +225,13 @@ def list_projects(container: Path) -> int:
                     status = inspect(container, instance)
                     if all(is_live(state, nonce) for nonce in record["sessions"]):
                         count = str(len(record["sessions"]))
-                image = read_state(state, "image-" + project["image"]) or {}
                 base = instance.get("base", instance["generation"])
-                if image.get("current", base) != base:
+                if has_image_update(state, project["image"], base):
                     notices.append("update")
-                elif project["profile"]:
-                    variant = variant_key(project["image"], base, instance["trust"])
-                    published = read_state(state, f"trust-{variant}")
-                    if published is not None and published != instance["generation"]:
-                        notices.append("update")
+                elif project["profile"] and has_variant_update(
+                    state, project["image"], base, instance["trust"], instance["generation"],
+                ):
+                    notices.append("update")
             except (SystemExit, OSError) as error:
                 if isinstance(error, SystemExit) and isinstance(error.code, int):
                     raise

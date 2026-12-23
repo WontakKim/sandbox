@@ -8,8 +8,8 @@ from pathlib import Path
 import stat
 from unittest.mock import patch
 
-from sbx import trust
-from sbx.build import current_image
+from sbx.image import trust
+from sbx.image.generations import current_image
 from sbx.profiles import capture_profile
 from sbx.state import state_lock
 from test_build import BuildCase, image, UBUNTU, USER_RECIPE

@@ -20,7 +20,7 @@ class ImagePackagingTests(unittest.TestCase):
             with tarfile.open(source) as archive, zipfile.ZipFile(wheel) as package:
                 for name in ["ubuntu", "claude", "codex"]:
                     with self.subTest(name=name):
-                        path = f"sbx/images/{name}/Containerfile"
+                        path = f"sbx/image/builtin/{name}/Containerfile"
                         definition = package.read(path)
                         self.assertTrue(definition.strip())
                         self.assertEqual(definition, (project / "src" / path).read_bytes())

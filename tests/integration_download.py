@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
-from sbx.definitions import load_definition
+from sbx.image.definitions import load_definition
 from test_definitions import AGENT_PINS, download_command
 
 

@@ -5,10 +5,10 @@ import re
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
-from .build import build_image, build_stage, current_image, image_identity, inspect_image, load_builtin, verify_layers
-from .profiles import Profile
-from .settings import BUILTIN_IMAGES
-from .state import read_state, write_state
+from ..profiles import Profile
+from ..state import read_state, write_state
+from .build import build_stage
+from .generations import current_image, image_identity, inspect_image, verify_layers
 
 
 PLATFORM = "linux/arm64"
@@ -19,6 +19,12 @@ def variant_key(name: str, base: dict, fingerprint: str) -> str:
     identity = base["identity"]
     fields = (name, identity["index"], identity["manifest"], PLATFORM, fingerprint, RECIPE_VERSION)
     return sha256("\0".join(fields).encode()).hexdigest()
+
+
+def has_variant_update(state: int, name: str, base: dict, fingerprint: str, generation: dict) -> bool:
+    key = variant_key(name, base, fingerprint)
+    published = read_state(state, f"trust-{key}")
+    return published is not None and published != generation
 
 
 def _variant_identity(container: Path, name: str, base: dict, stage: str) -> dict:
@@ -100,25 +106,3 @@ def build_variant(container: Path, state: int, name: str, base: dict, profile: P
     # No mutable runtime alias: the atomic record alone publishes the retained stage.
     write_state(state, f"trust-{key}", generation)
     return generation
-
-
-def missing_build(name: str, profile: Profile | None) -> str:
-    flag = f"-p {profile.name}" if profile else "--no-profile"
-    return f"no matching build; run `sbx build {name} {flag}` first"
-
-
-def resolve_generation(container: Path, state: int, name: str, profile: Profile | None) -> tuple[dict, dict] | None:
-    """Resolve ordinary and selected stages under the image lock. Only packaged images can build on launch."""
-    base = current_image(container, state, name)
-    if base is None:
-        if name not in BUILTIN_IMAGES:
-            return None
-        base = build_image(container, state, name, load_builtin(name), download_profile=profile)
-    if profile is None:
-        return base, base
-    generation = current_variant(container, state, name, base, profile)
-    if generation is None:
-        if name not in BUILTIN_IMAGES:
-            return None
-        generation = build_variant(container, state, name, base, profile)
-    return base, generation

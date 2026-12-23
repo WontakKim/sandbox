@@ -10,7 +10,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from sbx.definitions import _iter_instructions, list_images, load_definition, validate_recipe
+from sbx import list_images
+from sbx.image.definitions import _iter_instructions, load_definition, validate_recipe
 
 
 # These release pins are independent of the recipes under test.
@@ -131,7 +132,7 @@ class DefinitionTests(unittest.TestCase):
 
     def test_missing_packaged_recipes_are_not_listed_as_available(self):
         output, errors = StringIO(), StringIO()
-        with (patch("sbx.definitions.PACKAGED", self.project), patch.dict(os.environ, PATH="/nonexistent"),
+        with (patch("sbx.image.definitions.PACKAGED", self.project), patch.dict(os.environ, PATH="/nonexistent"),
               redirect_stdout(output), redirect_stderr(errors)):
             self.assertNotEqual(list_images(), 0)
         self.assertIn("codex", errors.getvalue())
@@ -284,7 +285,7 @@ class DefinitionTests(unittest.TestCase):
         probe = """
 from pathlib import Path
 import sys
-from sbx.definitions import load_definition
+from sbx.image.definitions import load_definition
 
 source = Path('input')
 def swap(event, args):

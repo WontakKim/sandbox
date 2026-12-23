@@ -11,6 +11,8 @@ import unittest
 from unittest.mock import patch
 
 import sbx
+from sbx.image.generations import current_image, image_identity
+from sbx.state import state_lock
 
 
 UBUNTU = "sbx/ubuntu:latest"
@@ -18,7 +20,7 @@ USER_RECIPE = (
     b"FROM ubuntu:24.04\nRUN useradd --create-home --shell /bin/bash sandbox\n"
     b'ENV HOME=/home/sandbox\nUSER sandbox\nCMD ["/bin/bash"]\n'
 )
-RECIPES = Path(sbx.__file__).parent / "images"
+RECIPES = Path(sbx.__file__).parent / "image/builtin"
 
 
 def image(reference, number=1):
@@ -215,8 +217,8 @@ class BuildTests(BuildCase):
         command = ["/bin/bash", "--noprofile"]
         self.on_build = lambda stage: self.images[stage]["variants"][0]["config"]["config"].update(Cmd=command)
         self.assertEqual(self.build("dev"), 0)
-        with sbx.state_lock("images") as state:
-            generation = sbx.build.current_image(Path("/fake/container"), state, "dev")
+        with state_lock("images") as state:
+            generation = current_image(Path("/fake/container"), state, "dev")
         self.assertEqual(generation["identity"]["command"], command)
 
     def test_unexpected_command_cannot_replace_an_explicit_user_command(self):
@@ -232,7 +234,7 @@ class BuildTests(BuildCase):
             row = image(reference)
             row["variants"][0]["config"]["config"]["Cmd"] = command
             with self.subTest(command=command), self.assertRaisesRegex(SystemExit, reference):
-                sbx.build.image_identity(row, reference, "dev")
+                image_identity(row, reference, "dev")
 
     def test_user_image_needs_sandbox_home_and_an_unambiguous_image_path(self):
         home = "HOME=/home/sandbox"
@@ -316,8 +318,8 @@ class BuildTests(BuildCase):
         self.on_build = inherit_agent
         self.assertEqual(self.build("java"), 0)
         self.assertEqual([target for _, target in self.tags], [UBUNTU, "sbx/codex:latest", "sbx/java:latest"])
-        with sbx.state_lock("images") as state:
-            generation = sbx.build.current_image(Path("/fake/container"), state, "java")
+        with state_lock("images") as state:
+            generation = current_image(Path("/fake/container"), state, "java")
         self.assertEqual(generation["identity"]["command"], ["codex"])
 
         def wrong_command(stage):
@@ -449,7 +451,7 @@ class BuildTests(BuildCase):
         for data in ("FROM $BASE", "FROM sbx/codex:latest", "FROM sbx/ubuntu:latest\nCOPY extra /extra"):
             recipe.write_text(data)
             (recipe.parent / "extra").touch()
-            with self.subTest(data=data), patch("sbx.definitions.PACKAGED", self.home), redirect_stderr(io.StringIO()):
+            with self.subTest(data=data), patch("sbx.image.definitions.PACKAGED", self.home), redirect_stderr(io.StringIO()):
                 with self.assertRaises(SystemExit):
                     self.build("claude")
         self.assertEqual(self.calls, [])
@@ -465,7 +467,7 @@ class BuildTests(BuildCase):
                 recipe.write_bytes(b"FROM $CHANGED")
             return self.container(command, **options)
 
-        with patch("sbx.definitions.PACKAGED", self.home), patch("subprocess.run", side_effect=replace_input):
+        with patch("sbx.image.definitions.PACKAGED", self.home), patch("subprocess.run", side_effect=replace_input):
             self.assertEqual(self.build("ubuntu"), 0)
         self.assertEqual(self.builds[0][1], original)
 
@@ -800,6 +802,6 @@ class BuildTests(BuildCase):
         self.assertEqual(self.calls[0][0], "system")
         (stage, recipe), = self.builds
         self.assertNotEqual(stage, UBUNTU)
-        expected = Path(sbx.__file__).parent / "images/ubuntu/Containerfile"
+        expected = Path(sbx.__file__).parent / "image/builtin/ubuntu/Containerfile"
         self.assertEqual(recipe, expected.read_bytes())
         self.assertEqual(self.tags, [(stage, UBUNTU)])

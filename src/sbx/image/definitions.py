@@ -4,18 +4,12 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import stat
-import subprocess
-import sys
 
-from .settings import (
-    BUILTIN_IMAGES, get_file_version, open_private_directory, validate_private_permissions, validate_user_name,
-)
-from .state import read_state
+from ..settings import BUILTIN_IMAGES, get_file_version, validate_private_permissions, validate_user_name
 
 
-PACKAGED = Path(__file__).parent / "images"
+PACKAGED = Path(__file__).parent / "builtin"
 FILE_NAME = r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*"
 COPY = re.compile(rf"COPY ({FILE_NAME}(?:/{FILE_NAME})*) (?:/{FILE_NAME})+/?")
 
@@ -117,7 +111,7 @@ def _check_directory(path: Path) -> Path:
     return path
 
 
-def _get_root() -> Path:
+def get_sandbox_root() -> Path:
     home = Path(os.environ.get("HOME", ""))
     if not home.is_absolute() or ".." in home.parts:
         raise ValueError("HOME must be an absolute directory")
@@ -126,8 +120,8 @@ def _get_root() -> Path:
     return _check_directory(home / ".sandbox")
 
 
-def _get_user_images() -> Path:
-    return _check_directory(_get_root() / "images")
+def get_user_images() -> Path:
+    return _check_directory(get_sandbox_root() / "images")
 
 
 def _read_input(directory: Path, source: str) -> bytes:
@@ -154,7 +148,7 @@ def load_definition(name: str) -> Definition:
         root = _check_directory(PACKAGED)
     else:
         validate_user_name(name)
-        root = _get_user_images()
+        root = get_user_images()
     if name not in os.listdir(root):
         raise ValueError(f"unknown image {name!r}")
     directory = root / name
@@ -164,110 +158,12 @@ def load_definition(name: str) -> Definition:
     return Definition(recipe, parent, files)
 
 
-def _list_image_records() -> dict[str, str]:
-    records = {}
-    with open_private_directory(_get_root() / "state") as directory:
-        if stat.S_IMODE(os.fstat(directory).st_mode) != 0o700:
-            raise PermissionError("state directory must have mode 0700")
-        for filename in sorted(os.listdir(directory)):
-            record_name = re.fullmatch(r"image-(.+)\.json", filename)
-            if not record_name:
-                continue
-            name = record_name[1]
-            try:
-                if name not in BUILTIN_IMAGES:
-                    validate_user_name(name)
-                match read_state(directory, f"image-{name}"):
-                    case {"candidate": {"stage": str(), "identity": dict()}}:
-                        records[name] = "pending"
-                    case {"current": {"stage": str(), "identity": dict()}} as record:
-                        records[name] = "pending" if "consumer" in record else "current"
-                    case _:
-                        raise ValueError("invalid image record")
-            except (OSError, ValueError, RecursionError, SystemExit) as error:
-                print(f"sbx: cannot read image record {name!r}: {error}", file=sys.stderr)
-                records[name] = "invalid"
-    return records
-
-
-def _list_image_tags() -> set[str] | None:
+def load_builtin(name: str) -> Definition:
     try:
-        container = shutil.which("container")
-        if not container:
-            raise FileNotFoundError("container not found on PATH")
-        result = subprocess.run(
-            [container, "image", "list", "--format", "json"], stdin=subprocess.DEVNULL,
-            capture_output=True, timeout=3,
-        )
-        if result.returncode:
-            raise OSError(result.stderr.decode(errors="replace").strip() or f"exit status {result.returncode}")
-        rows = json.loads(result.stdout)
-        if not isinstance(rows, list):
-            raise ValueError("expected a JSON array")
-        tags = set()
-        for row in rows:
-            match row:
-                case {"configuration": {"name": str(tag)}} if tag:
-                    tags.add(tag.removeprefix("docker.io/"))
-                case _:
-                    raise ValueError("invalid image configuration.name")
-        return tags
-    except (OSError, ValueError, RecursionError, subprocess.TimeoutExpired) as error:
-        print(f"sbx: warning: cannot list local Container images: {error}", file=sys.stderr)
-        return None
-
-
-def list_images() -> int:
-    status = 0
-    sources = {}
-    try:
-        users = sorted(os.listdir(_get_user_images()))
-    except FileNotFoundError:
-        users = []
+        definition = load_definition(name)
+        expected_parent = None if name == "ubuntu" else "ubuntu"
+        if definition.parent != expected_parent or definition.files:
+            raise ValueError("unexpected packaged parent or COPY inputs")
+        return definition
     except (OSError, ValueError) as error:
-        print(f"sbx: cannot list user images: {error}", file=sys.stderr)
-        users = []
-        status = 1
-    for origin, names in (("packaged", BUILTIN_IMAGES), ("user", users)):
-        for name in names:
-            try:
-                if origin == "user":
-                    validate_user_name(name)
-                load_definition(name)
-            except (OSError, ValueError) as error:
-                print(f"sbx: invalid {origin} image {name!r}: {error}", file=sys.stderr)
-                status = 1
-                continue
-            sources[name] = origin
-    try:
-        records = _list_image_records()
-    except FileNotFoundError:
-        records = {}
-    except (OSError, ValueError) as error:
-        print(f"sbx: cannot list image records: {error}", file=sys.stderr)
-        status = 1
-        records = dict.fromkeys(sources, "invalid")
-    for name, record in records.items():
-        if record == "invalid":
-            status = 1
-        else:
-            sources.setdefault(name, "recorded")
-
-    tags = _list_image_tags()
-    rows = [("NAME", "SOURCE", "STATUS")]
-    for name, source in sources.items():
-        record = records.get(name)
-        if record == "pending":
-            state = "pending"
-        elif record == "invalid" or tags is None:
-            state = "unknown"
-        elif f"sbx/{name}:latest" in tags:
-            state = "built"
-        else:
-            state = "missing" if record else "not built"
-        rows.append((name, source, state))
-    name_width = max(len(name) for name, _, _ in rows)
-    source_width = max(len(source) for _, source, _ in rows)
-    for name, source, state in rows:
-        print(f"{name:<{name_width}}  {source:<{source_width}}  {state}")
-    return status
+        raise SystemExit(f"sbx: cannot load packaged image {name}: {error}") from None
