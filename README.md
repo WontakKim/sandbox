@@ -137,7 +137,7 @@ With [uv](https://docs.astral.sh/uv/) and Python 3.11+, run `uv run sbx .` from 
 
 Run the CLI tests without launching VMs: `uv run python -m unittest discover -s tests -v`.
 
-To test the actual guest port monitor and relay, run `uv run python -m unittest discover -s tests -p integration_publish.py -v` from the checkout. This separate test requires Container 1.8.0 running with its default kernel installed and `ubuntu:24.04` cached. It creates a disposable VM with a temporary workspace, exchanges binary data on Mac loopback and removes the VM.
+To test guest exit reporting and port forwarding, run `uv run --offline --frozen python -I -m unittest discover -s tests -p integration_publish.py -v` from the checkout. Have Container 1.8.0 running with its default kernel installed and `ubuntu:24.04` cached. Both tests also check for the cached init image listed below. Each creates and removes a disposable VM with a temporary workspace. One checks the guest exit status, recovery marker and cleanup; the other exchanges binary data on Mac loopback through the port monitor and relay.
 
 To test both packaged agent downloads offline, run `uv run --offline --frozen python -I -m unittest discover -s tests -p integration_download.py -v` with the same Container prerequisites plus the cached default init image `ghcr.io/apple/containerization/vminit:0.60.1`. The test runs the download steps in a disposable VM with no network or host mounts. It substitutes local fixtures for HTTPS responses and checks CA selection, checksum failures and installation without running either agent.
 
