@@ -8,9 +8,40 @@ Each sandbox runs in a Linux ARM64 VM on an Apple Silicon Mac and starts in the 
 
 ## Install with Homebrew
 
-Use an Apple Silicon Mac with macOS 26 or later, Homebrew 7 on your `PATH` and Xcode 26 or later selected (Swift 6.2+). Homebrew supplies Go 1.26 or later to build the network helpers and `python@3.14` and `container` to run `sbx`. Installation may download public dependencies. **Image builds, including first-use builds, require [Apple Container](https://github.com/apple/container/releases) 1.8.0 exactly.** Homebrew's `container` formula isn't pinned to that version.
+Use an Apple Silicon Mac with macOS 26 or later and Homebrew 7 on your `PATH`. Homebrew supplies `python@3.14` and `container` to run `sbx`. **Image builds, including first-use builds, require [Apple Container](https://github.com/apple/container/releases) 1.8.0 exactly.** Homebrew's `container` formula isn't pinned. Review dependency changes before installing or upgrading. If Homebrew would install a different version, use Container 1.8.0, [install the helpers manually](#install-the-helpers) and [run from a checkout](#run-from-a-checkout) instead.
 
-From the root of a trusted checkout, review the local `main` commit, including `Formula/sbx.rb`. Check that `local/sbx` is unused and no other installation shadows `sbx`, `sbx-network` or `sbx-builder` on `PATH`. Create a private tap from committed files only. Naming its remote `source` instead of `origin` keeps `brew update` from automatically loading changes from your checkout.
+Choose one installation. A local `--HEAD` build and a release share the same `sbx` keg. Remove the previous installation before switching and check that nothing shadows `sbx`, `sbx-network` or `sbx-builder` on `PATH`.
+
+### Install a release
+
+After the [first release](#publish-a-release) reaches `main`, this public GitHub repository doubles as the tap. Replace `OWNER/REPO` with its GitHub name. In tap and formula names only, use lowercase and omit any `homebrew-` or `linuxbrew-` prefix from `REPO`. The explicit URL prevents Homebrew from looking for a separate repository.
+
+```sh
+brew tap OWNER/REPO https://github.com/OWNER/REPO.git
+```
+
+Review `Formula/sbx.rb` and trust only that formula, including future updates from this tap. Preview the install before proceeding:
+
+```sh
+brew trust --formula OWNER/REPO/sbx
+brew install --dry-run OWNER/REPO/sbx
+```
+
+The release provides an `arm64_tahoe` bottle for macOS 26. If Homebrew builds from source, select Xcode 26 or later (Swift 6.2+); Homebrew supplies Go 1.26 or later. If the plan looks right, install and check the result:
+
+```sh
+brew install OWNER/REPO/sbx
+container --version
+sbx images
+```
+
+`sbx images` should show `ubuntu`, `claude` and `codex` as `packaged` without starting a VM.
+
+To update, run `brew update` and `brew upgrade --dry-run OWNER/REPO/sbx`. Review the updated formula and dependency plan, then run `brew upgrade OWNER/REPO/sbx` and check `container --version` again.
+
+### Build from a local checkout
+
+With Xcode 26 or later selected, review the local `main` commit, including `Formula/sbx.rb`. From the root of the trusted checkout, check that `local/sbx` is unused and create a private tap from committed files only. Naming its remote `source` instead of `origin` keeps `brew update` from automatically loading changes from your checkout.
 
 ```sh
 git clone --origin source --branch main --single-branch "file://$PWD" "$(brew --repository)/Library/Taps/local/homebrew-sbx" &&
@@ -18,7 +49,7 @@ git clone --origin source --branch main --single-branch "file://$PWD" "$(brew --
   brew install --dry-run --HEAD local/sbx/sbx
 ```
 
-Review the proposed dependencies. If Homebrew would install a different Container version, skip the Homebrew install. Instead, use Container 1.8.0, [install the helpers manually](#install-the-helpers) and [run the CLI from the checkout](#run-from-a-checkout) with `uv`.
+If the dependency plan preserves Container 1.8.0, build and check the installation:
 
 ```sh
 brew install --HEAD local/sbx/sbx
@@ -46,6 +77,24 @@ HOMEBREW_NO_AUTOREMOVE=1 brew uninstall local/sbx/sbx
 brew untrust --formula local/sbx/sbx
 brew untap local/sbx
 ```
+
+## Publish a release
+
+Maintainers: use a **public GitHub.com repository** with `main` as its default branch. Both the source archive and bottle must be downloadable without credentials. Enable Actions and allow the publish job's built-in `GITHUB_TOKEN` to write contents. Branch rules may still block its direct push to `main`. Restrict creation of `v*` tags to trusted maintainers and prevent moves and deletions: the workflow itself comes from the tag.
+
+Before tagging, check which `container` version Homebrew will install on the hosted `macos-26` runner. The formula is unpinned. Even though the workflow builds no guest images, publication stops unless `container --version` reports exactly 1.8.0.
+
+1. Set a new, higher `X.Y.Z` version in `pyproject.toml`, run `uv lock` and merge both files into `main`. Leave `Formula/sbx.rb` alone. It supports only `--HEAD` until the first successful publication and formula update.
+2. Review the exact commit at the tip of `main`, including the workflow. Replace `COMMIT` with its SHA and `vX.Y.Z` with the matching version. Push just one new tag (annotated or lightweight) and keep `main` unchanged until the run finishes:
+
+   ```sh
+   git tag -a vX.Y.Z COMMIT -m 'sbx vX.Y.Z'
+   git push origin refs/tags/vX.Y.Z
+   ```
+
+3. Check the [release workflow](.github/workflows/release.yml), GitHub Release and formula-only commit on `main`. The workflow runs the shared tests, builds on Apple Silicon, checks a local bottle install, runs `brew test` and checks Container and `sbx images`. It doesn't launch VMs or build guest images. Download the bottle, its JSON metadata and `SHA256SUMS` together and run `shasum -a 256 -c SHA256SUMS` in that directory to check both files.
+
+If the release succeeds but the push fails, don't move the tag or replace assets. For both recovery commands, make sure `python3` runs Python 3.11 or later. In a clean, trusted checkout of the tag, download the archive from `python3 -I scripts/bottle.py OWNER/REPO vX.Y.Z source-url`. Run `python3 -I scripts/bottle.py OWNER/REPO vX.Y.Z verify ARCHIVE ASSETS` with that file and a directory containing only the three release assets. Save the output **outside** the checkout, review it against current `main` and submit only the stable section of `Formula/sbx.rb` through the normal review process. Never overwrite a newer release.
 
 ## Run
 

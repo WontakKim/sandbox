@@ -1,0 +1,147 @@
+name: Release
+
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sbx-release
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  check:
+    if: github.event.created && !github.event.deleted
+    runs-on: ubuntu-24.04
+    steps:
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - &check-refs
+        name: Require the new tag and main to point at this commit
+        env:
+          VISIBILITY: ${{ github.event.repository.visibility }}
+        run: |
+          if [[ "$GITHUB_SERVER_URL" != https://github.com || "$VISIBILITY" != public ]]; then
+            echo 'Releases require a public GitHub.com repository.' >&2
+            exit 1
+          fi
+          git fetch --no-tags --depth=1 origin refs/heads/main:refs/release/main "$GITHUB_REF:refs/release/tag"
+          head=$(git rev-parse HEAD)
+          for ref in "$GITHUB_SHA" refs/release/main refs/release/tag; do
+            if [[ $(git rev-parse --verify "$ref^{commit}") != "$head" ]]; then
+              echo 'Release tag, triggering commit and current main must match.' >&2
+              exit 1
+            fi
+          done
+      - name: Check the release version
+        run: python3 -I scripts/bottle.py "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" source-url
+
+  test:
+    needs: check
+    uses: ./.github/workflows/test.yml
+
+  package:
+    needs: test
+    runs-on: macos-26
+    steps:
+      - *checkout
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14'
+      - &download-source
+        name: Download the public source archive
+        run: |
+          url=$(python3 -I scripts/bottle.py "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" source-url)
+          mkdir "$RUNNER_TEMP/source"
+          curl --fail --location --proto '=https' --proto-redir '=https' \
+            --output "$RUNNER_TEMP/source/tag.tar.gz" "$url"
+      - name: Build and test a local pour on a fresh runner
+        env:
+          RUNNER_KIND: ${{ runner.environment }}
+        run: |
+          if [[ "$RUNNER_KIND" != github-hosted || "$RUNNER_OS" != macOS || "$RUNNER_ARCH" != ARM64 ]]; then
+            echo 'Packaging requires a fresh GitHub-hosted Apple Silicon runner.' >&2
+            exit 1
+          fi
+          brew update
+          export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_AUTOREMOVE=1
+          tap=$(printf '%s\n' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]' | sed -E 's,/(home|linux)brew-,/,')
+          formula="$tap/sbx"
+          tap_dir="$(brew --repository)/Library/Taps/${tap%/*}/homebrew-${tap#*/}"
+          cellar=$(brew --cellar)
+          if [[ -e "$tap_dir" || -e "$cellar/sbx" ]]; then
+            echo 'Refusing to reuse an existing tap or sbx keg.' >&2
+            exit 1
+          fi
+          git clone --depth=1 --branch "$GITHUB_REF_NAME" "https://github.com/$GITHUB_REPOSITORY.git" "$tap_dir"
+          head=$(git rev-parse HEAD)
+          if [[ $(git -C "$tap_dir" rev-parse HEAD) != "$head" ]]; then
+            echo 'The tap does not match the tested commit.' >&2
+            exit 1
+          fi
+
+          bottle=(python3 -I scripts/bottle.py "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME")
+          archive="$RUNNER_TEMP/source/tag.tar.gz"
+          assets="$RUNNER_TEMP/assets"
+          "${bottle[@]}" prepare "$archive" > "$tap_dir/Formula/sbx.rb"
+          if brew command trust >/dev/null 2>&1; then
+            brew trust --formula "$formula"
+          fi
+          brew install --build-bottle "$formula"
+          mkdir "$RUNNER_TEMP/build"
+          (cd "$RUNNER_TEMP/build" && brew bottle --json --no-rebuild \
+            --root-url="https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME" "$formula")
+          "${bottle[@]}" package "$archive" "$RUNNER_TEMP/build" "$assets"
+
+          brew uninstall "$formula"
+          "${bottle[@]}" verify "$archive" "$assets" --local > "$tap_dir/Formula/sbx.rb"
+          brew install --force-bottle "$formula"
+          brew info --json=v2 "$formula" | jq -e --arg version "${GITHUB_REF_NAME#v}" '
+            .formulae[0].installed | length == 1 and .[0].version == $version and .[0].poured_from_bottle == true'
+          brew test "$formula"
+          container --version | grep -E '^container CLI version 1\.8\.0( |$)'
+          sbx images
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bottle
+          path: ${{ runner.temp }}/assets
+          if-no-files-found: error
+
+  publish:
+    needs: package
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - *checkout
+      - *download-source
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: bottle
+          path: ${{ runner.temp }}/assets
+      - name: Regenerate the formula from the tagged checkout and verified assets
+        run: |
+          python3 -I scripts/bottle.py "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" verify \
+            "$RUNNER_TEMP/source/tag.tar.gz" "$RUNNER_TEMP/assets" > "$RUNNER_TEMP/sbx.rb"
+      - *check-refs
+      - name: Commit only the stable formula
+        run: |
+          cp "$RUNNER_TEMP/sbx.rb" Formula/sbx.rb
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+            commit -m "build: release sbx $GITHUB_REF_NAME" -- Formula/sbx.rb
+      - name: Publish the release before updating the tap
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "$GITHUB_REF_NAME" --notes 'Homebrew bottle for Apple Silicon on macOS 26.' "$RUNNER_TEMP/assets/"*
+          git -c 'credential.helper=!gh auth git-credential' push origin HEAD:refs/heads/main
