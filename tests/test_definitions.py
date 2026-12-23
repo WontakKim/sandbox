@@ -1,4 +1,5 @@
 from contextlib import redirect_stderr, redirect_stdout
+from functools import partial
 from io import StringIO
 import json
 import os
@@ -12,6 +13,7 @@ from unittest.mock import patch
 
 from sbx.cli import list_images
 from sbx.image.definitions import _iter_instructions, load_definition, validate_recipe
+from test_profiles import simulate_owner
 
 
 # These release pins are independent of the recipes under test.
@@ -349,6 +351,12 @@ sys.exit(1 if dict(captured.files)['input'] != b'allowed' else 0)
         source = folder / "file"
         source.touch()
         for path in (self.images.parent, self.images, recipe.parent, recipe, folder, source):
+            # Python 3.14's Path.lstat bypasses the os.stat hook in simulate_owner.
+            with (
+                self.subTest("foreign owner", path=path), simulate_owner(path, os.getuid() + 1),
+                patch("os.lstat", partial(os.stat, follow_symlinks=False)), self.assertRaises((ValueError, OSError)),
+            ):
+                load_definition("local")
             original = path.stat().st_mode
             for write_bit in (0o020, 0o002):
                 path.chmod(original | write_bit)

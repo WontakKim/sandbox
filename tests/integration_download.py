@@ -87,9 +87,9 @@ class DownloadIntegrationTests(unittest.TestCase):
             self.container("delete", "--force", self.name).check_returncode()
             self.assertIsNone(self.inspect())
 
-    def guest(self, script, *args):
-        return self.container("exec", self.name, "/usr/bin/env", "-i", "PATH=/usr/bin:/bin", "/bin/sh", "-c",
-                              script, "download", *args)
+    def guest(self, script, *args, user="0:0"):
+        return self.container("exec", "--user", user, self.name, "/usr/bin/env", "-i", "PATH=/usr/bin:/bin",
+                              "/bin/sh", "-c", script, "download", *args)
 
     def setUp(self):
         self.executable = shutil.which("container")
@@ -145,7 +145,8 @@ class DownloadIntegrationTests(unittest.TestCase):
                     target = f"/usr/local/bin/{agent}"
                     if outcome == "success":
                         self.assertEqual(result.returncode, 0, result.stderr)
-                        installed = self.guest('test -x "$1" && cat "$1"', target)
+                        installed = self.guest('test "$(id -u)" -ne 0 && test -x "$1" && cat "$1"',
+                                               target, user="65534:65534")
                         self.assertEqual(installed.returncode, 0, installed.stderr)
                         self.assertEqual(installed.stdout, "fixture")
                     else:

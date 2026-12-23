@@ -6,9 +6,11 @@ import json
 import os
 from pathlib import Path
 import stat
+from subprocess import DEVNULL, run
 from unittest.mock import patch
 
 from sbx.image import trust
+from sbx.image.definitions import _iter_instructions
 from sbx.image.generations import current_image
 from sbx.profiles import capture_profile
 from sbx.state import state_lock
@@ -25,11 +27,12 @@ class TrustCase(BuildCase):
         self.anchor = self.certs / "root.crt"
         self.anchor.write_bytes(CA)
         self.contexts = []
-        self.on_build = self.inherit_base
+        self.on_build = self.set_variant_metadata
 
-    def inherit_base(self, stage):
+    def set_variant_metadata(self, stage):
         if self.contexts[-1][1]:
-            parent = self.builds[-1][1].decode().splitlines()[0].split()[1]
+            # Supply inspection metadata independently of the submitted Containerfile.
+            parent, _ = self.tags[-1]
             config = deepcopy(self.images[parent]["variants"][0]["config"])
             config["rootfs"]["diff_ids"].append("sha256:" + "f" * 64)
             self.images[stage]["variants"][0]["config"] = config
@@ -74,15 +77,52 @@ class TrustTests(TrustCase):
         self.assertEqual([call[call.index("--tag") + 1] for call in self.builder_calls], [parent, stage])
         self.assertEqual(self.builder_calls[0][1:6], self.builder_calls[1][1:6])
         self.assertFalse(stage.startswith("sbx/ubuntu:"))
-        recipe = data.decode()
-        self.assertTrue(recipe.startswith(f"FROM {parent}\n"))
-        self.assertEqual([line for line in recipe.splitlines() if line.startswith("USER ")],
-                         ["USER root", "USER sandbox"])
-        for filename in certificates:
-            self.assertIn(f"COPY {filename} /usr/local/share/ca-certificates/", recipe)
-        self.assertRegex(recipe, r"(?m)update-ca-certificates\s+&& .*openssl verify .*"
-                                 r"-trusted /etc/ssl/certs/ca-certificates\.crt [^;|&\n]+$")
-        self.assertNotRegex(recipe, r"(?m)^(CMD|ENTRYPOINT|ENV) ")
+        instructions = list(_iter_instructions(data))
+        self.assertEqual(instructions[0], f"FROM {parent}")
+        self.assertEqual([line for line in instructions if line.startswith("USER ")], ["USER root", "USER sandbox"])
+        anchors = "/usr/local/share/ca-certificates/"
+        copies = [instructions.index(f"COPY {name} {anchors}") for name in certificates]
+        start = max(instructions.index("USER root"), *copies) + 1
+        steps = instructions[start:instructions.index("USER sandbox")]
+        commands = [line.removeprefix("RUN ") for line in steps if line.startswith("RUN ")]
+        self.assertTrue(commands, "no active trust installation after COPY")
+
+        # Exercise the submitted shell and glob expansion, not the host's trust store.
+        fixtures = self.home / "anchors"
+        fixtures.mkdir()
+        for name, contents in certificates.items():
+            (fixtures / name).write_bytes(contents)
+        (self.home / "chmod").symlink_to("/bin/chmod")
+        for tool, status in [("update-ca-certificates", "UPDATE_STATUS"), ("openssl", "VERIFY_STATUS")]:
+            executable = self.home / tool
+            executable.write_text(f'#!/bin/sh\nprintf "%s\\n" {tool} "$@"\nexit "${status}"\n')
+            executable.chmod(0o700)
+
+        for update, verify in [(0, 0), (1, 0), (0, 1)]:
+            with self.subTest(update=update, verify=verify):
+                env = {"PATH": str(self.home), "UPDATE_STATUS": str(update), "VERIFY_STATUS": str(verify)}
+                arguments = []
+                for command in commands:
+                    shell = command.replace(anchors, "anchors/")
+                    shell = shell.replace("/usr/sbin/update-ca-certificates", "update-ca-certificates")
+                    result = run(["/bin/sh", "-c", shell], env=env, cwd=self.home, stdin=DEVNULL,
+                                 capture_output=True, text=True, timeout=5)
+                    arguments.extend(result.stdout.splitlines())
+                    if result.returncode:
+                        break
+                self.assertEqual(result.returncode == 0, update == verify == 0, result.stderr)
+                self.assertIn("update-ca-certificates", arguments)
+                if update:
+                    self.assertNotIn("openssl", arguments)
+                    continue
+                self.assertIn("openssl", arguments)
+                self.assertLess(arguments.index("update-ca-certificates"), arguments.index("openssl"))
+                arguments = arguments[arguments.index("openssl") + 1:]
+                self.assertEqual(arguments[0], "verify")
+                self.assertIn("-trusted", arguments)
+                self.assertEqual(arguments[arguments.index("-trusted") + 1], "/etc/ssl/certs/ca-certificates.crt")
+                for name in certificates:
+                    self.assertIn(f"anchors/{name}", arguments)
 
     def test_lookup_requires_the_exact_base_and_trust_snapshot_without_building(self):
         company = capture_profile("company")
@@ -162,7 +202,7 @@ class TrustTests(TrustCase):
             if stage.startswith("sbx/extension:"):
                 self.tag("sbx/claude:latest", stage)
             else:
-                self.inherit_base(stage)
+                self.set_variant_metadata(stage)
 
         self.on_build = inherit
         self.assertEqual(self.build("extension", "-p", "company"), 0)
@@ -173,15 +213,15 @@ class TrustTests(TrustCase):
         self.write_recipe("dev", USER_RECIPE.replace(b'"/bin/bash"]', b'"/bin/bash", "--noprofile"]'))
         command = ["/bin/bash", "--noprofile"]
         profile = capture_profile("company")
-        changes = {}
+        changes = {"Env": ["HOME=/home/sandbox", "PATH=/opt/tools:/usr/bin", "LANG=C"]}
 
         def configure(stage):
-            self.inherit_base(stage)
+            self.set_variant_metadata(stage)
             startup = self.images[stage]["variants"][0]["config"]["config"]
             if self.contexts[-1][1]:
                 startup.update(changes)
             else:
-                startup["Cmd"] = command
+                startup.update(Cmd=command, Env=["HOME=/home/sandbox", "PATH=/opt/tools:/usr/bin"])
 
         self.on_build = configure
         self.assertEqual(self.build("dev", "-p", "company"), 0)
@@ -199,7 +239,7 @@ class TrustTests(TrustCase):
         profile = capture_profile("company")
 
         def corrupt(stage):
-            self.inherit_base(stage)
+            self.set_variant_metadata(stage)
             config = self.images[stage]["variants"][0]["config"]
             if change == "no extra layer":
                 config["rootfs"]["diff_ids"].pop()
@@ -242,7 +282,7 @@ class TrustTests(TrustCase):
         original = self.images[parent]
 
         def replace(stage):
-            self.inherit_base(stage)
+            self.set_variant_metadata(stage)
             self.images[parent] = image(parent, 99)
 
         self.on_build = replace

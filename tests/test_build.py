@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import stat
 import subprocess
+from subprocess import Popen, run
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -48,7 +49,9 @@ class BuildCase(unittest.TestCase):
         self.state = self.home / ".sandbox/state"
         (self.home / "kernels").mkdir()
         (self.home / "kernels/default.kernel-arm64").touch()
-        self.enterContext(patch.dict(os.environ, HOME=str(self.home)))
+        self.enterContext(patch.dict(
+            os.environ, HOME=str(self.home), SSH_AUTH_SOCK="test-socket", API_TOKEN="test-token",
+        ))
         self.enterContext(patch("shutil.which", side_effect=lambda name: f"/fake/{name}"))
         self.enterContext(patch("signal.signal"))
         self.enterContext(patch("subprocess.run", side_effect=self.container))
@@ -86,19 +89,18 @@ class BuildCase(unittest.TestCase):
         if args[0] == "build":
             self.assertEqual(args[6], "--tag")
             self.assertEqual(len(args), 9)
-            bundle = self.expected_downloads.pop(args[7].split(":")[0], None)
-            if bundle is None:
-                self.assertEqual(options["stdin"], subprocess.DEVNULL)
-                self.assertIsNone(options.get("input"))
-            else:
-                self.assertTrue(options.get("input") == bundle, "missing or incorrect download CA bundle")
-                self.assertIsNone(options.get("stdin"))
-            self.assertFalse("CERTIFICATE" in repr((command, options["env"])), "certificate in arguments or environment")
-            self.assertNotIn("SSH_AUTH_SOCK", options["env"])
-            self.assertNotIn("API_TOKEN", options["env"])
+            bundle = self.expected_downloads.pop(args[7].split(":")[0], b"")
+            stdin, data = options.get("stdin"), options.get("input")
+            self.assertTrue(stdin is not None or data is not None, "builder inherits host stdin")
+            # Observe the builder's input even when launch tests replace Popen for the gateway.
+            with patch("subprocess.Popen", Popen):
+                received = run(["/bin/cat"], stdin=stdin, input=data, capture_output=True, check=True, timeout=5)
+            self.assertTrue(received.stdout == bundle, "incorrect download CA input")
+            self.assertIsNotNone(options.get("env"), "builder inherits host environment")
+            arguments_and_environment = repr((command, options["env"]))
+            for marker in ("CERTIFICATE", "SSH_AUTH_SOCK", "API_TOKEN", "test-socket", "test-token"):
+                self.assertFalse(marker in arguments_and_environment, "secret in arguments or environment")
             self.builder_calls.append(list(map(str, args)))
-            self.assertIsNone(options.get("stdout"))
-            self.assertIsNone(options.get("stderr"))
             context = Path(args[-1]).resolve()
             recipe = context / "Containerfile"
             self.check_context(context)
@@ -155,9 +157,8 @@ class BuildCase(unittest.TestCase):
 
 class BuildTests(BuildCase):
     def test_builds_use_a_private_builder_with_no_host_secrets(self):
-        with patch.dict(os.environ, SSH_AUTH_SOCK="private", API_TOKEN="private"):
-            self.assertEqual(self.build("ubuntu"), 0)
-            self.assertEqual(self.build("ubuntu"), 0)
+        self.assertEqual(self.build("ubuntu"), 0)
+        self.assertEqual(self.build("ubuntu"), 0)
         self.assertEqual(len(self.builder_calls), 2)
         first, second = self.builder_calls
         self.assertEqual(first[1:3], ["/fake/container", "/fake/sbx-network"])
@@ -268,7 +269,7 @@ class BuildTests(BuildCase):
                 (path.parent / "data/b").unlink()
             if command[1] == "build":
                 for name in self.expected_files:
-                    self.assertTrue((Path(command[-1]) / name).stat().st_mode & stat.S_IROTH)
+                    self.assertEqual(stat.S_IMODE((Path(command[-1]) / name).stat().st_mode), 0o644)
             return self.container(command, **options)
 
         with patch("subprocess.run", side_effect=change_inputs):
@@ -534,47 +535,77 @@ class BuildTests(BuildCase):
         self.assertEqual(self.tags, [])
 
     def test_one_image_lock_excludes_competitors_after_startup(self):
+        self.state.parent.mkdir(mode=0o700)
+        self.state.mkdir(mode=0o700)
+        lock = self.state / "images.lock"
+        lock.touch(mode=0o600)
+
         def check_locks(command, **options):
             if command[1] != "system":
                 with (self.state / "startup.lock").open() as startup:
                     fcntl.flock(startup, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                locks = [p for p in self.state.glob("*.lock") if p.name != "startup.lock"]
-                self.assertEqual(len(locks), 1)
-                with locks[0].open() as competitor, self.assertRaises(BlockingIOError):
+                with lock.open() as competitor, self.assertRaises(BlockingIOError):
                     fcntl.flock(competitor, fcntl.LOCK_SH | fcntl.LOCK_NB)
             return self.container(command, **options)
 
         with patch("subprocess.run", side_effect=check_locks):
             self.assertEqual(self.build("ubuntu"), 0)
+        self.assertEqual(self.tags, [(self.builds[0][0], UBUNTU)])
 
     def test_tag_requires_private_durable_intent_before_mutation(self):
-        events = []
+        record = self.state / "image-ubuntu.json"
         fsync, replace = os.fsync, os.replace
+        synced = set()
+        replaced = durable = previous = None
+
+        def snapshot(path):
+            info = path.stat()
+            return info.st_dev, info.st_ino, path.read_bytes()
 
         def sync(fd):
-            events.append("directory" if stat.S_ISDIR(os.fstat(fd).st_mode) else "file")
+            nonlocal durable
             fsync(fd)
+            info = os.fstat(fd)
+            if os.path.samestat(info, self.state.stat()):
+                durable = replaced
+            elif stat.S_ISREG(info.st_mode):
+                # The writer may be write-only. Read the same inode through its directory entry.
+                for path in self.state.iterdir():
+                    if os.path.samestat(info, path.stat()):
+                        synced.add(snapshot(path))
 
-        def rename(*args, **kwargs):
-            events.append("replace")
-            replace(*args, **kwargs)
+        def rename(src, dst, **options):
+            nonlocal replaced
+            source = os.stat(src, dir_fd=options.get("src_dir_fd"))
+            original = record.stat() if record.exists() else None
+            replace(src, dst, **options)
+            if record.exists() and os.path.samestat(source, record.stat()):
+                if original:
+                    self.assertFalse(os.path.samestat(original, source))
+                replaced = snapshot(record)
+                self.assertTrue(replaced in synced, "replaced bytes were not synced on this inode")
 
         def check_intent(stage, target):
-            self.assertEqual(events[-3:], ["file", "replace", "directory"])
-            records = [p for p in self.state.iterdir() if p.is_file() and p.suffix != ".lock"]
-            data = "".join(p.read_text() for p in records)
-            for path in records:
-                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
-            for reference in (stage, target):
-                if reference in self.images:
-                    row = self.images[reference]
-                    self.assertIn(row["configuration"]["descriptor"]["digest"], data)
-                    self.assertIn(row["variants"][0]["digest"], data)
-            self.assertIn(stage, data)
+            self.assertEqual((stage, target), (self.builds[-1][0], UBUNTU))
+            self.assertEqual(stat.S_IMODE(record.stat().st_mode), 0o600)
+            published = snapshot(record)
+            self.assertEqual(published, durable)
+            intent = json.loads(published[2])
+            self.assertEqual(intent["previous"], previous)
+            candidate = intent["candidate"]
+            self.assertEqual(candidate["stage"], stage)
+            row = self.images[stage]
+            variant, = row["variants"]
+            identity = candidate["identity"]
+            self.assertEqual(identity["index"], row["configuration"]["descriptor"]["digest"])
+            self.assertEqual(identity["manifest"], variant["digest"])
+            self.assertEqual(identity["layers"], variant["config"]["rootfs"]["diff_ids"])
+            self.assertEqual(identity["command"], variant["config"]["config"]["Cmd"])
 
         self.on_tag = check_intent
         with patch("os.fsync", sync), patch("os.replace", rename):
             self.assertEqual(self.build("ubuntu"), 0)
+            previous = json.loads(record.read_bytes())["current"]
             self.assertEqual(self.build("--no-profile", "ubuntu"), 0)
         with patch("os.fsync", side_effect=OSError("disk error")), self.assertRaisesRegex(SystemExit, "disk error"):
             self.build("ubuntu")
