@@ -105,11 +105,22 @@ class BottleCase(BottleFixture):
                 self.assertRegex(result.stdout, rf'(?m)^\s*sha256 {cellar_pattern}arm64_tahoe: "{digest}"\s*$')
                 self.assertIn("  head " + self.formula.read_text().split("  head ")[1], result.stdout)
 
+    def assert_stable_fields(self, initial, formula, expected):
+        start = "  # Begin stable release (scripts/bottle.py)\n"
+        end = "  # End stable release\n"
+        prefix, rest = formula.split(start)
+        stable, suffix = rest.split(end)
+        self.assertEqual(prefix + start + end + suffix, initial)
+        fields = [line.strip() for line in stable.splitlines()
+                  if re.match(r"\s*(url|version|sha256|bottle|root_url)\b", line)]
+        self.assertCountEqual(fields, expected)
+
     def test_successive_release_replaces_the_entire_previous_release(self):
         self.package()
         first = self.bottle("verify", self.source, self.assets)
         self.assertEqual(first.returncode, 0, first.stderr)
-        self.formula.write_text(first.stdout)
+        note = f"# Release 1.2.9 ({COMMIT}) introduced the bottle do block.\n"
+        self.formula.write_text(note + first.stdout)
         self.project.write_text('[project]\nversion = "1.2.10"\n')
         self.source.write_bytes(b"new source archive")
         self.assets = self.root / "next"
@@ -118,19 +129,22 @@ class BottleCase(BottleFixture):
         next_commit = "a" * 40
         prepared = self.bottle("prepare", self.source, commit=next_commit)
         self.assertEqual(prepared.returncode, 0, prepared.stderr)
-        self.assertNotIn("bottle do", prepared.stdout)
+        source_fields = [
+            f'url "https://github.com/{REPOSITORY}/archive/{next_commit}.tar.gz"',
+            'version "1.2.10"',
+            f'sha256 "{hashlib.sha256(self.source.read_bytes()).hexdigest()}"',
+        ]
+        self.assert_stable_fields(note + self.initial, prepared.stdout, source_fields)
         self.package(version="1.2.10", commit=next_commit)
         result = self.bottle("verify", self.source, self.assets, commit=next_commit)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.count("bottle do"), 1)
-        self.assertNotIn(COMMIT, result.stdout)
-        self.assertIn(f"/archive/{next_commit}.tar.gz", result.stdout)
-        self.assertNotIn("1.2.9", result.stdout)
-        self.assertIn('  version "1.2.10"', result.stdout)
-        self.assertIn("/download/v1.2.10", result.stdout)
-        self.assertIn(hashlib.sha256(self.source.read_bytes()).hexdigest(), result.stdout)
-        self.assertIn(hashlib.sha256(self.local.read_bytes()).hexdigest(), result.stdout)
-        self.assertIn("  head " + self.initial.split("  head ")[1], result.stdout)
+        digest = hashlib.sha256(self.local.read_bytes()).hexdigest()
+        self.assert_stable_fields(note + self.initial, result.stdout, [
+            *source_fields,
+            "bottle do",
+            f'root_url "https://github.com/{REPOSITORY}/releases/download/v1.2.10"',
+            f'sha256 cellar: :any, arm64_tahoe: "{digest}"',
+        ])
 
     def test_local_pour_changes_only_the_bottle_root(self):
         self.package()
@@ -251,11 +265,11 @@ class BottleCase(BottleFixture):
     def test_prepare_first_release_without_changing_the_checkout(self):
         result = self.bottle("prepare", self.source)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn(f'url "{SOURCE_URL}"', result.stdout)
-        self.assertIn(f'sha256 "{hashlib.sha256(self.source.read_bytes()).hexdigest()}"', result.stdout)
-        self.assertIn('  version "1.2.9"', result.stdout)
-        self.assertNotIn("bottle do", result.stdout)
-        self.assertIn('  head ' + self.initial.split('  head ')[1], result.stdout)
+        self.assert_stable_fields(self.initial, result.stdout, [
+            f'url "{SOURCE_URL}"',
+            'version "1.2.9"',
+            f'sha256 "{hashlib.sha256(self.source.read_bytes()).hexdigest()}"',
+        ])
         self.assertEqual(self.formula.read_text(), self.initial)
 
     def test_rejects_empty_or_indirect_source_files(self):
