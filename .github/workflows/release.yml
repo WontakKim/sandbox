@@ -8,10 +8,6 @@ on:
 permissions:
   contents: read
 
-defaults:
-  run:
-    shell: bash
-
 jobs:
   test:
     if: github.ref == 'refs/heads/main'
@@ -31,34 +27,11 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Select the project version on a bump or manual run
+      - name: Check the version, main and tag availability
         id: version
         env:
           BEFORE: ${{ github.event.before }}
-        run: |
-          args=()
-          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
-            if [[ ! "$BEFORE" =~ ^[0-9a-f]{40}$ || "$BEFORE" =~ ^0+$ ]]; then
-              echo 'Expected the commit before the push to main.' >&2
-              exit 1
-            fi
-            git fetch --no-tags --depth=1 origin "$BEFORE"
-            git show "$BEFORE:pyproject.toml" > "$RUNNER_TEMP/before.toml"
-            args=(--before "$RUNNER_TEMP/before.toml")
-          fi
-          tag=$(python3 -I scripts/bottle.py "$GITHUB_REPOSITORY" "$GITHUB_SHA" tag "${args[@]}")
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
-      - name: Require the tested main tip and an unused tag
-        if: steps.version.outputs.tag != ''
-        env:
-          TAG: ${{ steps.version.outputs.tag }}
-        run: &check-refs |
-          head=$(git rev-parse HEAD)
-          refs=$(git ls-remote --refs origin refs/heads/main "refs/tags/$TAG")
-          if [[ "$GITHUB_REF" != refs/heads/main || "$head" != "$GITHUB_SHA" || "$refs" != "$GITHUB_SHA"$'\trefs/heads/main' ]]; then
-            echo 'Expected the tested main tip and an unused release tag.' >&2
-            exit 1
-          fi
+        run: python3 -I scripts/release.py check
 
   package:
     needs: check
@@ -71,59 +44,10 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.14'
-      - &download-source
-        name: Download the public source archive
-        run: |
-          url=$(python3 -I scripts/bottle.py "$GITHUB_REPOSITORY" "$GITHUB_SHA" source-url)
-          mkdir "$RUNNER_TEMP/source"
-          curl --fail --location --proto '=https' --proto-redir '=https' \
-            --output "$RUNNER_TEMP/source/commit.tar.gz" "$url"
-      - name: Build and test a local pour on a fresh runner
+      - name: Build and test the Homebrew bottle
         env:
           RUNNER_KIND: ${{ runner.environment }}
-        run: |
-          if [[ "$RUNNER_KIND" != github-hosted || "$RUNNER_OS" != macOS || "$RUNNER_ARCH" != ARM64 ]]; then
-            echo 'Packaging requires a fresh GitHub-hosted Apple Silicon runner.' >&2
-            exit 1
-          fi
-          brew update
-          export HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_AUTOREMOVE=1
-          tap=$(printf '%s\n' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]' | sed -E 's,/(home|linux)brew-,/,')
-          formula="$tap/sbx"
-          tap_dir="$(brew --repository)/Library/Taps/${tap%/*}/homebrew-${tap#*/}"
-          cellar=$(brew --cellar)
-          if [[ -e "$tap_dir" || -e "$cellar/sbx" ]]; then
-            echo 'Refusing to reuse an existing tap or sbx keg.' >&2
-            exit 1
-          fi
-          git clone --depth=1 --branch main "https://github.com/$GITHUB_REPOSITORY.git" "$tap_dir"
-          head=$(git rev-parse HEAD)
-          if [[ "$head" != "$GITHUB_SHA" || $(git -C "$tap_dir" rev-parse HEAD) != "$head" ]]; then
-            echo 'The tap does not match the tested commit.' >&2
-            exit 1
-          fi
-
-          bottle=(python3 -I scripts/bottle.py "$GITHUB_REPOSITORY" "$GITHUB_SHA")
-          archive="$RUNNER_TEMP/source/commit.tar.gz"
-          assets="$RUNNER_TEMP/assets"
-          "${bottle[@]}" prepare "$archive" > "$tap_dir/Formula/sbx.rb"
-          if brew command trust >/dev/null 2>&1; then
-            brew trust --formula "$formula"
-          fi
-          brew install --build-bottle "$formula"
-          mkdir "$RUNNER_TEMP/build"
-          (cd "$RUNNER_TEMP/build" && brew bottle --json --no-rebuild \
-            --root-url="https://github.com/$GITHUB_REPOSITORY/releases/download/$TAG" "$formula")
-          "${bottle[@]}" package "$archive" "$RUNNER_TEMP/build" "$assets"
-
-          brew uninstall "$formula"
-          "${bottle[@]}" verify "$archive" "$assets" --local > "$tap_dir/Formula/sbx.rb"
-          brew install --force-bottle "$formula"
-          brew info --json=v2 "$formula" | jq -e --arg version "${TAG#v}" '
-            .formulae[0].installed | length == 1 and .[0].version == $version and .[0].poured_from_bottle == true'
-          brew test "$formula"
-          container --version | grep -E '^container CLI version 1\.8\.0( |$)'
-          sbx images
+        run: python3 -I scripts/release.py build
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bottle
@@ -142,39 +66,11 @@ jobs:
       contents: write
     steps:
       - *checkout
-      - *download-source
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: bottle
           path: ${{ runner.temp }}/assets
-      - name: Regenerate the formula from the tested commit and verified assets
-        run: |
-          python3 -I scripts/bottle.py "$GITHUB_REPOSITORY" "$GITHUB_SHA" verify \
-            "$RUNNER_TEMP/source/commit.tar.gz" "$RUNNER_TEMP/assets" > "$RUNNER_TEMP/sbx.rb"
-      - name: Recheck main and tag availability
-        run: *check-refs
-      - name: Commit only the stable formula
-        run: |
-          cp "$RUNNER_TEMP/sbx.rb" Formula/sbx.rb
-          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
-            commit -m "build: release sbx $TAG" -- Formula/sbx.rb
-      - name: Tag the tested commit, publish the release and update the tap
+      - name: Verify assets, tag the tested commit and publish
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          check_refs() {
-            for ref in refs/heads/main "refs/tags/$TAG"; do
-              remote=$(git ls-remote --refs origin "$ref")
-              if [[ "$remote" != "$GITHUB_SHA"$'\t'"$ref" ]]; then
-                echo "$ref no longer points to the tested commit." >&2
-                exit 1
-              fi
-            done
-          }
-          gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
-            -f ref="refs/tags/$TAG" -f sha="$GITHUB_SHA"
-          check_refs
-          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "$TAG" --notes 'Homebrew bottle for Apple Silicon on macOS 26.' "$RUNNER_TEMP/assets/"*
-          check_refs
-          git -c 'credential.helper=!gh auth git-credential' push origin HEAD:refs/heads/main
+        run: python3 -I scripts/release.py publish

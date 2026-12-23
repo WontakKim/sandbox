@@ -18,7 +18,7 @@ ASSET = "sbx-1.2.9.arm64_tahoe.bottle.tar.gz"
 METADATA = "sbx-1.2.9.arm64_tahoe.bottle.json"
 
 
-class BottleCase(unittest.TestCase):
+class BottleFixture(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.project = self.root / "pyproject.toml"
@@ -60,6 +60,13 @@ class BottleCase(unittest.TestCase):
         }
         self.info.write_text(json.dumps({FULL_NAME: self.record}))
 
+    def package(self, cellar="any", version="1.2.9", commit=COMMIT):
+        self.brew_output(version, cellar)
+        result = self.bottle("package", self.source, self.build, self.assets, commit=commit)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+
+class BottleCase(BottleFixture):
     def test_package_uses_brew_asset_name_and_hashes_release_files(self):
         self.brew_output()
         inputs = {path: path.read_bytes() for path in self.build.iterdir()}
@@ -78,11 +85,6 @@ class BottleCase(unittest.TestCase):
             f"{hashlib.sha256((self.assets / name).read_bytes()).hexdigest()}  {name}" for name in (ASSET, METADATA)
         ])
         self.assertEqual({path: path.read_bytes() for path in self.build.iterdir()}, inputs)
-
-    def package(self, cellar="any", version="1.2.9", commit=COMMIT):
-        self.brew_output(version, cellar)
-        result = self.bottle("package", self.source, self.build, self.assets, commit=commit)
-        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_verify_reconstructs_the_stable_formula_with_the_actual_cellar_and_digests(self):
         for cellar, cellar_pattern in (
