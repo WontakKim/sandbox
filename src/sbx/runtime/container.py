@@ -4,9 +4,43 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 
-from .build import check_status, is_image_path
+from ..settings import is_image_path
+from .process import check_status
+
+
+def container_executable() -> Path:
+    executable = shutil.which("container")
+    if not executable:
+        raise SystemExit("sbx: install Apple Container: https://github.com/apple/container/releases")
+    return Path(executable).absolute()
+
+
+def prepare_runtime(container: Path) -> None:
+    status = subprocess.run(
+        [container, "system", "status", "--format", "json"], stdout=subprocess.PIPE
+    )
+    try:
+        info = json.loads(status.stdout)
+    except ValueError:
+        raise SystemExit("sbx: cannot read `container system status --format json`") from None
+
+    match status.returncode, info:
+        case 1, {"status": "unregistered" | "not running"}:
+            command = ["start", "--enable-kernel-install"]
+        case 0, {"status": "running", "paths": {"appRoot": str(root)}} if root.startswith("/"):
+            # Container 1.8 has no kernel query; KernelService checks this default symlink.
+            if (Path(root) / "kernels/default.kernel-arm64").exists():
+                return
+            command = ["kernel", "set", "--recommended"]
+        case _:
+            raise SystemExit("sbx: unexpected `container system status`; check Apple Container version")
+
+    result = subprocess.run([container, "system", *command])
+    if result.returncode:
+        raise SystemExit(result.returncode)
 
 
 def canonical_path(workspace: Path) -> Path:
@@ -28,6 +62,21 @@ def require_unique_keys(pairs: list[tuple[str, object]]) -> dict:
     return fields
 
 
+def _inspect_container(container: Path, name: str) -> subprocess.CompletedProcess | None:
+    result = subprocess.run([container, "inspect", name], stdin=subprocess.DEVNULL, capture_output=True)
+    missing = f"Error: container not found: {name}\n".encode()
+    if result.returncode == 1 and not result.stdout and result.stderr == missing:
+        return None
+    return result
+
+
+def run_transition(container: Path, action: str, name: str) -> None:
+    result = subprocess.run([container, action, name], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+    check_status(result.returncode)
+    if action == "delete" and _inspect_container(container, name) is not None:
+        raise SystemExit(f"sbx: cannot confirm deletion of {name}")
+
+
 @dataclass(frozen=True)
 class Instance:
     name: str
@@ -37,9 +86,8 @@ class Instance:
     project: str | None = None
 
     def inspect(self, container: Path, *, for_launch: bool = False) -> str | None:
-        result = subprocess.run([container, "inspect", self.name], stdin=subprocess.DEVNULL, capture_output=True)
-        missing = f"Error: container not found: {self.name}\n".encode()
-        if result.returncode == 1 and not result.stdout and result.stderr == missing:
+        result = _inspect_container(container, self.name)
+        if result is None:
             return None
         if result.returncode < 0:
             check_status(result.returncode)
@@ -64,6 +112,20 @@ class Instance:
     @property
     def user(self) -> str:
         return "0:0" if self.generation is None else "sandbox"
+
+    def check_conflicts(self, container: Path) -> None:
+        listing = subprocess.run([container, "list", "--all", "--format", "json"],
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+        check_status(listing.returncode)
+        try:
+            rows = json.loads(listing.stdout)
+            if not isinstance(rows, list):
+                raise ValueError
+            for row in rows:
+                if row["id"] == self.name or row["configuration"]["labels"].get("sbx.project") == self.project:
+                    raise SystemExit(f"sbx: conflicting container {row['id']}; cannot create sandbox")
+        except (AttributeError, KeyError, TypeError, ValueError):
+            raise SystemExit("sbx: cannot verify container inventory") from None
 
     def create(self, container: Path) -> None:
         stage = "ubuntu:24.04" if self.generation is None else self.generation["stage"]

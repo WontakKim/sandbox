@@ -1,12 +1,9 @@
-from contextlib import suppress
-import os
 from pathlib import Path
 import re
 import subprocess
-import termios
 
-from .build import check_status
 from .publish import publish_ports
+from .runtime.process import check_status, restore_terminal
 
 
 # Container also returns 1 for transport failures. The observer alone returns
@@ -53,32 +50,6 @@ printf '%s' "$dir"'''
     for nonce in sessions:
         if observe(container, name, marker, "start", nonce[:8]) != f"/tmp/result-{nonce}".encode():
             raise SystemExit(f"sbx: unresolved exec on {name}; cannot prove it started")
-
-
-def read_terminal() -> tuple[list | None, bool]:
-    try:
-        terminal = termios.tcgetattr(0) if os.isatty(0) else None
-        return terminal, os.get_blocking(0)
-    except (termios.error, OSError) as error:
-        raise SystemExit(f"sbx: cannot read terminal settings: {error}") from None
-
-
-def restore_terminal(terminal: list | None, is_blocking: bool) -> bool:
-    errors = []
-    try:
-        os.set_blocking(0, is_blocking)
-    except OSError as error:
-        errors.append(error)
-    if terminal is not None:
-        try:
-            termios.tcsetattr(0, termios.TCSAFLUSH, terminal)
-        except termios.error as error:
-            errors.append(error)
-    for error in errors:
-        # Buffered stderr can fail at shutdown and replace the signal exit with 120.
-        with suppress(OSError):
-            os.write(2, f"sbx: cannot restore terminal: {error}\n".encode())
-    return not errors
 
 
 class ClientNotStarted(OSError):

@@ -11,6 +11,11 @@ BUILTIN_IMAGES = ("ubuntu", "claude", "codex")
 MANAGEMENT_VERBS = ("images", "profiles", "build", "ls", "shell", "stop", "rm")
 
 
+def is_image_path(value: str) -> bool:
+    path = Path(value)
+    return path.anchor == "/" and ".." not in path.parts and not path.is_relative_to("/workspace")
+
+
 def validate_user_name(name: str) -> None:
     if not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", name):
         raise ValueError(f"invalid name {name!a}: use up to 63 lowercase letters, digits and internal hyphens")

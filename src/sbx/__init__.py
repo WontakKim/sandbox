@@ -1,67 +1,24 @@
 import argparse
 from contextlib import nullcontext, suppress
-import json
 import os
 from pathlib import Path
-import shutil
-import signal
 import stat
-import subprocess
 import sys
 from uuid import uuid4
 
 from . import persistent
-from .build import build_image, check_status, current_image, load_builtin, verify_generation
+from .build import build_image, current_image, load_builtin, verify_generation
 from .definitions import list_images, load_definition
-from .network import network_executable, start_network
 from .profiles import Profile, capture_profile, list_profiles
 from .publish import publish_ports
-from .runtime import Instance, canonical_path, cleanup_disposable
-from .session_client import read_terminal, restore_terminal
+from .runtime.container import (
+    Instance, canonical_path, cleanup_disposable, container_executable, prepare_runtime, run_transition,
+)
+from .runtime.network import network_executable, start_network
+from .runtime.process import install_signal_handlers, read_terminal, run_interactive
 from .settings import BUILTIN_IMAGES, MANAGEMENT_VERBS, load_defaults, validate_user_name
 from .state import state_lock
 from .trust import build_variant, current_variant, missing_build, resolve_generation
-
-
-def prepare_runtime(container: Path) -> None:
-    status = subprocess.run(
-        [container, "system", "status", "--format", "json"], stdout=subprocess.PIPE
-    )
-    try:
-        info = json.loads(status.stdout)
-    except ValueError:
-        raise SystemExit("sbx: cannot read `container system status --format json`") from None
-
-    match status.returncode, info:
-        case 1, {"status": "unregistered" | "not running"}:
-            command = ["start", "--enable-kernel-install"]
-        case 0, {"status": "running", "paths": {"appRoot": str(root)}} if root.startswith("/"):
-            # Container 1.8 has no kernel query; KernelService checks this default symlink.
-            if (Path(root) / "kernels/default.kernel-arm64").exists():
-                return
-            command = ["kernel", "set", "--recommended"]
-        case _:
-            raise SystemExit("sbx: unexpected `container system status`; check Apple Container version")
-
-    result = subprocess.run([container, "system", *command])
-    if result.returncode:
-        raise SystemExit(result.returncode)
-
-
-def on_termination(signum: int, frame) -> None:
-    raise SystemExit(128 + signum)
-
-
-def run_interactive(command: list, workspace: Path, settings: tuple[list | None, bool]) -> int:
-    try:
-        code = subprocess.run(command, cwd=workspace).returncode
-    finally:
-        is_restored = restore_terminal(*settings)
-    if code < 0:
-        raise SystemExit(128 - code)
-    if code == 0 and not is_restored:
-        return 1
-    return code
 
 
 def contains_directory(root: os.stat_result, directory: Path) -> bool:
@@ -243,12 +200,8 @@ def main() -> int:
             except (OSError, ValueError) as error:
                 parser.error(f"cannot select user image {image!r}: {error}")
 
-    executable = shutil.which("container")
-    if not executable:
-        raise SystemExit("sbx: install Apple Container: https://github.com/apple/container/releases")
-    container = Path(executable).absolute()
-    for signum in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
-        signal.signal(signum, on_termination)
+    container = container_executable()
+    install_signal_handlers()
     instance = None
     helper = None
     try:
@@ -305,8 +258,7 @@ def main() -> int:
                 parser.error(f"profile changed for {instance.name}; check the profile and retry")
 
         check_admission()
-        result = subprocess.run([container, "start", instance.name], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
-        check_status(result.returncode)
+        run_transition(container, "start", instance.name)
         if instance.inspect(container, for_launch=True) != "running":
             raise SystemExit(f"sbx: expected a running container {instance.name}")
         helper = start_network(network, container, instance.name)

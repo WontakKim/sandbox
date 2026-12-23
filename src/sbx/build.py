@@ -10,7 +10,8 @@ from uuid import uuid4
 
 from .definitions import FILE_NAME, Definition, load_definition
 from .profiles import Profile
-from .settings import BUILTIN_IMAGES, validate_user_name
+from .runtime.process import check_status
+from .settings import BUILTIN_IMAGES, is_image_path, validate_user_name
 from .state import read_state, write_state
 
 
@@ -23,11 +24,6 @@ def load_builtin(name: str) -> Definition:
         return definition
     except (OSError, ValueError) as error:
         raise SystemExit(f"sbx: cannot load packaged image {name}: {error}") from None
-
-
-def check_status(status: int) -> None:
-    if status:
-        raise SystemExit(128 - status if status < 0 else status)
 
 
 def inspect_image(container: Path, reference: str) -> dict | None:
@@ -57,11 +53,6 @@ def inspect_image(container: Path, reference: str) -> dict | None:
     except (KeyError, TypeError, ValueError):
         raise SystemExit(f"sbx: invalid image information for {reference}") from None
     raise SystemExit(f"sbx: inconsistent image information for {reference}")
-
-
-def is_image_path(value: str) -> bool:
-    path = Path(value)
-    return path.anchor == "/" and ".." not in path.parts and not path.is_relative_to("/workspace")
 
 
 def get_session_command(startup: dict, name: str) -> list[str]:

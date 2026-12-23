@@ -6,16 +6,16 @@ import json
 import os
 from pathlib import Path
 import re
-import subprocess
 import sys
 import time
 from uuid import uuid4
 
-from .build import check_status, verify_generation
-from .network import network_executable, start_network
+from .build import verify_generation
 from .profiles import Profile, capture_profile
-from .runtime import Instance
-from .session_client import ClientNotStarted, read_terminal, remove_receipt, run_guest, verify_started
+from .runtime.container import Instance, run_transition
+from .runtime.network import network_executable, start_network
+from .runtime.process import read_terminal
+from .session_client import ClientNotStarted, remove_receipt, run_guest, verify_started
 from .state import check_private_file, read_state, state_lock, write_state
 from .trust import current_variant, missing_build, resolve_generation, variant_key, verify_variant
 
@@ -176,14 +176,8 @@ def transition(container: Path, state: int, key: str, record: dict, action: str)
 def complete_transition(container: Path, state: int, key: str, record: dict) -> None:
     instance = record["instance"]
     action = record["intent"]["operation"]
-    result = subprocess.run([container, action, instance["id"]], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
-    check_status(result.returncode)
+    run_transition(container, action, instance["id"])
     if action == "delete":
-        name = instance["id"]
-        result = subprocess.run([container, "inspect", name], stdin=subprocess.DEVNULL, capture_output=True)
-        missing = f"Error: container not found: {name}\n".encode()
-        if result.returncode != 1 or result.stdout or result.stderr != missing:
-            raise SystemExit(f"sbx: cannot confirm deletion of {name}")
         os.unlink(key + ".json", dir_fd=state)
         os.fsync(state)
         return
@@ -253,18 +247,7 @@ def list_projects(container: Path) -> int:
 def create(container: Path, state: int, key: str, record: dict) -> None:
     instance = record["instance"]
     runtime = make_instance(instance)
-    listing = subprocess.run([container, "list", "--all", "--format", "json"],
-                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
-    check_status(listing.returncode)
-    try:
-        rows = json.loads(listing.stdout)
-        if not isinstance(rows, list):
-            raise ValueError
-        for row in rows:
-            if row["id"] == runtime.name or row["configuration"]["labels"].get("sbx.project") == runtime.project:
-                raise SystemExit(f"sbx: conflicting container {row['id']}; cannot create sandbox")
-    except (AttributeError, KeyError, TypeError, ValueError):
-        raise SystemExit("sbx: cannot verify container inventory") from None
+    runtime.check_conflicts(container)
     reserve_id(state, key, instance)
     begin(state, key, record, "create")
     runtime.create(container)

@@ -14,7 +14,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from sbx.publish import publish_ports
-from sbx.runtime import Instance, cleanup_disposable
+from sbx.runtime.container import Instance, cleanup_disposable
 
 
 # Send a greeting before reading and a binary reply only after client EOF.
