@@ -1,5 +1,7 @@
 class Sbx < Formula
   desc "Run project sandboxes in Linux VMs on Apple Silicon"
+  # Begin stable release (scripts/bottle.py)
+  # End stable release
   head "file://#{File.dirname(__dir__)}", using: :git, branch: "main"
 
   depends_on "go" => :build
