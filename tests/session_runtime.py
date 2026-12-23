@@ -55,9 +55,12 @@ while os.read(0, 1):
         os.write(1, invalid.read_bytes())
         os.read(0, 1)
         break
-    if (root / "delay").exists():
+    delay = root / "delay"
+    if delay.exists():
+        delay.write_text(str(os.getpid()))
         (root / "pending").touch()
-        time.sleep(0.4)
+        while delay.exists():
+            time.sleep(0.01)
     listening = (root / "listening").read_text().split()
     reply = ''.join('4' if port in listening else '0' for port in ports)
     os.write(1, (reply + '\n').encode())

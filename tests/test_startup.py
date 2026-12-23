@@ -7,6 +7,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -148,9 +149,15 @@ class StartupTests(unittest.TestCase):
 
     def expect_action(self, process, action):
         # First use invokes a fresh CLI process per build, verification and VM operation.
-        timeout = 15 if action == "exec" else 5
-        self.assertTrue(select.select([process.stderr], [], [], timeout)[0], f"waiting for {action}")
-        self.assertEqual(process.stderr.readline().strip(), action)
+        deadline = time.monotonic() + (15 if action == "exec" else 5)
+        while True:
+            timeout = deadline - time.monotonic()
+            self.assertTrue(timeout > 0 and select.select([process.stderr], [], [], timeout)[0], f"waiting for {action}")
+            observed = process.stderr.readline().strip()
+            if action != "exec" or observed != "status":
+                self.assertEqual(observed, action)
+                return
+            self.proceed(process)
 
     def assert_waiting(self, process):
         if select.select([process.stderr], [], [], 0.2)[0]:

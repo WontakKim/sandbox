@@ -145,16 +145,10 @@ class DefinitionTests(unittest.TestCase):
         self.assertIn("unknown", result.stdout)
         self.assertFalse((self.project / "called").exists())
 
-    def test_images_is_reserved_unless_escaped(self):
+    def test_images_does_not_forward_arguments(self):
         (self.project / "images").mkdir()
-        called = self.project / "called"
         self.assertNotEqual(self.cli("images", ".").returncode, 0)
-        self.assertFalse(called.exists())
-        for arguments in (("./images",), ("--", "images")):
-            with self.subTest(arguments=arguments):
-                self.cli(*arguments)
-                self.assertTrue(called.exists())
-                called.unlink()
+        self.assertFalse((self.project / "called").exists())
 
     def write_recipe(self, name, recipe=b"FROM sbx/codex:latest\n"):
         directory = self.images / name

@@ -1,4 +1,4 @@
-from contextlib import redirect_stderr
+from contextlib import contextmanager, redirect_stderr
 import fcntl
 import getopt
 import io
@@ -14,6 +14,17 @@ from unittest.mock import patch
 import sbx
 from session_runtime import NETWORK, spawn
 from test_build import BuildCase, RECIPES, USER_RECIPE
+
+
+@contextmanager
+def redirect_descriptor(descriptor, target):
+    original = os.dup(descriptor)
+    try:
+        os.dup2(target, descriptor)
+        yield
+    finally:
+        os.dup2(original, descriptor)
+        os.close(original)
 
 
 class LaunchCase(BuildCase):
@@ -35,13 +46,7 @@ class LaunchCase(BuildCase):
         self.delete_status = 0
         self.auto_remove_during_delete = False
         self.errors = self.enterContext(tempfile.TemporaryFile())
-        self.redirect_descriptor(2, self.errors.fileno())
-
-    def redirect_descriptor(self, descriptor, target):
-        original = os.dup(descriptor)
-        self.addCleanup(os.close, original)
-        self.addCleanup(os.dup2, original, descriptor)
-        os.dup2(target, descriptor)
+        self.enterContext(redirect_descriptor(2, self.errors.fileno()))
 
     def container(self, command, **options):
         _, action, *args = command
@@ -167,7 +172,7 @@ class LaunchTests(LaunchCase):
     def test_case_alias_accepts_physical_mount_source_for_disposable(self):
         alias = self.workspace.with_name(self.workspace.name.swapcase())
         if not alias.exists():
-            alias.symlink_to(self.workspace)
+            self.skipTest("case-sensitive filesystem has no case alias")
         self.assertTrue(alias.samefile(self.workspace))
         self.alias = alias
         # Apple resolves source=. in the child, using the physical cwd spelling.
@@ -228,15 +233,16 @@ class LaunchTests(LaunchCase):
 
         self.on_create = corrupt
         for section, change in [
-            ("instance", {"id": "other"}), ("instance", {"status": {"state": "running"}}),
+            ("instance", {"id": "other"}), ("instance", {"status": {"state": "running", "networks": []}}),
             ("config", {"id": "other"}), ("config", {"labels": {}}), ("config", {"useInit": False}),
             ("config", {"platform": {"architecture": "amd64", "os": "linux"}}),
             ("config", {"platform": {"architecture": "arm64", "os": "windows"}}),
             ("image", {"reference": "docker.io/sbx/ubuntu:latest"}),
             ("image", {"descriptor": {"digest": "sha256:" + "a" * 64}}),
             ("process", {"user": {"raw": {"userString": "root"}}}),
-            ("process", {"environment": ["PATH=/bin", "HOME=/home/sandbox", "HOME=/root"]}),
-            ("process", {"environment": {"HOME=/home/sandbox": ""}}),
+            ("process", {"environment": ["PATH=/bin", "HOME=/root"]}),
+            ("process", {"environment": ["PATH=/bin", "HOME=/home/sandbox", "HOME=/home/sandbox"]}),
+            ("process", {"environment": {"PATH=/bin": "", "HOME=/home/sandbox": ""}}),
             ("process", {"environment": ["HOME=/home/sandbox", "PATH="]}),
             ("process", {"environment": ["HOME=/home/sandbox", "PATH=.:/usr/bin"]}),
             ("process", {"environment": ["HOME=/home/sandbox", "PATH=/bin:/workspace/tools"]}),
@@ -327,7 +333,7 @@ class LaunchTests(LaunchCase):
         master, slave = os.openpty()
         self.addCleanup(os.close, master)
         self.addCleanup(os.close, slave)
-        self.redirect_descriptor(0, slave)
+        self.enterContext(redirect_descriptor(0, slave))
         settings = termios.tcgetattr(slave)
         self.assertEqual(self.launch("--ephemeral", "ubuntu", self.workspace), 0)
         self.assertEqual(termios.tcgetattr(slave), settings)

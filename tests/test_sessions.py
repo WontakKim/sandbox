@@ -16,6 +16,7 @@ from unittest.mock import patch
 
 import sbx
 from session_runtime import Container
+from test_launch import redirect_descriptor
 from test_profiles import CA
 
 
@@ -42,6 +43,16 @@ class SessionTests(unittest.TestCase):
             redirect_stdout(self.output), redirect_stderr(self.errors),
         ):
             return sbx.main()
+
+    def assert_inventory_row(self, name, status, count, *notices, image="ubuntu", profile="none", workspace=None):
+        rows = (line.split(maxsplit=6) for line in self.output.getvalue().splitlines())
+        matches = [row for row in rows if row[:1] == [name]]
+        self.assertEqual(len(matches), 1, self.output.getvalue())
+        row = matches[0]
+        self.assertEqual(row[:6], [name, image, profile, "rw", status, str(count)])
+        path, end = json.JSONDecoder().raw_decode(row[6])
+        self.assertEqual(path, str(workspace or self.workspace))
+        self.assertCountEqual(row[6][end:].split(), notices)
 
     def create_profile(self, name="company"):
         self.addCleanup(os.umask, os.umask(0o077))
@@ -136,6 +147,13 @@ class SessionTests(unittest.TestCase):
             self.assertIn(f"127.0.0.1:{address[1]}", self.errors.getvalue())
             self.wait_for_publication(other, False)
 
+    def assert_publish_without_exec_noise(self, port):
+        with tempfile.TemporaryFile() as errors, redirect_descriptor(2, errors.fileno()):
+            self.assertEqual(self.cli("--ephemeral", self.workspace, "--publish", port), 0)
+            errors.seek(0)
+            self.assertNotIn(b"private-marker", errors.read())
+        self.assertNotIn("private-marker", self.errors.getvalue())
+
     def test_publish_rejects_invalid_oversized_or_partial_guest_reports(self):
         port = self.available_port()
 
@@ -160,15 +178,15 @@ class SessionTests(unittest.TestCase):
             with self.subTest(length=len(data)), patch.object(socket.socket, "listen", record):
                 attempts.clear()
                 (self.home / "invalid").write_bytes(data)
-                self.assertEqual(self.cli("--ephemeral", self.workspace, "--publish", port), 0)
+                self.assert_publish_without_exec_noise(port)
                 self.assertEqual(attempts, [])
                 self.assertIn("publish", self.errors.getvalue())
-                self.assertNotIn("private-marker", self.errors.getvalue())
 
     def test_publish_ignores_guest_reply_after_terminal_exit(self):
         port = self.available_port()
         (self.home / "listening").write_text(str(port))
-        (self.home / "delay").touch()
+        delay = self.home / "delay"
+        delay.touch()
 
         def terminal(args):
             if args[:2] == ["exec", "-it"]:
@@ -181,6 +199,9 @@ class SessionTests(unittest.TestCase):
         self.container.before = terminal
         with patch.object(socket.socket, "listen") as listen:
             self.assertEqual(self.cli("--ephemeral", self.workspace, "--publish", port), 0)
+            monitor = int(delay.read_text())
+            delay.unlink()
+            self.wait_for_exit(monitor)
         listen.assert_not_called()
 
     def test_publish_relays_binary_streams_in_both_directions_without_exec_noise(self):
@@ -200,8 +221,7 @@ class SessionTests(unittest.TestCase):
                 self.assertEqual(response.read(), body + b"\x00END")
 
         self.container.before = terminal
-        self.assertEqual(self.cli("--ephemeral", self.workspace, "--publish", port), 0)
-        self.assertNotIn("private-marker", self.errors.getvalue())
+        self.assert_publish_without_exec_noise(port)
 
     def test_publish_listener_loss_releases_open_clients_before_restart(self):
         port = self.available_port()
@@ -267,8 +287,8 @@ class SessionTests(unittest.TestCase):
         alias.symlink_to(self.workspace)
         self.assertEqual(self.cli("build", "codex"), 0)
         self.assertEqual(self.cli("ls"), 0)
-        self.assertIn("update", self.output.getvalue())
-        self.assertNotIn("stale", self.output.getvalue())
+        name = self.calls("start")[0][1]
+        self.assert_inventory_row(name, "stopped", 0, "update", image="codex", profile="profile=company")
         self.assertEqual(self.cli("codex", alias, "-p", "company"), 0)
         self.assertEqual(self.cli("build", "codex", "--no-profile"), 0)
         self.assertEqual(self.cli(self.workspace), 0)
@@ -307,19 +327,16 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(self.cli("-p", "company", self.workspace), 0)
         name = self.calls("start")[0][1]
         self.assertEqual(self.cli("ls"), 0)
-        self.assertNotIn("update", self.output.getvalue())
+        self.assert_inventory_row(name, "stopped", 0, profile="profile=company")
         self.assertEqual(self.cli("build", "ubuntu", "--no-profile"), 0)
         self.assertEqual(self.cli("ls"), 0)
-        self.assertIn("update", self.output.getvalue())
-        self.assertNotIn("stale", self.output.getvalue())
+        self.assert_inventory_row(name, "stopped", 0, "update", profile="profile=company")
         self.assertEqual(self.cli("-p", "company", self.workspace), 0)
         self.assertEqual(self.calls("start"), [["start", name]] * 2)
         self.assertEqual(len(self.calls("build")), 3)
         anchor.write_bytes(CA.rstrip())
         self.assertEqual(self.cli("ls"), 0)
-        self.assertIn(name, self.output.getvalue())
-        self.assertIn("update", self.output.getvalue())
-        self.assertIn("stale", self.output.getvalue())
+        self.assert_inventory_row(name, "stopped", 0, "update", "stale-trust", profile="profile=company")
 
     def test_named_none_profile_and_no_profile_are_distinct_in_inventory(self):
         anchor = self.create_profile("none")
@@ -329,13 +346,14 @@ class SessionTests(unittest.TestCase):
         plain, named, company = [args[1] for args in self.calls("start")]
         self.assertEqual(len({plain, named, company}), 3)
         self.assertEqual(self.cli("ls"), 0)
-        profiles = {fields[0]: fields[2] for fields in map(str.split, self.output.getvalue().splitlines())}
-        self.assertIn("none", profiles[named])
-        self.assertIn("company", profiles[company])
-        self.assertNotEqual(profiles[named], profiles[plain])
+        self.assert_inventory_row(plain, "stopped", 0)
+        self.assert_inventory_row(named, "stopped", 0, profile="profile=none")
+        self.assert_inventory_row(company, "stopped", 0, profile="profile=company")
         anchor.unlink()
         self.assertEqual(self.cli("ls"), 0)
-        self.assertEqual([line.split()[0] for line in self.output.getvalue().splitlines() if "stale" in line], [named])
+        self.assert_inventory_row(plain, "stopped", 0)
+        self.assert_inventory_row(named, "stopped", 0, "stale-trust", profile="profile=none")
+        self.assert_inventory_row(company, "stopped", 0, profile="profile=company")
 
     def test_unavailable_profile_identifies_retained_disk_before_runtime(self):
         anchor = self.create_profile()
@@ -451,8 +469,7 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(self.calls("stop", "delete"), [])
         (self.home / ".sandbox/config.toml").write_text("private-marker = [")
         self.assertEqual(self.cli("ls"), 0)
-        self.assertIn("running 1", self.output.getvalue())
-        self.assertIn("stale", self.output.getvalue())
+        self.assert_inventory_row(name, "running", 1, "stale-trust", profile="profile=company")
         self.assertNotIn("private-marker", self.output.getvalue() + self.errors.getvalue())
         marker.unlink()
         self.finish(first, 0)
@@ -492,9 +509,10 @@ class SessionTests(unittest.TestCase):
 
     def test_empty_inventory_and_invalid_requests_do_not_prepare_container(self):
         self.assertEqual(self.cli("ls"), 0)
-        self.assertNotIn("sbx-", self.output.getvalue())
+        self.assertEqual(self.output.getvalue().splitlines(), [])
+        name = "sbx-p-" + "a" * 32
         for args in (("ls", "."), ("stop",), ("stop", "prefix"), ("rm", "../id"),
-                     ("rm", "--recover", "id"), ("stop", "--rec", "id"), ("ubuntu", ".", ".")):
+                     ("rm", "--recover", name), ("stop", "--rec", name), ("ubuntu", ".", ".")):
             with self.subTest(args=args), self.assertRaises(SystemExit) as error:
                 self.cli(*args)
             self.assertEqual(error.exception.code, 2)
@@ -518,9 +536,7 @@ class SessionTests(unittest.TestCase):
         self.assertNotIn(str(self.workspace), " ".join(create))
         instance = create[create.index("--name") + 1]
         self.assertEqual(self.cli("ls"), 0)
-        self.assertIn(instance, self.output.getvalue())
-        self.assertIn("create", self.output.getvalue())
-        self.assertIn("unknown", self.output.getvalue())
+        self.assert_inventory_row(instance, "unresolved-create", "unknown")
         with self.assertRaisesRegex(SystemExit, "create"):
             self.cli("ubuntu", self.workspace)
         self.assertEqual(self.calls("create", "start", "delete"), [create])
@@ -608,8 +624,7 @@ class SessionTests(unittest.TestCase):
         self.assertEqual([args[-1] for args in cleanup], [str(Path(witness[-1]).parent)])
         self.assertEqual(stop, ["stop", instance])
         self.assertEqual(self.cli("ls"), 0)
-        for field in (instance, "ubuntu", "none", "rw", "stopped", "0", self.workspace.name):
-            self.assertIn(field, self.output.getvalue())
+        self.assert_inventory_row(instance, "stopped", 0)
         self.assertEqual(self.cli("ubuntu", self.workspace), 1)
         self.assertEqual(self.calls("start", "stop", "delete"), [start, stop] * 2)
         self.assertEqual(len(self.calls("build", "create")), 2)
@@ -617,11 +632,12 @@ class SessionTests(unittest.TestCase):
     def test_escaped_commands_and_options_mount_the_named_directory(self):
         self.container.status = 37
         with chdir(self.home), patch.dict(os.environ, CONTAINER_DEFAULT_PLATFORM="linux/amd64"):
-            for name in ("ls", "shell", "-project"):
+            for name in ("ls", "shell", "images", "profiles", "-project"):
                 Path(name).mkdir()
             Path("--ephemeral").symlink_to(self.workspace)
             for args in [
                 ("./ls",), ("--", "ls"), ("./shell",), ("--", "shell"),
+                ("./images",), ("--", "images"), ("./profiles",), ("--", "profiles"),
                 ("--", "-project"), ("--", "--ephemeral"),
             ]:
                 with self.subTest(args=args):
@@ -638,7 +654,7 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(self.cli("ubuntu", alias), 0)
         self.assertEqual(self.cli("build", "ubuntu"), 0)
         self.assertEqual(self.cli("ls"), 0)
-        self.assertIn("update", self.output.getvalue())
+        self.assert_inventory_row(self.calls("start")[0][1], "stopped", 0, "update")
         for path, code in ((self.workspace, 143), (variant if variant.exists() else alias, 255)):
             self.container.status = code
             self.assertEqual(self.cli("ubuntu", path), code)
@@ -740,7 +756,7 @@ class SessionTests(unittest.TestCase):
             self.cli(self.workspace)
         self.assertEqual(self.calls("create", "start", "stop", "exec", "delete"), before)
         self.assertEqual(self.cli("ls"), 0)
-        self.assertIn(name, self.output.getvalue())
+        self.assert_inventory_row(name, "stopped", 0)
         self.confirm("rm", name)
         self.assertEqual(self.calls("delete"), [["delete", name]])
 
@@ -795,8 +811,7 @@ class SessionTests(unittest.TestCase):
         row["configuration"]["mounts"][0]["options"] = ["ro"]
         self.disk().write_text(json.dumps(row))
         self.assertNotEqual(self.cli("ls"), 0)
-        self.assertIn(row["id"], self.output.getvalue())
-        self.assertIn("unknown", self.output.getvalue())
+        self.assert_inventory_row(row["id"], "unknown", "unknown")
         for action in ("stop", "rm"):
             with self.assertRaisesRegex(SystemExit, "verify"):
                 self.cli(action, row["id"])
@@ -851,7 +866,7 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(termios.tcgetattr(terminal), settings)
         self.assertIn("uncertain", errors)
         self.assertEqual(self.cli("ls"), 0)
-        self.assertIn("unknown", self.output.getvalue())
+        self.assert_inventory_row(self.calls("start")[0][1], "running", "unknown")
         with self.assertRaisesRegex(SystemExit, "recover"):
             self.cli("ubuntu", self.workspace)
         self.assertEqual(self.calls("stop", "delete"), [])
@@ -919,7 +934,7 @@ class SessionTests(unittest.TestCase):
         self.wait_for_publication(port, False)
         self.assertEqual(self.calls("stop", "delete"), [])
         self.assertEqual(self.cli("ls"), 0)
-        self.assertIn("unknown", self.output.getvalue())
+        self.assert_inventory_row(self.calls("start")[0][1], "running", "unknown")
 
     def test_racing_first_visits_share_vm_and_only_last_exit_stops(self):
         first = self.process("ubuntu", self.workspace, WAIT="exec", NAME="first", STATUS="37")
@@ -927,16 +942,17 @@ class SessionTests(unittest.TestCase):
         a = self.wait_for(first, "first")
         b = self.wait_for(second, "second")
         self.assertEqual(len(self.calls("build", "create", "start")), 3)
+        name = self.calls("start")[0][1]
         self.assertEqual(self.cli("ls"), 0)
-        self.assertIn("running 2", self.output.getvalue())
+        self.assert_inventory_row(name, "running", 2)
         a.unlink()
         self.finish(first, 37)
         self.assertEqual(self.calls("stop", "delete"), [])
         self.assertEqual(self.cli("ls"), 0)
-        self.assertIn("running 1", self.output.getvalue())
+        self.assert_inventory_row(name, "running", 1)
         b.unlink()
         self.finish(second, 1)
-        self.assertEqual(self.calls("stop", "delete"), [["stop", self.calls("start")[0][1]]])
+        self.assertEqual(self.calls("stop", "delete"), [["stop", name]])
 
     def test_termination_while_waiting_for_gateway_stops_without_a_pending_session(self):
         (self.home / "hold-network").touch()
@@ -1013,15 +1029,17 @@ class SessionTests(unittest.TestCase):
         gateway = self.home / ("network-" + name)
         pid = int(gateway.read_text())
         gateway.unlink()
+        self.wait_for_exit(pid)
+
+    def wait_for_exit(self, pid):
         deadline = time.monotonic() + 3
         while time.monotonic() < deadline:
             try:
                 os.kill(pid, 0)
             except ProcessLookupError:
-                break
+                return
             time.sleep(0.01)
-        else:
-            self.fail("gateway did not exit")
+        self.fail(f"process {pid} did not exit")
 
     def test_missing_gateway_blocks_join_without_changing_running_peer(self):
         first = self.process(self.workspace, WAIT="exec", NAME="first")
@@ -1057,9 +1075,7 @@ class SessionTests(unittest.TestCase):
                 self.assertIn("cleanup", self.errors.getvalue())
                 name = self.calls("start")[-1][1]
                 self.assertEqual(self.cli("ls"), 0)
-                row, = (line for line in self.output.getvalue().splitlines() if name in line)
-                self.assertRegex(row, r"\bstop\b")
-                self.assertIn("unknown", row)
+                self.assert_inventory_row(name, "unresolved-stop", "unknown", workspace=directory)
                 with self.assertRaisesRegex(SystemExit, "stop"):
                     self.cli("ubuntu", directory)
         self.assertEqual(len(self.calls("stop")), 4)
@@ -1080,14 +1096,17 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(self.cli("stop", name), 0)
         self.assertEqual(self.calls("stop", "delete"), [["stop", name]] * 2)
 
-    def confirm(self, *args, answer=None, status=0):
+    def confirm(self, *args, answer=None, rejection=None):
         master, terminal = os.openpty()
         try:
             child = self.process(*args, stdin=terminal)
-            os.write(master, ((answer or args[-1]) + "\n").encode())
+            response = args[-1] if answer is None else answer
+            os.write(master, (response + "\n").encode())
             _, stderr = child.communicate(timeout=5)
-            self.assertEqual(child.returncode, status, stderr)
+            self.assertEqual(child.returncode, 1 if rejection else 0, stderr)
             self.assertIn(args[-1], stderr)
+            if rejection:
+                self.assertIn(rejection, stderr)
         finally:
             os.close(master)
             os.close(terminal)
@@ -1100,11 +1119,12 @@ class SessionTests(unittest.TestCase):
         moved = self.workspace.rename(self.home / "moved")
         with patch("sys.stdin", io.StringIO(name + "\n")), self.assertRaisesRegex(SystemExit, "terminal"):
             self.cli("rm", name)
-        self.confirm("rm", name, answer="yes", status=1)
-        self.assertEqual(self.calls("delete"), [])
+        for answer in ("yes", name[:-1], name + " "):
+            self.confirm("rm", name, answer=answer, rejection="cancelled")
+            self.assertEqual(self.calls("delete"), [])
         self.confirm("rm", name)
         self.assertEqual(self.cli("ls"), 0)
-        self.assertNotIn(name, self.output.getvalue())
+        self.assertEqual(self.output.getvalue().splitlines(), [])
         moved.rename(self.workspace)
         self.assertEqual(file.read_text(), "unchanged")
         self.assertEqual(self.cli("ubuntu", self.workspace), 0)
@@ -1123,13 +1143,22 @@ class SessionTests(unittest.TestCase):
                 self.cli(*args, name)
         first.kill()
         self.finish(first, -9)
-        self.confirm("stop", "--recover", name, status=1)
+        nonces = [args[-2] for args in self.calls("exec") if args[1] == "-it"]
+        self.assertTrue(all(nonce.isalnum() for nonce in nonces))
+        first_marker, second_marker = [self.home / nonce for nonce in nonces]
+        self.assertFalse(first_marker.exists())
+        self.assertTrue(second_marker.is_file())
+        self.confirm("stop", "--recover", name, rejection="unresolved exec")
         self.assertEqual(self.calls("stop", "delete"), [])
-        nonce = self.calls("exec")[0][-2]
-        self.assertTrue(nonce.isalnum())
-        (self.home / nonce).touch()
+        first_marker.touch()
+        second_marker.unlink()
+        self.confirm("stop", "--recover", name, rejection="unresolved exec")
+        self.assertEqual(self.calls("stop", "delete"), [])
+        second_marker.touch()
         with patch("sys.stdin", io.StringIO(name + "\n")), self.assertRaisesRegex(SystemExit, "terminal"):
             self.cli("stop", "--recover", name)
+        self.confirm("stop", "--recover", name, answer=name[:-1], rejection="cancelled")
+        self.assertEqual(self.calls("stop", "delete"), [])
         self.confirm("stop", "--recover", name)
         self.assertEqual(self.calls("stop", "delete"), [["stop", name]])
         self.assertEqual(self.cli("ubuntu", self.workspace), 0)
@@ -1182,9 +1211,7 @@ class SessionTests(unittest.TestCase):
                         self.container(["/fake/container", *request], cwd=directory)
                     before = self.calls("create", "start", "exec", "stop", "delete")
                     self.assertEqual(self.cli("ls"), 0)
-                    row, = (line for line in self.output.getvalue().splitlines() if name in line)
-                    self.assertIn(action, row)
-                    self.assertIn("unknown", row)
+                    self.assert_inventory_row(name, f"unresolved-{action}", "unknown", workspace=directory)
                     for args in (("ubuntu", directory), ("stop", name), ("stop", "--recover", name), ("rm", name)):
                         with self.assertRaisesRegex(SystemExit, action):
                             self.cli(*args)

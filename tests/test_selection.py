@@ -178,7 +178,7 @@ class SelectionTests(LaunchCase, TrustCase):
         for flags in [
             ("-p",), ("--profile=",), ("--prof", "company"), ("--profile", "missing"),
             ("-p", "company", "--no-profile"), ("--no-profile", "--no-profile"),
-            ("--profile", "missing", "-p", "company"),
+            ("--profile", "company", "-p", "company"),
         ]:
             for args in [("build", "ubuntu"), ("ubuntu", self.workspace, "--ephemeral")]:
                 with self.subTest(flags=flags, args=args), redirect_stderr(io.StringIO()):

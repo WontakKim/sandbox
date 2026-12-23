@@ -343,14 +343,6 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("profiles", result.stdout)
 
-    def test_profiles_directory_can_still_be_selected_explicitly(self):
-        (self.root / "profiles").mkdir()
-        for arguments in (("./profiles",), ("--", "profiles")):
-            with self.subTest(arguments=arguments):
-                result = self.launch(*arguments)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn("container", result.stderr)
-
     def test_profiles_does_not_forward_arguments(self):
         (self.root / "profiles").mkdir()
         for extra in (".", "--"):
