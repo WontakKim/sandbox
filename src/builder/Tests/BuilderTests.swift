@@ -2,6 +2,7 @@ import ContainerResource
 import ContainerizationArchive
 import ContainerizationOCI
 import Foundation
+import Synchronization
 import Testing
 @testable import SandboxBuilder
 
@@ -74,18 +75,60 @@ private let image = ImageDescription(
     }
 }
 
+private func readAcknowledgement(
+    _ reader: FileHandle, timeout: TimeInterval, whileReading: () throws -> Void = {}
+) throws {
+    let result = Mutex<Result<Void, Error>?>(nil)
+    let read = DispatchWorkItem {
+        let reply = Result { try waitForNetwork(reader, timeout: timeout) }
+        result.withLock { $0 = reply }
+    }
+    let deadline = DispatchTime.now() + timeout + 2
+    DispatchQueue.global().async(execute: read)
+    try whileReading()
+    try #require(read.wait(timeout: deadline) == .success, "waitForNetwork did not return")
+    let reply = result.withLock { $0 }
+    try #require(reply).get()
+}
+
 @Test func networkRequiresExactBoundedAcknowledgement() throws {
     let pipe = Pipe()
     let reader = pipe.fileHandleForReading
     let writer = pipe.fileHandleForWriting
     try writer.write(contentsOf: Data("READY\n".utf8))
-    try waitForNetwork(reader, timeout: 0.1)
+    try readAcknowledgement(reader, timeout: 0.1)
     try writer.write(contentsOf: Data("READY!".utf8))
-    #expect(throws: BuildError.self) { try waitForNetwork(reader, timeout: 0.1) }
+    let malformed = try #require(throws: BuildError.self) { try readAcknowledgement(reader, timeout: 0.1) }
+    #expect(!malformed.description.contains("timed out"))
+
     try writer.write(contentsOf: Data("RE".utf8))
-    #expect(throws: BuildError.self) { try waitForNetwork(reader, timeout: 0.1) }
+    let start = ContinuousClock.now
+    let timeout = try #require(throws: BuildError.self) { try readAcknowledgement(reader, timeout: 0.1) }
+    #expect(start.duration(to: .now) >= .milliseconds(90))
+    #expect(timeout.description.contains("timed out"))
+
     try writer.close()
-    #expect(throws: BuildError.self) { try waitForNetwork(reader, timeout: 0.1) }
+    let eof = try #require(throws: BuildError.self) { try readAcknowledgement(reader, timeout: 0.1) }
+    #expect(!eof.description.contains("timed out"))
+}
+
+@Test func networkAcceptsSplitAcknowledgement() throws {
+    let pipe = Pipe()
+    let reader = pipe.fileHandleForReading
+    let writer = pipe.fileHandleForWriting
+    try writer.write(contentsOf: Data("RE".utf8))
+    var input = pollfd(fd: reader.fileDescriptor, events: Int16(POLLIN), revents: 0)
+    try readAcknowledgement(reader, timeout: 5) {
+        // Only the builder reads this pipe. Wait for it to consume the prefix before sending the rest.
+        let deadline = ContinuousClock.now + .seconds(3)
+        while poll(&input, 1, 0) == 1 && .now < deadline {
+            Thread.sleep(forTimeInterval: 0.001)
+        }
+        try #require(poll(&input, 1, 0) == 0)
+        try writer.write(contentsOf: Data("ADY\n".utf8))
+    }
+    #expect(poll(&input, 1, 0) == 0)
+    try writer.close()
 }
 
 @Test func archiveMayOnlyLoadTheRequestedStage() throws {
