@@ -19,7 +19,9 @@ with the full SHA of this checkout:
 
 Use the lowercase OWNER/REPO tap name (omit a homebrew- or linuxbrew- prefix
 on REPO). With no existing tap or sbx keg, clone the tested commit into
-$(brew --repository)/Library/Taps/owner/homebrew-repo. After prepare, run
+$(brew --repository)/Library/Taps/owner/homebrew-repo. After prepare, review
+Formula/sbx.rb in the tap. If brew command trust succeeds, run
+brew trust --formula TAP/sbx. Next, run
 brew install --build-bottle TAP/sbx, then in an empty BUILD directory run
 brew bottle --json --no-rebuild --root-url=https://github.com/OWNER/REPO/releases/download/vX.Y.Z TAP/sbx
 Before publishing, remove only the keg just built, use the local formula,

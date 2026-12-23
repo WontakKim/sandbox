@@ -20,8 +20,8 @@ def add_profile_options(parser: argparse.ArgumentParser) -> None:
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument(
         "-p", "--profile", action="append",
-        help="use a separate image with these CAs; if the selected claude or codex image is missing, "
-             "also trust them for its pinned HTTPS download, never for parents or user recipes",
+        help="use a separate image with these CAs; trust them for the pinned HTTPS download only on the "
+             "first ordinary build of a directly selected claude or codex image, never for parents or user recipes",
     )
     selection.add_argument("--no-profile", dest="profile", action="append_const", const=None,
                            help="clear default_profile from ~/.sandbox/config.toml for this command")

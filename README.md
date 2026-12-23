@@ -111,7 +111,7 @@ sbx ~/Projects/example
 
 No configuration file is required. With a missing or empty `~/.sandbox/config.toml`, `sbx .` opens Bash as the non-root `sandbox` user in managed Ubuntu. Escape command names used as directories with `sbx ./ls` or `sbx -- ls`. For a directory named `--ephemeral`, use `sbx -- --ephemeral`.
 
-`sbx` [keeps a project sandbox](#keep-a-project-sandbox) for every image unless you specify `--ephemeral`. With no image or profile selected, `sbx --ephemeral .` (or `sbx . --ephemeral`) skips the managed build. If you select an image or profile, even through defaults, `--ephemeral` gives you a separate disposable VM with the selected tools and trust. First use builds missing packaged images and their required parents:
+`sbx` [keeps a project sandbox](#keep-a-project-sandbox) for every image unless you specify `--ephemeral`. With no image or profile selected, `sbx --ephemeral .` (or `sbx . --ephemeral`) skips the managed build. If you select an image or profile, even through defaults, `--ephemeral` gives you a separate disposable VM with the selected tools and trust. For a new VM, `sbx` automatically builds packaged images and their required parents on first use ([`not built`, not `missing`](#inspect-image-definitions-and-build-records)):
 
 ```sh
 sbx --ephemeral ubuntu .   # Bash with the packaged tools
@@ -119,13 +119,13 @@ sbx claude --ephemeral .   # Claude Code
 sbx codex . --ephemeral    # Codex
 ```
 
-To add [verified public CAs](#check-local-ca-profiles), use `sbx --ephemeral codex -p company .` or `sbx --profile company --ephemeral .`. A profile without an image selects managed `ubuntu`, not stock Ubuntu. When creating a VM from a packaged image, `sbx` builds the selected [profile variant](#build-with-a-ca-profile) if missing. It rechecks the profile before starting your command and refuses to start if trust changed during setup.
+To add [verified public CAs](#check-local-ca-profiles), use `sbx --ephemeral codex -p company .` or `sbx --profile company --ephemeral .`. A profile without an image selects managed `ubuntu`, not stock Ubuntu. When creating a VM from a packaged image, `sbx` builds the selected [profile variant](#build-with-a-ca-profile) only if there's no matching variant record. If the record exists but the variant is gone, verification fails instead. `sbx` rechecks the profile before starting your command and refuses to start if trust changed during setup.
 
-For a [trusted user image](#inspect-image-definitions-and-build-records), build the exact selection first. For example, run `sbx build codex-java --no-profile`, then `sbx codex-java --no-profile .` to keep the disk or `sbx --ephemeral codex-java --no-profile .` to discard it on exit. To add a profile, run `sbx build codex-java -p company`, then `sbx codex-java -p company .`. Launch uses the recorded command, never builds a user recipe and won't substitute an ordinary image for a missing variant.
+For a [trusted user image](#inspect-image-definitions-and-build-records), build the exact selection first. For example, run `sbx build codex-java --no-profile`, then `sbx codex-java --no-profile .` to keep the disk or `sbx --ephemeral codex-java --no-profile .` for a disposable VM. To add a profile, run `sbx build codex-java -p company`, then `sbx codex-java -p company .`. Launch uses the recorded command, never builds a user recipe and won't substitute an ordinary image for a missing variant.
 
 For managed images, `sbx` checks the selected build and the new VM's image and mount before starting the command. It won't switch to stock Bash if verification fails. Agent authentication and API access have not been verified end to end.
 
-In disposable mode, exit the agent or close Bash with `exit` or Ctrl+D to remove the VM. Guest files outside `/workspace`, including credentials stored there, are lost. If the launcher is killed, check `container list --all` for a leftover disposable container. Verify ownership before removing only its exact ID. Never remove a persistent `sbx-p-` disk this way.
+In disposable mode, `sbx` tries to remove the VM when you exit the agent or close Bash with `exit` or Ctrl+D. Guest files outside `/workspace`, including credentials stored there, are lost only when removal succeeds. If `sbx` reports `cannot confirm cleanup` or the launcher is killed, check `container list --all` for a leftover disposable container. Verify ownership before removing only its exact ID. Never remove a persistent `sbx-p-` disk this way.
 
 Both modes use Apple Container's default CPU and memory, but **not its default network**. Each VM uses one [sandbox gateway](#test-the-standalone-network-helper) for outbound IPv4 TCP and UDP, with DNS at `192.168.127.1`. No host ports are published by default. Before forwarding, the host checks direct IPv4 destinations against the Mac's current interface addresses and rejects matches. This check doesn't run at connection time or guarantee the Mac is unreachable. Other reachable private networks are not isolated. If the helper fails, there's no fallback. Close remaining terminals and restart the project to get a fresh gateway.
 
@@ -175,13 +175,15 @@ Run `sbx ls` for the exact ID, image, profile (`profile=NAME` or `none` for no p
 
 **Before replacing a disk for either reason**, test the same image and profile shown by `sbx ls`. Replace `-p NAME` with `--no-profile` only if the disk has no profile.
 
-1. [Review the CA profile](#check-local-ca-profiles) if the disk uses one. For a user image, build the exact selection if missing: `sbx build IMAGE -p NAME`.
+1. [Review the CA profile](#check-local-ca-profiles) if the disk uses one. For a user image, build the exact selection if you haven't already: `sbx build IMAGE -p NAME`.
 2. The host directory is still writable. Test the replacement with `sbx --ephemeral IMAGE -p NAME DIRECTORY`. Specify the image explicitly, even `ubuntu`, to avoid testing stock Bash.
 3. Keep the old disk until the expected agent or shell works and you've saved important guest data elsewhere. Then stop and remove the old disk as described below and repeat the launch without `--ephemeral`.
 
+Before checking whether the sandbox exists, `sbx stop` and `sbx rm` may start Container services or install the recommended Linux kernel if missing.
+
 - `sbx stop ID` stops only an idle sandbox and keeps its disk.
 - `sbx rm ID` permanently discards a stopped guest disk, not the workspace or images. Type the full ID at the terminal prompt. These commands also work after the workspace moves or the image tag disappears.
-- If the launcher was killed or a terminal was lost, the VM may still be running. An `unknown` count isn't proof that the VM is idle. If an uncertain session blocks reuse, close any remaining sessions, then use `sbx stop --recover ID` only if you accept killing unobserved jobs. Recovery requires the full ID at a terminal, no live launchers and a matching marker for each uncertain session. It stops the VM but keeps the disk.
+- If the launcher was killed or a terminal was lost, the VM may still be running. An `unknown` count isn't proof that the VM is idle. If an uncertain session blocks reuse, close any remaining sessions, then use `sbx stop --recover ID` only if you accept killing unobserved jobs. Recovery requires a running VM, the full ID at a terminal, no live launchers and a matching marker for each uncertain session. It stops the VM but keeps the disk.
 
 A fresh marker in guest `/tmp` indicates that `exec` reached the guest observer, not that the selected agent or shell started or finished. Jobs under the same guest user can interfere with these markers. If ownership, command delivery or a pending create, start, stop or delete cannot be verified, `sbx` blocks reuse. Confirmation cannot cancel a late request. Preserve `~/.sandbox/state` and seek operator assistance rather than removing locks, editing records or forcing deletion.
 
@@ -223,7 +225,8 @@ codex   packaged  not built
 `SOURCE` is `packaged` for built-in definitions, `user` for `~/.sandbox/images/<name>/Containerfile` or `recorded` when only a build record remains. `sbx` checks local tags with `container image list --format json` without starting Container, pulling images, reading defaults or changing state.
 
 - `built`: the local `sbx/<name>:latest` tag exists, even without a build record. This doesn't verify ownership, recipe freshness or whether the image can launch. Generation tags and CA variants don't count.
-- `not built`: neither the tag nor a build record exists. `missing` means a build was recorded but the tag is gone.
+- `not built`: neither the tag nor a build record exists.
+- `missing`: a build was recorded but the `:latest` tag is gone. When building or creating a new sandbox, `sbx` fails verification instead of rebuilding the image. The same applies if the recorded generation tag is gone, even when the status is `built`.
 - `pending`: publication or use as a parent hasn't been confirmed, regardless of the tag.
 - `unknown`: the check failed. If Container is unavailable or returns an unreadable list, `sbx` warns and still lists definitions. Errors in definitions or build records cause a nonzero exit without hiding other valid entries.
 
@@ -259,7 +262,7 @@ sbx build claude
 sbx build codex
 ```
 
-An agent build prepares `sbx/ubuntu:latest` if missing. For the example above, `sbx build codex-java` prepares missing packaged parents (`ubuntu`, then `codex`) before building the extension. If a recipe starts with `FROM sbx/dev:latest` and `dev` is a user image, run `sbx build dev --no-profile` first. `sbx` never builds a user parent automatically. To update a parent, rebuild it first and then rebuild the images that use it.
+An agent build prepares `sbx/ubuntu:latest` if its status is `not built`. For the example above, `sbx build codex-java` applies the same rule to packaged parents (`ubuntu`, then `codex`) before building the extension. If a recipe starts with `FROM sbx/dev:latest` and `dev` is a user image, run `sbx build dev --no-profile` first. `sbx` never builds a user parent automatically. To update a parent, rebuild it first and then rebuild the images that use it.
 
 After verification, the local tag is `sbx/<name>:latest`. Leave the unique generation tags and `~/.sandbox/state` in place. `sbx` retains previous generations and refuses to replace unknown or changed tags.
 
@@ -269,9 +272,9 @@ If an interruption leaves a `:latest` update or use of a parent image recorded a
 
 [Check your profile](#check-local-ca-profiles) first. `sbx build codex -p company` (or `sbx build --profile company codex`) installs those public CAs in a **separate local image**. This works with packaged and compatible user images. It reuses the ordinary build if available. To refresh the ordinary image first, run `sbx build codex --no-profile`.
 
-If you select `claude` or `codex` directly and its ordinary image is missing, both `sbx build` and first launch also use the selected profile for that agent's HTTPS download. The download step mounts the CAs as a temporary BuildKit secret alongside Ubuntu's public roots. It verifies TLS and the pinned SHA-256 before installation. The profile stays out of the ordinary build context and image, so the same ordinary build can be reused with another profile or none.
+If you select `claude` or `codex` directly, `sbx build` and launch use the selected profile for the agent's HTTPS download only when they need to build its ordinary image for the first time. The download step mounts the CAs as a temporary BuildKit secret alongside Ubuntu's public roots. It verifies TLS and the pinned SHA-256 before installation. The profile stays out of the ordinary build context and image, so the same ordinary build can be reused with another profile or none.
 
-Parent builds and user recipes never receive this secret. If an extension needs a missing agent parent behind a TLS proxy, build the agent directly with the appropriate profile first. Without a profile, downloads use only Ubuntu's roots. `sbx` doesn't import host trust or bypass verification.
+Parent builds and user recipes never receive this secret. If you're behind a TLS proxy and an extension needs an agent parent listed as `not built`, build the agent directly with the appropriate profile first. Without a profile, downloads use only Ubuntu's roots. `sbx` doesn't import host trust or bypass verification.
 
 The separate image needs Ubuntu's `update-ca-certificates` and OpenSSL to install and verify the certificates. Clients that ignore the system trust store may need their own setup. Rebuild the variant after changing certificates or refreshing the ordinary image. Old images and caches can still contain previous certificates.
 
