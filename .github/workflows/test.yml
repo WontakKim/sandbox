@@ -1,0 +1,38 @@
+name: Test
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: '0.10.7'
+          enable-cache: false
+      - name: Test the CLI
+        run: uv run --locked --python 3.14 python -m unittest discover -s tests -v
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.26.x'
+          cache: false
+      - name: Check the network helper
+        working-directory: network
+        run: |
+          go test -mod=readonly ./...
+          go vet -mod=readonly ./...
+
+      - name: Test the builder
+        run: swift test --package-path builder --force-resolved-versions -c release
