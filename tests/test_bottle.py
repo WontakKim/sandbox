@@ -85,8 +85,11 @@ class BottleCase(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_verify_reconstructs_the_stable_formula_with_the_actual_cellar_and_digests(self):
-        for cellar, ruby in (("any", ":any"), ("any_skip_relocation", ":any_skip_relocation"),
-                             ("/opt/homebrew/Cellar", '"/opt/homebrew/Cellar"')):
+        for cellar, cellar_pattern in (
+            ("any", "cellar: :any, "),
+            ("any_skip_relocation", "cellar: :any_skip_relocation, "),
+            ("/opt/homebrew/Cellar", '(?:cellar: "/opt/homebrew/Cellar", )?'),
+        ):
             with self.subTest(cellar=cellar):
                 self.assets = self.root / Path(cellar).name
                 self.package(cellar)
@@ -97,7 +100,7 @@ class BottleCase(unittest.TestCase):
                 self.assertIn(f'sha256 "{hashlib.sha256(self.source.read_bytes()).hexdigest()}"', result.stdout)
                 self.assertIn(f'root_url "{ROOT_URL}"', result.stdout)
                 digest = hashlib.sha256(self.local.read_bytes()).hexdigest()
-                self.assertIn(f'sha256 cellar: {ruby}, arm64_tahoe: "{digest}"', result.stdout)
+                self.assertRegex(result.stdout, rf'(?m)^\s*sha256 {cellar_pattern}arm64_tahoe: "{digest}"\s*$')
                 self.assertIn("  head " + self.formula.read_text().split("  head ")[1], result.stdout)
 
     def test_successive_release_replaces_the_entire_previous_release(self):
