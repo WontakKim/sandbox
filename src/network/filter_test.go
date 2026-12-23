@@ -13,8 +13,8 @@ import (
 
 func syn(t *testing.T, host string, port int) []byte {
 	t.Helper()
-	ip := &layers.IPv4{Version: 4, TTL: 64, Protocol: layers.IPProtocolTCP, SrcIP: net.IPv4(192, 168, 127, 2), DstIP: net.ParseIP(host)}
-	return tcpFrame(t, ip, &layers.TCP{SrcPort: 12345, DstPort: layers.TCPPort(port), SYN: true})
+	ip := guestIPv4(host, layers.IPProtocolTCP)
+	return tcpFrame(t, ip, &layers.TCP{SrcPort: 12345, DstPort: layers.TCPPort(port), DataOffset: 5, SYN: true})
 }
 
 func tcpFrame(t *testing.T, ip *layers.IPv4, tcp *layers.TCP) []byte {
@@ -23,8 +23,11 @@ func tcpFrame(t *testing.T, ip *layers.IPv4, tcp *layers.TCP) []byte {
 		t.Fatal(err)
 	}
 	buf := gopacket.NewSerializeBuffer()
-	options := gopacket.SerializeOptions{FixLengths: true, ComputeChecksums: true}
-	if err := gopacket.SerializeLayers(buf, options, ip, tcp); err != nil {
+	// Preserve the advertised TCP data offset while fixing the outer IPv4 length.
+	if err := tcp.SerializeTo(buf, gopacket.SerializeOptions{ComputeChecksums: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := ip.SerializeTo(buf, gopacket.SerializeOptions{FixLengths: true, ComputeChecksums: true}); err != nil {
 		t.Fatal(err)
 	}
 	ethernet := []byte{2, 0, 0, 0, 0, 1, 2, 0, 0, 0, 0, 2, 8, 0}
@@ -72,12 +75,17 @@ func TestFixedEthernetPeers(t *testing.T) {
 		}
 	}
 	packet := datagram(t, "192.168.127.1", 53, nil)
-	for _, index := range []int{5, 11, 29} {
+	for _, index := range []int{5, 11} {
 		spoofed := bytes.Clone(packet)
 		spoofed[index] ^= 8
 		if link.allows(spoofed) {
 			t.Errorf("allowed spoofed peer at offset %d", index)
 		}
+	}
+	ip := guestIPv4("192.168.127.1", layers.IPProtocolUDP)
+	ip.SrcIP = net.IPv4(192, 168, 127, 10)
+	if link.allows(udpFrame(t, ip, 53, nil)) {
+		t.Error("allowed spoofed guest IP")
 	}
 }
 
@@ -86,6 +94,9 @@ func TestMalformedFrames(t *testing.T) {
 	udp := datagram(t, "192.168.127.1", 53, []byte("abcd"))
 	tcp := syn(t, "192.168.127.1", 53)
 	for _, valid := range [][]byte{udp, tcp} {
+		if !link.allows(valid) {
+			t.Fatalf("denied valid frame %x", valid)
+		}
 		for n := range len(valid) {
 			if link.allows(valid[:n]) {
 				t.Errorf("allowed truncated frame with %d bytes", n)
@@ -95,6 +106,22 @@ func TestMalformedFrames(t *testing.T) {
 			t.Error("allowed trailing octet")
 		}
 	}
+	for name, mutate := range map[string]func(*layers.IPv4){
+		"IPv4 options":    func(ip *layers.IPv4) { ip.Options = []layers.IPv4Option{{OptionType: 1}} },
+		"more fragments":  func(ip *layers.IPv4) { ip.Flags = layers.IPv4MoreFragments },
+		"fragment offset": func(ip *layers.IPv4) { ip.FragOffset = 1 },
+	} {
+		ip := guestIPv4("192.168.127.1", layers.IPProtocolUDP)
+		mutate(ip)
+		if link.allows(udpFrame(t, ip, 53, nil)) {
+			t.Errorf("allowed %s", name)
+		}
+	}
+	withoutChecksum := bytes.Clone(udp)
+	clear(withoutChecksum[40:42])
+	if !link.allows(withoutChecksum) {
+		t.Fatal("denied IPv4 UDP with omitted checksum")
+	}
 	ipv6 := bytes.Clone(udp)
 	ipv6[13] = 0xdd
 	for name, tc := range map[string]struct {
@@ -102,11 +129,13 @@ func TestMalformedFrames(t *testing.T) {
 		index int
 		value byte
 	}{
-		"IPv6": {ipv6, 12, 0x86},
-		"VLAN": {udp, 12, 0x81}, "IPv4 options": {udp, 14, 0x46},
-		"more fragments": {udp, 20, 0x20}, "fragment offset": {udp, 21, 1}, "bad IP checksum": {tcp, 18, 1},
-		"short UDP length": {udp, 39, 8}, "bad UDP checksum": {udp, 42, 0},
-		"bad TCP checksum": {tcp, 39, 1}, "short TCP header": {tcp, 46, 0x40}, "long TCP header": {tcp, 46, 0xf0},
+		"IPv6":             {ipv6, 12, 0x86},
+		"VLAN":             {udp, 12, 0x81},
+		"bad IP checksum":  {tcp, 18, 1},
+		"bad UDP checksum": {udp, 42, 0},
+		"bad TCP checksum": {tcp, 39, 1},
+		"short UDP length": {withoutChecksum, 39, 8},
+		"long UDP length":  {withoutChecksum, 39, 13},
 	} {
 		bad := bytes.Clone(tc.frame)
 		bad[tc.index] = tc.value
@@ -118,8 +147,8 @@ func TestMalformedFrames(t *testing.T) {
 
 func TestInvalidDialRequestsWithValidChecksums(t *testing.T) {
 	link := guestLink{interfaceAddrs: net.InterfaceAddrs}
-	ip := &layers.IPv4{Version: 4, TTL: 64, Protocol: layers.IPProtocolTCP, SrcIP: net.IPv4(192, 168, 127, 2), DstIP: net.IPv4(192, 168, 127, 1)}
-	syn := &layers.TCP{SrcPort: 12345, DstPort: 53, SYN: true}
+	ip := guestIPv4("192.168.127.1", layers.IPProtocolTCP)
+	syn := &layers.TCP{SrcPort: 12345, DstPort: 53, DataOffset: 5, SYN: true}
 	if !link.allows(tcpFrame(t, ip, syn)) {
 		t.Fatal("denied valid SYN")
 	}
@@ -128,6 +157,8 @@ func TestInvalidDialRequestsWithValidChecksums(t *testing.T) {
 		func(ip *layers.IPv4, tcp *layers.TCP) { ip.Flags = layers.IPv4MoreFragments },
 		func(ip *layers.IPv4, tcp *layers.TCP) { ip.SrcIP = net.IPv4(192, 168, 127, 3) },
 		func(ip *layers.IPv4, tcp *layers.TCP) { ip.TTL = 0 },
+		func(ip *layers.IPv4, tcp *layers.TCP) { tcp.DataOffset = 4 },
+		func(ip *layers.IPv4, tcp *layers.TCP) { tcp.DataOffset = 15 },
 		func(ip *layers.IPv4, tcp *layers.TCP) { tcp.FIN = true },
 		func(ip *layers.IPv4, tcp *layers.TCP) { tcp.RST = true },
 	} {

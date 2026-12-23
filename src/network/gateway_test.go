@@ -38,9 +38,13 @@ func serveGuest(t *testing.T) net.Conn {
 	return guest
 }
 
+func encodeFrame(frame []byte) []byte {
+	return append(binary.LittleEndian.AppendUint16(nil, uint16(len(frame))), frame...)
+}
+
 func exchange(t *testing.T, guest net.Conn, frame []byte) []byte {
 	t.Helper()
-	if _, err := guest.Write(append(binary.LittleEndian.AppendUint16(nil, uint16(len(frame))), frame...)); err != nil {
+	if _, err := guest.Write(encodeFrame(frame)); err != nil {
 		t.Fatal(err)
 	}
 	var size uint16
@@ -81,9 +85,17 @@ func TestGatewayARP(t *testing.T) {
 	resolveGateway(t, serveGuest(t))
 }
 
+func guestIPv4(host string, protocol layers.IPProtocol) *layers.IPv4 {
+	return &layers.IPv4{Version: 4, TTL: 64, Protocol: protocol, SrcIP: net.IPv4(192, 168, 127, 2), DstIP: net.ParseIP(host)}
+}
+
 func datagram(t *testing.T, host string, port int, data []byte) []byte {
 	t.Helper()
-	ip := &layers.IPv4{Version: 4, TTL: 64, Protocol: layers.IPProtocolUDP, SrcIP: net.IPv4(192, 168, 127, 2), DstIP: net.ParseIP(host)}
+	return udpFrame(t, guestIPv4(host, layers.IPProtocolUDP), port, data)
+}
+
+func udpFrame(t *testing.T, ip *layers.IPv4, port int, data []byte) []byte {
+	t.Helper()
 	udp := &layers.UDP{SrcPort: 12345, DstPort: layers.UDPPort(port)}
 	if err := udp.SetNetworkLayerForChecksum(ip); err != nil {
 		t.Fatal(err)
@@ -119,19 +131,50 @@ func checkHostCanary(t *testing.T, ip net.IP) {
 		t.Fatal(err)
 	}
 	defer canary.Close()
+	addr := canary.LocalAddr().(*net.UDPAddr)
+	frame := encodeFrame(datagram(t, addr.IP.String(), addr.Port, []byte("canary")))
+	checkFilteredStream(t, frame)
+
+	// A direct link read cannot detect serveGateway bypassing the filter.
 	guest := serveGuest(t)
 	resolveGateway(t, guest)
-	addr := canary.LocalAddr().(*net.UDPAddr)
-	frame := datagram(t, addr.IP.String(), addr.Port, []byte("canary"))
-	if _, err := guest.Write(append(binary.LittleEndian.AppendUint16(nil, uint16(len(frame))), frame...)); err != nil {
+	if _, err := guest.Write(frame); err != nil {
 		t.Fatal(err)
 	}
 	resolveGateway(t, guest)
 	if err := canary.SetReadDeadline(time.Now().Add(250 * time.Millisecond)); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := canary.ReadFromUDP(make([]byte, 64)); !errors.Is(err, os.ErrDeadlineExceeded) {
-		t.Fatalf("expected no delivery to the host; read error: %v", err)
+	if _, _, err := canary.ReadFromUDP(make([]byte, 64)); err == nil {
+		t.Fatalf("gateway delivered a datagram to %s", addr)
+	} else if !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatal(err)
+	}
+}
+
+func checkFilteredStream(t *testing.T, forbidden []byte) {
+	t.Helper()
+	sentinel := encodeFrame(datagram(t, "192.168.127.1", 53, []byte("sentinel")))
+	host, guest := net.Pipe()
+	defer host.Close()
+	if err := guest.SetWriteDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := guest.Write(append(forbidden, sentinel...))
+		guest.Close()
+		done <- err
+	}()
+	got, err := io.ReadAll(&guestLink{Conn: host, interfaceAddrs: net.InterfaceAddrs})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, sentinel) {
+		t.Fatalf("expected only the permitted frame %x, got %x", sentinel, got)
 	}
 }
 
