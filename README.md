@@ -6,15 +6,56 @@ Each sandbox runs in a Linux ARM64 VM on an Apple Silicon Mac and starts in the 
 
 **The directory is writable, not a copy.** Changes and deletions affect your Mac immediately and survive exit. Choose a project directory without secrets. `sbx` doesn't automatically share your environment, credentials or SSH agent, but files inside the selected directory are accessible to the guest. `sbx` refuses to share `~/.sandbox`, anything inside it or any directory that contains it (including your home), even before first use. `~/.sandbox` must not be a symlink.
 
+## Install with Homebrew
+
+Use an Apple Silicon Mac with macOS 26 or later, Homebrew 7 on your `PATH` and Xcode 26 or later selected (Swift 6.2+). Homebrew supplies Go 1.26 or later to build the network helpers and `python@3.14` and `container` to run `sbx`. Installation may download public dependencies. **Image builds, including first-use builds, require [Apple Container](https://github.com/apple/container/releases) 1.8.0 exactly.** Homebrew's `container` formula isn't pinned to that version.
+
+From the root of a trusted checkout, review the local `main` commit, including `Formula/sbx.rb`. Check that `local/sbx` is unused and no other installation shadows `sbx`, `sbx-network` or `sbx-builder` on `PATH`. Create a private tap from committed files only. Naming its remote `source` instead of `origin` keeps `brew update` from automatically loading changes from your checkout.
+
+```sh
+git clone --origin source --branch main --single-branch "file://$PWD" "$(brew --repository)/Library/Taps/local/homebrew-sbx" &&
+  brew trust --formula local/sbx/sbx &&
+  brew install --dry-run --HEAD local/sbx/sbx
+```
+
+Review the proposed dependencies. If Homebrew would install a different Container version, skip the Homebrew install. Instead, use Container 1.8.0, [install the helpers manually](#install-the-helpers) and [run the CLI from the checkout](#run-from-a-checkout) with `uv`.
+
+```sh
+brew install --HEAD local/sbx/sbx
+container --version
+sbx images
+```
+
+`sbx images` should list `packaged ubuntu`, `packaged claude` and `packaged codex` without starting a VM. Homebrew links `sbx`, `sbx-network` and `sbx-builder` on the Mac. The Linux guest helper stays beside the real network executable inside the package. Running `sbx` needs neither `uv` nor the checkout.
+
+To update, review the new `main` commit in the original checkout, then fast-forward the tap and rebuild. `brew reinstall` reuses the HEAD installation. Run it in an interactive terminal with `HOMEBREW_NO_ASK` unset and without `--no-ask`; otherwise Homebrew can skip confirmation. Review any proposed dependency changes and answer `n` if they would replace Container 1.8.0 with another version. This keeps your working installation.
+
+```sh
+git -C "$(brew --repository local/sbx)" pull --ff-only source main &&
+  brew reinstall local/sbx/sbx &&
+  container --version &&
+  sbx images
+```
+
+Optional developer check: Homebrew 7 can persistently enable developer mode, making future `brew update` runs track Homebrew's `main` instead of stable releases. If you accept that change, run `brew test --HEAD local/sbx/sbx`. Homebrew can reject installed dependency versions that differ from its catalogue before running the test.
+
+To remove the package and its private tap without removing dependencies, close active sessions first. This leaves `~/.sandbox`, Container images and retained disks in place.
+
+```sh
+HOMEBREW_NO_AUTOREMOVE=1 brew uninstall local/sbx/sbx
+brew untrust --formula local/sbx/sbx
+brew untap local/sbx
+```
+
 ## Run
 
-Use macOS 26 or later, [uv](https://docs.astral.sh/uv/) with Python 3.11+, and [Apple Container](https://github.com/apple/container/releases) **1.8.0** on your `PATH`. Builds, including first-use builds, require that exact Container version. The first launch may start Container services, install the recommended Linux kernel if missing, and download images. These downloads need internet access; Container keeps its cache and services after you exit.
+Keep `container` on `PATH` and check that `container --version` reports 1.8.0. The first launch may start Container services, install the recommended Linux kernel if missing, and download images. These downloads need internet access; Container keeps its cache and services after you exit.
 
-Before launching, [install the helpers](#install-the-helpers). `uv` installs only the Python CLI. All launches need `sbx-network` and its guest binary, including stock `sbx --ephemeral .`. Builds also need `sbx-builder`. A failed [packaged image build](#build-a-local-image) stops the launch; `sbx` never switches to stock Bash automatically.
+All launches need `sbx-network` and its guest binary, including stock `sbx --ephemeral .`. Builds also need `sbx-builder`. A failed [packaged image build](#build-a-local-image) stops the launch; `sbx` never switches to stock Bash automatically.
 
 Concurrent launches take turns checking and preparing Container, not running shells. Leave `~/.sandbox/state/startup.lock` in place, even between runs. You must own `~/.sandbox` and be the only user who can write to it. `sbx` creates `state` (`0700`) and its lock file (`0600`) if missing and refuses links or unsafe permissions instead of changing them.
 
-From this checkout, run `uv run sbx .` or install `sbx` with `uv tool install .`. After local source changes, refresh the installed copy with `uv tool install --reinstall .`. To run `sbx` from any terminal, make sure the executable directory shown by `uv tool dir --bin` is on your `PATH`. Pass one relative or absolute directory:
+Pass one relative or absolute directory:
 
 ```sh
 sbx .
@@ -43,6 +84,10 @@ In disposable mode, exit the agent or close Bash with `exit` or Ctrl+D to remove
 Both modes use Apple Container's default CPU and memory, but **not its default network**. Each VM uses one [sandbox gateway](#test-the-standalone-network-helper) for outbound IPv4 TCP and UDP, with DNS at `192.168.127.1`. No host ports are published by default. Before forwarding, the host checks direct IPv4 destinations against the Mac's current interface addresses and rejects matches. This check doesn't run at connection time or guarantee the Mac is unreachable. Other reachable private networks are not isolated. If the helper fails, there's no fallback. Close remaining terminals and restart the project to get a fresh gateway.
 
 The helper uses guest root for network setup. Interactive commands run with no new privileges. Stock Bash still runs as root, with the added network administration capability removed. Use only trusted images with `/usr/bin/setpriv`, Ubuntu-compatible Bash and coreutils (including `/usr/bin/sleep`).
+
+### Run from a checkout
+
+With [uv](https://docs.astral.sh/uv/) and Python 3.11+, run `uv run sbx .` from the checkout to use the Python source. This uses the same Homebrew helpers on `PATH`. If you don't use Homebrew, [install the helpers manually](#install-the-helpers) first. `uv tool install .` installs only the Python CLI; use `uv tool install --reinstall .` to refresh that copy after edits.
 
 Run the CLI tests without launching VMs: `uv run python -m unittest discover -s tests -v`.
 
@@ -140,7 +185,7 @@ Use plain ASCII and uppercase instructions. Start with a single literal `FROM` s
 
 ## Build a local image
 
-Builds require [the helpers below](#install-the-helpers) and Apple Container **1.8.0**. `sbx` uses Apple's pinned 0.13.3 builder shim in a separate `sbx-b-…` VM, not the shared `container build` VM. The shim has full capabilities inside its VM, with no host mounts or SSH forwarding. `RUN` uses the [sandbox gateway](#test-the-standalone-network-helper), with DNS at `192.168.127.1` and no fallback to the default network. Packaged builds need HTTP access to Ubuntu repositories and HTTPS for agent downloads. Apple's host services may contact registries to resolve and fetch images. `sbx` never pushes images.
+Builds require `sbx-builder`, `sbx-network` with its guest binary, and Apple Container **1.8.0**. `sbx` uses Apple's pinned 0.13.3 builder shim in a separate `sbx-b-…` VM, not the shared `container build` VM. The shim has full capabilities inside its VM, with no host mounts or SSH forwarding. `RUN` uses the [sandbox gateway](#test-the-standalone-network-helper), with DNS at `192.168.127.1` and no fallback to the default network. Packaged builds need HTTP access to Ubuntu repositories and HTTPS for agent downloads. Apple's host services may contact registries to resolve and fetch images. `sbx` never pushes images.
 
 Builds take turns using one private cache per `~/.sandbox`. The builder normally stops after each build; its disk retains cache data, potentially including copied files and certificates. A killed build can leave it running. If `sbx` reports a busy or mismatched builder, don't edit `~/.sandbox/state/builder.json` or remove containers by prefix. Check the exact ID and ownership and confirm no builds are active before stopping a leftover builder.
 
@@ -172,7 +217,7 @@ The separate image needs Ubuntu's `update-ca-certificates` and OpenSSL to instal
 
 ## Install the helpers
 
-With Swift 6.2 or later and Go 1.26, run these commands from a trusted checkout. Choose a trusted binary directory outside any shared workspace. Keep the two network binaries together and put `sbx-builder`, `sbx-network` and `container` on `PATH`.
+Skip this manual installation if you [installed with Homebrew](#install-with-homebrew). With Swift 6.2 or later and Go 1.26, run these commands from a trusted checkout. Choose a trusted binary directory outside any shared workspace. Keep the two network binaries together and put `sbx-builder`, `sbx-network` and `container` on `PATH`.
 
 ```sh
 mkdir -p "$HOME/.local/bin"
@@ -189,7 +234,7 @@ cd ..
 
 `sbx` starts the network helper for builds and launches. To test one VM separately with a trusted Linux ARM64 image such as Ubuntu 24.04, create it with `--network none --dns 192.168.127.1 --cap-add NET_ADMIN`. Use a non-root workload: the capability lets guest root change networking. The helper needs root for TAP setup, then relays as UID/GID 65534 with no new privileges.
 
-For a running VM, run `~/.local/bin/sbx-network /absolute/path/to/container ID` using the exact container ID. Wait for `READY` before using the network. Leave the helper running until the VM stops. It carries Ethernet over a private `container exec -i` stream, without a host listener. Before forwarding TCP connection attempts and UDP datagrams, the host checks direct IPv4 destinations against the Mac's current interface addresses. It rejects matches, loopback, link-local and the private `192.168.127.0/24` link except gateway DNS at `192.168.127.1:53`. The check happens before forwarding, not when the gateway opens a socket. It doesn't guarantee the Mac is unreachable. Other reachable networks, including private networks, are not isolated. IPv6 and fragmented packets are unsupported.
+For a running VM, run `sbx-network /absolute/path/to/container ID` using the exact container ID. Wait for `READY` before using the network. Leave the helper running until the VM stops. It carries Ethernet over a private `container exec -i` stream, without a host listener. Before forwarding TCP connection attempts and UDP datagrams, the host checks direct IPv4 destinations against the Mac's current interface addresses. It rejects matches, loopback, link-local and the private `192.168.127.0/24` link except gateway DNS at `192.168.127.1:53`. The check happens before forwarding, not when the gateway opens a socket. It doesn't guarantee the Mac is unreachable. Other reachable networks, including private networks, are not isolated. IPv6 and fragmented packets are unsupported.
 
 ## Design background
 
