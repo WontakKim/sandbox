@@ -1,11 +1,14 @@
-"""Package sbx in a clean, trusted public tag checkout with Python 3.11+.
+"""Package sbx in a clean, trusted public checkout with Python 3.11+.
 
 Use a fresh disposable macOS 26 arm64 runner for all Homebrew operations.
-Run each command below after `python3 -I scripts/bottle.py OWNER/REPO vX.Y.Z`:
+Run each command below after `python3 -I scripts/bottle.py OWNER/REPO COMMIT`
+with the full SHA of this checkout:
 
+  tag [--before FILE]            Print the candidate tag, or nothing if the
+                                 version is unchanged from the prior pyproject.
   source-url                     Download this HTTPS URL to ARCHIVE.
   prepare ARCHIVE                Write stdout to Formula/sbx.rb in a fresh
-                                 tap clone of the tag, not this checkout.
+                                 tap clone of the commit, not this checkout.
   package ARCHIVE BUILD ASSETS   Create ASSETS with the release tar.gz,
                                  release JSON and SHA256SUMS. BUILD must
                                  contain only the two brew bottle outputs.
@@ -15,7 +18,7 @@ Run each command below after `python3 -I scripts/bottle.py OWNER/REPO vX.Y.Z`:
                                  print the release formula for review.
 
 Use the lowercase OWNER/REPO tap name (omit a homebrew- or linuxbrew- prefix
-on REPO). With no existing tap or sbx keg, clone the trusted tag into
+on REPO). With no existing tap or sbx keg, clone the tested commit into
 $(brew --repository)/Library/Taps/owner/homebrew-repo. After prepare, run
 brew install --build-bottle TAP/sbx, then in an empty BUILD directory run
 brew bottle --json --no-rebuild --root-url=https://github.com/OWNER/REPO/releases/download/vX.Y.Z TAP/sbx
@@ -68,6 +71,18 @@ def sha256(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def get_project_version(path):
+    version = tomllib.loads(path.read_text())["project"]["version"]
+    if not re.fullmatch(VERSION, version):
+        raise ValueError(f"Expected an X.Y.Z version in {path}")
+    return version
+
+
+def require_newer(version, previous):
+    if tuple(map(int, version.split("."))) <= tuple(map(int, previous.split("."))):
+        raise ValueError(f"The release must be newer than {previous}")
+
+
 def split_formula(version):
     start = "  # Begin stable release (scripts/bottle.py)\n"
     end = "  # End stable release\n"
@@ -77,11 +92,10 @@ def split_formula(version):
     prefix, release = text.split(start)
     previous, suffix = release.split(end)
     if previous:
-        match = re.match(rf'  url "[^"\n]+/archive/refs/tags/v({VERSION})\.tar\.gz"\n', previous)
+        match = re.match(rf'  url "[^"\n]+/archive/[0-9a-f]{{40}}\.tar\.gz"\n  version "({VERSION})"\n', previous)
         if not match:
             raise ValueError("Unrecognized previous release in Formula/sbx.rb")
-        if tuple(map(int, version.split("."))) <= tuple(map(int, match[1].split("."))):
-            raise ValueError(f"The release must be newer than {match[1]}")
+        require_newer(version, match[1])
     return prefix + start, end + suffix
 
 
@@ -114,7 +128,7 @@ def process_assets(args, name, version, source_url, source_digest):
     asset = args.assets / f"{stem}.tar.gz"
     metadata = args.assets / f"{stem}.json"
     checksums = args.assets / "SHA256SUMS"
-    root_url = f"https://github.com/{args.repository}/releases/download/{args.tag}"
+    root_url = f"https://github.com/{args.repository}/releases/download/v{version}"
     if args.command == "package":
         local, cellar, digest = verify_build(args.build, name, version, root_url, asset)
     else:
@@ -151,8 +165,9 @@ def process_assets(args, name, version, source_url, source_digest):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("repository", metavar="OWNER/REPO")
-    parser.add_argument("tag", metavar="vX.Y.Z")
+    parser.add_argument("commit", metavar="COMMIT")
     commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("tag").add_argument("--before", type=Path)
     commands.add_parser("source-url")
     commands.add_parser("prepare").add_argument("archive", type=Path)
     package = commands.add_parser("package")
@@ -166,20 +181,25 @@ def main():
     args = parser.parse_args()
     try:
         tap = get_tap_name(args.repository)
-        if not re.fullmatch(f"v{VERSION}", args.tag):
-            raise ValueError("Expected a vX.Y.Z release tag")
-        project = tomllib.loads(Path("pyproject.toml").read_text())["project"]
-        version = args.tag[1:]
-        if version != project["version"]:
-            raise ValueError("Tag must match the version in pyproject.toml")
-        source_url = f"https://github.com/{args.repository}/archive/refs/tags/{args.tag}.tar.gz"
+        if not re.fullmatch(r"[0-9a-f]{40}", args.commit) or args.commit == "0" * 40:
+            raise ValueError("Expected a full commit SHA")
+        version = get_project_version(Path("pyproject.toml"))
+        if args.command == "tag" and args.before:
+            previous = get_project_version(args.before)
+            if version == previous:
+                return
+            require_newer(version, previous)
+        source_url = f"https://github.com/{args.repository}/archive/{args.commit}.tar.gz"
         if args.command == "source-url":
             print(source_url)
             return
         prefix, suffix = split_formula(version)
+        if args.command == "tag":
+            print(f"v{version}")
+            return
         require_file(args.archive)
         source_digest = sha256(args.archive)
-        stable = f'  url "{source_url}"\n  sha256 "{source_digest}"\n'
+        stable = f'  url "{source_url}"\n  version "{version}"\n  sha256 "{source_digest}"\n'
         if args.command != "prepare":
             block = process_assets(args, f"{tap}/sbx", version, source_url, source_digest)
             if args.command == "package":

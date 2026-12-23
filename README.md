@@ -80,21 +80,18 @@ brew untap local/sbx
 
 ## Publish a release
 
-Maintainers: use a **public GitHub.com repository** with `main` as its default branch. Both the source archive and bottle must be downloadable without credentials. Enable Actions and allow the publish job's built-in `GITHUB_TOKEN` to write contents. Branch rules may still block its direct push to `main`. Restrict creation of `v*` tags to trusted maintainers and prevent moves and deletions: the workflow itself comes from the tag.
+The [Release workflow](.github/workflows/release.yml) creates `vX.Y.Z` from `[project].version` in `pyproject.toml`. Use a **public GitHub.com repository** with a protected `main` as its default branch. The source archive and bottle must be public. Enable Actions and allow the publish job's `GITHUB_TOKEN` to write contents, create `v*` tags and push a formula-only fast-forward to `main`. Restrict tag creation to the release workflow and prevent tag moves and deletions.
 
-Before tagging, check which `container` version Homebrew will install on the hosted `macos-26` runner. The formula is unpinned. Even though the workflow builds no guest images, publication stops unless `container --version` reports exactly 1.8.0.
+Before releasing, review the changes to `main`, including the workflow, and keep `main` unchanged during the run. Check which `container` version Homebrew will install on the GitHub-hosted `macos-26` Apple Silicon runner. The formula is unpinned and publication stops unless `container --version` reports exactly 1.8.0. CI doesn't launch VMs or build guest images.
 
-1. Set a new, higher `X.Y.Z` version in `pyproject.toml`, run `uv lock` and merge both files into `main`. Leave `Formula/sbx.rb` alone. It supports only `--HEAD` until the first successful publication and formula update.
-2. Review the exact commit at the tip of `main`, including the workflow. Replace `COMMIT` with its SHA and `vX.Y.Z` with the matching version. Push just one new tag (annotated or lightweight) and keep `main` unchanged until the run finishes:
+- **First release:** choose **Actions → Release → Run workflow** on `main`. This releases the current version without a version input. Until the first formula update, the tap supports only `--HEAD`.
+- **Next releases:** increase `[project].version` to a new `X.Y.Z`, run `uv lock` and merge `pyproject.toml` and `uv.lock` into `main`. Leave `Formula/sbx.rb` alone. CI compares the versions before and after the entire push. Unchanged versions run tests without publishing.
 
-   ```sh
-   git tag -a vX.Y.Z COMMIT -m 'sbx vX.Y.Z'
-   git push origin refs/tags/vX.Y.Z
-   ```
+CI runs the shared tests, builds from the tested commit's archive, checks a local bottle install, runs `brew test` and checks Container and `sbx images`. Only then does it tag that commit, publish the GitHub Release and update `Formula/sbx.rb` on `main`. Check all three results. Download the bottle, its JSON metadata and `SHA256SUMS` together and run `shasum -a 256 -c SHA256SUMS` in that directory to check both files.
 
-3. Check the [release workflow](.github/workflows/release.yml), GitHub Release and formula-only commit on `main`. The workflow runs the shared tests, builds on Apple Silicon, checks a local bottle install, runs `brew test` and checks Container and `sbx images`. It doesn't launch VMs or build guest images. Download the bottle, its JSON metadata and `SHA256SUMS` together and run `shasum -a 256 -c SHA256SUMS` in that directory to check both files.
+If a run fails, inspect the tag and any draft or published release first. If no tag or release exists, fix the failure, review the current `main` tip and use **Run workflow** to retry. CI won't reuse a tag, even at the same commit. Don't move tags or overwrite assets. If the tag exists but publication is incomplete, investigate the partial release and use a higher version for a new run.
 
-If the release succeeds but the push fails, don't move the tag or replace assets. For both recovery commands, make sure `python3` runs Python 3.11 or later. In a clean, trusted checkout of the tag, download the archive from `python3 -I scripts/bottle.py OWNER/REPO vX.Y.Z source-url`. Run `python3 -I scripts/bottle.py OWNER/REPO vX.Y.Z verify ARCHIVE ASSETS` with that file and a directory containing only the three release assets. Save the output **outside** the checkout, review it against current `main` and submit only the stable section of `Formula/sbx.rb` through the normal review process. Never overwrite a newer release.
+If the release succeeded but branch rules or a new commit blocked the formula push, recover from a clean, trusted checkout of the tested commit. Use Python 3.11+ and replace `COMMIT` with the full SHA from the run. Download the archive at the URL printed by `python3 -I scripts/bottle.py OWNER/REPO COMMIT source-url`. Run `python3 -I scripts/bottle.py OWNER/REPO COMMIT verify ARCHIVE ASSETS` with that file and a directory containing only the three release assets. Save the output **outside** the checkout, review it against current `main` and submit only the stable section of `Formula/sbx.rb` through the normal review process. Never overwrite a newer release.
 
 ## Run
 

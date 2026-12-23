@@ -10,8 +10,8 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 REPOSITORY = "Example-Org/Sandbox"
-TAG = "v1.2.9"
-SOURCE_URL = "https://github.com/Example-Org/Sandbox/archive/refs/tags/v1.2.9.tar.gz"
+COMMIT = "0123456789abcdef0123456789abcdef01234567"
+SOURCE_URL = f"https://github.com/Example-Org/Sandbox/archive/{COMMIT}.tar.gz"
 ROOT_URL = "https://github.com/Example-Org/Sandbox/releases/download/v1.2.9"
 FULL_NAME = "example-org/sandbox/sbx"
 ASSET = "sbx-1.2.9.arm64_tahoe.bottle.tar.gz"
@@ -24,7 +24,7 @@ class BottleCase(unittest.TestCase):
         self.project = self.root / "pyproject.toml"
         self.project.write_text('[project]\nversion = "1.2.9"\n')
         self.source = self.root / "source.tar.gz"
-        self.source.write_bytes(b"tagged source\x00")
+        self.source.write_bytes(b"source archive\x00")
         self.formula = self.root / "Formula/sbx.rb"
         self.formula.parent.mkdir()
         # Exercise the initial release even after the repository publishes a bottle.
@@ -35,9 +35,9 @@ class BottleCase(unittest.TestCase):
         self.build.mkdir()
         self.assets = self.root / "release assets"
 
-    def bottle(self, *args, repository=REPOSITORY, tag=TAG):
+    def bottle(self, *args, repository=REPOSITORY, commit=COMMIT):
         return subprocess.run(
-            [sys.executable, "-I", ROOT / "scripts/bottle.py", repository, tag, *args],
+            [sys.executable, "-I", ROOT / "scripts/bottle.py", repository, commit, *args],
             cwd=self.root, capture_output=True, text=True,
         )
 
@@ -79,9 +79,9 @@ class BottleCase(unittest.TestCase):
         ])
         self.assertEqual({path: path.read_bytes() for path in self.build.iterdir()}, inputs)
 
-    def package(self, cellar="any", version="1.2.9"):
+    def package(self, cellar="any", version="1.2.9", commit=COMMIT):
         self.brew_output(version, cellar)
-        result = self.bottle("package", self.source, self.build, self.assets, tag="v" + version)
+        result = self.bottle("package", self.source, self.build, self.assets, commit=commit)
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_verify_reconstructs_the_stable_formula_with_the_actual_cellar_and_digests(self):
@@ -113,14 +113,18 @@ class BottleCase(unittest.TestCase):
         self.assets = self.root / "next"
         self.build = self.root / "next-build"
         self.build.mkdir()
-        prepared = self.bottle("prepare", self.source, tag="v1.2.10")
+        next_commit = "a" * 40
+        prepared = self.bottle("prepare", self.source, commit=next_commit)
         self.assertEqual(prepared.returncode, 0, prepared.stderr)
         self.assertNotIn("bottle do", prepared.stdout)
-        self.package(version="1.2.10")
-        result = self.bottle("verify", self.source, self.assets, tag="v1.2.10")
+        self.package(version="1.2.10", commit=next_commit)
+        result = self.bottle("verify", self.source, self.assets, commit=next_commit)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.count("bottle do"), 1)
-        self.assertNotIn("v1.2.9", result.stdout)
+        self.assertNotIn(COMMIT, result.stdout)
+        self.assertIn(f"/archive/{next_commit}.tar.gz", result.stdout)
+        self.assertNotIn("1.2.9", result.stdout)
+        self.assertIn('  version "1.2.10"', result.stdout)
         self.assertIn("/download/v1.2.10", result.stdout)
         self.assertIn(hashlib.sha256(self.source.read_bytes()).hexdigest(), result.stdout)
         self.assertIn(hashlib.sha256(self.local.read_bytes()).hexdigest(), result.stdout)
@@ -247,6 +251,7 @@ class BottleCase(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(f'url "{SOURCE_URL}"', result.stdout)
         self.assertIn(f'sha256 "{hashlib.sha256(self.source.read_bytes()).hexdigest()}"', result.stdout)
+        self.assertIn('  version "1.2.9"', result.stdout)
         self.assertNotIn("bottle do", result.stdout)
         self.assertIn('  head ' + self.initial.split('  head ')[1], result.stdout)
         self.assertEqual(self.formula.read_text(), self.initial)
@@ -268,7 +273,7 @@ class BottleCase(unittest.TestCase):
         for version in ("1.2.9", "1.2.8"):
             with self.subTest(version=version):
                 self.project.write_text(f'[project]\nversion = "{version}"\n')
-                self.assert_rejected("prepare", self.source, tag="v" + version)
+                self.assert_rejected("prepare", self.source)
 
     def test_rejects_a_missing_ambiguous_or_unknown_release_section(self):
         unknown = self.initial.replace("  # End stable release", "  version 'old'\n  # End stable release")
@@ -277,6 +282,35 @@ class BottleCase(unittest.TestCase):
                 self.formula.write_text(formula)
                 self.assert_rejected("prepare", self.source)
                 self.assertEqual(self.formula.read_text(), formula)
+
+    def test_tag_uses_the_unreleased_project_version(self):
+        result = self.bottle("tag")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "v1.2.9")
+        previous = self.bottle("prepare", self.source)
+        self.assertEqual(previous.returncode, 0, previous.stderr)
+        self.formula.write_text(previous.stdout)
+        self.assert_rejected("tag")
+
+    def test_push_selects_a_tag_only_for_a_version_increase(self):
+        before = self.root / "before.toml"
+        before.write_text(self.project.read_text())
+        self.project.write_text('[project]\nversion = "1.2.9"\nname = "other"\n')
+        unchanged = self.bottle("tag", "--before", before)
+        self.assertEqual(unchanged.returncode, 0, unchanged.stderr)
+        self.assertEqual(unchanged.stdout, "")
+        self.project.write_text('[project]\nversion = "1.2.10"\n')
+        increased = self.bottle("tag", "--before", before)
+        self.assertEqual(increased.returncode, 0, increased.stderr)
+        self.assertEqual(increased.stdout.strip(), "v1.2.10")
+
+    def test_push_rejects_downgrades_and_missing_or_invalid_previous_versions(self):
+        before = self.root / "before.toml"
+        self.assert_rejected("tag", "--before", before)
+        for version in ("1.2.10", "1.2.08", "1.2", "1.2.8-rc1"):
+            with self.subTest(version=version):
+                before.write_text(f'[project]\nversion = "{version}"\n')
+                self.assert_rejected("tag", "--before", before)
 
     def test_source_url(self):
         result = self.bottle("source-url")
@@ -296,11 +330,19 @@ class BottleCase(unittest.TestCase):
             with self.subTest(repository=repository):
                 self.assert_rejected("source-url", repository=repository)
 
-    def test_rejects_version_mismatch(self):
-        self.assert_rejected("source-url", tag="v1.2.10")
+    def test_rejects_invalid_source_commits(self):
+        for commit in ("", "main", "v1.2.9", COMMIT[:12], "0" * 40, "g" * 40, COMMIT + "/.."):
+            with self.subTest(commit=commit):
+                self.assert_rejected("source-url", commit=commit)
 
-    def test_rejects_non_release_tags_even_if_the_version_matches(self):
-        for tag in ("1.2.9", "v01.2.9", "v1.2", "v1.2.9-rc1", "v1.２.9", "v1.2.9/.."):
-            with self.subTest(tag=tag):
-                self.project.write_text(f'[project]\nversion = "{tag.removeprefix("v")}"\n')
-                self.assert_rejected("source-url", tag=tag)
+    def test_verify_rejects_commit_or_version_mismatch(self):
+        self.package()
+        self.assert_rejected("verify", self.source, self.assets, commit="a" * 40)
+        self.project.write_text('[project]\nversion = "1.2.10"\n')
+        self.assert_rejected("verify", self.source, self.assets)
+
+    def test_rejects_non_release_versions(self):
+        for version in ("v1.2.9", "01.2.9", "1.2", "1.2.9-rc1", "1.２.9", "1.2.9/.."):
+            with self.subTest(version=version):
+                self.project.write_text(f'[project]\nversion = "{version}"\n')
+                self.assert_rejected("source-url")
