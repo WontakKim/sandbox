@@ -21,7 +21,7 @@ class Sbx < Formula
       sys.exit(main())
     PYTHON
 
-    cd "network" do
+    cd "src/network" do
       go = Formula["go"].opt_bin/"go"
       system go, "build", *std_go_args(output: libexec/"sbx-network"), "."
       ENV["CGO_ENABLED"] = "0"
@@ -30,7 +30,7 @@ class Sbx < Formula
       system go, "build", *std_go_args(output: libexec/"sbx-network-guest"), "./guest"
     end
 
-    cd "builder" do
+    cd "src/builder" do
       system "swift", "build", *std_swift_args, "--force-resolved-versions", "--product", "sbx-builder"
       libexec.install ".build/release/sbx-builder"
     end

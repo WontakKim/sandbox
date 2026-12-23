@@ -281,13 +281,13 @@ Skip this manual installation if you [installed with Homebrew](#install-with-hom
 
 ```sh
 mkdir -p "$HOME/.local/bin"
-swift build --package-path builder --scratch-path dist/builder --force-resolved-versions -c release --product sbx-builder
+swift build --package-path src/builder --scratch-path dist/builder --force-resolved-versions -c release --product sbx-builder
 install -m 755 dist/builder/release/sbx-builder "$HOME/.local/bin/sbx-builder"
-cd network
+cd src/network
 go test ./...
 go build -o "$HOME/.local/bin/sbx-network" .
 CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o "$HOME/.local/bin/sbx-network-guest" ./guest
-cd ..
+cd ../..
 ```
 
 ## Test the standalone network helper
