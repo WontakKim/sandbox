@@ -26,7 +26,7 @@ container --version
 sbx images
 ```
 
-`sbx images` should list `packaged ubuntu`, `packaged claude` and `packaged codex` without starting a VM. Homebrew links `sbx`, `sbx-network` and `sbx-builder` on the Mac. The Linux guest helper stays beside the real network executable inside the package. Running `sbx` needs neither `uv` nor the checkout.
+`sbx images` should list `ubuntu`, `claude` and `codex` with `packaged` in the `SOURCE` column without starting a VM. [Image status](#inspect-image-definitions-and-build-records) depends on your local tags. Homebrew links `sbx`, `sbx-network` and `sbx-builder` on the Mac. The Linux guest helper stays beside the real network executable inside the package. Running `sbx` needs neither `uv` nor the checkout.
 
 To update, review the new `main` commit in the original checkout, then fast-forward the tap and rebuild. `brew reinstall` reuses the HEAD installation. Run it in an interactive terminal with `HOMEBREW_NO_ASK` unset and without `--no-ask`; otherwise Homebrew can skip confirmation. Review any proposed dependency changes and answer `n` if they would replace Container 1.8.0 with another version. This keeps your working installation.
 
@@ -165,13 +165,27 @@ Only use public CA certificates whose source you have verified. A successful che
 
 ## Inspect image definitions and build records
 
-`sbx images` checks `packaged` definitions (`ubuntu`, `claude`, `codex`) and `user` definitions in `~/.sandbox/images/<name>/Containerfile`. Invalid definitions produce diagnostics and a nonzero exit; valid entries still appear. To open a directory named `images`, use `sbx ./images` or `sbx -- images`.
+Run `sbx images` to check which ordinary images are present locally. For example:
 
-`recorded <name>` means `sbx` recorded a published ordinary build, even if you later removed its definition. `pending <name>` means publication hasn't been confirmed. Neither tells you whether the image is still available or matches the current recipe. This offline check doesn't call Apple Container, read launch defaults or update state.
+```text
+NAME    SOURCE    STATUS
+ubuntu  packaged  built
+claude  packaged  built
+codex   packaged  not built
+```
+
+`SOURCE` is `packaged` for built-in definitions, `user` for `~/.sandbox/images/<name>/Containerfile` or `recorded` when only a build record remains. `sbx` checks local tags with `container image list --format json` without starting Container, pulling images, reading defaults or changing state.
+
+- `built`: the local `sbx/<name>:latest` tag exists, even without a build record. This doesn't verify ownership, recipe freshness or whether the image can launch. Generation tags and CA variants don't count.
+- `not built`: neither the tag nor a build record exists. `missing` means a build was recorded but the tag is gone.
+- `pending`: publication or use as a parent hasn't been confirmed, regardless of the tag.
+- `unknown`: the check failed. If Container is unavailable or returns an unreadable list, `sbx` warns and still lists definitions. Errors in definitions or build records cause a nonzero exit without hiding other valid entries.
+
+To open a directory named `images`, use `sbx ./images` or `sbx -- images`.
 
 Use only recipes you trust. Keep credentials and keys out of the image directory. You must own the input files and each directory from `~/.sandbox` down to them. Don't allow group or other write access, links or special files. Names use 1–63 lowercase ASCII letters, digits and internal hyphens. Built-in names, `images`, `profiles`, `build`, `ls`, `shell`, `stop`, `rm` and the `sbx-` prefix are reserved.
 
-For example, save this as `~/.sandbox/images/codex-java/Containerfile` and check for `user codex-java` in `sbx images`:
+For example, save this as `~/.sandbox/images/codex-java/Containerfile` and check that `sbx images` lists `codex-java` with source `user`:
 
 ```dockerfile
 FROM sbx/codex:latest

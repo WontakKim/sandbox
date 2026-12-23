@@ -1,5 +1,6 @@
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
+import json
 import os
 from pathlib import Path
 import shutil
@@ -42,10 +43,24 @@ class DefinitionTests(unittest.TestCase):
         self.images = self.home / ".sandbox/images"
         self.project = root / "project"
         self.project.mkdir()
-        container = self.project / "container"
-        container.write_text(f"#!{sys.executable} -I\nfrom pathlib import Path\nPath('called').touch()\n")
-        container.chmod(0o755)
+        self.write_container("print('[]')")
         self.enterContext(patch.dict(os.environ, HOME=str(self.home)))
+
+    def write_container(self, response):
+        container = self.project / "container"
+        container.write_text(
+            f"#!{sys.executable} -I\nimport json, sys\n"
+            "with open('called', 'a') as log:\n    print(json.dumps(sys.argv[1:]), file=log)\n"
+            f"{response}\n"
+        )
+        container.chmod(0o755)
+
+    def assert_image_query(self):
+        log = self.project / "called"
+        self.assertEqual([json.loads(line) for line in log.read_text().splitlines()], [
+            ["image", "list", "--format", "json"],
+        ])
+        log.unlink()
 
     def cli(self, *arguments):
         return subprocess.run(
@@ -58,21 +73,76 @@ class DefinitionTests(unittest.TestCase):
         local = self.project / "images/untrusted"
         local.mkdir(parents=True)
         (local / "Containerfile").write_text("FROM ubuntu:24.04\n")
+        references = [
+            "docker.io/sbx/ubuntu:latest", "sbx/claude:latest", "example.org/sbx/codex:latest",
+            "docker.io/sbx/codex:" + "a" * 32, "sbx/sbx-trust:" + "b" * 64 + "-" + "c" * 32,
+            "sbx/codex:latest-old", "sbx/unrelated:latest",
+        ]
+        rows = [{"configuration": {"name": reference}} for reference in references]
+        self.write_container(f"print(json.dumps({rows!r}))")
         result = self.cli("images")
         self.assertEqual(result.returncode, 0, result.stderr)
-        for name in ("ubuntu", "claude", "codex"):
-            self.assertRegex(result.stdout, rf"packaged\s+{name}\b")
-        self.assertNotIn("untrusted", result.stdout)
-        self.assertFalse((self.project / "called").exists())
+        self.assertEqual(result.stderr, "")
+        self.assertEqual([line.split(maxsplit=2) for line in result.stdout.splitlines()], [
+            ["NAME", "SOURCE", "STATUS"],
+            ["ubuntu", "packaged", "built"],
+            ["claude", "packaged", "built"],
+            ["codex", "packaged", "not built"],
+        ])
+        self.assert_image_query()
         self.assertFalse(self.images.parent.exists())
+
+    def test_inventory_aligns_long_user_names_in_sorted_order(self):
+        long_name = "z" * 63
+        self.write_recipe(long_name)
+        self.write_recipe("dev")
+        result = self.cli("images")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        header, *lines = result.stdout.splitlines()
+        self.assertEqual([line.split()[0] for line in lines], ["ubuntu", "claude", "codex", "dev", long_name])
+        for line in lines:
+            name, source, status = line.split(maxsplit=2)
+            self.assertEqual(line.index(source), header.index("SOURCE"))
+            self.assertEqual(line.index(status), header.index("STATUS"))
+            self.assertEqual(status, "not built")
+        self.assert_image_query()
+
+    def test_inventory_warns_instead_of_claiming_absence_when_lookup_fails(self):
+        self.write_recipe("dev")
+        for response in (
+            "print('[]'); sys.exit('service unavailable')", "print('not json')", "print('{}')", "print('[{}]')",
+            'print(\'[{"configuration": {"name": null}}]\')', None,
+        ):
+            with self.subTest(response=response):
+                if response is None:
+                    (self.project / "container").unlink()
+                else:
+                    self.write_container(response)
+                result = self.cli("images")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("container", result.stderr.lower())
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertEqual([line.split() for line in result.stdout.splitlines()[1:]], [
+                    ["ubuntu", "packaged", "unknown"], ["claude", "packaged", "unknown"],
+                    ["codex", "packaged", "unknown"], ["dev", "user", "unknown"],
+                ])
+                if response is not None:
+                    self.assert_image_query()
 
     def test_missing_packaged_recipes_are_not_listed_as_available(self):
         output, errors = StringIO(), StringIO()
-        with (patch("sbx.definitions.PACKAGED", self.project),
+        with (patch("sbx.definitions.PACKAGED", self.project), patch.dict(os.environ, PATH="/nonexistent"),
               redirect_stdout(output), redirect_stderr(errors)):
             self.assertNotEqual(list_images(), 0)
         self.assertIn("codex", errors.getvalue())
-        self.assertNotIn("packaged codex", output.getvalue())
+        self.assertNotIn("codex", output.getvalue())
+
+    def test_images_help_explains_local_tags_without_querying_container(self):
+        result = self.cli("images", "--help")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(":latest", result.stdout)
+        self.assertIn("unknown", result.stdout)
+        self.assertFalse((self.project / "called").exists())
 
     def test_images_is_reserved_unless_escaped(self):
         (self.project / "images").mkdir()
@@ -239,9 +309,9 @@ sys.exit(1 if dict(captured.files)['input'] != b'allowed' else 0)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("invalid", result.stderr)
         self.assertIn("COPY", result.stderr)
-        self.assertNotIn("user invalid", result.stdout)
-        self.assertIn("user good", result.stdout)
-        self.assertFalse((self.project / "called").exists())
+        self.assertNotIn("invalid", result.stdout)
+        self.assertRegex(result.stdout, r"(?m)^good +user +not built$")
+        self.assert_image_query()
 
     def test_lookup_and_inventory_reject_links_at_every_level(self):
         recipe = self.write_recipe("linked")
@@ -255,7 +325,7 @@ sys.exit(1 if dict(captured.files)['input'] != b'allowed' else 0)
                 result = self.cli("images")
                 self.assertNotEqual(result.returncode, 0)
                 self.assertNotIn("Traceback", result.stderr)
-                self.assertNotIn("user linked", result.stdout)
+                self.assertNotIn("linked", result.stdout)
             path.unlink()
             original.rename(path)
 
@@ -275,7 +345,7 @@ sys.exit(1 if dict(captured.files)['input'] != b'allowed' else 0)
                 self.home = home
                 result = self.cli("images")
                 self.assertNotEqual(result.returncode, 0)
-                self.assertNotIn("user project", result.stdout)
+                self.assertNotIn("project", result.stdout)
 
     def test_other_accounts_cannot_supply_inputs(self):
         recipe = self.write_recipe("local", b"FROM ubuntu\nCOPY data/file /dest\n")
@@ -319,17 +389,16 @@ sys.exit(1 if dict(captured.files)['input'] != b'allowed' else 0)
         result = self.cli("images")
         self.assertNotEqual(result.returncode, 0)
         self.assertNotIn("Traceback", result.stderr)
-        self.assertRegex(result.stdout, r"packaged\s+ubuntu\b")
+        self.assertRegex(result.stdout, r"(?m)^ubuntu +packaged +not built$")
         for name in invalid:
             self.assertIn(repr(name), result.stderr)
-            self.assertNotIn(f"user {name}\n", result.stdout)
-        for name in valid:
-            self.assertIn(f"user {name}", result.stdout)
+        rows = [line.split(maxsplit=2) for line in result.stdout.splitlines()]
+        self.assertEqual([name for name, source, _ in rows if source == "user"], sorted(valid))
 
     def test_inventory_includes_user_definitions_despite_broken_defaults(self):
         self.write_recipe("codex-java")
         (self.images.parent / "config.toml").write_text("[invalid")
         result = self.cli("images")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertRegex(result.stdout, r"user\s+codex-java\b")
-        self.assertFalse((self.project / "called").exists())
+        self.assertRegex(result.stdout, r"(?m)^codex-java +user +not built$")
+        self.assert_image_query()

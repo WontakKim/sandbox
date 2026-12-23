@@ -38,8 +38,16 @@ class Sbx < Formula
   test do
     (testpath/"sbx.py").write "raise RuntimeError('imported sbx from the workspace')"
     ENV["PYTHONPATH"] = testpath.to_s
-    images = shell_output("#{bin}/sbx images").lines(chomp: true)
-    %w[ubuntu claude codex].each { |name| assert_includes images, "packaged #{name}" }
+    (testpath/"container").write <<~SH
+      #!/bin/sh
+      [ "$*" = "image list --format json" ] || exit 1
+      printf '[]'
+    SH
+    (testpath/"container").chmod 0755
+    output = shell_output("HOME=#{testpath.realpath} PATH=#{testpath} #{bin}/sbx images")
+    images = output.lines(chomp: true).map { |line| line.split(/\s+/, 3) }
+    assert_equal %w[NAME SOURCE STATUS], images.shift
+    assert_equal %w[ubuntu claude codex].map { |name| [name, "packaged", "not built"] }, images
 
     assert_match "usage: sbx-network", shell_output("#{bin}/sbx-network 2>&1", 1)
     assert_match "expected a private builder invocation", shell_output("#{bin}/sbx-builder 2>&1", 1)

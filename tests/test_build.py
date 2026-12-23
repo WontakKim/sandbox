@@ -344,6 +344,7 @@ class BuildTests(BuildCase):
             self.build("child")
         self.on_build = lambda stage: None
         stage = self.builds[-1][0]
+        self.assertIn(["base", "user", "pending"], self.inventory())
         with self.assertRaisesRegex(SystemExit, stage):
             self.build("base")
         self.images[stage] = image(stage, 99)
@@ -354,28 +355,46 @@ class BuildTests(BuildCase):
         self.assertEqual([target for _, target in self.tags], [parent, parent])
 
     def inventory(self):
+        self.calls.clear()
+        before = {path: path.read_bytes() for path in self.state.iterdir()}
         with patch("sys.argv", ["sbx", "images"]), redirect_stdout(io.StringIO()) as output:
             self.assertEqual(sbx.main(), 0)
-        return output.getvalue().splitlines()
+        self.assertEqual({path: path.read_bytes() for path in self.state.iterdir()}, before)
+        with self.subTest(query="read-only"):
+            self.assertEqual(self.calls, [["image", "list", "--format", "json"]])
+        return [line.split(maxsplit=2) for line in output.getvalue().splitlines()]
 
-    def test_inventory_distinguishes_records_from_definitions_without_using_the_runtime(self):
+    def test_inventory_combines_definitions_and_records_with_actual_latest_tags(self):
         self.write_recipe("dev")
         self.write_recipe("unbuilt")
         self.assertEqual(self.build("ubuntu"), 0)
         self.assertEqual(self.build("dev"), 0)
-        self.images.clear()
-        self.calls.clear()
         (self.home / ".sandbox/config.toml").write_text("[invalid")
         (self.state / "images.lock").unlink()
-        before = {path: path.read_bytes() for path in self.state.iterdir()}
-        lines = self.inventory()
-        self.assertIn("user dev", lines)
-        self.assertIn("user unbuilt", lines)
-        self.assertIn("recorded dev", lines)
-        self.assertIn("recorded ubuntu", lines)
-        self.assertNotIn("recorded unbuilt", lines)
-        self.assertEqual({path: path.read_bytes() for path in self.state.iterdir()}, before)
-        self.assertEqual(self.calls, [])
+        del self.images[UBUNTU]
+        self.assertEqual(self.inventory(), [
+            ["NAME", "SOURCE", "STATUS"],
+            ["ubuntu", "packaged", "missing"],
+            ["claude", "packaged", "not built"],
+            ["codex", "packaged", "not built"],
+            ["dev", "user", "built"],
+            ["unbuilt", "user", "not built"],
+        ])
+        self.images.clear()
+        self.assertIn(["dev", "user", "missing"], self.inventory())
+
+    def test_inventory_timeout_leaves_recorded_images_unknown(self):
+        self.assertEqual(self.build("ubuntu"), 0)
+
+        def timeout(command, **options):
+            self.assertGreater(options["timeout"], 0)
+            raise subprocess.TimeoutExpired(command, options["timeout"])
+
+        with (patch("subprocess.run", side_effect=timeout), patch("sys.argv", ["sbx", "images"]),
+              redirect_stderr(io.StringIO()) as errors, redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(sbx.main(), 0)
+        self.assertIn("timed out", errors.getvalue())
+        self.assertRegex(output.getvalue(), r"(?m)^ubuntu +packaged +unknown$")
 
     def test_inventory_keeps_orphan_records_and_never_promotes_pending_publication(self):
         directory = self.write_recipe("dev").parent
@@ -384,30 +403,38 @@ class BuildTests(BuildCase):
         with self.assertRaises(SystemExit):
             self.build("ubuntu")
         directory.rename(self.home / "retired")
-        before = {path: path.read_bytes() for path in self.state.iterdir()}
-        self.calls.clear()
-        lines = self.inventory()
-        self.assertIn("recorded dev", lines)
-        self.assertNotIn("user dev", lines)
-        self.assertNotIn("recorded ubuntu", lines)
-        self.assertIn("pending ubuntu", lines)
-        self.assertEqual({path: path.read_bytes() for path in self.state.iterdir()}, before)
-        self.assertEqual(self.calls, [])
+        for expected in ("built", "missing"):
+            with self.subTest(orphan=expected):
+                rows = self.inventory()
+                self.assertEqual([row for row in rows if row[0] == "dev"], [["dev", "recorded", expected]])
+                self.assertEqual([row for row in rows if row[0] == "ubuntu"], [["ubuntu", "packaged", "pending"]])
+            if expected == "built":
+                del self.images["sbx/dev:latest"]
+                self.tag(self.builds[-1][0], UBUNTU)
 
     def test_inventory_does_not_report_an_unsafe_or_invalid_record_as_a_build(self):
         self.assertEqual(self.build("ubuntu"), 0)
         record, = self.state.glob("image-*.json")
-        self.calls.clear()
-        for change in ("directory", "file", "invalid"):
+        directory = self.write_recipe("zulu").parent
+        self.assertEqual(self.build("zulu"), 0)
+        directory.rename(self.home / "retired")
+        for change in ("directory", "file", "invalid", "malformed"):
+            self.calls.clear()
             self.state.chmod(0o755 if change == "directory" else 0o700)
             record.chmod(0o644 if change == "file" else 0o600)
             if change == "invalid":
                 record.write_text('{"current": null}')
+            if change == "malformed":
+                record.write_text('{')
             with (self.subTest(change=change), patch("sys.argv", ["sbx", "images"]),
-                  redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO())):
+                  redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
                 self.assertNotEqual(sbx.main(), 0)
-                self.assertNotIn("recorded ubuntu", output.getvalue())
-        self.assertEqual(self.calls, [])
+                self.assertTrue(errors.getvalue())
+                rows = [line.split(maxsplit=2) for line in output.getvalue().splitlines()]
+                self.assertEqual([row for row in rows if row[0] == "ubuntu"], [["ubuntu", "packaged", "unknown"]])
+                if change != "directory":
+                    self.assertIn(["zulu", "recorded", "built"], rows)
+                self.assertEqual(self.calls, [["image", "list", "--format", "json"]])
 
     def test_help_includes_build_alongside_inventory_commands(self):
         with patch("sys.argv", ["sbx", "--help"]), redirect_stdout(io.StringIO()) as output, self.assertRaises(SystemExit):

@@ -144,6 +144,12 @@ def resolve_selection(
 def main() -> int:
     if len(sys.argv) > 1 and sys.argv[1] in ("images", "profiles"):
         parser = argparse.ArgumentParser(prog=f"sbx {sys.argv[1]}")
+        if sys.argv[1] == "images":
+            parser.description = (
+                "List ordinary images. 'built' means the local sbx/<name>:latest tag exists, not that it can launch. "
+                "An absent tag is 'missing' for a recorded build or 'not built' otherwise. "
+                "'pending' means publication or use as a parent is unconfirmed. 'unknown' means the check failed."
+            )
         parser.parse_args(sys.argv[2:])
         if sys.argv[1] == "images":
             return list_images()
@@ -189,7 +195,7 @@ def main() -> int:
             ),
             epilog=(
                 "First-use builds need DNS and HTTP for Ubuntu, HTTPS for agent downloads.\n"
-                "  sbx images             List image definitions and build records.\n"
+                "  sbx images             List image sources and local tag status.\n"
                 "  sbx profiles           List local CA profiles.\n"
                 "  sbx build IMAGE        Build a packaged or trusted user image.\n"
                 "  sbx codex-java .       Example after building your own codex-java image.\n\n"
