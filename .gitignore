@@ -1,3 +1,9 @@
 /.venv/
 __pycache__/
 /dist/
+.build/
+
+/.ruby-lsp/
+/.vscode/launch.json
+/.workflow/
+.DS_Store
