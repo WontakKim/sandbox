@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+import secrets
 import shutil
 import subprocess
 import sys
@@ -14,9 +15,10 @@ from pathlib import Path
 
 command = Path(sys.argv[0]).name
 args = sys.argv[1:]
+token_keys = [key for key, value in os.environ.items() if CANARY in value]
 with open('calls', 'a') as log:
-    print(json.dumps([command, args, 'GH_TOKEN' in os.environ]), file=log)
-if os.environ.get('GH_TOKEN') not in (None, 'synthetic'):
+    print(json.dumps([command, args, 'GH_TOKEN' in os.environ, token_keys]), file=log)
+if os.environ.get('GH_TOKEN') not in (None, CANARY):
     sys.exit('Unexpected credential')
 if command == 'curl':
     shutil.copy('source.tar.gz', args[args.index('--output') + 1])
@@ -46,7 +48,10 @@ elif command == 'gh' and args[0] == 'api':
     tag = dict(field.split('=', 1) for field in request.raw_field)
     if len(request.raw_field) != 2 or tag.keys() != {'ref', 'sha'}:
         sys.exit('Expected one ref and one sha')
-    tag['head'] = subprocess.check_output([os.environ['REAL_GIT'], 'rev-parse', 'HEAD'], text=True).strip()
+    tag['head'] = subprocess.check_output(
+        [os.environ['REAL_GIT'], 'rev-parse', 'HEAD'], text=True,
+        env={'HOME': os.environ['HOME'], 'GIT_CONFIG_NOSYSTEM': '1', 'GIT_ALLOW_PROTOCOL': ''},
+    ).strip()
     with open('tag', 'x') as file:
         json.dump(tag, file)
 elif command == 'gh' and args[:2] == ['release', 'create']:
@@ -62,9 +67,10 @@ class ReleaseTests(BottleFixture):
         super().setUp()
         self.bin = self.root / 'bin'
         self.bin.mkdir()
+        self.canary = 'release-test-' + secrets.token_hex(16)
         for name in ('git', 'gh', 'curl', 'brew'):
             tool = self.bin / name
-            tool.write_text(f'#!{sys.executable} -I\n' + TOOLS)
+            tool.write_text(f'#!{sys.executable} -I\nCANARY = {self.canary!r}\n' + TOOLS)
             tool.chmod(0o700)
         self.temp = self.root / 'runner temp'
         self.temp.mkdir()
@@ -92,14 +98,23 @@ class ReleaseTests(BottleFixture):
             GITHUB_OUTPUT=str(self.output), MAIN=self.tested_commit, TAG='v1.2.9',
         )
         if command == 'publish':
-            env['GH_TOKEN'] = 'synthetic'
+            env['GH_TOKEN'] = self.canary
         return subprocess.run(
             [sys.executable, '-I', ROOT / 'scripts/release.py', command], cwd=self.root,
             capture_output=True, text=True, env=env | changes,
         )
 
     def commands(self):
-        return [json.loads(line) for line in self.calls.read_text().splitlines()]
+        calls = []
+        for line in self.calls.read_text().splitlines():
+            tool, args, has_token, token_keys = json.loads(line)
+            self.assertFalse(any(self.canary in arg for arg in args), f'{tool} received a token in argv')
+            self.assertEqual(token_keys, ['GH_TOKEN'] if has_token else [], tool)
+            is_github_write = tool == 'gh' and (args[:1] == ['api'] or args[:2] == ['release', 'create'])
+            is_push = tool == 'git' and args[-3:] == ['push', 'origin', 'HEAD:refs/heads/main']
+            self.assertEqual(has_token, is_github_write or is_push, (tool, args))
+            calls.append((tool, args, has_token))
+        return calls
 
     def test_check_compares_the_push_base_and_allows_manual_dispatch(self):
         before = 'b' * 40
@@ -130,7 +145,7 @@ class ReleaseTests(BottleFixture):
         expected = self.get_verified_formula()
         for _ in range(2):
             start = len(self.commands())
-            result = self.release('verify', GH_TOKEN='synthetic')
+            result = self.release('verify', GH_TOKEN=self.canary)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(result.stdout, expected)
             self.assertEqual(self.formula.read_text(), self.initial)
@@ -152,10 +167,7 @@ class ReleaseTests(BottleFixture):
         self.assertEqual(changed.splitlines(), ['Formula/sbx.rb'])
         self.assertEqual(self.git('show', head_at_tag + ':Formula/sbx.rb'), expected)
         self.assertEqual(self.formula.read_text(), expected)
-        calls = self.commands()
-        for tool, args, token in calls:
-            self.assertEqual(token, tool == 'gh' or 'push' in args, (tool, args))
-        writes = [(tool, args) for tool, args, token in calls if token]
+        writes = [(tool, args) for tool, args, token in self.commands() if token]
         self.assertEqual([tool for tool, _ in writes], ['gh', 'gh', 'git'])
         tag, release, push = [args for _, args in writes]
         self.assertIn(f'repos/{REPOSITORY}/git/refs', tag)
