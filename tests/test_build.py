@@ -52,6 +52,14 @@ class BuildCase(unittest.TestCase):
         self.enterContext(patch.dict(
             os.environ, HOME=str(self.home), SSH_AUTH_SOCK="test-socket", API_TOKEN="test-token",
         ))
+        # A builder inheriting fd 0 must see a marker, never the test runner's input or EOF.
+        saved_stdin = os.dup(0)
+        self.addCleanup(os.close, saved_stdin)
+        self.addCleanup(os.dup2, saved_stdin, 0)
+        with tempfile.TemporaryFile() as host_stdin:
+            host_stdin.write(b"test-stdin")
+            host_stdin.seek(0)
+            os.dup2(host_stdin.fileno(), 0)
         self.enterContext(patch("shutil.which", side_effect=lambda name: f"/fake/{name}"))
         self.enterContext(patch("signal.signal"))
         self.enterContext(patch("subprocess.run", side_effect=self.container))
@@ -91,14 +99,13 @@ class BuildCase(unittest.TestCase):
             self.assertEqual(len(args), 9)
             bundle = self.expected_downloads.pop(args[7].split(":")[0], b"")
             stdin, data = options.get("stdin"), options.get("input")
-            self.assertTrue(stdin is not None or data is not None, "builder inherits host stdin")
             # Observe the builder's input even when launch tests replace Popen for the gateway.
             with patch("subprocess.Popen", Popen):
                 received = run(["/bin/cat"], stdin=stdin, input=data, capture_output=True, check=True, timeout=5)
             self.assertTrue(received.stdout == bundle, "incorrect download CA input")
             self.assertIsNotNone(options.get("env"), "builder inherits host environment")
             arguments_and_environment = repr((command, options["env"]))
-            for marker in ("CERTIFICATE", "SSH_AUTH_SOCK", "API_TOKEN", "test-socket", "test-token"):
+            for marker in ("CERTIFICATE", "SSH_AUTH_SOCK", "API_TOKEN", "test-socket", "test-token", "test-stdin"):
                 self.assertFalse(marker in arguments_and_environment, "secret in arguments or environment")
             self.builder_calls.append(list(map(str, args)))
             context = Path(args[-1]).resolve()

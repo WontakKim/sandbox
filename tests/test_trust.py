@@ -10,7 +10,7 @@ from subprocess import DEVNULL, run
 from unittest.mock import patch
 
 from sbx.image import trust
-from sbx.image.definitions import _iter_instructions
+from sbx.image.definitions import Definition, _iter_instructions
 from sbx.image.generations import current_image
 from sbx.profiles import capture_profile
 from sbx.state import state_lock
@@ -80,6 +80,13 @@ class TrustTests(TrustCase):
         instructions = list(_iter_instructions(data))
         self.assertEqual(instructions[0], f"FROM {parent}")
         self.assertEqual([line for line in instructions if line.startswith("USER ")], ["USER root", "USER sandbox"])
+        startup = self.images[parent]["variants"][0]["config"]["config"]
+        startup_command = Definition(data, parent, tuple(certificates.items())).get_command()
+        self.assertIn(startup_command, (None, startup["Cmd"]))
+        paths = [line.removeprefix("ENV ") for line in instructions if line.startswith("ENV PATH=")]
+        if paths:
+            self.assertIn(paths[-1], startup["Env"])
+
         anchors = "/usr/local/share/ca-certificates/"
         copies = [instructions.index(f"COPY {name} {anchors}") for name in certificates]
         start = max(instructions.index("USER root"), *copies) + 1
@@ -93,24 +100,27 @@ class TrustTests(TrustCase):
         for name, contents in certificates.items():
             (fixtures / name).write_bytes(contents)
         (self.home / "chmod").symlink_to("/bin/chmod")
+        log = self.home / "trust-calls"
+        log.touch(mode=0o600)
         for tool, status in [("update-ca-certificates", "UPDATE_STATUS"), ("openssl", "VERIFY_STATUS")]:
             executable = self.home / tool
-            executable.write_text(f'#!/bin/sh\nprintf "%s\\n" {tool} "$@"\nexit "${status}"\n')
+            executable.write_text(f'#!/bin/sh\nprintf "%s\\n" {tool} "$@" >> "$CALL_LOG"\nexit "${status}"\n')
             executable.chmod(0o700)
 
         for update, verify in [(0, 0), (1, 0), (0, 1)]:
             with self.subTest(update=update, verify=verify):
-                env = {"PATH": str(self.home), "UPDATE_STATUS": str(update), "VERIFY_STATUS": str(verify)}
-                arguments = []
+                log.write_text("")
+                env = {"PATH": str(self.home), "CALL_LOG": str(log),
+                       "UPDATE_STATUS": str(update), "VERIFY_STATUS": str(verify)}
                 for command in commands:
                     shell = command.replace(anchors, "anchors/")
                     shell = shell.replace("/usr/sbin/update-ca-certificates", "update-ca-certificates")
                     result = run(["/bin/sh", "-c", shell], env=env, cwd=self.home, stdin=DEVNULL,
                                  capture_output=True, text=True, timeout=5)
-                    arguments.extend(result.stdout.splitlines())
                     if result.returncode:
                         break
                 self.assertEqual(result.returncode == 0, update == verify == 0, result.stderr)
+                arguments = log.read_text().splitlines()
                 self.assertIn("update-ca-certificates", arguments)
                 if update:
                     self.assertNotIn("openssl", arguments)
