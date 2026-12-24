@@ -320,8 +320,9 @@ def run_cli():
             os.set_blocking(0, False)
 
     runtime.before = before
+    missing_tool = os.environ.get("MISSING_TOOL")
     with (
-        patch("shutil.which", side_effect=lambda name: f"/fake/{name}"),
+        patch("shutil.which", side_effect=lambda name: None if name == missing_tool else f"/fake/{name}"),
         patch("subprocess.run", side_effect=runtime), patch("subprocess.Popen", runtime.client),
     ):
         sys.exit(sbx.main())

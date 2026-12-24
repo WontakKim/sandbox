@@ -343,6 +343,8 @@ class SessionTests(unittest.TestCase):
         index = state / f"{name}.json"
         source = state / (json.loads(index.read_text())["key"] + ".json")
         current = json.loads(source.read_text())["instance"]
+        disk = self.home / f"vm-{name}"
+        row = json.loads(disk.read_text())
         instance = {key: current[key] for key in ("id", "token", "device", "inode", "generation")}
         # Reproduce the old on-disk format and label contract, independent of the new key.
         project = {"image": "ubuntu", "workspace": str(self.workspace), "access": "rw", "profile": profile}
@@ -350,14 +352,27 @@ class SessionTests(unittest.TestCase):
         if profile is not None:
             instance["base"] = current["base"]
             instance["trust"] = sha256(profile.encode() + b"\0root.crt\0" + CA).hexdigest()
+            # Profile variants bound the ordinary image and profile fingerprint to recipe version 1.
+            base = current["base"]["identity"]
+            fields = ("ubuntu", base["index"], base["manifest"], "linux/arm64", instance["trust"], "1")
+            variant = sha256("\0".join(fields).encode()).hexdigest()
+            generation = instance["generation"]
+            old_stage = generation["stage"]
+            stage = f"sbx/sbx-trust:{variant}-{old_stage.rsplit('-', 1)[1]}"
+            generation["stage"] = stage
+            mapping, = state.glob("trust-*.json")
+            mapping.rename(state / f"trust-{variant}.json").write_text(json.dumps(generation))
+            tag = self.home / ("tag-" + old_stage.replace("/", "-"))
+            image_row = json.loads(tag.read_text())
+            image_row["configuration"]["name"] = "docker.io/" + stage
+            tag.rename(self.home / ("tag-" + stage.replace("/", "-"))).write_text(json.dumps(image_row))
+            row["configuration"]["image"]["reference"] = "docker.io/" + stage
         key = "project-" + digest(project)
         record = {"instance": instance, "intent": None, "sessions": []}
         record["checksum"] = digest({key: record})
         target = source.rename(state / f"{key}.json")
         target.write_text(json.dumps(record))
         index.write_text(json.dumps({"key": key, "token": instance["token"]}))
-        disk = self.home / f"vm-{name}"
-        row = json.loads(disk.read_text())
         row["configuration"]["labels"] = {"sbx.instance": digest(instance), "sbx.project": digest(project)}
         disk.write_text(json.dumps(row))
         return name, {file: file.read_bytes() for file in (target, index, disk)}
@@ -566,7 +581,7 @@ class SessionTests(unittest.TestCase):
             self.assert_inventory_row(current, "stopped", 0, "stale-trust")
             self.assertEqual(self.cli("stop", legacy), 0)
             self.assertEqual({file: file.read_bytes() for file in files}, files)
-        self.confirm("rm", legacy)
+        self.confirm("rm", legacy, MISSING_TOOL="sbx-builder")
         self.assertEqual(self.calls("delete"), [["delete", legacy]])
         self.assertEqual(self.cli(self.workspace), 0)
         self.assertEqual(self.calls("start")[-1][1], current)
@@ -1733,10 +1748,10 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(self.cli("stop", name.removeprefix("sbx-p-")[:12]), 0)
         self.assertEqual(self.calls("stop", "delete"), [*before, ["stop", name]])
 
-    def confirm(self, *args, answer=None, rejection=None, full_id=None):
+    def confirm(self, *args, answer=None, rejection=None, full_id=None, **env):
         master, terminal = os.openpty()
         try:
-            child = self.process(*args, stdin=terminal)
+            child = self.process(*args, stdin=terminal, **env)
             name = full_id or args[-1]
             response = name if answer is None else answer
             os.write(master, (response + "\n").encode())
