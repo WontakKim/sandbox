@@ -105,6 +105,8 @@ class Container:
         self.before = lambda args: None
         self.studio_command = ["/bin/bash", "--noprofile"]
         self.guest_commands = []
+        self.on_guest = None
+        self.git_user = {}
         self.status = 0
         self.failed_stop_state = None
         self.transport = 0
@@ -121,11 +123,16 @@ class Container:
                 return spawn([sys.executable, "-I", "-c", RELAY, *command[command.index("relay") + 1:]], **options)
             ports = command[command.index("watch") + 1:]
             return spawn([sys.executable, "-I", "-c", WATCH, *ports], **options)
-        result = self(command)
+        result = self(command, **options)
         return nullcontext(SimpleNamespace(wait=lambda: result.returncode))
 
     def __call__(self, command, **options):
         executable, *args = map(str, command)
+        if executable == "git":
+            value = self.git_user.get(args[-1].removeprefix("user."))
+            if value is None:
+                return subprocess.CompletedProcess(command, 1, b"", b"")
+            return subprocess.CompletedProcess(command, 0, value.encode() + b"\0", b"")
         if args == ["host-cas"]:
             assert executable == "/fake/sbx-builder"
             self.before(args)
@@ -172,7 +179,7 @@ class Container:
             if agent == "studio":
                 startup = row["variants"][0]["config"]["config"]
                 startup["Cmd"] = self.studio_command
-                startup["Env"] = ["HOME=/home/sandbox", "PATH=/opt/tools:/bin"]
+                startup["Env"] = ["HOME=/home/sandbox", "PATH=/opt/tools:/bin", "MODE=image", "KEEP=original"]
             tag(stage).write_text(json.dumps(row))
             return result(None)
         if args[:2] == ["image", "tag"]:
@@ -246,17 +253,30 @@ class Container:
                 path.write_text(json.dumps(row))
             return result(name)
         if args[:2] == ["exec", "-it"]:
-            row = json.loads((self.root / ("vm-" + args[2])).read_text())
+            flags, (name, *target) = getopt.getopt(args[2:], "", ["env="])
+            row = json.loads((self.root / ("vm-" + name)).read_text())
             assert row["status"]["state"] == "running"
-            if not args[2].startswith("sbx-p-"):
-                stage = row["configuration"]["image"]["reference"].removeprefix("docker.io/")
-                guest = json.loads(tag(stage).read_text())["variants"][0]["config"]["config"]["Cmd"]
-                assert args[3:] == ["/usr/bin/setpriv", "--no-new-privs", "--", *guest]
-                return subprocess.CompletedProcess(command, self.status)
-            nonce, *guest_command = args[args.index("-c") + 3:]
-            assert nonce.isalnum()
-            self.guest_commands.append((args[2], guest_command))
-            (self.root / nonce).write_text(f"{nonce} {self.status}\n")
+            assert target[:3] == ["/usr/bin/setpriv", "--no-new-privs", "--"]
+            guest_command = target[3:]
+            is_persistent = name.startswith("sbx-p-")
+            if is_persistent:
+                nonce, *guest_command = target[target.index("-c") + 3:]
+                assert nonce.isalnum()
+                self.guest_commands.append((name, guest_command))
+            status = self.status
+            if self.on_guest:
+                entries = row["configuration"]["initProcess"]["environment"]
+                environment = dict(entry.split("=", 1) for entry in entries)
+                environment.update((key, options["env"][key]) for _, key in flags)
+                status = self.on_guest(guest_command, environment)
+            else:
+                assert not flags
+                if not is_persistent:
+                    stage = row["configuration"]["image"]["reference"].removeprefix("docker.io/")
+                    assert guest_command == json.loads(tag(stage).read_text())["variants"][0]["config"]["config"]["Cmd"]
+            if not is_persistent:
+                return subprocess.CompletedProcess(command, status)
+            (self.root / nonce).write_text(f"{nonce} {status}\n")
             return subprocess.CompletedProcess(command, self.transport)
         if args[0] == "exec" and args[-2] == "receipt":
             nonce = Path(args[-1]).parent.name.removeprefix("result-")

@@ -1,5 +1,6 @@
 from collections.abc import Callable
 from functools import partial
+import os
 from pathlib import Path
 from typing import Never
 
@@ -7,7 +8,8 @@ from ..host_cas import get_host_cas
 from ..image.generations import has_user_image_record
 from ..image.selection import missing_build
 from ..runtime.container import container_executable, prepare_runtime
-from ..runtime.process import install_signal_handlers
+from ..runtime.git import capture_git_user
+from ..runtime.process import install_signal_handlers, validate_environment
 from ..settings import BUILTIN_IMAGES, load_defaults
 from ..state import state_lock
 from . import ephemeral, persistent
@@ -51,6 +53,19 @@ def launch(
         except (OSError, ValueError) as error:
             on_error(f"cannot select user image {image!r}: {error}")
 
+    environment = defaults.get("env", {})
+    for name, value in environment.items():
+        if value is not None:
+            continue
+        imported = os.environ.get(name)
+        if imported is None:
+            on_error(f"env: set {name} on the host or remove its import from ~/.sandbox/config.yaml")
+        environment[name] = imported
+    try:
+        validate_environment(environment)
+    except ValueError as error:
+        on_error(f"env: {error}")
+
     container = get_container()
     try:
         host_cas = get_host_cas(defaults, use_config)
@@ -60,6 +75,7 @@ def launch(
             if instance:
                 raise persistent.stale_trust(instance) from None
         on_error(f"cannot load host CAs: {error}")
+    defaults["git_user"] = capture_git_user(defaults.get("git", {}), use_config=use_config)
     prepare_container(container)
     checked_workspace = partial(recheck_workspace, directory, workspace, identity, on_error)
     if is_ephemeral:

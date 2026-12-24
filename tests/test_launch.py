@@ -49,6 +49,8 @@ class LaunchCase(BuildCase):
         self.enterContext(redirect_descriptor(2, self.errors.fileno()))
 
     def container(self, command, **options):
+        if command[0] == "git":
+            return subprocess.CompletedProcess(command, 1, b"", b"")
         _, action, *args = command
         if action not in ("create", "inspect", "start", "exec", "delete"):
             return super().container(command, **options)

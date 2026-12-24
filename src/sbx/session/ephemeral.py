@@ -8,7 +8,7 @@ from ..image.selection import missing_build, resolve_generation
 from ..progress import Lifecycle
 from ..runtime.container import Instance, cleanup_disposable, run_transition
 from ..runtime.network import network_executable, start_network
-from ..runtime.process import read_terminal, run_interactive
+from ..runtime.process import prepare_guest_exec, read_terminal, run_interactive
 from ..state import state_lock
 from .publish import publish_ports
 from .verification import verify_created_generation
@@ -51,10 +51,12 @@ def launch(
             check_admission()
             if helper.poll() is not None:
                 raise SystemExit(f"sbx: network unavailable for {instance.name}")
-        command = [container, "exec", "-it", instance.name, "/usr/bin/setpriv", "--no-new-privs", "--",
-                   *generation["identity"]["command"]]
+        command, client_env = prepare_guest_exec(
+            container, instance.name, ["/usr/bin/setpriv", "--no-new-privs", "--"],
+            generation["identity"]["command"], environment=defaults.get("env"), git_user=defaults["git_user"],
+        )
         with publish_ports(container, instance.name, ports, on_monitoring=progress.monitoring):
-            status = run_interactive(command, workspace, terminal)
+            status = run_interactive(command, workspace, terminal, client_env=client_env)
     except OSError as error:
         raise SystemExit(f"sbx: cannot launch container: {error}") from None
     finally:

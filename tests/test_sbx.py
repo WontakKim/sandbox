@@ -170,14 +170,18 @@ with (
 """
 
 
-def install_network(root):
+def install_launch_helpers(root):
+    # git config --get returns 1 when no global name or email is set.
+    git = root / "git"
+    if not git.is_symlink():
+        git.symlink_to("/usr/bin/false")
     helper = root / "sbx-network"
     helper.write_text(f"#!{sys.executable} -I\n" + NETWORK)
     helper.chmod(0o755)
 
 
 def install_client(root, script):
-    install_network(root)
+    install_launch_helpers(root)
     executable = root / "container"
     header = f"#!{sys.executable} -I\ntests = {str(Path(__file__).parent)!r}\n"
     executable.write_text(header + CONTAINER_SETUP + script + IMAGE_STUB)

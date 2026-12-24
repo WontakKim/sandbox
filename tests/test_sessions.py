@@ -24,7 +24,7 @@ from rich.text import Text
 
 import sbx
 from fixtures import CA, OTHER_CA
-from session_runtime import Container
+from session_runtime import Container, spawn
 from test_build import image
 from test_launch import redirect_descriptor
 
@@ -38,7 +38,7 @@ class SessionTests(unittest.TestCase):
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.workspace = self.home / "work $HOME ;'x,readonly=1"
         self.workspace.mkdir()
-        self.enterContext(patch.dict(os.environ, HOME=str(self.home)))
+        self.enterContext(patch.dict(os.environ, HOME=str(self.home), XDG_CONFIG_HOME=str(self.home / ".config")))
         self.enterContext(patch("shutil.which", side_effect=lambda name: f"/fake/{name}"))
         self.enterContext(patch("signal.signal"))
         self.container = Container()
@@ -806,6 +806,157 @@ class SessionTests(unittest.TestCase):
         self.container.studio_command = command
         self.assertEqual(self.cli("build", "studio", "--no-config"), 0)
         return recipe
+
+    def test_missing_session_import_never_falls_back_to_the_image(self):
+        self.build_studio(["/usr/bin/printenv"])
+        config = self.home / ".sandbox/config.yaml"
+        config.write_text("env: [LITERAL=private-marker, MODE]")
+        config.chmod(0o600)
+        self.run_container.reset_mock()
+        for flags in ((), ("-e",)):
+            for value in (None, "private-marker\udcff"):
+                if value is None:
+                    os.environ.pop("MODE", None)
+                else:
+                    os.environ["MODE"] = value
+                with self.subTest(flags=flags, value=value):
+                    with self.assertRaises(SystemExit) as error:
+                        self.cli(*flags, "studio", self.workspace)
+                    self.assertEqual(error.exception.code, 2)
+                    self.assertIn("MODE", self.errors.getvalue())
+                    self.assertNotIn("private-marker", self.errors.getvalue() + self.output.getvalue())
+                    self.run_container.assert_not_called()
+
+    def build_session_probe(self, script):
+        self.build_studio(["/bin/bash", "probe"])
+        (self.workspace / "probe").write_text(script + "\nexit 37\n")
+        (self.home / "guest").mkdir()
+        self.enterContext(patch("sbx.runtime.git.SYSTEM_CONFIG", os.devnull))
+
+    def studio_session(self, *flags):
+        outputs = []
+
+        def on_guest(command, environment):
+            # Run the image command locally with a synthetic guest home and only the CLI-forwarded grants.
+            environment["HOME"] = str(self.home / "guest")
+            with spawn(command, env=environment, cwd=self.workspace, text=True,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+                try:
+                    output, errors = child.communicate(timeout=5)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    raise
+                self.assertEqual(errors, "")
+                outputs.append(output)
+                return child.returncode
+
+        self.container.on_guest = on_guest
+        self.assertEqual(self.cli(*flags, "studio", self.workspace), 37, self.errors.getvalue())
+        output, = outputs
+        return output
+
+    def assert_session_values_private(self, *values):
+        files = [self.home / "calls", *self.home.glob("vm-*"), *self.home.glob(".sandbox/state/*.json")]
+        observations = self.output.getvalue() + self.errors.getvalue() + "".join(path.read_text() for path in files)
+        for value in values:
+            self.assertNotIn(value, observations)
+
+    def assert_session_environment(self, *flags):
+        self.build_session_probe("/usr/bin/printenv")
+        os.environ.update(MODE="host-marker", HOST_EMPTY="", EMPTY="discard", UNLISTED="host-only")
+        config = self.home / ".sandbox/config.yaml"
+        config.write_text("env: [MODE, HOST_EMPTY, EMPTY=, '_key2= literal-marker=$HOME $(false) = ']")
+        config.chmod(0o600)
+
+        def replace_after_capture(args):
+            if args[0] == "system":
+                config.write_text("env: [MODE=late-value]")
+                os.environ.pop("MODE", None)
+
+        self.container.before = replace_after_capture
+        entries = self.studio_session(*flags).splitlines()
+        self.assertNotIn("MODE", os.environ)
+        self.assertEqual([item for item in entries if item.startswith("MODE=")], ["MODE=host-marker"])
+        for item in ("KEEP=original", "HOST_EMPTY=", "EMPTY=", "_key2= literal-marker=$HOME $(false) = "):
+            self.assertIn(item, entries)
+        self.assertFalse(any(item.startswith(("UNLISTED=", "SBX_EXEC_")) for item in entries))
+        self.assert_session_values_private("literal-marker", "host-marker", "host-only")
+
+    def test_disposable_session_environment(self):
+        self.assert_session_environment("-e")
+
+    def test_persistent_session_environment(self):
+        self.assert_session_environment()
+
+    def test_active_session_defaults(self):
+        self.build_session_probe('printf "%s:%s" "$MODE" "$KEEP"\n'
+                                 '[[ -z $GIT_CONFIG_SYSTEM ]] || /usr/bin/git config --get user.name')
+        first = self.process("studio", self.workspace, WAIT="exec")
+        marker = self.wait_for(first, "exec")
+        config = self.home / ".sandbox/config.yaml"
+        try:
+            config.write_text("env: [MODE, KEEP=literal-marker]\ngit: {}")
+            config.chmod(0o600)
+            for value, author in (("first-marker", "First Author"), ("second-marker", "Second Author")):
+                os.environ["MODE"] = value
+                self.container.git_user = {"name": author}
+                self.assertEqual(self.studio_session(), f"{value}:literal-marker{author}\n")
+            config.unlink()
+            self.container.git_user = {}
+            self.assertEqual(self.studio_session(), "image:original")
+            self.assertEqual(self.cli("ls"), 0)
+            self.assert_session_values_private("first-marker", "second-marker", "literal-marker",
+                                               "First Author", "Second Author")
+            actions = self.calls("create", "start", "network")
+            self.assertEqual([call[0] for call in actions], ["create", "start", "network"])
+            self.assertEqual(self.calls("stop"), [])
+        finally:
+            marker.unlink()
+            self.finish(first, 0)
+
+    def assert_session_git_defaults(self, *flags):
+        self.build_session_probe('[[ -z $GIT_CONFIG_SYSTEM ]] || /usr/bin/git var GIT_AUTHOR_IDENT')
+        self.container.git_user = {"name": "Host Marker", "email": "host@example.invalid"}
+        self.assertTrue(self.studio_session(*flags).startswith("Host Marker <host@example.invalid> "))
+        self.assert_session_values_private("Host Marker", "host@example.invalid")
+        self.run_container.reset_mock()
+        config = self.home / ".sandbox/config.yaml"
+        explicit = "git: {user: {name: Config Marker, email: config@example.invalid}}\n"
+        config.write_text(explicit)
+        config.chmod(0o600)
+        self.assertTrue(self.studio_session(*flags).startswith("Config Marker <config@example.invalid> "))
+        self.assert_session_values_private("Config Marker", "config@example.invalid")
+        config.write_text(explicit + "env: [GIT_AUTHOR_NAME=Environment Marker]")
+        self.assertTrue(self.studio_session(*flags).startswith("Environment Marker <config@example.invalid> "))
+        self.assert_session_values_private("Environment Marker", "config@example.invalid")
+        system = self.home / "system"
+        system.write_text("[user]\nname = System Marker\nemail = system@example.invalid\n")
+        config.write_text(explicit + f"env: ['GIT_CONFIG_SYSTEM={system}']")
+        self.assertTrue(self.studio_session(*flags).startswith("System Marker <system@example.invalid> "))
+        self.assertNotIn("git", [call.args[0][0] for call in self.run_container.call_args_list])
+        self.assert_session_values_private("Config Marker", "config@example.invalid", "Environment Marker", str(system))
+        self.assertFalse((self.home / "guest/.gitconfig").exists())
+
+    def test_persistent_session_git_defaults(self):
+        self.assert_session_git_defaults()
+
+    def test_disposable_session_git_defaults(self):
+        self.assert_session_git_defaults("-e")
+
+    def test_no_config_skips_session_defaults(self):
+        self.build_session_probe("/usr/bin/printenv")
+        self.container.git_user = {"name": "Host Marker", "email": "host@example.invalid"}
+        os.environ.pop("MISSING_IMPORT", None)
+        config = self.home / ".sandbox/config.yaml"
+        config.write_text("env: [MISSING_IMPORT, MODE=private-marker]\n"
+                          "git: {user: {name: Explicit, email: explicit@example.invalid}}")
+        config.chmod(0o600)
+        for flags in ((), ("-e",)):
+            entries = self.studio_session("--no-config", *flags).splitlines()
+            self.assertIn("MODE=image", entries)
+            self.assertFalse(any(item.startswith("GIT_CONFIG_SYSTEM=") for item in entries))
+            self.assert_session_values_private("private-marker", "host@example.invalid", "explicit@example.invalid")
+        self.assertNotIn("git", [call.args[0][0] for call in self.run_container.call_args_list])
 
     def test_built_user_command_and_nondefault_absolute_path_survive_recipe_removal(self):
         recipe = self.build_studio(["/bin/bash", "--noprofile"])

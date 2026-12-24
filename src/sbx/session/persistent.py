@@ -500,7 +500,10 @@ def launch(
             raise
         locks.close()
         try:
-            status = run_guest(container, instance, nonce, terminal, ports, on_monitoring=progress.monitoring)
+            status = run_guest(
+                container, instance, nonce, terminal, ports, on_monitoring=progress.monitoring,
+                environment=defaults.get("env"), git_user=defaults["git_user"],
+            )
         except ClientNotStarted:
             finish(container, key, instance, nonce)
             raise

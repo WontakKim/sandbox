@@ -9,6 +9,9 @@ import stat
 
 import yaml
 
+from .runtime.git import validate_git_user
+from .runtime.process import validate_environment, validate_environment_name
+
 
 MAX_CONFIG_BYTES = 64 * 1024
 BUILTIN_IMAGES = ("ubuntu", "claude", "codex")
@@ -115,13 +118,29 @@ def encode_network_policy(policy: object) -> bytes:
     return data
 
 
+def parse_environment(entries: object) -> dict[str, str | None]:
+    if not isinstance(entries, list) or not all(isinstance(entry, str) for entry in entries):
+        raise ValueError("expected a list of KEY or KEY=value strings for env")
+    environment = {}
+    for entry in entries:
+        name, separator, value = entry.partition("=")
+        if separator:
+            validate_environment({name: value})
+        else:
+            validate_environment_name(name)
+        if name in environment:
+            raise ValueError(f"duplicate environment variable: {name}")
+        environment[name] = value if separator else None
+    return environment
+
+
 def parse_defaults(data: bytes) -> dict:
     try:
         defaults = yaml.load(data.decode("utf-8"), Loader=ConfigLoader)
     except (yaml.YAMLError, ValueError, OverflowError, RecursionError):
         raise ValueError("expected valid UTF-8 YAML with unique string keys and no tags or aliases") from None
-    if not isinstance(defaults, dict) or defaults.keys() - {"default_image", "trust_host_cas", "network"}:
-        raise ValueError("expected a mapping with only default_image, trust_host_cas and network")
+    if not isinstance(defaults, dict) or defaults.keys() - {"default_image", "trust_host_cas", "network", "env", "git"}:
+        raise ValueError("expected a mapping with only default_image, trust_host_cas, network, env and git")
     if "network" in defaults:
         defaults["network"] = encode_network_policy(defaults["network"])
     if "trust_host_cas" in defaults and not isinstance(defaults["trust_host_cas"], bool):
@@ -135,6 +154,14 @@ def parse_defaults(data: bytes) -> dict:
                 validate_user_name(image)
             except ValueError:
                 raise ValueError("invalid name for default_image") from None
+    if "env" in defaults:
+        defaults["env"] = parse_environment(defaults["env"])
+    if "git" in defaults:
+        git = defaults["git"]
+        if not isinstance(git, dict) or git.keys() - {"user"}:
+            raise ValueError("expected a git mapping with only user")
+        if "user" in git:
+            validate_git_user(git["user"])
     return defaults
 
 

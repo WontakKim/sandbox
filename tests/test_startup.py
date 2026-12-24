@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import patch
 
 from sbx.state import state_lock
-from test_sbx import install_network
+from test_sbx import install_launch_helpers
 
 
 CONTAINER = """
@@ -60,7 +60,7 @@ class StartupTests(unittest.TestCase):
         executable.write_text(f"#!{sys.executable} -I\ntests = {str(Path(__file__).parent)!r}\n" + CONTAINER)
         executable.chmod(0o755)
         (self.root / "sbx-builder").symlink_to(executable)
-        install_network(self.root)
+        install_launch_helpers(self.root)
 
     def launch(self, project, *options):
         workspace = self.root / project

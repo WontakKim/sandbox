@@ -176,6 +176,52 @@ class SelectionTests(LaunchCase, TrustCase):
                 self.write_config(text)
                 self.assert_invalid_config()
 
+    def test_build_validates_but_does_not_import_session_environment(self):
+        os.environ.pop("MISSING_IMPORT", None)
+        self.write_config("trust_host_cas: false\nenv: [MISSING_IMPORT, API_TOKEN, MODE=private-marker, EMPTY=]")
+        with patch("subprocess.run", wraps=self.container) as run:
+            self.assertEqual(self.build("ubuntu"), 0)
+        self.assertEqual(len(self.builder_calls), 1)
+        for value in ("private-marker", "MISSING_IMPORT", "test-token"):
+            self.assertNotIn(value, str((run.call_args_list, self.contexts, self.builds)))
+
+    def test_invalid_session_environment(self):
+        for env in (
+            "null", "false", "{}", "TOKEN", "[null]", "[true]", "[2]", "[[]]", "[{TOKEN: private-marker}]",
+            "['']", "[=private-marker]", "[2BAD]", "[BAD-NAME=private-marker]", "['KEY =value']", "[é]",
+            "[PATH]", "[HOME=private-marker]", "[SSH_AUTH_SOCK]", "[SBX_EXEC_test=]", "[BASH_ENV]", "[RANDOM]",
+            r'["KEY=private-marker\0"]', r'["KEY=private-marker\ud800"]',
+            "[KEY, KEY]", "[KEY=private-marker, KEY]", "[KEY, KEY=]", "[KEY=, KEY=private-marker]",
+        ):
+            with self.subTest(env=env):
+                with self.assertRaises(ValueError) as error:
+                    parse_defaults(f"env: {env}".encode())
+                self.assertNotIn("private-marker", str(error.exception))
+        for text in ("env: [TOKEN, TOKEN=private-marker]", "env: []\nenv: []", "secrets: [private-marker]"):
+            self.write_config(text)
+            self.assert_invalid_config()
+
+    def test_build_validates_but_does_not_capture_git(self):
+        for git in ("{}", "{user: {name: private-marker, email: user@example.invalid}}"):
+            with self.subTest(git=git), patch("subprocess.run", wraps=self.container) as run:
+                self.write_config(f"trust_host_cas: false\ngit: {git}\nenv: []")
+                self.assertEqual(self.build("ubuntu"), 0)
+                self.assertNotIn("git", [call.args[0][0] for call in run.call_args_list])
+                self.assertNotIn("private-marker", str((run.call_args_list, self.contexts, self.builds)))
+
+    def test_invalid_git_settings(self):
+        for git in (
+            "null", "false", "[]", "private-marker", "{name: private-marker}", "{user: null}", "{user: {}}",
+            "{user: {name: private-marker}}", "{user: {name: private-marker, email: 42}}",
+            "{user: {name: '  ', email: private-marker}}", "{user: {name: a, email: b, extra: private-marker}}",
+            "{user: {name: a, email: b}, extra: private-marker}",
+            "{user: {name: private-marker, name: b, email: c}}",
+            "{user: {name: a, email: b}, user: {name: private-marker, email: c}}",
+        ):
+            with self.subTest(git=git):
+                self.write_config(f"git: {git}")
+                self.assert_invalid_config()
+
     def test_network_policy_build_uses_the_ordinary_builder_protocol(self):
         self.write_config("trust_host_cas: false\nnetwork: {default: deny, rules: [{allow: '10.2.3.4'}]}")
         self.assertEqual(self.build("ubuntu"), 0)

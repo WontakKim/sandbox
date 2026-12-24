@@ -6,7 +6,7 @@ Each sandbox runs in a Linux ARM64 VM on an Apple Silicon Mac and starts in the 
 
 **The directory is writable, not a copy.** Changes and deletions affect your Mac immediately and survive exit. Choose a project directory without secrets. `sbx` doesn't automatically share your environment, credentials or SSH agent, but files inside the selected directory are accessible to the guest. `sbx` refuses to share `~/.sandbox`, anything inside it or any directory that contains it (including your home), even before first use. `~/.sandbox` must not be a symlink.
 
-**Host CA trust is on by default**, even without a configuration file. Eligible public roots from macOS can authorize HTTPS connections in the guest and for packaged agent downloads. [Review the trust boundary](#control-host-ca-trust) or use `sbx --no-config .` to skip host trust and all configured defaults.
+**Host CA trust and [Git identity defaults](#choose-a-git-identity) are on by default**, even without a configuration file. Eligible public roots from macOS can authorize HTTPS connections in the guest and for packaged agent downloads. Your global Git name and email may be visible to the guest. [Review the trust boundary](#control-host-ca-trust) or use `sbx --no-config .` to skip host trust, Git defaults and all configured settings.
 
 ## Install with Homebrew
 
@@ -214,9 +214,45 @@ default_image: codex
 trust_host_cas: true
 ```
 
-With this example, `sbx .` opens a persistent Codex disk and `sbx -e .` runs Codex in a disposable VM. `sbx ubuntu .` overrides the default. A missing or empty file selects managed Ubuntu. `sbx build IMAGE` always builds the named image. `sbx` doesn't read project or environment defaults.
+With this example, `sbx .` opens a persistent Codex disk and `sbx -e .` runs Codex in a disposable VM. `sbx ubuntu .` overrides the default. A missing or empty file selects managed Ubuntu. `sbx build IMAGE` always builds the named image. `sbx` doesn't select images from project files or environment variables.
 
-Launch and build validate the file even with an explicit image. To bypass both files for one command, use `sbx --no-config .` or `sbx build --no-config IMAGE`. This also disables host CA import. You can still specify an image. Help, `sbx images`, `sbx ls`, `sbx stop` and `sbx rm` don't require valid defaults.
+Launch and build validate the file even with an explicit image. `sbx build` doesn't resolve session variables or look up your Git identity. Neither explicit nor first-use builds receive these session settings. To bypass both files for one command, use `sbx --no-config .` or `sbx build --no-config IMAGE`. This also disables host CA import and Git defaults. You can still specify an image. Help, `sbx images`, `sbx ls`, `sbx stop` and `sbx rm` don't require valid defaults.
+
+### Set session variables
+
+**Only pass values you trust the guest to see and use.** `sbx` doesn't copy your shell environment into the guest by default. Add `env` to `~/.sandbox/config.yaml` to set individual variables for the image command:
+
+```yaml
+env:
+  - 'MODE=debug=verbose'
+  - LANG
+  - PROMPT_PREFIX=
+```
+
+- `KEY=value` sets a literal string. Only the first `=` separates the name and value. After YAML decoding, `sbx` doesn't trim or expand `$VARIABLES`, `~` or shell expressions.
+- `KEY` imports the value exported to `sbx` on the Mac. An empty value is valid. If the variable is unset, launch fails before Container setup, even if the image defines it.
+- `KEY=` sets an empty string, not an unset variable.
+
+Use unique, case-sensitive names matching `[A-Za-z_][A-Za-z0-9_]*` and UTF-8 values without NUL. `HOME`, `PATH`, `SSH_AUTH_SOCK` and names starting with `SBX_` or `BASH_` are reserved. These shell variables are also reserved: `_`, `BASH`, `BASHOPTS`, `BASHPID`, `DIRSTACK`, `ENV`, `EPOCHREALTIME`, `EPOCHSECONDS`, `EUID`, `FUNCNAME`, `GROUPS`, `HISTCMD`, `HISTFILESIZE`, `HISTSIZE`, `IFS`, `LINENO`, `OLDPWD`, `OPTIND`, `PIPESTATUS`, `PPID`, `PWD`, `RANDOM`, `SECONDS`, `SHELLOPTS`, `SHLVL`, `SRANDOM` and `UID`.
+
+Each launch, including `-e` and joining a running VM, overrides only the matching image `ENV` entries for that session. Changes don't affect existing processes or select a new disk. Programs can change values after launch; Claude Code's native `env` settings can still override them.
+
+There is no `secrets` key. `sbx` keeps session values out of command arguments, diagnostics, status and saved sandbox state. Variable names can appear in arguments and errors. Values travel in process environments, including the Mac's Container client. Other processes with sufficient access, including those sharing the guest user, may read them. Guest programs can print or save them; `sbx` doesn't redact their stdout or stderr.
+
+### Choose a Git identity
+
+By default, including with `git: {}`, each launch reads only the Mac's global `user.name` and `user.email`, without following Git includes. Unset fields stay unspecified. If Git is unavailable or the lookup fails, `sbx` warns on stderr and continues without these defaults. To skip the lookup and supply both fields, use nonblank strings:
+
+```yaml
+git:
+  user:
+    name: Example Developer
+    email: dev@example.invalid
+```
+
+These are commit defaults, not credentials. `sbx` doesn't copy your Git config or write to the guest home. It supplies system-scope defaults after `/etc/gitconfig`. Guest global settings take precedence, then repository settings. Git environment overrides such as `GIT_AUTHOR_NAME` still apply. An explicit `GIT_CONFIG_SYSTEM` in `env` or the image takes the place of the supplied defaults.
+
+The guest needs writable `/tmp` for a private per-session Git config. Processes sharing the guest user can read it. The launcher removes it on normal command exit, but a forced shutdown or `SIGKILL` can leave it on the guest disk. `--no-config` skips both host and YAML defaults; it doesn't erase settings already in the guest or repository.
 
 ### Restrict outbound traffic
 
