@@ -171,22 +171,36 @@ class LifecycleTests(unittest.TestCase):
                 self.assertNotRegex(receipt, "Published|Bound")
 
     def test_unavailable_worker_never_reports_monitoring(self):
-        attempts = []
+        receipts = []
+        startup_attempted = threading.Event()
+        unavailable = RuntimeError("monitor worker unavailable")
+
+        class UnavailableWorker(threading.Thread):
+            def start(self):
+                startup_attempted.set()
+                raise unavailable
 
         def join(args):
-            if args[:2] == ["exec", "-it"]:
-                self.container.before = lambda args: None
-                offset = self.errors.tell()
-                with patch.object(threading.Thread, "start", side_effect=RuntimeError("no threads")):
-                    with self.assertRaisesRegex(RuntimeError, "no threads"):
-                        self.launch("--publish", "3000")
-                attempts.append(self.errors.getvalue()[offset:])
+            if args[:2] != ["exec", "-it"]:
+                return
+            self.container.before = lambda args: None
+            offset = self.errors.tell()
+            with patch("sbx.session.publish.threading", wraps=threading, Thread=UnavailableWorker):
+                try:
+                    status = self.launch("--publish", "3000")
+                except RuntimeError as error:
+                    if error is not unavailable:
+                        raise
+                else:
+                    self.assertEqual(status, 37)
+            receipts.append(self.errors.getvalue()[offset:])
 
         self.container.before = join
         self.assertEqual(self.launch(), 37)
-        attempt, = attempts
-        self.assertNotIn("Monitoring", attempt)
-        self.assertRegex(attempt, r"✘ Port +monitor +Failed")
+        self.assertTrue(startup_attempted.is_set())
+        receipt, = receipts
+        self.assertNotIn("Monitoring", receipt)
+        self.assertRegex(receipt, r"✘ Port +monitor +Failed")
 
     def test_join_reuses_live_sandbox_and_detaches_with_remaining_session_count(self):
         joined = []

@@ -204,25 +204,24 @@ class SessionTests(unittest.TestCase):
                 self.assertEqual(attempts, [])
                 self.assertIn("publish", self.errors.getvalue())
 
-        start = threading.Thread.start
-
-        def start_worker(thread):
-            start(thread)
-            # The worker can fail before the parent finishes its startup progress line.
-            if not thread.daemon:
-                thread.join(timeout=4)
-                self.assertFalse(thread.is_alive())
+        class EarlyExitWorker(threading.Thread):
+            def start(self):
+                super().start()
+                # The monitor can fail before the launcher reports worker startup.
+                self.join(timeout=4)
+                if self.is_alive():
+                    raise TimeoutError("monitor did not exit after an invalid guest report")
 
         (self.home / "invalid").write_bytes(b"4\nprivate-marker")
-        for timing in (start_worker, start):
-            with (self.subTest(timing=timing), patch.dict(os.environ, NO_COLOR="1"),
-                  patch.object(threading.Thread, "start", timing)):
+        for worker in (EarlyExitWorker, threading.Thread):
+            with (self.subTest(worker=worker), patch.dict(os.environ, NO_COLOR="1"),
+                  patch("sbx.session.publish.threading", wraps=threading, Thread=worker)):
                 self.assert_publish_without_exec_noise(port, is_terminal=True)
                 name = self.calls("start")[-1][1]
                 warning = f"WARNING: cannot publish ports for {name}"
                 errors = self.errors.getvalue()
                 self.assertEqual(errors.splitlines().count(warning), 1)
-                if timing is start_worker:
+                if worker is EarlyExitWorker:
                     self.assertRegex(errors, r"✘ Port +monitor +Failed")
                     self.assertNotIn("Monitoring", errors)
 
