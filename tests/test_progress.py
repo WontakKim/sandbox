@@ -94,7 +94,7 @@ class TrustProgressTests(TrustCase):
             self.assertEqual(self.build("codex"), 0)
         self.assertNotIn("REUSED", first.getvalue())
         self.assertNotIn("CERTIFICATE", first.getvalue())
-        self.assertNotIn("root.crt", first.getvalue())
+        self.assertNotIn(CA.decode().splitlines()[1], first.getvalue())
         self.assertRegex(first.getvalue(), r"(?s)build ubuntu.*build codex.*\[trust\].*host CAs.*verify.*publish")
         self.expected_downloads["sbx/codex"] = CA
         with redirect_stderr(io.StringIO()) as second:

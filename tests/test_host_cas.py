@@ -1,3 +1,5 @@
+from contextlib import redirect_stderr, redirect_stdout
+import io
 import ssl
 import subprocess
 import unittest
@@ -22,11 +24,14 @@ class HostCATests(unittest.TestCase):
             return capture_host_cas()
 
     def test_empty_and_multiple_roots_bind_the_exact_snapshot_without_printing_it(self):
-        self.assertEqual(self.capture(b"").certificates, ())
-        roots = self.capture(OTHER_CA + CA)
-        self.assertEqual(roots.certificates, (OTHER_CA, CA))
-        self.assertEqual(roots.fingerprint, self.capture(OTHER_CA + CA).fingerprint)
-        self.assertNotEqual(roots.fingerprint, self.capture(CA).fingerprint)
+        with redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(self.capture(b"").certificates, ())
+            roots = self.capture(OTHER_CA + CA)
+            self.assertEqual(roots.certificates, (OTHER_CA, CA))
+            self.assertEqual(roots.fingerprint, self.capture(OTHER_CA + CA).fingerprint)
+            self.assertNotEqual(roots.fingerprint, self.capture(CA).fingerprint)
+        self.assertEqual(output.getvalue(), "")
+        self.assertEqual(errors.getvalue(), "")
         self.assertNotIn("CERTIFICATE", repr(roots))
 
     def test_helper_failure_discards_even_valid_output_and_diagnostics(self):
