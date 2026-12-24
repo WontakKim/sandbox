@@ -72,7 +72,16 @@ class Sbx < Formula
 
   test do
     (testpath/"sbx.py").write "raise RuntimeError('imported sbx from the workspace')"
+    (testpath/"sitecustomize.py").write <<~PYTHON
+      from pathlib import Path
+      Path(__file__).with_suffix(".ran").touch()
+    PYTHON
     ENV["PYTHONPATH"] = testpath.to_s
+    marker = testpath/"sitecustomize.ran"
+    system "#{libexec}/bin/python", "-c", "pass"
+    assert_path_exists marker
+    marker.unlink
+
     (testpath/"container").write <<~SH
       #!/bin/sh
       [ "$*" = "image list --format json" ] || exit 1
@@ -80,6 +89,7 @@ class Sbx < Formula
     SH
     (testpath/"container").chmod 0755
     output = shell_output("HOME=#{testpath.realpath} PATH=#{testpath} #{bin}/sbx images")
+    refute_path_exists marker
     images = output.lines(chomp: true).map { |line| line.split(/\s+/, 3) }
     assert_equal %w[NAME SOURCE STATUS], images.shift
     assert_equal %w[ubuntu claude codex].map { |name| [name, "packaged", "not built"] }, images
