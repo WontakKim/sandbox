@@ -3,7 +3,9 @@ import io
 from itertools import repeat
 import os
 import re
+from subprocess import run
 import sys
+import tempfile
 import threading
 import unittest
 from unittest.mock import patch
@@ -14,7 +16,7 @@ from rich.text import Text
 
 from sbx.progress import Progress
 from test_build import BuildCase
-from test_launch import LaunchCase
+from test_launch import LaunchCase, redirect_descriptor
 from test_profiles import CA
 from test_trust import TrustCase
 
@@ -118,6 +120,14 @@ class BuildProgressTests(BuildCase):
                     advanced.set()
                 return count
 
+        def container(command, **options):
+            if command[1] == "build":
+                helper = "import os; os.write(1, b'builder output\\n'); os.write(2, b'builder diagnostic\\n')"
+                options.setdefault("timeout", 5)
+                result = run([sys.executable, "-I", "-c", helper], **options)
+                self.assertEqual(result.returncode, 0)
+            return self.container(command, **options)
+
         def wait_for_update(stage):
             self.assertIs(sys.stdout, output)
             self.assertIs(sys.stderr, terminal)
@@ -127,9 +137,15 @@ class BuildProgressTests(BuildCase):
 
         self.on_build = wait_for_update
         before = threading.enumerate()
-        with (redirect_stderr(Terminal()) as terminal, redirect_stdout(io.StringIO()) as output,
-              patch.dict(os.environ, NO_COLOR="1", COLUMNS="100")):
+        with (tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr,
+              redirect_descriptor(1, stdout.fileno()), redirect_descriptor(2, stderr.fileno()),
+              redirect_stderr(Terminal()) as terminal, redirect_stdout(io.StringIO()) as output,
+              patch("subprocess.run", side_effect=container), patch.dict(os.environ, NO_COLOR="1", COLUMNS="100")):
             self.assertEqual(self.build("ubuntu"), 0)
+            stdout.seek(0)
+            stderr.seek(0)
+            self.assertEqual(stdout.read(), b"builder output\n")
+            self.assertEqual(stderr.read(), b"builder diagnostic\n")
         self.assertEqual(threading.enumerate(), before)
         self.assertEqual(output.getvalue(), "")
         self.assertRegex(terminal.getvalue(), r"(?s)FINISHED.*\[image\] build ubuntu +(?:0\.[1-9]|[1-9]\d*\.\d)s")
