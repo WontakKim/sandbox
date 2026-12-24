@@ -3,7 +3,7 @@ from pathlib import Path
 import re
 import subprocess
 
-from ..runtime.process import check_status, restore_terminal
+from ..runtime.process import check_status, prepare_guest_exec, restore_terminal
 from .publish import publish_ports
 
 
@@ -11,10 +11,11 @@ from .publish import publish_ports
 # zero, after publishing the child's eight-bit status on the guest disk.
 OBSERVER = r'''nonce=$1; shift
 folder=/tmp/result-$nonce
-/bin/mkdir -m 700 -- "$folder" || exit 121
+( unset "${!SBX_EXEC_@}" && /bin/mkdir -m 700 -- "$folder" ) || exit 121
 trap : INT
 "$@"
 code=$?
+unset "${!SBX_EXEC_@}" || exit 122
 printf '%s %s\n' "$nonce" "$code" > "$folder/staging" && /bin/mv -T -- "$folder/staging" "$folder/result" || exit 122
 exit 0'''
 
@@ -59,15 +60,20 @@ class ClientNotStarted(OSError):
 
 def run_guest(
     container: Path, instance: dict, nonce: str, terminal: tuple, ports: list[int], *,
-    on_monitoring: Callable[[list[int]], None] | None = None,
+    on_monitoring: Callable[[list[int]], None] | None = None, environment: dict[str, str] | None = None,
 ) -> int:
     name = instance["id"]
     command = instance["generation"]["identity"]["command"]
-    args = [container, "exec", "-it", name, *BASH, OBSERVER, "observer", nonce, *command]
+    try:
+        args, client_env = prepare_guest_exec(
+            container, name, [*BASH, OBSERVER, "observer", nonce], command, environment=environment,
+        )
+    except (OSError, ValueError) as error:
+        raise ClientNotStarted(str(error)) from error
     try:
         with publish_ports(container, name, ports, on_monitoring=on_monitoring):
             try:
-                child = subprocess.Popen(args)
+                child = subprocess.Popen(args, env=client_env)
             except OSError as error:
                 raise ClientNotStarted(str(error)) from error
             with child as client:
