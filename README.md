@@ -10,6 +10,8 @@ Each sandbox runs in a Linux ARM64 VM on an Apple Silicon Mac and starts in the 
 
 Use an Apple Silicon Mac with macOS 26 or later and Homebrew 7 on your `PATH`. Homebrew supplies `python@3.14` and `container` to run `sbx`. **Image builds, including first-use builds, require [Apple Container](https://github.com/apple/container/releases) 1.8.0 exactly.** Homebrew's `container` formula isn't pinned. Review dependency changes before installing or upgrading. If Homebrew would install a different version, use Container 1.8.0, [install the helpers manually](#install-the-helpers) and [run from a checkout](#run-from-a-checkout) instead.
 
+**Stable v0.1.1** doesn't include `-e`, short IDs, confirmation previews or the new terminal tables and progress displays. Use `--ephemeral` and full IDs from `sbx ls` on that version. To use the new features, [run from a checkout](#run-from-a-checkout) with `uv run sbx ...` and your existing helpers on `PATH`.
+
 Choose one installation. A local `--HEAD` build and a release share the same `sbx` keg. Remove the previous installation before switching and check that nothing shadows `sbx`, `sbx-network` or `sbx-builder` on `PATH`.
 
 ### Install a release
