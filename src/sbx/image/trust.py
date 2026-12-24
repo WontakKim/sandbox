@@ -6,6 +6,7 @@ from tempfile import TemporaryDirectory
 from uuid import uuid4
 
 from ..profiles import Profile
+from ..progress import Progress
 from ..state import read_state, write_state
 from .build import build_stage
 from .generations import current_image, image_identity, inspect_image, verify_layers
@@ -75,8 +76,9 @@ def _write_input(path: Path, data: bytes) -> None:
         file.write(data)
 
 
-def build_variant(container: Path, state: int, name: str, base: dict, profile: Profile) -> dict:
+def build_variant(container: Path, state: int, name: str, base: dict, profile: Profile, progress: Progress) -> dict:
     """Derive from a verified ordinary generation while holding the image lock."""
+    progress.step(f"[profile] build {profile.name} for {name}")
     current_variant(container, state, name, base, profile)
     key = variant_key(name, base, profile.fingerprint)
     stage = f"sbx/sbx-trust:{key}-{uuid4().hex}"
@@ -99,10 +101,12 @@ def build_variant(container: Path, state: int, name: str, base: dict, profile: P
         )
         _write_input(directory / "Containerfile", recipe.encode())
         build_stage(container, state, stage, context)
+    progress.step(f"[profile] verify {profile.name} for {name}")
     identity = _variant_identity(container, name, base, stage)
     if current_image(container, state, name) != base:
         raise SystemExit(f"sbx: ordinary image changed: {name}")
     generation = {"stage": stage, "identity": identity}
+    progress.step(f"[profile] publish {profile.name} for {name}")
     # No mutable runtime alias: the atomic record alone publishes the retained stage.
     write_state(state, f"trust-{key}", generation)
     return generation

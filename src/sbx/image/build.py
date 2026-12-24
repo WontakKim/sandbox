@@ -8,6 +8,7 @@ import time
 from uuid import uuid4
 
 from ..profiles import Profile
+from ..progress import Progress
 from ..runtime.process import check_status
 from ..settings import BUILTIN_IMAGES
 from ..state import read_state, write_state
@@ -54,17 +55,23 @@ def build_stage(
 
 
 def build_image(
-    container: Path, state: int, name: str, definition: Definition, *, download_profile: Profile | None = None,
+    container: Path, state: int, name: str, definition: Definition, progress: Progress,
+    *, download_profile: Profile | None = None,
 ) -> dict:
+    progress.step(f"[internal] check {name}")
     latest = f"sbx/{name}:latest"
     previous = current_image(container, state, name)
     parent = None
     if definition.parent:
+        progress.step(f"[internal] resolve parent {definition.parent}")
         parent = current_image(container, state, definition.parent)
-        if parent is None:
+        if parent is not None:
+            progress.reused()
+        else:
             if definition.parent not in BUILTIN_IMAGES:
                 raise SystemExit(f"sbx: missing parent; run `sbx build {definition.parent} --no-profile` first")
-            parent = build_image(container, state, definition.parent, load_builtin(definition.parent))
+            parent = build_image(container, state, definition.parent, load_builtin(definition.parent), progress)
+    progress.step(f"[image] build {name}")
     stage = f"sbx/{name}:{uuid4().hex}"
     if inspect_image(container, stage) is not None:
         raise SystemExit(f"sbx: staging image already exists: {stage}")
@@ -84,6 +91,7 @@ def build_image(
             download_ca = b"\n".join(data for _, data in download_profile.certificates)
         build_stage(container, state, stage, context, (definition.parent, parent) if parent else None,
                     download_ca=download_ca)
+    progress.step(f"[internal] verify {name}")
     identity = image_identity(inspect_image(container, stage), stage, name)
     if parent and current_image(container, state, definition.parent) != parent:
         raise SystemExit(f"sbx: cannot verify parent sbx/{definition.parent}:latest for {stage}")
@@ -92,7 +100,9 @@ def build_image(
         raise SystemExit(f"sbx: binding changed for {latest}")
     # An identical alias cannot prove a delayed tag request has completed.
     if previous and previous["identity"] == identity:
+        progress.reused()
         return previous
+    progress.step(f"[image] publish {latest}")
     candidate = begin_publication(state, name, previous, stage, identity)
     result = subprocess.run([container, "image", "tag", stage, latest], stdin=subprocess.DEVNULL)
     check_status(result.returncode)

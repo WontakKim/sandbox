@@ -268,6 +268,8 @@ sbx build claude
 sbx build codex
 ```
 
+Build progress goes to standard error. In a terminal, `sbx` shows elapsed time and counts completed steps out of those started so far. `REUSED` means `sbx` used a verified parent or base image, or kept the current generation after verifying identical output. Redirect standard error from `sbx build` for a numbered plain-text log. Automatic builds during launch show progress only in a terminal.
+
 An agent build prepares `sbx/ubuntu:latest` if its status is `not built`. For the example above, `sbx build codex-java` applies the same rule to packaged parents (`ubuntu`, then `codex`) before building the extension. If a recipe starts with `FROM sbx/dev:latest` and `dev` is a user image, run `sbx build dev --no-profile` first. `sbx` never builds a user parent automatically. To update a parent, rebuild it first and then rebuild the images that use it.
 
 After verification, the local tag is `sbx/<name>:latest`. Leave the unique generation tags and `~/.sandbox/state` in place. `sbx` retains previous generations and refuses to replace unknown or changed tags.
