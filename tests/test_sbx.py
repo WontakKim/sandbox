@@ -428,7 +428,8 @@ class SandboxTests(unittest.TestCase):
         directory.mkdir()
         (self.root / "link").symlink_to(directory)
         (self.root / "--ephemeral").symlink_to(directory)
-        for arguments in [("--ephemeral", "link"), ("--ephemeral", "--", "--ephemeral")]:
+        (self.root / "-e").symlink_to(directory)
+        for arguments in [("--ephemeral", "link"), ("--ephemeral", "--", "--ephemeral"), ("-e", "--", "-e")]:
             with self.subTest(arguments=arguments):
                 result = self.launch(*arguments, CONTAINER_DEFAULT_PLATFORM="linux/amd64", GUEST_EXIT="37")
                 self.assertEqual(result.returncode, 37, result.stderr)
@@ -602,6 +603,27 @@ class SandboxTests(unittest.TestCase):
                 result = self.launch(*args)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assert_workspace_mount(result, self.get_actions_after_status()[1:], self.root / "ls")
+
+    def test_help_groups_commands_and_lists_both_ephemeral_flags(self):
+        result = self.launch("--help")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, "")
+        options, heading, commands = result.stdout.partition("Commands:")
+        self.assertTrue(heading, result.stdout)
+        self.assertIn("-e", options.replace(",", " ").split())
+        self.assertIn("--ephemeral", options)
+        for command in ("images", "profiles", "build IMAGE", "ls", "stop ID", "stop --recover ID", "rm ID"):
+            self.assertIn(f"sbx {command}", commands)
+
+    def test_repeated_ephemeral_flags_are_rejected_before_accessing_container(self):
+        self.install_container()
+        for first in ("-e", "--ephemeral"):
+            for second in ("-e", "--ephemeral"):
+                with self.subTest(first=first, second=second):
+                    result = self.launch(first, ".", second)
+                    self.assertEqual(result.returncode, 2)
+                    self.assertIn("only once", result.stderr)
+                    self.assertEqual(self.calls(), [])
 
     def test_rejects_invalid_launch_arguments_before_accessing_container(self):
         self.install_container()

@@ -33,6 +33,17 @@ class SelectionTests(LaunchCase, TrustCase):
         self.assertEqual(self.launch("--ephemeral", "ubuntu", self.workspace), 37)
         self.assertEqual(self.commands, [["codex"], ["/bin/bash"]])
 
+    def test_short_ephemeral_keeps_the_profile_with_an_explicit_or_default_image(self):
+        self.expected_downloads["sbx/codex"] = CA
+        self.assertEqual(self.launch("-e", "codex", "-p", "company", self.workspace), 37)
+        self.config.write_text('default_image = "codex"')
+        self.assertEqual(self.launch("-p", "company", self.workspace, "-e"), 37)
+        self.assertEqual(list(self.contexts[-1][1].values()), [CA])
+        variant = self.builds[-1][0]
+        self.assertEqual([stage for _, _, stage in self.created], [variant, variant])
+        self.assertEqual(self.commands, [["codex"], ["codex"]])
+        self.assertEqual(self.deleted, [name for name, _, _ in self.created])
+
     def test_build_applies_default_profile_only_to_requested_final_image(self):
         self.config.write_text('default_image = "other"\ndefault_profile = "company"')
         self.expected_downloads["sbx/claude"] = CA

@@ -97,21 +97,23 @@ def main() -> int:
                 "A profile without an image selects managed Ubuntu."
             ),
             epilog=(
-                "First-use builds need DNS and HTTP for Ubuntu, HTTPS for agent downloads.\n"
+                "Commands:\n"
                 "  sbx images             List image sources and local tag status.\n"
                 "  sbx profiles           List local CA profiles.\n"
                 "  sbx build IMAGE        Build a packaged or trusted user image.\n"
-                "  sbx codex-java .       Example after building your own codex-java image.\n\n"
-                "Persistent disks:\n"
                 "  sbx ls                 Show exact IDs and session counts or unknown.\n"
                 "  sbx stop ID            Stop an idle VM and keep its disk.\n"
                 "  sbx stop --recover ID  Recover after launcher loss; may kill unseen jobs.\n"
-                "  sbx rm ID              Permanently discard a stopped disk."
+                "  sbx rm ID              Permanently discard a stopped disk.\n\n"
+                "Examples:\n"
+                "  sbx -e .               Open a disposable VM in the current directory.\n"
+                "  sbx codex-java .       Run your own image after sbx build codex-java.\n\n"
+                "First-use builds need DNS and HTTP for Ubuntu, HTTPS for agent downloads."
             ),
         )
         add_profile_options(parser)
         parser.add_argument(
-            "--ephemeral", action="count", default=0,
+            "--ephemeral", "-e", action="count", default=0,
             help="use a disposable VM; stock Ubuntu Bash only when no image or profile is selected",
         )
         parser.add_argument(

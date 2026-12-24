@@ -111,9 +111,9 @@ sbx ./src
 sbx ~/Projects/example
 ```
 
-No configuration file is required. With a missing or empty `~/.sandbox/config.toml`, `sbx .` opens Bash as the non-root `sandbox` user in managed Ubuntu. Escape command names used as directories with `sbx ./ls` or `sbx -- ls`. For a directory named `--ephemeral`, use `sbx -- --ephemeral`.
+No configuration file is required. With a missing or empty `~/.sandbox/config.toml`, `sbx .` opens Bash as the non-root `sandbox` user in managed Ubuntu. Escape command names used as directories with `sbx ./ls` or `sbx -- ls`. For a directory named `-e` or `--ephemeral`, use `sbx -- -e` or `sbx -- --ephemeral`.
 
-`sbx` [keeps a project sandbox](#keep-a-project-sandbox) for every image unless you specify `--ephemeral`. With no image or profile selected, `sbx --ephemeral .` (or `sbx . --ephemeral`) skips the managed build. If you select an image or profile, even through defaults, `--ephemeral` gives you a separate disposable VM with the selected tools and trust. For a new VM, `sbx` automatically builds packaged images and their required parents on first use ([`not built`, not `missing`](#inspect-image-definitions-and-build-records)):
+`sbx` [keeps a project sandbox](#keep-a-project-sandbox) for every image unless you specify `-e` (short for `--ephemeral`). With no image or profile selected, `sbx -e .` skips the managed build, just like `sbx --ephemeral .` or `sbx . --ephemeral`. If you select an image or profile, even through defaults, `--ephemeral` gives you a separate disposable VM with the selected tools and trust. For a new VM, `sbx` automatically builds packaged images and their required parents on first use ([`not built`, not `missing`](#inspect-image-definitions-and-build-records)):
 
 ```sh
 sbx --ephemeral ubuntu .   # Bash with the packaged tools
