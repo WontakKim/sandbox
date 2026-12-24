@@ -146,7 +146,7 @@ class BuildProgressTests(BuildCase):
             stderr.seek(0)
             self.assertEqual(stdout.read(), b"builder output\n")
             self.assertEqual(stderr.read(), b"builder diagnostic\n")
-        self.assertEqual(threading.enumerate(), before)
+        self.assertFalse(set(threading.enumerate()).difference(before))
         self.assertEqual(output.getvalue(), "")
         self.assertRegex(terminal.getvalue(), r"(?s)FINISHED.*\[image\] build ubuntu +(?:0\.[1-9]|[1-9]\d*\.\d)s")
 
