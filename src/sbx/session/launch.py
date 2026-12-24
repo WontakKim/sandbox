@@ -63,8 +63,12 @@ def launch(
     prepare_container(container)
     checked_workspace = partial(recheck_workspace, directory, workspace, identity, on_error)
     if is_ephemeral:
-        return ephemeral.launch(container, image, host_cas, checked_workspace, ports, on_error, use_config=use_config)
+        return ephemeral.launch(
+            container, image, host_cas, checked_workspace, ports, on_error, defaults=defaults, use_config=use_config,
+        )
     try:
-        return persistent.launch(container, image, host_cas, identity, checked_workspace, ports, use_config=use_config)
+        return persistent.launch(
+            container, image, host_cas, identity, checked_workspace, ports, defaults=defaults, use_config=use_config,
+        )
     except OSError as error:
         raise SystemExit(f"sbx: cannot launch container: {error}") from None

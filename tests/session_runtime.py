@@ -21,13 +21,21 @@ NETWORK = r'''
 import json, os, sys, time
 from pathlib import Path
 
-container, name = sys.argv[1:]
+container, name, *flags = sys.argv[1:]
 root = Path.home()
 assert Path(container).is_absolute()
 assert os.getsid(0) == os.getpid()
-assert os.path.samefile(0, os.devnull)
+call = ["network", container, name, *flags]
+if flags:
+    assert flags == ["--policy"]
+    policy = sys.stdin.buffer.read()
+    assert len(policy) <= 65536
+    call.append(json.loads(policy.decode("utf-8")))
+    os.write(2, b"private-marker")
+else:
+    assert os.path.samefile(0, os.devnull)
 with (root / "calls").open("a") as calls:
-    print(json.dumps(["network", container, name]), file=calls)
+    print(json.dumps(call), file=calls)
 marker = root / ("network-" + name)
 with marker.open("x") as file:
     print(os.getpid(), file=file)

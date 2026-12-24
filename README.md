@@ -137,7 +137,7 @@ When standard error is a terminal, `sbx` shows launch and cleanup progress. `Reu
 
 In disposable mode, `sbx` tries to remove the VM when you exit the agent or close Bash with `exit` or Ctrl+D. Guest files outside `/workspace`, including credentials stored there, are lost only when removal succeeds. If `sbx` reports `cannot confirm cleanup` or the launcher is killed, check `container list --all` for a leftover disposable container. Verify ownership before removing only its exact ID. Never remove a persistent `sbx-p-` disk this way.
 
-Both modes use Apple Container's default CPU and memory, but **not its default network**. Each VM uses one [sandbox gateway](#test-the-standalone-network-helper) for outbound IPv4 TCP and UDP, with DNS at `192.168.127.1`. No host ports are published by default. Before forwarding, the host checks direct IPv4 destinations against the Mac's current interface addresses and rejects matches. This check doesn't run at connection time or guarantee the Mac is unreachable. Other reachable private networks are not isolated. If the helper fails, there's no fallback. Close remaining terminals and restart the project to get a fresh gateway.
+Both modes use Apple Container's default CPU and memory, but **not its default network**. Each VM uses one [sandbox gateway](#test-the-standalone-network-helper) for outbound IPv4 TCP and UDP, with DNS at `192.168.127.1`. No host ports are published by default. Before forwarding, the host checks direct IPv4 destinations against the Mac's current interface addresses and rejects matches. This check doesn't run at connection time or guarantee the Mac is unreachable. Other reachable private networks are allowed by default. You can [restrict outbound traffic](#restrict-outbound-traffic) by destination address. If the helper fails, there's no fallback. Close remaining terminals and restart the project to get a fresh gateway.
 
 The helper uses guest root for network setup. Interactive commands run as `sandbox` with no new privileges. Use only trusted images with `/usr/bin/setpriv`, Ubuntu-compatible Bash and coreutils (including `/usr/bin/sleep`).
 
@@ -217,6 +217,34 @@ trust_host_cas: true
 With this example, `sbx .` opens a persistent Codex disk and `sbx -e .` runs Codex in a disposable VM. `sbx ubuntu .` overrides the default. A missing or empty file selects managed Ubuntu. `sbx build IMAGE` always builds the named image. `sbx` doesn't read project or environment defaults.
 
 Launch and build validate the file even with an explicit image. To bypass both files for one command, use `sbx --no-config .` or `sbx build --no-config IMAGE`. This also disables host CA import. You can still specify an image. Help, `sbx images`, `sbx ls`, `sbx stop` and `sbx rm` don't require valid defaults.
+
+### Restrict outbound traffic
+
+Add `network` to `~/.sandbox/config.yaml` to filter outbound IPv4 TCP and UDP in persistent and disposable VMs. **This doesn't restrict builds, including first-use builds.** `--no-config` skips the policy. Published ports are separate.
+
+To deny all destinations except gateway DNS and one server, replace the example server address with yours:
+
+```yaml
+network:
+  default: deny
+  rules:
+    - allow: '192.168.127.1'
+    - allow: '10.20.30.40'
+```
+
+The gateway DNS address (`192.168.127.1`, port 53 only) is subject to the same rules. Omit its rule here to block those queries. Allowing DNS doesn't allow connections to the addresses it returns.
+
+Rules are checked in order. The first match wins; repeated destinations are invalid. Unmatched addresses use `default` (`allow` unless set to `deny`). Rules default to an empty list. To block just one server instead:
+
+```yaml
+network:
+  rules:
+    - deny: '10.20.30.40'
+```
+
+Use exact IPv4 addresses only. Domains, wildcards, ranges, ports, HTTP methods and paths are rejected before startup. The encoded policy must also fit in 64 KiB. Don't list destinations the [gateway](#test-the-standalone-network-helper) always blocks: `0.0.0.0/8`, loopback, link-local, multicast, `255.255.255.255` or `192.168.127.0/24` except gateway DNS.
+
+Changing the policy doesn't interrupt running sessions. Close all sessions on a persistent VM before reopening it with different rules. The disk stays the same.
 
 ## Control host CA trust
 

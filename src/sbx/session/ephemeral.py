@@ -16,7 +16,7 @@ from .verification import verify_created_generation
 
 def launch(
     container: Path, image: str, host_cas: HostCAs | None, checked_workspace: Callable[[], Path],
-    ports: list[int], on_error: Callable[[str], Never], *, use_config: bool,
+    ports: list[int], on_error: Callable[[str], Never], *, defaults: dict, use_config: bool,
 ) -> int:
     instance = None
     helper = None
@@ -47,7 +47,7 @@ def launch(
             if instance.inspect(container, for_launch=True) != "running":
                 raise SystemExit(f"sbx: expected a running container {instance.name}")
             progress.operation("Network  gateway", "Starting", "Ready")
-            helper = start_network(network, container, instance.name)
+            helper = start_network(network, container, instance.name, policy=defaults.get("network"))
             check_admission()
             if helper.poll() is not None:
                 raise SystemExit(f"sbx: network unavailable for {instance.name}")

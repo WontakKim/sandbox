@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 import yaml
 
+from sbx.settings import parse_defaults
 from fixtures import CA, OTHER_CA, simulate_owner
 from test_build import UBUNTU
 from test_launch import LaunchCase
@@ -174,6 +175,62 @@ class SelectionTests(LaunchCase, TrustCase):
             with self.subTest(text=text):
                 self.write_config(text)
                 self.assert_invalid_config()
+
+    def test_network_policy_build_uses_the_ordinary_builder_protocol(self):
+        self.write_config("trust_host_cas: false\nnetwork: {default: deny, rules: [{allow: '10.2.3.4'}]}")
+        self.assertEqual(self.build("ubuntu"), 0)
+        self.assertEqual(len(self.builder_calls), 1)
+        self.assertNotIn("10.2.3.4", str(self.builder_calls))
+
+    def test_network_policy_fields_require_a_mapping_and_allow_or_deny_default(self):
+        for policy in (
+            "null", "false", "[]", "allow", "{rule: []}", "{default: allow, default: deny}",
+            "{default: null}", "{default: true}", "{default: []}", "{default: DENY}", "{default: block}",
+        ):
+            with self.subTest(policy=policy), self.assertRaises(ValueError):
+                parse_defaults(f"network: {policy}".encode())
+
+    def test_network_policy_rules_require_a_list_of_single_actions(self):
+        for rules in (
+            "null", "false", "{}", "deny", "[null]", "[{}]", "[10.1.2.3]", "[{block: 10.1.2.3}]",
+            "[{allow: 10.1.2.3, allow: 10.2.3.4}]", "[{allow: 10.1.2.3, deny: 10.2.3.4}]",
+            "[{allow: 10.1.2.3, methods: [GET]}]", "[{allow: 10.1.2.3, paths: [/api]}]",
+            "[{deny: 10.1.2.3, port: 443}]",
+        ):
+            with self.subTest(rules=rules), self.assertRaises(ValueError):
+                parse_defaults(f"network:\n  rules: {rules}".encode())
+
+    def test_network_policy_targets_require_an_exact_ipv4_string(self):
+        for target in (
+            "null", "true", "167772161", "[10.1.2.3]", "{ip: 10.1.2.3}", "''", "api.example.com", "'*.example.com'",
+            "https://10.1.2.3/", "10.1.2.3:443", "10.1.2.3/api", "10.1.2.0/24", "' 10.1.2.3'", "10.1.2.03",
+            "10.1.2.256", "'2001:db8::1'", "'::ffff:10.1.2.3'",
+        ):
+            with self.subTest(target=target), self.assertRaisesRegex(ValueError, "IPv4"):
+                parse_defaults(f"network:\n  rules:\n    - deny: {target}".encode())
+        self.write_config("network: {rules: [{allow: private-marker.example}]}")
+        self.assert_invalid_config()
+        self.assertEqual(self.exports, 0)
+
+    def test_network_policy_unreachable_destinations_are_not_rules(self):
+        for target in (
+            "0.0.0.0", "0.1.2.3", "127.1.2.3", "169.254.1.2", "224.0.0.1", "239.255.255.255",
+            "255.255.255.255", "192.168.127.0", "192.168.127.2", "192.168.127.255",
+        ):
+            with self.subTest(target=target), self.assertRaisesRegex(ValueError, "unreachable"):
+                parse_defaults(f"network: {{rules: [{{allow: '{target}'}}]}}".encode())
+
+    def test_network_policy_shadowed_targets_are_invalid_even_across_actions(self):
+        for action in ("allow", "deny"):
+            data = f"network:\n  rules:\n    - allow: 10.2.3.4\n    - {action}: '10.2.3.4'"
+            with self.subTest(action=action), self.assertRaisesRegex(ValueError, "rule 2"):
+                parse_defaults(data.encode())
+
+    def test_network_policy_size_is_limited_after_json_encoding(self):
+        rules = "".join(f" - deny: 10.0.{i // 256}.{i % 256}\n" for i in range(3072))
+        self.write_config("network:\n rules:\n" + rules)
+        self.assertLess(self.config.stat().st_size, 64 * 1024)
+        self.assert_invalid_config()
 
     def test_host_trust_requires_a_boolean_even_with_an_explicit_image(self):
         for text in ('"false"', '0', '1', 'null', '[]', '{}', 'yes', 'OFF', 'True', 'private-marker'):

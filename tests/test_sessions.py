@@ -1324,6 +1324,139 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(self.cli(self.workspace), 0)
         self.assertEqual(len(self.calls("create")), 1)
 
+    def write_network_policy(self, policy):
+        config = self.home / ".sandbox/config.yaml"
+        config.parent.mkdir(exist_ok=True)
+        config.write_text(f"network: {policy}\n")
+        config.chmod(0o600)
+        return config
+
+    def test_gateway_policy_ephemeral_sends_only_the_captured_ordered_rules(self):
+        config = self.write_network_policy("""
+          default: deny
+          rules:
+            - allow: '192.168.127.1'
+            - deny: '10.1.2.3'
+            - allow: '192.168.126.2'
+            - allow: '240.0.0.1'
+        """)
+
+        def replace_config(args):
+            if args[0] == "system":
+                config.write_text("network: {default: allow}")
+
+        self.container.before = replace_config
+        self.assertEqual(self.cli("-e", self.workspace), 0)
+        name = self.calls("start")[0][1]
+        expected = {"default": "deny", "rules": [
+            {"allow": "192.168.127.1"}, {"deny": "10.1.2.3"}, {"allow": "192.168.126.2"}, {"allow": "240.0.0.1"},
+        ]}
+        self.assertEqual(self.calls("network"), [["network", "/fake/container", name, "--policy", expected]])
+        self.assertEqual(self.cli("--no-config", "-e", self.workspace), 0)
+        self.assertEqual(self.calls("network")[1], ["network", "/fake/container", self.calls("start")[1][1]])
+
+    def test_gateway_policy_defaults_are_explicit_on_the_wire(self):
+        for policy, default, rules in (
+            ("{}", "allow", []), ("{default: deny}", "deny", []),
+            ("{rules: [{deny: 198.51.100.2}]}", "allow", [{"deny": "198.51.100.2"}]),
+        ):
+            with self.subTest(policy=policy):
+                self.write_network_policy(policy)
+                self.assertEqual(self.cli("-e", self.workspace), 0)
+                self.assertEqual(self.calls("network")[-1][3:], ["--policy", {"default": default, "rules": rules}])
+
+    def test_gateway_policy_persistent_validation_and_no_config_isolation(self):
+        self.write_network_policy("{rules: [{allow: 10.1.2.3, methods: [GET]}]}")
+        with self.assertRaises(SystemExit):
+            self.cli("ubuntu", self.workspace)
+        self.assertIn("network", self.errors.getvalue())
+        self.run_container.assert_not_called()
+
+        self.write_network_policy("{default: deny}")
+        self.assertEqual(self.cli(self.workspace), 0)
+        self.assertEqual(self.cli("--no-config", self.workspace), 0)
+        configured, bare = [call[1] for call in self.calls("start")]
+        self.assertNotEqual(configured, bare)
+        self.assertEqual(self.calls("network"), [
+            ["network", "/fake/container", configured, "--policy", {"default": "deny", "rules": []}],
+            ["network", "/fake/container", bare],
+        ])
+
+    def test_gateway_policy_drift_blocks_only_new_joins_until_stop(self):
+        config = self.write_network_policy("{rules: [{deny: 10.1.2.3}]}")
+        first = self.process(self.workspace, WAIT="exec")
+        marker = self.wait_for(first, "exec")
+        name = self.calls("start")[0][1]
+        try:
+            config.write_text("network: {rules: [{deny: '10.1.2.3'}], default: allow}")
+            self.assertEqual(self.cli(self.workspace), 0)
+            before = self.calls("create", "start", "network", "exec", "stop", "delete")
+            for replacement in (
+                "network: {rules: [{deny: 10.1.2.4}]}", "network: {rules: [{deny: 10.1.2.3}], default: deny}", "",
+            ):
+                config.write_text(replacement)
+                with self.subTest(replacement=replacement), self.assertRaisesRegex(SystemExit, "network"):
+                    self.cli(self.workspace)
+            self.assertEqual(self.calls("create", "start", "network", "exec", "stop", "delete"), before)
+            self.assertEqual(self.cli("ls"), 0)
+            self.assert_inventory_row(name, "running", 1)
+        finally:
+            marker.unlink()
+            self.finish(first, 0)
+        self.assertEqual(self.cli(self.workspace), 0)
+        self.assertEqual(self.calls("network")[-1], ["network", "/fake/container", name])
+        self.write_network_policy("{default: deny}")
+        self.assertEqual(self.cli(self.workspace), 0)
+        expected = ["network", "/fake/container", name, "--policy", {"default": "deny", "rules": []}]
+        self.assertEqual(self.calls("network")[-1], expected)
+        self.assertEqual(len(self.calls("create")), 1)
+        config.unlink()
+        self.assertEqual(self.cli("stop", name), 0)
+        self.confirm("rm", name)
+        self.assertEqual(self.calls("delete"), [["delete", name]])
+
+    def test_gateway_policy_failure_never_retries_unfiltered_or_prints_helper_errors(self):
+        self.write_network_policy("{default: deny}")
+        for flags in ((), ("-e",)):
+            child = self.process(*flags, self.workspace, NETWORK_REPLY="ERROR\n", EXIT_NETWORK="1")
+            _, errors = child.communicate(timeout=5)
+            self.assertNotEqual(child.returncode, 0)
+            self.assertIn("network", errors)
+            self.assertNotIn("private-marker", errors)
+        self.assertEqual(self.calls("exec"), [])
+        expected = ["--policy", {"default": "deny", "rules": []}]
+        self.assertEqual([call[3:] for call in self.calls("network")], [expected, expected])
+        self.assertEqual(len(self.calls("stop")), 1)
+        self.assertEqual(len(self.calls("delete")), 1)
+
+    def test_gateway_policy_cannot_be_added_by_joining_an_unfiltered_peer(self):
+        first = self.process(self.workspace, WAIT="exec")
+        marker = self.wait_for(first, "exec")
+        try:
+            self.write_network_policy("{default: deny}")
+            with self.assertRaisesRegex(SystemExit, "network"):
+                self.cli(self.workspace)
+            self.assertEqual(len(self.calls("exec")), 1)
+            self.assertEqual(self.calls("stop"), [])
+        finally:
+            marker.unlink()
+            self.finish(first, 0)
+
+    def test_gateway_policy_change_cannot_restart_under_a_live_gateway_lease(self):
+        self.assertEqual(self.cli(self.workspace), 0)
+        name = self.calls("start")[0][1]
+        self.write_network_policy("{default: deny}")
+        lease = self.home / ".sandbox/state" / f"network-{name}.lease"
+        with lease.open("x") as gateway:
+            lease.chmod(0o600)
+            fcntl.flock(gateway, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with self.assertRaisesRegex(SystemExit, "network"):
+                self.cli(self.workspace)
+            self.assertEqual(self.calls("start"), [["start", name]])
+        lease.unlink()
+        self.assertEqual(self.cli(self.workspace), 0)
+        self.assertEqual(self.calls("start"), [["start", name]] * 2)
+
     def test_one_ready_gateway_survives_first_terminal_until_last_stop(self):
         first = self.process(self.workspace, WAIT="exec", NAME="first")
         a = self.wait_for(first, "first")

@@ -1,5 +1,7 @@
 from collections.abc import Iterator
 from contextlib import contextmanager, ExitStack
+from ipaddress import IPv4Address
+import json
 import os
 from pathlib import Path
 import re
@@ -79,13 +81,49 @@ class ConfigLoader(yaml.SafeLoader):
         return {} if node is None else self.construct_document(node)
 
 
+def encode_network_policy(policy: object) -> bytes:
+    if not isinstance(policy, dict) or policy.keys() - {"default", "rules"}:
+        raise ValueError("expected a network mapping with only default and rules")
+    default = policy.get("default", "allow")
+    if default not in ("allow", "deny"):
+        raise ValueError("expected allow or deny for network.default")
+    rules = policy.get("rules", [])
+    if not isinstance(rules, list):
+        raise ValueError("expected a list for network.rules")
+    seen = set()
+    for index, rule in enumerate(rules, 1):
+        if not isinstance(rule, dict) or len(rule) != 1 or rule.keys() - {"allow", "deny"}:
+            raise ValueError(f"network rule {index}: expected only allow or deny; methods, paths and ports are unsupported")
+        target, = rule.values()
+        if not isinstance(target, str):
+            raise ValueError(f"network rule {index}: expected an IPv4 string")
+        try:
+            address = IPv4Address(target)
+        except ValueError:
+            raise ValueError(f"network rule {index}: expected an exact IPv4 address; no hostnames or wildcards") from None
+        # Match sbx-network's static exclusions. Other private networks can be reachable.
+        if (address.is_loopback or address.is_link_local or address.is_multicast
+                or address.packed[0] == 0 or target == "255.255.255.255"
+                or (target.startswith("192.168.127.") and target != "192.168.127.1")):
+            raise ValueError(f"network rule {index}: destination unreachable through the gateway")
+        if target in seen:
+            raise ValueError(f"network rule {index}: destination already matched by an earlier rule")
+        seen.add(target)
+    data = json.dumps({"default": default, "rules": rules}, separators=(",", ":")).encode()
+    if len(data) > 64 * 1024:
+        raise ValueError("network policy exceeds 64 KiB as JSON")
+    return data
+
+
 def parse_defaults(data: bytes) -> dict:
     try:
         defaults = yaml.load(data.decode("utf-8"), Loader=ConfigLoader)
     except (yaml.YAMLError, ValueError, OverflowError, RecursionError):
         raise ValueError("expected valid UTF-8 YAML with unique string keys and no tags or aliases") from None
-    if not isinstance(defaults, dict) or defaults.keys() - {"default_image", "trust_host_cas"}:
-        raise ValueError("expected a mapping with only default_image and trust_host_cas")
+    if not isinstance(defaults, dict) or defaults.keys() - {"default_image", "trust_host_cas", "network"}:
+        raise ValueError("expected a mapping with only default_image, trust_host_cas and network")
+    if "network" in defaults:
+        defaults["network"] = encode_network_policy(defaults["network"])
     if "trust_host_cas" in defaults and not isinstance(defaults["trust_host_cas"], bool):
         raise ValueError("expected true or false for trust_host_cas")
     if "default_image" in defaults:

@@ -43,13 +43,13 @@ def is_live(state: int, nonce: str) -> bool:
         os.close(fd)
 
 
-def start_gateway(network: Path, container: Path, state: int, name: str) -> None:
+def start_gateway(network: Path, container: Path, state: int, name: str, policy: bytes | None) -> None:
     fd = os.open(f"network-{name}.lease", os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=state)
     try:
         check_private_file(fd)
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         # Only sbx-network keeps this descriptor. Its Container client redirects stderr.
-        start_network(network, container, name, errors=fd)
+        start_network(network, container, name, policy=policy, errors=fd)
     finally:
         os.close(fd)
 
@@ -382,10 +382,12 @@ def retained_instance(image: str, workspace: Path, use_config: bool) -> dict | N
 
 def launch(
     container: Path, image: str, host_cas: HostCAs | None, identity: os.stat_result,
-    checked_workspace: Callable[[], Path], ports: list[int], *, use_config: bool,
+    checked_workspace: Callable[[], Path], ports: list[int], *, defaults: dict, use_config: bool,
 ) -> int:
     workspace = checked_workspace()
     network = network_executable()
+    policy = defaults.get("network")
+    policy_digest = hashlib.sha256(policy).hexdigest() if policy is not None else None
     key, project = project_identity(image, workspace, use_config)
     trust = host_cas.fingerprint if host_cas is not None else None
     terminal = read_terminal()
@@ -426,10 +428,17 @@ def launch(
             if not all(is_live(state, peer) for peer in record["sessions"]):
                 raise SystemExit(f"sbx: uncertain session; check sbx stop --recover {instance['id']}")
             is_running = inspect(container, instance, for_launch=True) == "running"
-            if is_running and not is_live(state, "network-" + instance["id"]):
-                raise SystemExit(f"sbx: network unavailable for {instance['id']}")
-            if not is_running and record["sessions"]:
-                raise SystemExit(f"sbx: sessions on stopped sandbox {instance['id']}")
+            if is_running:
+                if record.get("network_policy") != policy_digest:
+                    raise SystemExit(f"sbx: network policy changed for {instance['id']}; close all sessions and retry")
+                if not is_live(state, "network-" + instance["id"]):
+                    raise SystemExit(f"sbx: network unavailable for {instance['id']}")
+            else:
+                if record["sessions"]:
+                    raise SystemExit(f"sbx: sessions on stopped sandbox {instance['id']}")
+                with suppress(FileNotFoundError):
+                    if is_live(state, "network-" + instance["id"]):
+                        raise SystemExit(f"sbx: network still active for stopped sandbox {instance['id']}")
             record["sessions"].append(nonce)
         else:
             instance = {
@@ -462,6 +471,8 @@ def launch(
                 save_project(state, key, record)
             else:
                 progress.operation(sandbox, "Starting", "Started")
+                # The policy belongs to this gateway, not the retained disk's ownership labels.
+                record["network_policy"] = policy_digest
                 transition(container, state, key, record, "start")
         except (OSError, SystemExit):
             committed = read_project(state, key)
@@ -475,7 +486,7 @@ def launch(
                 raise SystemExit("sbx: workspace path changed during setup")
             if not is_running:
                 progress.operation("Network  gateway", "Starting", "Ready")
-                start_gateway(network, container, state, instance["id"])
+                start_gateway(network, container, state, instance["id"], policy)
                 if checked_workspace() != workspace:
                     raise SystemExit("sbx: workspace path changed during setup")
             if not has_current_host_cas(host_cas):

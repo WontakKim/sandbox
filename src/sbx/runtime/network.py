@@ -1,8 +1,10 @@
+from contextlib import ExitStack
 import os
 from pathlib import Path
 import select
 import shutil
 import subprocess
+from tempfile import TemporaryFile
 import threading
 import time
 
@@ -19,14 +21,22 @@ def network_executable() -> Path:
     return Path(executable).absolute()
 
 
-def start_network(executable: Path, container: Path, name: str, *, errors: int = subprocess.DEVNULL) -> subprocess.Popen:
-    helper = subprocess.Popen(
-        [executable, container, name], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-        stderr=errors, start_new_session=True,
-    )
+def start_network(
+    executable: Path, container: Path, name: str, *, policy: bytes | None = None, errors: int = subprocess.DEVNULL,
+) -> subprocess.Popen:
+    # Allow for the helper's 30-second TAP handshake, even if the reply is split.
+    deadline = time.monotonic() + 35
+    command = [executable, container, name]
+    with ExitStack() as stack:
+        stdin = subprocess.DEVNULL
+        if policy is not None:
+            # A stale helper may never read stdin. Don't block the READY deadline on a pipe write.
+            command.append("--policy")
+            stdin = stack.enter_context(TemporaryFile())
+            stdin.write(policy)
+            stdin.seek(0)
+        helper = subprocess.Popen(command, stdin=stdin, stdout=subprocess.PIPE, stderr=errors, start_new_session=True)
     try:
-        # Allow for the helper's 30-second TAP handshake, even if the reply is split.
-        deadline = time.monotonic() + 35
         reply = b""
         with helper.stdout as ready:
             while reply != b"READY\n":
