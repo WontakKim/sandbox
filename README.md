@@ -217,14 +217,16 @@ Only use public CA certificates whose source you have verified. A successful che
 
 ## Inspect image definitions and build records
 
-Run `sbx images` to check which ordinary images are present locally. For example:
+Run `sbx images` to check which ordinary images are present locally. For example, in an 80-column terminal:
 
 ```text
-NAME    SOURCE    STATUS
-ubuntu  packaged  built
-claude  packaged  built
-codex   packaged  not built
+NAME    SOURCE    STATUS         SIZE  CREATED
+ubuntu  packaged  built      146.5 MB  2 hours ago
+claude  packaged  built        1.5 GB  45 minutes ago
+codex   packaged  not built         -  -
 ```
+
+`SIZE` is the size Container reports for the local `:latest` tag's Linux ARM64 variant, in decimal units. `CREATED` shows the age of the image from its configuration, not when you pulled or tagged it. `-` means the tag is absent and `?` means the value is unavailable or ambiguous. Narrow terminals and redirected output show only `NAME`, `SOURCE` and `STATUS`.
 
 `SOURCE` is `packaged` for built-in definitions, `user` for `~/.sandbox/images/<name>/Containerfile` or `recorded` when only a build record remains. `sbx` checks local tags with `container image list --format json` without starting Container, pulling images, reading defaults or changing state.
 

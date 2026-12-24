@@ -1,4 +1,5 @@
 import argparse
+import shutil
 import sys
 
 from .image.inventory import get_image_inventory
@@ -29,11 +30,16 @@ def add_profile_options(parser: argparse.ArgumentParser) -> None:
 
 
 def list_images() -> int:
-    rows, status = get_image_inventory()
+    is_terminal = sys.stdout.isatty()
+    # Allow for a packaged name, "not built", "999.9 MB" and "59 minutes ago".
+    show_metadata = is_terminal and shutil.get_terminal_size().columns >= 53
+    rows, status = get_image_inventory(include_metadata=show_metadata)
     headers = ("NAME", "SOURCE", "STATUS")
-    if sys.stdout.isatty():
-        print_table(headers, rows, status_colors={
-            "built": "green", "not built": "cyan", "pending": "yellow", "missing": "red", "unknown": "yellow",
+    if is_terminal:
+        if show_metadata:
+            headers += ("SIZE", "CREATED")
+        print_table(headers, rows, right_align=("SIZE",), status_colors={
+            "built": "green", "not built": "dim", "pending": "yellow", "missing": "red", "unknown": "yellow",
         })
         return status
     rows.insert(0, headers)

@@ -12,10 +12,12 @@ def escape_controls(value: str) -> str:
 
 def print_table(
     headers: tuple[str, ...], rows: Iterable[tuple[str, ...]], *, status_colors: dict[str, str],
+    right_align: tuple[str, ...] = (),
 ) -> None:
     table = Table(box=None, pad_edge=False, header_style="bold")
     for header in headers:
-        table.add_column(Text(escape_controls(header)), overflow="fold")
+        table.add_column(Text(escape_controls(header)), overflow="fold",
+                         justify="right" if header in right_align else "left")
     for row in rows:
         cells = []
         for header, value in zip(headers, row, strict=True):

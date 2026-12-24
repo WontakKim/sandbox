@@ -1,5 +1,7 @@
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
+from datetime import UTC, datetime, timedelta, timezone
 import io
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -9,6 +11,7 @@ import unittest
 from unittest.mock import patch
 import zipfile
 
+from rich.color import Color
 from rich.console import Console
 from rich.text import Text
 
@@ -16,13 +19,22 @@ import sbx
 from sbx.terminal import print_table
 
 
+LINUX_ARM64 = {"os": "linux", "architecture": "arm64"}
+
+
+def image(tag, *variants):
+    return {"configuration": {"name": tag}, "variants": list(variants)}
+
+
 class ImageTableTests(unittest.TestCase):
     def setUp(self):
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         container = self.home / "container"
+        self.listing = [{"configuration": {"name": "sbx/ubuntu:latest"}}]
         container.write_text(
-            '#!/bin/sh\n[ "$*" = "image list --format json" ] || exit 1\n'
-            """printf '[{"configuration":{"name":"sbx/ubuntu:latest"}}]'\n"""
+            '#!/bin/sh\nprintf "%s\\n" "$@" >> "$HOME/calls"\n'
+            '[ "$*" = "image list --format json" ] || exit 1\n'
+            'printf "%s" "$LISTING"\n'
         )
         container.chmod(0o755)
         self.enterContext(patch.dict(os.environ, {
@@ -31,8 +43,13 @@ class ImageTableTests(unittest.TestCase):
         self.enterContext(patch("sys.argv", ["sbx", "images"]))
 
     def images(self, *, is_terminal=True):
+        os.environ["LISTING"] = json.dumps(self.listing)
         with redirect_stdout(io.StringIO()) as output, patch.object(output, "isatty", return_value=is_terminal):
             self.assertEqual(sbx.main(), 0)
+        if (self.home / "container").exists():
+            calls = self.home / "calls"
+            self.assertEqual(calls.read_text().splitlines(), ["image", "list", "--format", "json"])
+            calls.unlink()
         return output.getvalue()
 
     def test_redirected_images_keep_plain_columns_even_with_forced_color(self):
@@ -44,23 +61,114 @@ class ImageTableTests(unittest.TestCase):
             "codex   packaged  not built\n"
         ))
 
+    def test_terminal_aligns_decimal_sizes_for_the_local_linux_arm64_variant(self):
+        other = {"platform": {"os": "linux", "architecture": "amd64"}, "size": 999_000}
+        self.listing = [
+            image("docker.io/sbx/codex:latest", {"platform": LINUX_ARM64, "size": 2_500_000_000}),
+            image("sbx/ubuntu:latest", other, {"platform": LINUX_ARM64, "size": 1_500}),
+            image("sbx/claude:latest", {"platform": {**LINUX_ARM64, "variant": "v8"}, "size": 125_500_000}),
+            image("sbx/ubuntu:other", {"platform": LINUX_ARM64, "size": 900_000}),
+        ]
+        header, *rows = Text.from_ansi(self.images()).plain.splitlines()
+        for row, size in zip(rows, ("1.5 KB", "125.5 MB", "2.5 GB"), strict=True):
+            self.assertIn(size, row)
+            self.assertEqual(row.index(size) + len(size), header.index("SIZE") + len("SIZE"))
+            self.assertEqual(row.split()[-1], "?")
+
+    def test_terminal_shows_elapsed_time_from_config_even_when_size_is_invalid(self):
+        os.environ["NO_COLOR"] = "1"
+        for minutes, size, expected in (
+            (0, None, "Just now"), (1, False, "1 minute ago"), (15, -7, "15 minutes ago"),
+            (60, "5000", "1 hour ago"), (120, 1.5, "2 hours ago"),
+            (1440, 10**400, "1 day ago"), (4320, "\x1b[2J", "3 days ago"),
+        ):
+            with self.subTest(minutes=minutes):
+                created = datetime.now(UTC) - timedelta(minutes=minutes, seconds=15)
+                timestamp = created.strftime("%Y-%m-%dT%H:%M:%S.117942422Z")
+                if minutes == 120:
+                    timestamp = created.astimezone(timezone(timedelta(hours=9))).isoformat()
+                self.listing = [image("sbx/ubuntu:latest", {
+                    "platform": LINUX_ARM64, "size": size, "config": {"created": timestamp},
+                })]
+                header, row, *_ = self.images().splitlines()
+                self.assertEqual(row.split(maxsplit=4), ["ubuntu", "packaged", "built", "?", expected])
+                self.assertEqual(row.index(expected), header.index("CREATED"))
+
+    def test_terminal_does_not_invent_a_creation_time_or_hide_a_valid_size(self):
+        os.environ["NO_COLOR"] = "1"
+        for config in (None, [], {}, {"created": 42}, {"created": "\x1b[2J"},
+                       {"created": "2020-01-01T00:00:00"}, {"created": "9999-01-01T00:00:00Z"},
+                       {"created": "2020-02-31T00:00:00Z"}, {"created": "2020-01-01T00Z"}):
+            with self.subTest(config=config):
+                self.listing = [image("sbx/ubuntu:latest", {
+                    "platform": LINUX_ARM64, "size": 1_500, "config": config,
+                })]
+                row = self.images().splitlines()[1]
+                self.assertEqual(row.split()[2:], ["built", "1.5", "KB", "?"])
+
+    def test_ambiguous_or_malformed_metadata_does_not_lose_a_local_tag(self):
+        variant = {"platform": LINUX_ARM64, "size": 1_500}
+        self.listing = [
+            image("sbx/ubuntu:latest", variant, {**variant, "size": 42_000}),
+            image("sbx/claude:latest", {**variant, "size": 12_000}),
+            image("docker.io/sbx/claude:latest", variant),
+            image("sbx/codex:latest", None, {"platform": "linux/arm64"},
+                  {**variant, "platform": {**LINUX_ARM64, "variant": "v9"}}),
+        ]
+        rows = Text.from_ansi(self.images()).plain.splitlines()[1:]
+        self.assertEqual([row.split()[2:] for row in rows], [["built", "?", "?"]] * 3)
+
     def test_terminal_colors_distinguish_image_statuses(self):
         table = Text.from_ansi(self.images())
-        colors = [table.get_style_at_offset(Console(), table.plain.index(status)).color
-                  for status in ("built", "not built")]
-        self.assertNotIn(None, colors)
-        self.assertNotEqual(*colors)
+        built = table.get_style_at_offset(Console(), table.plain.index("built"))
+        absent = table.get_style_at_offset(Console(), table.plain.index("not built"))
+        self.assertEqual(built.color.number, Color.parse("green").number)
+        self.assertTrue(absent.dim)
+        self.assertIsNone(absent.color)
 
-    def test_narrow_terminal_wraps_a_maximum_length_name_without_losing_its_status(self):
+    def test_terminal_preserves_record_statuses_and_failed_lookups(self):
+        state = self.home / ".sandbox/state"
+        state.mkdir(mode=0o700, parents=True)
+        for name, key in (("ubuntu", "candidate"), ("claude", "current")):
+            record = state / f"image-{name}.json"
+            record.write_text(json.dumps({key: {"stage": "stage", "identity": {}}}))
+            record.chmod(0o600)
+        table = Text.from_ansi(self.images())
+        for status, color in (("pending", "yellow"), ("missing", "red")):
+            style = table.get_style_at_offset(Console(), table.plain.index(status))
+            self.assertEqual(style.color.number, Color.parse(color).number)
+        (self.home / "container").unlink()
+        with redirect_stderr(io.StringIO()) as errors:
+            table = Text.from_ansi(self.images())
+        self.assertIn("warning", errors.getvalue())
+        style = table.get_style_at_offset(Console(), table.plain.index("unknown"))
+        self.assertEqual(style.color.number, Color.parse("yellow").number)
+        self.assertEqual([row.split()[2:] for row in table.plain.splitlines()[1:]], [
+            ["pending", "?", "?"], ["unknown", "?", "?"], ["unknown", "?", "?"],
+        ])
+
+    def test_terminal_wraps_a_maximum_length_name_without_losing_its_status(self):
         name = "a" * 63
-        image = self.home / ".sandbox/images" / name
-        image.mkdir(parents=True)
-        (image / "Containerfile").write_text("FROM ubuntu:24.04\n")
-        os.environ["COLUMNS"] = "32"
-        lines = Text.from_ansi(self.images()).plain.splitlines()
-        self.assertLessEqual(max(map(len, lines)), 32)
-        self.assertEqual(lines[4].split(maxsplit=2)[1:], ["user", "not built"])
-        self.assertEqual("".join(line.split()[0] for line in lines[4:]), name)
+        definition = self.home / ".sandbox/images" / name
+        definition.mkdir(parents=True)
+        (definition / "Containerfile").write_text("FROM ubuntu:24.04\n")
+        created = datetime.now(UTC) - timedelta(minutes=15, seconds=15)
+        self.listing = [image("sbx/ubuntu:latest", {
+            "platform": LINUX_ARM64, "size": 123_500_000, "config": {"created": created.isoformat()},
+        })]
+        for width in (32, 80):
+            with self.subTest(width=width):
+                os.environ["COLUMNS"] = str(width)
+                lines = Text.from_ansi(self.images()).plain.splitlines()
+                self.assertLessEqual(max(map(len, lines)), width)
+                self.assertEqual("".join(line.split()[0] for line in lines[4:]), name)
+                if width == 32:
+                    self.assertEqual(lines[0].split(), ["NAME", "SOURCE", "STATUS"])
+                    self.assertEqual(lines[4].split(maxsplit=2)[1:], ["user", "not built"])
+                else:
+                    self.assertIn("123.5 MB", lines[1])
+                    self.assertIn("15 minutes ago", lines[1])
+                    self.assertEqual(lines[4].split()[1:], ["user", "not", "built", "-", "-"])
 
     def test_no_color_keeps_the_table_without_escape_sequences(self):
         plain = Text.from_ansi(self.images()).plain
@@ -70,13 +178,17 @@ class ImageTableTests(unittest.TestCase):
     def test_terminal_has_bold_headers_aligned_over_borderless_rows(self):
         table = Text.from_ansi(self.images())
         header, *rows = table.plain.splitlines()
-        self.assertEqual(header.split(), ["NAME", "SOURCE", "STATUS"])
+        self.assertEqual(header.split(), ["NAME", "SOURCE", "STATUS", "SIZE", "CREATED"])
         for label in header.split():
             self.assertTrue(table.get_style_at_offset(Console(), header.index(label)).bold, label)
         for row, name in zip(rows, ("ubuntu", "claude", "codex"), strict=True):
             self.assertEqual(row.split(maxsplit=2)[:2], [name, "packaged"])
             self.assertEqual(row.index("packaged"), header.index("SOURCE"))
             self.assertEqual(row.index("built" if name == "ubuntu" else "not built"), header.index("STATUS"))
+            placeholder = "?" if name == "ubuntu" else "-"
+            self.assertEqual(row.split()[-2:], [placeholder, placeholder])
+            self.assertEqual(row.index(placeholder), header.index("SIZE") + len("SIZE") - 1)
+            self.assertEqual(row.rindex(placeholder), header.index("CREATED"))
 
 
 class TerminalTableTests(unittest.TestCase):

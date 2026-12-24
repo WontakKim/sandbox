@@ -1,3 +1,4 @@
+from datetime import UTC, datetime
 import json
 import os
 import re
@@ -5,6 +6,8 @@ import shutil
 import stat
 import subprocess
 import sys
+
+from rich import filesize
 
 from ..settings import BUILTIN_IMAGES, open_private_directory, validate_user_name
 from .definitions import get_sandbox_root, get_user_images, load_definition
@@ -31,7 +34,7 @@ def _list_image_records() -> dict[str, str]:
     return records
 
 
-def _list_image_tags() -> set[str] | None:
+def _list_image_tags() -> dict[str, dict | None] | None:
     try:
         container = shutil.which("container")
         if not container:
@@ -45,11 +48,13 @@ def _list_image_tags() -> set[str] | None:
         rows = json.loads(result.stdout)
         if not isinstance(rows, list):
             raise ValueError("expected a JSON array")
-        tags = set()
+        tags = {}
         for row in rows:
             match row:
                 case {"configuration": {"name": str(tag)}} if tag:
-                    tags.add(tag.removeprefix("docker.io/"))
+                    tag = tag.removeprefix("docker.io/")
+                    # Duplicate tags establish presence but not which metadata to show.
+                    tags[tag] = None if tag in tags else row
                 case _:
                     raise ValueError("invalid image configuration.name")
         return tags
@@ -58,7 +63,54 @@ def _list_image_tags() -> set[str] | None:
         return None
 
 
-def get_image_inventory() -> tuple[list[tuple[str, str, str]], int]:
+def _format_created(created: object, now: datetime) -> str:
+    # OCI creation times are RFC 3339; fromisoformat alone accepts partial times.
+    if not isinstance(created, str) or not re.fullmatch(
+        r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:[0-5]\d)", created,
+    ):
+        return "?"
+    try:
+        elapsed = now - datetime.fromisoformat(created)
+    except ValueError:
+        return "?"
+    if elapsed.days < 0:
+        return "?"
+    for count, unit in (
+        (elapsed.days, "day"), (elapsed.seconds // 3600, "hour"), (elapsed.seconds // 60, "minute"),
+    ):
+        if count:
+            return f"{count} {unit}{'s' if count != 1 else ''} ago"
+    return "Just now"
+
+
+def _image_metadata(tags: dict[str, dict | None] | None, tag: str, now: datetime) -> tuple[str, str]:
+    if tags is None:
+        return "?", "?"
+    if tag not in tags:
+        return "-", "-"
+    row = tags[tag]
+    if row is None or not isinstance(row.get("variants"), list):
+        return "?", "?"
+    matches = []
+    for variant in row["variants"]:
+        match variant:
+            case {"platform": {"os": "linux", "architecture": "arm64"} as platform}:
+                if platform.get("variant", "v8") == "v8":
+                    matches.append(variant)
+    if len(matches) != 1:
+        return "?", "?"
+    variant = matches[0]
+    size = variant.get("size")
+    # Bound the byte count before decimal conversion and exclude JSON booleans.
+    size_text = "?"
+    if type(size) is int and 0 <= size < 2**63:
+        size_text = filesize.decimal(size).replace("kB", "KB")
+    config = variant.get("config")
+    created = config.get("created") if isinstance(config, dict) else None
+    return size_text, _format_created(created, now)
+
+
+def get_image_inventory(*, include_metadata: bool = False) -> tuple[list[tuple[str, ...]], int]:
     status = 0
     sources = {}
     try:
@@ -95,16 +147,21 @@ def get_image_inventory() -> tuple[list[tuple[str, str, str]], int]:
             sources.setdefault(name, "recorded")
 
     tags = _list_image_tags()
+    now = datetime.now(UTC)
     rows = []
     for name, source in sources.items():
         record = records.get(name)
+        tag = f"sbx/{name}:latest"
         if record == "pending":
             state = "pending"
         elif record == "invalid" or tags is None:
             state = "unknown"
-        elif f"sbx/{name}:latest" in tags:
+        elif tag in tags:
             state = "built"
         else:
             state = "missing" if record else "not built"
-        rows.append((name, source, state))
+        row = (name, source, state)
+        if include_metadata:
+            row += _image_metadata(tags, tag, now)
+        rows.append(row)
     return rows, status
