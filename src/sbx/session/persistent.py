@@ -19,6 +19,7 @@ from ..runtime.container import Instance, run_transition
 from ..runtime.network import network_executable, start_network
 from ..runtime.process import read_terminal
 from ..state import check_private_file, read_state, state_lock, write_state
+from ..terminal import escape_controls, print_table
 from .client import ClientNotStarted, remove_receipt, run_guest, verify_started
 from .verification import has_matching_profile, verify_created_generation
 
@@ -119,10 +120,37 @@ def resolve_id(state: int, value: str) -> str:
     return matches[0]
 
 
-def confirm(name: str, warning: str) -> None:
+PROJECT_COLORS = {
+    "stopped": "dim", "running": "green", "unknown": "yellow", "missing": "red",
+    "update": "yellow", "stale-trust": "red",
+}
+
+
+def display_workspace(value: str) -> str:
+    workspace = Path(value)
+    home = Path.home()
+    return str(Path("~") / workspace.relative_to(home)) if workspace.is_relative_to(home) else value
+
+
+def confirm(instance: dict, status: str, action: str) -> None:
+    name = instance["id"]
     if not sys.stdin.isatty():
         raise SystemExit(f"sbx: confirmation for {name} requires a terminal")
-    print(f"{warning} Type {name} to confirm: ", end="", file=sys.stderr, flush=True)
+    if sys.stderr.isatty():
+        project = instance["project"]
+        row = (name, project["image"], project["profile"] or "-", status, display_workspace(project["workspace"]))
+        # Allow 24 columns for the workspace alongside a full ID and the standard labels.
+        print_table(("ID", "IMAGE", "PROFILE", "STATE", "WORKSPACE"), [row],
+                    status_colors=PROJECT_COLORS, stack_below=90, stderr=True)
+        warning = (
+            "Stopping may kill unseen jobs." if action == "recover"
+            else "This permanently deletes the guest disk, not the host workspace."
+        )
+        print(f"WARNING: {warning}", file=sys.stderr)
+    else:
+        warning = "Stopping may kill unobserved jobs." if action == "recover" else "Permanently discard the guest disk."
+        print(warning, end=" ", file=sys.stderr)
+    print(f"Type {name} to confirm: ", end="", file=sys.stderr, flush=True)
     if sys.stdin.readline() != name + "\n":
         raise SystemExit("sbx: cancelled")
 
@@ -163,8 +191,7 @@ def manage(container: Path, action: str, requested: str) -> int:
             if status == "running":
                 transition(container, state, key, record, "stop")
             return 0
-    warning = "Stopping may kill unobserved jobs." if action == "recover" else "Permanently discard the guest disk."
-    confirm(name, warning)
+    confirm(record["instance"], status, action)
     with state_lock(key) as state:
         if target(state) != (record, status):
             raise SystemExit(f"sbx: sandbox changed during confirmation: {name}")
@@ -240,8 +267,12 @@ def stale_trust(instance: dict) -> SystemExit:
 
 
 def list_projects(container: Path) -> int:
+    is_terminal = sys.stdout.isatty()
+    rows = []
+    colors = PROJECT_COLORS.copy()
     with state_lock("startup") as state:
         keys = sorted(path[:-5] for path in os.listdir(state) if path.startswith("project-") and path.endswith(".json"))
+        reservations = group_reserved_ids(state) if is_terminal else {}
     result = 0
     for key in keys:
         with state_lock(key) as state:
@@ -252,11 +283,14 @@ def list_projects(container: Path) -> int:
             project = instance["project"]
             intent = record["intent"]
             status = "unresolved-" + intent["operation"] if intent else "unknown"
-            count = "unknown"
+            count = "?" if is_terminal else "unknown"
             notices = [] if has_current_trust(instance) else ["stale-trust"]
             try:
                 if not intent:
-                    status = inspect(container, instance)
+                    status = make_instance(instance).inspect(container)
+                    if status is None:
+                        status = "missing" if is_terminal else "unknown"
+                        raise SystemExit(f"sbx: missing sandbox {instance['id']}")
                     if all(is_live(state, nonce) for nonce in record["sessions"]):
                         count = str(len(record["sessions"]))
                 base = instance.get("base", instance["generation"])
@@ -269,11 +303,32 @@ def list_projects(container: Path) -> int:
             except (SystemExit, OSError) as error:
                 if isinstance(error, SystemExit) and isinstance(error.code, int):
                     raise
-                print(error, file=sys.stderr)
+                print(escape_controls(str(error)) if sys.stderr.isatty() else error, file=sys.stderr)
                 result = 1
-            profile = f"profile={project['profile']}" if project["profile"] else "none"
-            print(instance["id"], project["image"], profile, project["access"],
-                  status, count, json.dumps(project["workspace"]), *notices)
+            if not is_terminal:
+                profile = f"profile={project['profile']}" if project["profile"] else "none"
+                print(instance["id"], project["image"], profile, project["access"],
+                      status, count, json.dumps(project["workspace"]), *notices)
+                continue
+            if intent:
+                colors[status] = "yellow"
+            name = instance["id"]
+            if (match := FULL_ID.fullmatch(name)) and reservations.get(match["short"]) == [name]:
+                name = match["short"]
+            rows.append((name, project["image"], project["profile"] or "-", status, count,
+                         display_workspace(project["workspace"]), " ".join(notices) or "-"))
+    if is_terminal:
+        headers = ("ID", "IMAGE", "PROFILE", "STATE", "SESSIONS", "WORKSPACE")
+        # Reserve 40 columns for ubuntu, PROFILE, SESSIONS, WORKSPACE and five two-space gaps.
+        id_width = max((len(row[0]) for row in rows), default=12)
+        state_width = max((len(row[3]) for row in rows), default=7)
+        minimum_width = id_width + state_width + 40
+        if any(row[-1] != "-" for row in rows):
+            headers += ("NOTES",)
+            minimum_width += len("  stale-trust")
+        else:
+            rows = [row[:-1] for row in rows]
+        print_table(headers, rows, right_align=("SESSIONS",), stack_below=minimum_width, status_colors=colors)
     return result
 
 

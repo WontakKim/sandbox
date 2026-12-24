@@ -170,7 +170,7 @@ Switching images, profile names or project directories selects another disk, but
 
 ### Inspect, recover or discard a disk
 
-Run `sbx ls` for the exact ID, image, profile (`profile=NAME` or `none` for no profile), access (`rw`), state, session count and workspace.
+Run `sbx ls` to find a disk by image, profile and workspace. In a terminal, `-` means no profile or no notes. Under `SESSIONS`, `0` means no sessions were found and `?` means the count is uncertain. `NOTES` appears only when at least one disk has a notice.
 
 - `update` means a different ordinary build or profile variant is recorded. A refreshed ordinary build may still lack the matching CA variant. Existing disks keep their original image and command. Reopening a disk doesn't build anything.
 - `stale-trust` means the recorded profile has changed or can't be validated. New sessions are blocked, including on a running sandbox. Existing sessions aren't interrupted. Stopping alone doesn't remove old CAs.
@@ -181,13 +181,15 @@ Run `sbx ls` for the exact ID, image, profile (`profile=NAME` or `none` for no p
 2. The host directory is still writable. Test the replacement with `sbx --ephemeral IMAGE -p NAME DIRECTORY`. Specify the image explicitly, even `ubuntu`, to avoid testing stock Bash.
 3. Keep the old disk until the expected agent or shell works and you've saved important guest data elsewhere. Then stop and remove the old disk as described below and repeat the launch without `--ephemeral`.
 
-For `ID` below, use the full ID from `sbx ls` or just the first 12 lowercase hexadecimal digits after `sbx-p-`. If another disk shares those digits, even one you've removed, use the full ID.
+For `ID` below, use the ID shown by `sbx ls`. In a terminal, that's the first 12 lowercase hexadecimal digits after `sbx-p-` unless another disk shares those digits, even one you've removed. In that case `sbx ls` shows the required full ID. At a confirmation prompt, check the image, profile, state and workspace before typing the full ID shown there.
+
+Piping or redirecting `sbx ls` always gives the full ID, image, `profile=NAME` or `none`, `rw`, state, session count or `unknown`, JSON-quoted workspace and any notices.
 
 Before checking whether the sandbox exists, `sbx stop` and `sbx rm` may start Container services or install the recommended Linux kernel if missing.
 
 - `sbx stop ID` stops only an idle sandbox and keeps its disk.
 - `sbx rm ID` permanently discards a stopped guest disk, not the workspace or images. Type the full ID at the terminal prompt. These commands also work after the workspace moves or the image tag disappears.
-- If the launcher was killed or a terminal was lost, the VM may still be running. An `unknown` count isn't proof that the VM is idle. If an uncertain session blocks reuse, close any remaining sessions, then use `sbx stop --recover ID` only if you accept killing unobserved jobs. Recovery requires a running VM, the full ID at the terminal prompt, no live launchers and a matching marker for each uncertain session. It stops the VM but keeps the disk.
+- If the launcher was killed or a terminal was lost, the VM may still be running. An uncertain count isn't proof that the VM is idle. If an uncertain session blocks reuse, close any remaining sessions, then use `sbx stop --recover ID` only if you accept killing unobserved jobs. Recovery requires a running VM, the full ID at the terminal prompt, no live launchers and a matching marker for each uncertain session. It stops the VM but keeps the disk.
 
 A fresh marker in guest `/tmp` indicates that `exec` reached the guest observer, not that the selected agent or shell started or finished. Jobs under the same guest user can interfere with these markers. If ownership, command delivery or a pending create, start, stop or delete cannot be verified, `sbx` blocks reuse. Confirmation cannot cancel a late request. Preserve `~/.sandbox/state` and seek operator assistance rather than removing locks, editing records or forcing deletion.
 

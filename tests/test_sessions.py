@@ -15,6 +15,10 @@ import time
 import unittest
 from unittest.mock import patch
 
+from rich.color import Color
+from rich.console import Console
+from rich.text import Text
+
 import sbx
 from session_runtime import Container
 from test_launch import redirect_descriptor
@@ -36,14 +40,29 @@ class SessionTests(unittest.TestCase):
         lines = (self.home / "calls").read_text().splitlines()
         return [args for line in lines if (args := json.loads(line))[0] in actions]
 
-    def cli(self, *args):
+    def cli(self, *args, is_terminal=False):
         self.output = io.StringIO()
         self.errors = io.StringIO()
         with (
             patch("sys.argv", ["sbx", *map(str, args)]), patch("subprocess.Popen", self.container.client),
+            patch.object(self.output, "isatty", return_value=is_terminal),
+            patch.object(self.errors, "isatty", return_value=is_terminal),
             redirect_stdout(self.output), redirect_stderr(self.errors),
         ):
             return sbx.main()
+
+    def terminal_inventory(self, width=120, status=0, **environment):
+        with patch.dict(os.environ, {
+            "HOME": str(self.home), "TERM": "xterm", "COLUMNS": str(width), **environment,
+        }, clear=True):
+            self.assertEqual(self.cli("ls", is_terminal=True), status, self.errors.getvalue())
+        return Text.from_ansi(self.output.getvalue())
+
+    def assert_color(self, table, label, color):
+        self.assertIn(label, table.plain)
+        style = table.get_style_at_offset(Console(), table.plain.index(label))
+        self.assertIsNotNone(style.color)
+        self.assertEqual(style.color.number, Color.parse(color).number)
 
     def assert_inventory_row(self, name, status, count, *notices, image="ubuntu", profile="none", workspace=None):
         rows = (line.split(maxsplit=6) for line in self.output.getvalue().splitlines())
@@ -338,6 +357,22 @@ class SessionTests(unittest.TestCase):
         anchor.write_bytes(CA.rstrip())
         self.assertEqual(self.cli("ls"), 0)
         self.assert_inventory_row(name, "stopped", 0, "update", "stale-trust", profile="profile=company")
+        self.assertEqual(self.output.getvalue(), (
+            f"{name} ubuntu profile=company rw stopped 0 {json.dumps(str(self.workspace))} stale-trust update\n"
+        ))
+        self.assertEqual(self.cli("--no-profile", self.workspace), 0)
+        table = self.terminal_inventory()
+        header, *rows = table.plain.splitlines()
+        self.assertEqual(header.split(), ["ID", "IMAGE", "PROFILE", "STATE", "SESSIONS", "WORKSPACE", "NOTES"])
+        profiled, = (row for row in rows if row.startswith(name[6:18]))
+        self.assertEqual(profiled.split()[2], "company")
+        self.assertCountEqual(profiled.split()[-2:], ["stale-trust", "update"])
+        self.assertTrue(any(row.split()[2] == row.split()[-1] == "-" for row in rows))
+        for width in (80, 48, 32):
+            with self.subTest(width=width):
+                table = self.terminal_inventory(width)
+                self.assert_color(table, "stale-trust", "red")
+                self.assert_color(table, "update", "yellow")
 
     def test_named_none_profile_and_no_profile_are_distinct_in_inventory(self):
         anchor = self.create_profile("none")
@@ -503,10 +538,40 @@ class SessionTests(unittest.TestCase):
         help_text = " ".join(self.output.getvalue().split())
         for phrase in (
             "persistent", "default", "ubuntu", "credentials", "writable",
-            "--ephemeral", "disposable", "stock", "sbx ls", "sbx stop", "--recover", "sbx rm",
+            "--ephemeral", "disposable", "stock", "sbx ls", "short IDs", "sbx stop", "--recover", "sbx rm",
             "--publish PORT", "127.0.0.1", "until this terminal exits", "any local client can connect",
         ):
             self.assertIn(phrase, help_text)
+
+    def test_management_help_explains_short_ids_and_retired_collisions(self):
+        for verb in ("ls", "stop", "rm"):
+            with self.subTest(verb=verb):
+                with self.assertRaises(SystemExit) as exit_status:
+                    self.cli(verb, "--help")
+                self.assertEqual(exit_status.exception.code, 0)
+                help_text = " ".join(self.output.getvalue().split())
+                for phrase in ("12 lowercase hexadecimal", "sbx-p-", "removed", "full ID"):
+                    self.assertIn(phrase, help_text)
+        self.run_container.assert_not_called()
+
+    def test_terminal_inventory_shows_compact_ids_and_literal_workspaces_only_on_tty(self):
+        workspace = self.workspace.rename(self.home / "한 글 [red]x\x1b[2J\n\t\u202e")
+        self.assertEqual(self.cli(workspace), 0)
+        name = self.calls("start")[0][1]
+        with patch.dict(os.environ, FORCE_COLOR="1"):
+            self.assertEqual(self.cli("ls"), 0)
+        self.assertEqual(self.output.getvalue(), f"{name} ubuntu none rw stopped 0 {json.dumps(str(workspace))}\n")
+
+        table = self.terminal_inventory()
+        header, row = table.plain.splitlines()
+        self.assertEqual(header.split(), ["ID", "IMAGE", "PROFILE", "STATE", "SESSIONS", "WORKSPACE"])
+        self.assertTrue(table.get_style_at_offset(Console(), header.index("ID")).bold)
+        self.assertEqual(row.split(maxsplit=5)[:5], [name[6:18], "ubuntu", "-", "stopped", "0"])
+        self.assertTrue(table.get_style_at_offset(Console(), table.plain.index("stopped")).dim)
+        self.assertIn("한 글 [red]x", row)
+        self.assertTrue(row.isprintable())
+        self.terminal_inventory(NO_COLOR="", FORCE_COLOR="1")
+        self.assertEqual(self.output.getvalue().splitlines(), [header, row])
 
     def test_empty_inventory_and_invalid_requests_do_not_prepare_container(self):
         self.assertEqual(self.cli("ls"), 0)
@@ -538,6 +603,11 @@ class SessionTests(unittest.TestCase):
         instance = create[create.index("--name") + 1]
         self.assertEqual(self.cli("ls"), 0)
         self.assert_inventory_row(instance, "unresolved-create", "unknown")
+        for width in (80, 64, 48):
+            with self.subTest(width=width):
+                table = self.terminal_inventory(width)
+                self.assert_color(table, "unresolved-create", "yellow")
+                self.assertIn("?", table.plain.split())
         with self.assertRaisesRegex(SystemExit, "create"):
             self.cli("ubuntu", self.workspace)
         self.assertEqual(self.calls("create", "start", "delete"), [create])
@@ -813,11 +883,43 @@ class SessionTests(unittest.TestCase):
         self.disk().write_text(json.dumps(row))
         self.assertNotEqual(self.cli("ls"), 0)
         self.assert_inventory_row(row["id"], "unknown", "unknown")
+        errors = self.errors.getvalue()
+        table = self.terminal_inventory(status=1)
+        self.assert_color(table, "unknown", "yellow")
+        self.assertIn("?", table.plain.split())
+        self.assertEqual(self.errors.getvalue(), errors)
         for action in ("stop", "rm"):
             for target in (row["id"], row["id"].removeprefix("sbx-p-")[:12]):
                 with self.assertRaisesRegex(SystemExit, "verify"):
                     self.cli(action, target)
         self.assertEqual(self.calls("delete"), [])
+
+    def test_terminal_inventory_escapes_runtime_diagnostics(self):
+        self.assertEqual(self.cli(self.workspace), 0)
+        message = "inspection failed\n\x1b[2Jhidden"
+
+        def fail_inspection(args):
+            if args[0] == "inspect":
+                raise OSError(message)
+
+        self.container.before = fail_inspection
+        self.assertEqual(self.cli("ls"), 1)
+        self.assertEqual(self.errors.getvalue(), message + "\n")
+        self.terminal_inventory(status=1)
+        self.assertEqual(self.errors.getvalue(), "inspection failed\\n\\x1b[2Jhidden\n")
+
+    def test_missing_runtime_is_red_on_terminal_but_keeps_the_unknown_pipe_record(self):
+        self.assertEqual(self.cli(self.workspace), 0)
+        name = self.calls("start")[0][1]
+        self.disk().unlink()
+        self.assertEqual(self.cli("ls"), 1)
+        self.assertEqual(self.output.getvalue(),
+                         f"{name} ubuntu none rw unknown unknown {json.dumps(str(self.workspace))}\n")
+        self.assertEqual(self.errors.getvalue(), f"sbx: missing sandbox {name}\n")
+        table = self.terminal_inventory(status=1)
+        self.assert_color(table, "missing", "red")
+        self.assertIn("?", table.plain.split())
+        self.assertEqual(self.errors.getvalue(), f"sbx: missing sandbox {name}\n")
 
     def test_inconsistent_id_index_rejects_both_entry_and_management(self):
         self.assertEqual(self.cli("ubuntu", self.workspace), 0)
@@ -846,11 +948,11 @@ class SessionTests(unittest.TestCase):
                 self.cli("ubuntu", self.workspace)
         self.assertEqual(len(self.calls("create", "start")), 2)
 
-    def process(self, *args, stdin=subprocess.DEVNULL, **env):
+    def process(self, *args, stdin=subprocess.DEVNULL, stderr=subprocess.PIPE, **env):
         code = "import sys; sys.path.insert(0, sys.argv.pop(1)); import session_runtime; session_runtime.run_cli()"
         child = subprocess.Popen(
             [sys.executable, "-I", "-c", code, Path(__file__).parent, *args],
-            stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            stdin=stdin, stdout=subprocess.PIPE, stderr=stderr, text=True,
             env={"HOME": str(self.home), **env},
         )
         self.addCleanup(child.communicate, timeout=4)
@@ -870,6 +972,9 @@ class SessionTests(unittest.TestCase):
         self.assertIn("uncertain", errors)
         self.assertEqual(self.cli("ls"), 0)
         self.assert_inventory_row(self.calls("start")[0][1], "running", "unknown")
+        table = self.terminal_inventory()
+        self.assertEqual(table.plain.splitlines()[1].split()[3:5], ["running", "?"])
+        self.assert_color(table, "running", "green")
         with self.assertRaisesRegex(SystemExit, "recover"):
             self.cli("ubuntu", self.workspace)
         self.assertEqual(self.calls("stop", "delete"), [])
@@ -1141,17 +1246,73 @@ class SessionTests(unittest.TestCase):
             self.assertIn(name, stderr)
             if rejection:
                 self.assertIn(rejection, stderr)
+            return stderr
         finally:
             os.close(master)
             os.close(terminal)
+
+    def test_terminal_confirmation_previews_the_target_and_consequences_on_stderr(self):
+        workspace = self.workspace.rename(self.home / "한 글 [red]x\n\x1b[2J")
+        self.create_profile()
+        self.finish(self.process("-p", "company", workspace, TRANSPORT="1"), 1)
+        name = self.calls("start")[0][1]
+        for args, state, consequences in (
+            (("stop", "--recover"), "running", ("kill", "unseen jobs")),
+            (("rm",), "stopped", ("guest disk", "not", "workspace")),
+        ):
+            with self.subTest(args=args):
+                master, terminal = os.openpty()
+                self.addCleanup(os.close, master)
+                self.addCleanup(os.close, terminal)
+                termios.tcsetwinsize(terminal, (24, 200))
+                child = self.process(*args, name[6:18], stdin=terminal, stderr=terminal, NO_COLOR="1")
+                os.write(master, b"no\n")
+                stdout, _ = child.communicate(timeout=5)
+                self.assertEqual((child.returncode, stdout), (1, ""))
+                self.assertTrue(select.select([master], [], [], 1)[0])
+                output = os.read(master, 4096).decode().replace("\r\n", "\n")
+                self.assertNotIn("\x1b", output)
+                preview, warning, rest = output.partition("WARNING")
+                self.assertTrue(warning, output)
+                header, row = preview.splitlines()[-2:]
+                self.assertEqual(header.split(), ["ID", "IMAGE", "PROFILE", "STATE", "WORKSPACE"])
+                self.assertEqual(row.split()[:4], [name, "ubuntu", "company", state])
+                self.assertIn("한 글 [red]x\\n", row)
+                message, prompt, result = rest.partition(f"Type {name} to confirm: ")
+                self.assertTrue(prompt, rest)
+                for word in consequences:
+                    self.assertIn(word, message)
+                self.assertIn("cancelled", result)
+            if state == "running":
+                self.confirm(*args, name)
+        self.assertEqual(self.calls("delete"), [])
+
+    def test_failed_preview_does_not_consume_consent_or_remove_the_disk(self):
+        self.assertEqual(self.cli(self.workspace), 0)
+        name = self.calls("start")[0][1]
+        for failure in (BrokenPipeError("disconnected"), None):
+            answer = io.StringIO(name + "\n")
+            with (
+                self.subTest(failure=failure), patch("sys.argv", ["sbx", "rm", name]),
+                patch("sys.stdin", answer), patch.object(answer, "isatty", return_value=True),
+                redirect_stderr(io.StringIO()) as errors, patch.object(errors, "isatty", return_value=True),
+                patch.object(errors, "write", side_effect=failure, return_value=0), self.assertRaises(SystemExit),
+            ):
+                sbx.main()
+            self.assertEqual(answer.tell(), 0)
+            self.assertEqual(self.calls("delete"), [])
 
     def test_short_id_recovery_and_removal_require_full_confirmation(self):
         self.finish(self.process(self.workspace, TRANSPORT="1"), 1)
         name = self.calls("start")[0][1]
         short = name.removeprefix("sbx-p-")[:12]
-        for args in (("stop", "--recover"), ("rm",)):
+        for args, warning in (
+            (("stop", "--recover"), "Stopping may kill unobserved jobs."),
+            (("rm",), "Permanently discard the guest disk."),
+        ):
             before = self.calls("exec", "stop", "delete")
-            self.confirm(*args, short, full_id=name, answer=short, rejection="cancelled")
+            stderr = self.confirm(*args, short, full_id=name, answer=short, rejection="cancelled")
+            self.assertEqual(stderr, f"{warning} Type {name} to confirm: sbx: cancelled\n")
             self.assertEqual(self.calls("exec", "stop", "delete"), before)
             self.confirm(*args, short, full_id=name)
         self.assertEqual([args[1] for args in self.calls("exec") if args[-2] == "start"], [name])
@@ -1170,6 +1331,13 @@ class SessionTests(unittest.TestCase):
         state = self.home / ".sandbox/state"
         retired = name[:-1] + ("1" if name.endswith("0") else "0")
         (state / f"{previous}.json").rename(state / f"{retired}.json")
+        for width in (120, 80, 48, 32):
+            with self.subTest(width=width):
+                table = self.terminal_inventory(width).plain
+                self.assertIn(name, table.split())
+                self.assertNotIn(retired, table)
+                for label in ("ID", "IMAGE", "PROFILE", "STATE", "SESSIONS", "WORKSPACE", "stopped"):
+                    self.assertIn(label, table)
         before = self.calls("inspect", "stop", "delete")
         for args in (("stop",), ("stop", "--recover"), ("rm",)):
             with self.subTest(args=args), self.assertRaisesRegex(SystemExit, "ambiguous"):

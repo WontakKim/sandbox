@@ -103,7 +103,16 @@ def _run() -> int:
 
     verb = sys.argv[1] if len(sys.argv) > 1 else None
     if verb in ("ls", "stop", "rm"):
-        parser = argparse.ArgumentParser(prog=f"sbx {verb}", allow_abbrev=False)
+        parser = argparse.ArgumentParser(
+            prog=f"sbx {verb}", allow_abbrev=False,
+            epilog=(
+                "Use the ID from sbx ls. A short ID is the first 12 lowercase hexadecimal digits after sbx-p-. "
+                "If another disk shares those digits, even a removed disk, use the full ID. "
+                "Confirmation always requires the full ID."
+            ),
+        )
+        if verb == "ls":
+            parser.description = "List persistent sandboxes. On a terminal, ? means the session count is uncertain."
         if verb == "stop":
             parser.add_argument("--recover", action="store_true", help="confirm stopping uncertain sessions")
         if verb != "ls":
@@ -138,7 +147,7 @@ def _run() -> int:
                 "  sbx images             List image sources and local tag status.\n"
                 "  sbx profiles           List local CA profiles.\n"
                 "  sbx build IMAGE        Build a packaged or trusted user image.\n"
-                "  sbx ls                 Show exact IDs and session counts or unknown.\n"
+                "  sbx ls                 Show short IDs (full on collision) and session counts.\n"
                 "  sbx stop ID            Stop an idle VM and keep its disk.\n"
                 "  sbx stop --recover ID  Recover after launcher loss; may kill unseen jobs.\n"
                 "  sbx rm ID              Permanently discard a stopped disk.\n\n"
