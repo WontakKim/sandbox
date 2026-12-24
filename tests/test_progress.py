@@ -164,7 +164,16 @@ class BuildProgressTests(BuildCase):
         self.assertEqual(len(rows), int(header[1]))
         for row in rows:
             self.assertRegex(row, r"^ => \[\w+\].* \d+\.\ds$")
-        self.assertRegex(" ".join(rows), r"\[internal\].*\[image\] build ubuntu.*\[image\] build codex.*publish")
+        receipt = " ".join(rows)
+        self.assertRegex(receipt, r"\[internal\].*\[image\] build ubuntu.*\[image\] build codex.*publish")
+        actions = []
+        for call in self.calls:
+            if call[0] == "build":
+                stage = call[call.index("--tag") + 1]
+                actions.append(("build", stage.removeprefix("sbx/").split(":")[0]))
+            elif call[:2] == ["image", "tag"]:
+                actions.append(("publish", call[-1]))
+        self.assertEqual(re.findall(r"\[image\] (build|publish) (\S+)", receipt), actions)
         self.assertNotIn("%", text)
         self.assertNotIn("REUSED", text)
         self.assertNotIn("CACHED", text)
