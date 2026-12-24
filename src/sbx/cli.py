@@ -5,7 +5,7 @@ import sys
 from .diagnostics import format_diagnostic
 from .image.inventory import get_image_inventory
 from .image.selection import build_selected_image, load_build_definition
-from .profiles import list_profiles
+from .profiles import get_profile_inventory
 from .session import persistent
 from .session.launch import get_container, launch, resolve_selection
 from .settings import MANAGEMENT_VERBS
@@ -72,16 +72,34 @@ def _run() -> int:
                 "An absent tag is 'missing' for a recorded build or 'not built' otherwise. "
                 "'pending' means publication or use as a parent is unconfirmed. 'unknown' means the check failed."
             )
+        else:
+            parser.description = (
+                "Check local CA profiles. A terminal shows certificate counts and validation status. "
+                "Redirected output lists one name per line only if all profiles pass."
+            )
         parser.parse_args(sys.argv[2:])
         if sys.argv[1] == "images":
             return list_images()
+        is_terminal = sys.stdout.isatty()
         try:
-            names = list_profiles()
+            rows, warnings = get_profile_inventory(include_invalid=is_terminal)
         except (OSError, ValueError) as error:
-            parser.error(f"cannot list profiles: {error}")
-        for name in names:
-            print(name)
-        return 0
+            message = str(error)
+            if is_terminal or sys.stderr.isatty():
+                from .terminal import escape_controls
+
+                message = escape_controls(message)
+            parser.error(f"cannot list profiles: {message}")
+        if not is_terminal:
+            for name, _, _ in rows:
+                print(name)
+            return 0
+        print_table(("NAME", "CERTS", "STATUS"), rows, right_align=("CERTS",), status_colors={
+            "valid": "green", "invalid": "red",
+        })
+        for warning in warnings:
+            print(f"sbx: WARNING: {warning}", file=sys.stderr)
+        return 2 if warnings else 0
 
     verb = sys.argv[1] if len(sys.argv) > 1 else None
     if verb in ("ls", "stop", "rm"):

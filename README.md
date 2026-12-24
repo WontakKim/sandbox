@@ -208,9 +208,11 @@ If you set only `default_profile`, `sbx --no-profile .` keeps a managed Ubuntu d
 
 ## Check local CA profiles
 
-`sbx profiles` validates local profiles and prints one name per line, without starting Container, displaying certificates or adding trust. No profiles means no output. If any profile is invalid, fix the reported problem and rerun the command. To open a directory named `profiles`, use `sbx ./profiles` or `sbx -- profiles`.
+Run `sbx profiles` to check local CA profiles without starting Container, displaying certificates or adding trust. In a terminal, `NAME`, `CERTS` and `STATUS` show each profile, its public CA count and whether it passed. An `invalid` profile shows `?` for the count. Check the warning on stderr, fix the problem and rerun the command. With no profiles, only the header appears.
 
-Only use public CA certificates whose source you have verified. A successful check does not establish that a CA is trustworthy. Never put private keys, credentials or other files in a profile.
+If any profile is invalid, `sbx profiles` exits with status 2. When you pipe or redirect stdout, you get one name per line if all profiles pass and no output if any fail or none exist. To open a directory named `profiles`, use `sbx ./profiles` or `sbx -- profiles`.
+
+`valid` means the local directory structure, ownership, permissions and CA certificate type passed the checks below. It doesn't check expiration, test a TLS connection or establish that a CA is trustworthy. Only use public CA certificates whose source you have verified. Never put private keys, credentials or other files in a profile.
 
 - Put one or more `.crt` files in `~/.sandbox/profiles/company/certs/`, one PEM CA certificate per file. Replace `company` with up to 63 lowercase ASCII letters, digits or internal hyphens. Command names, `ubuntu`, `claude`, `codex` and names starting with `sbx-` are reserved.
 - Start filenames with a letter or digit and use only ASCII letters, digits, dots, underscores and hyphens. Names must differ by more than case. Use regular files, not links. You must own the files and directories from `~/.sandbox` down; group and others must not have write permission.

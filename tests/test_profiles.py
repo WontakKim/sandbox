@@ -1,4 +1,5 @@
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
+import io
 import os
 import shutil
 import ssl
@@ -9,6 +10,11 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from rich.color import Color
+from rich.console import Console
+from rich.text import Text
+
+import sbx
 from sbx.profiles import capture_profile, validate_certificate_names
 
 
@@ -313,6 +319,125 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(original.certificates, (("root.crt", CA),))
         self.assertEqual(combined.certificates, (("another.crt", windows), ("root.crt", CA)))
 
+    def terminal_profiles(self, **environment):
+        with (
+            patch.dict(os.environ, {"HOME": str(self.home), "PATH": str(self.root),
+                                    "TERM": "xterm", "COLUMNS": "80", **environment}, clear=True),
+            patch("sys.argv", ["sbx", "profiles"]),
+            redirect_stdout(io.StringIO()) as output, patch.object(output, "isatty", return_value=True),
+            redirect_stderr(io.StringIO()) as errors,
+        ):
+            try:
+                code = sbx.main()
+            except SystemExit as error:
+                code = error.code
+        return code, output.getvalue(), errors.getvalue()
+
+    def test_terminal_empty_inventory_shows_only_bold_headers(self):
+        code, output, errors = self.terminal_profiles()
+        self.assertEqual((code, errors), (0, ""))
+        self.assertFalse(self.profiles.parent.exists())
+        table = Text.from_ansi(output)
+        self.assertEqual(table.plain.split(), ["NAME", "CERTS", "STATUS"])
+        for label in table.plain.split():
+            self.assertTrue(table.get_style_at_offset(Console(), table.plain.index(label)).bold, label)
+
+    def test_terminal_counts_valid_certificates_and_right_aligns_the_totals(self):
+        certs = self.create_profile("company")
+        for number in range(9):
+            (certs / f"extra-{number}.crt").write_bytes(CA)
+        self.create_profile("branch")
+        (self.profiles.parent / "config.toml").write_text("broken = [")
+        code, output, errors = self.terminal_profiles()
+        self.assertEqual((code, errors), (0, ""))
+        table = Text.from_ansi(output)
+        header, *rows = table.plain.splitlines()
+        for row, name, count in zip(rows, ("branch", "company"), ("1", "10"), strict=True):
+            self.assertEqual(row.split(), [name, count, "valid"])
+            self.assertEqual(row.index(count) + len(count), header.index("CERTS") + len("CERTS"))
+            self.assertEqual(row.index("valid"), header.index("STATUS"))
+        style = table.get_style_at_offset(Console(), table.plain.index("valid"))
+        self.assertEqual(style.color.number, Color.parse("green").number)
+        code, plain, errors = self.terminal_profiles(NO_COLOR="1")
+        self.assertEqual((code, errors), (0, ""))
+        self.assertEqual(plain.splitlines(), table.plain.splitlines())
+
+    def test_terminal_mixed_inventory_reports_each_failure_without_hiding_valid_profiles(self):
+        (self.create_profile("empty") / "root.crt").unlink()
+        (self.create_profile("leaf") / "second.crt").write_bytes(LEAF)
+        self.create_profile("office")
+        (self.profiles / "alias").symlink_to("office")
+        code, output, errors = self.terminal_profiles()
+        self.assertEqual(code, 2)
+        table = Text.from_ansi(output)
+        self.assertEqual([line.split() for line in table.plain.splitlines()], [
+            ["NAME", "CERTS", "STATUS"],
+            ["alias", "?", "invalid"],
+            ["empty", "?", "invalid"],
+            ["leaf", "?", "invalid"],
+            ["office", "1", "valid"],
+        ])
+        style = table.get_style_at_offset(Console(), table.plain.index("invalid"))
+        self.assertEqual(style.color.number, Color.parse("red").number)
+        self.assertEqual(errors.count("WARNING"), 3)
+        self.assertIn("alias", errors)
+        self.assertRegex(errors, r"empty.*certs/")
+        self.assertRegex(errors, r"leaf.*second\.crt.*public PEM CA certificate")
+        self.assertNotIn("MIIBP", output + errors)
+        self.assertNotIn("CERTIFICATE", output + errors)
+        result = self.launch("profiles")
+        self.assertEqual((result.returncode, result.stdout), (2, ""))
+
+    def test_terminal_ambiguous_profile_is_not_advertised_as_valid(self):
+        self.create_profile()
+        self.create_profile("office")
+        listdir = os.listdir
+
+        # A case-sensitive volume can list both spellings.
+        def with_alias(directory):
+            entries = listdir(directory)
+            return [*entries, "Company"] if "company" in entries else entries
+
+        with patch("os.listdir", with_alias):
+            with self.assertRaisesRegex(ValueError, "ambiguous"):
+                capture_profile("company")
+            code, output, errors = self.terminal_profiles(NO_COLOR="1")
+        self.assertEqual(code, 2)
+        self.assertEqual([line.split() for line in output.splitlines()[1:]], [
+            ["Company", "?", "invalid"], ["company", "?", "invalid"], ["office", "1", "valid"],
+        ])
+        self.assertIn("ambiguous", errors)
+
+    def test_terminal_unsafe_names_are_literal_and_certificate_data_stays_private(self):
+        self.create_profile("   ")
+        self.create_profile("[red]bad\x1b[2J\n\u202e")
+        (self.create_profile("files") / "[blue]\r'files'.pem").write_bytes(CA)
+        (self.create_profile("key") / "extra.crt").write_bytes(b"-----BEGIN PRIVATE KEY-----\nsecret-data")
+        code, output, errors = self.terminal_profiles(NO_COLOR="1")
+        self.assertEqual(code, 2)
+        self.assertEqual(output.count("\n"), 5)
+        self.assertEqual(errors.count("WARNING"), 4)
+        self.assertIn("[red]bad", output)
+        self.assertEqual(errors.count("[red]bad"), 1)
+        self.assertTrue(output.splitlines()[1].split("?")[0].strip(), "invisible profile name")
+        self.assertIn("[blue]", errors)
+        self.assertRegex(errors, "files.*unsafe certificate filename")
+        self.assertIn("extra.crt", errors)
+        for text in (output, errors):
+            self.assertTrue(text.replace("\n", "").isprintable())
+            self.assertNotIn("PRIVATE KEY", text)
+            self.assertNotIn("secret-data", text)
+
+    def test_terminal_unsafe_root_fails_without_rows_or_raw_controls(self):
+        self.create_profile()
+        self.profiles.parent.chmod(0o777)
+        home = self.home.rename(self.root / "unsafe\x1b[2J\npath")
+        code, output, errors = self.terminal_profiles(HOME=str(home), NO_COLOR="1")
+        self.assertEqual((code, output), (2, ""))
+        self.assertIn("not writable", errors)
+        self.assertNotIn("\x1b", errors)
+        self.assertNotIn("\npath", errors)
+
     def test_lists_only_names_without_launch_defaults_or_runtime(self):
         names = ["z-9", "a" * 63, "1"]
         for name in names:
@@ -342,6 +467,13 @@ class ProfileTests(unittest.TestCase):
         result = self.launch("--help")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("profiles", result.stdout)
+
+    def test_profiles_help_explains_the_local_check_and_redirected_output(self):
+        result = self.launch("profiles", "--help")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        help_text = " ".join(result.stdout.lower().split())
+        self.assertIn("local ca profiles", help_text)
+        self.assertIn("one name per line", help_text)
 
     def test_profiles_does_not_forward_arguments(self):
         (self.root / "profiles").mkdir()

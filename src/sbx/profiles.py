@@ -1,4 +1,5 @@
 import base64
+from collections import Counter
 from collections.abc import Iterator
 from contextlib import contextmanager, ExitStack
 from dataclasses import dataclass, field
@@ -106,16 +107,30 @@ def capture_profile(name: str) -> Profile:
         return _capture_profile(profiles, name)
 
 
-def list_profiles() -> list[str]:
+def get_profile_inventory(*, include_invalid: bool) -> tuple[list[tuple[str, str, str]], list[str]]:
     with ExitStack() as stack:
         try:
             profiles = stack.enter_context(open_profiles())
         except FileNotFoundError:
-            return []
+            return [], []
         names = sorted(os.listdir(profiles))
+        spellings = Counter(map(str.casefold, names))
+        rows = []
+        warnings = []
         for name in names:
             try:
-                _capture_profile(profiles, name)
+                if include_invalid and spellings[name] > 1:
+                    raise ValueError("ambiguous profile name: names must differ by more than case")
+                profile = _capture_profile(profiles, name)
             except (OSError, ValueError) as error:
-                raise ValueError(f"profile {name!a}: {error}") from None
-        return names
+                cause = str(error)
+                if not include_invalid:
+                    raise ValueError(f"profile {name!a}: {cause}") from None
+                if not cause.startswith(("invalid name ", "reserved name: ", "profile ")):
+                    cause = f"profile {name!a}: {cause}"
+                warnings.append(cause)
+                display_name = ascii(name) if " " in name or not name.isascii() else name
+                rows.append((display_name, "?", "invalid"))
+            else:
+                rows.append((name, str(len(profile.certificates)), "valid"))
+        return rows, warnings
