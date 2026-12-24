@@ -38,7 +38,7 @@ class LifecycleTests(unittest.TestCase):
         with patch("sys.argv", ["sbx", *args, str(self.workspace)]):
             return sbx.main()
 
-    def test_stock_disposable_reports_setup_before_guest_and_removal_afterwards(self):
+    def test_default_disposable_reports_managed_setup_before_guest_and_removal_afterwards(self):
         at_guest = []
 
         def observe(args):
@@ -52,10 +52,10 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(self.launch("-e"), 37)
         start, = at_guest
         self.assertIn("[+] Running 3/3 (ephemeral)", start)
-        self.assertNotRegex(start, "Remov|Stopping|Building")
-        self.assertRegex(start, r"(?s)✔ Sandbox +ubuntu:24\.04 +Created.*✔ Sandbox +ubuntu:24\.04 +Started")
+        self.assertNotRegex(start, "Remov|Stopping")
+        self.assertRegex(start, r"(?s)Building ubuntu.*FINISHED.*✔ Sandbox +ubuntu +Created.*✔ Sandbox +ubuntu +Started")
         self.assertRegex(start, r"✔ Network +gateway +Ready +\d+\.\ds *\n\Z")
-        self.assertRegex(self.errors.getvalue()[len(start):], r"✔ Sandbox +ubuntu:24\.04 +Removed +\d+\.\ds")
+        self.assertRegex(self.errors.getvalue()[len(start):], r"✔ Sandbox +ubuntu +Removed +\d+\.\ds")
         self.assertEqual(self.output.getvalue(), "")
 
     def test_new_and_retained_sandbox_report_only_measured_work_before_guest(self):

@@ -48,7 +48,9 @@ def parse_port(value: str) -> int:
     return int(value)
 
 
-def add_profile_options(parser: argparse.ArgumentParser) -> None:
+def add_selection_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--no-config", dest="use_config", action="store_false",
+                        help="ignore ~/.sandbox/config.yaml and legacy config.toml; cannot be used with --profile")
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument(
         "-p", "--profile", action="append",
@@ -56,7 +58,7 @@ def add_profile_options(parser: argparse.ArgumentParser) -> None:
              "first ordinary build of a directly selected claude or codex image, never for parents or user recipes",
     )
     selection.add_argument("--no-profile", dest="profile", action="append_const", const=None,
-                           help="clear default_profile from ~/.sandbox/config.toml for this command")
+                           help="use the ordinary image without a CA profile (default)")
 
 
 def list_images() -> int:
@@ -151,12 +153,12 @@ def _run() -> int:
     elif verb == "build":
         parser = ArgumentParser(
             prog="sbx build", allow_abbrev=False,
-            description="Build the named image. A selected CA profile reuses the ordinary build if available.",
+            description="Build the named image, not default_image. A selected CA profile reuses the ordinary build if available.",
         )
         parser.add_argument("image", help="packaged or trusted local image name")
-        add_profile_options(parser)
+        add_selection_options(parser)
         options = parser.parse_args(sys.argv[2:])
-        image, profile = resolve_selection(options.image, options.profile, parser.error)
+        image, profile = resolve_selection(options.image, options.profile, parser.error, use_config=options.use_config)
         try:
             definition = load_build_definition(image)
         except (OSError, ValueError) as error:
@@ -169,8 +171,8 @@ def _run() -> int:
                 "sbx DIRECTORY is now persistent by default. With no configuration it means\n"
                 "sbx ubuntu DIRECTORY. The last confirmed exit stops the VM, but its disk\n"
                 "can retain credentials. All modes share your writable checkout.\n\n"
-                "Command-line choices override default_image and default_profile.\n"
-                "A profile without an image selects managed Ubuntu."
+                "A command-line image overrides default_image. If neither is set,\n"
+                "both launch modes use managed Ubuntu."
             ),
             epilog=(
                 "Commands:\n"
@@ -188,10 +190,10 @@ def _run() -> int:
                 "First-use builds need DNS and HTTP for Ubuntu, HTTPS for agent downloads."
             ),
         )
-        add_profile_options(parser)
+        add_selection_options(parser)
         parser.add_argument(
             "--ephemeral", "-e", action="count", default=0,
-            help="use a disposable VM; stock Ubuntu Bash only when no image or profile is selected",
+            help="use a disposable VM with the same image selection as a persistent launch",
         )
         parser.add_argument(
             "--publish", action="append", type=parse_port, metavar="PORT", default=[],
@@ -213,7 +215,7 @@ def _run() -> int:
             parser.error(f"reserved command: {directory}; use ./{directory} for a directory")
         return launch(
             directory, options.image, options.profile, options.publish,
-            is_ephemeral=bool(options.ephemeral), on_error=parser.error,
+            is_ephemeral=bool(options.ephemeral), use_config=options.use_config, on_error=parser.error,
         )
 
     container = get_container(should_prepare=verb != "ls")

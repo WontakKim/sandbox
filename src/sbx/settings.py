@@ -4,9 +4,11 @@ import os
 from pathlib import Path
 import re
 import stat
-import tomllib
+
+import yaml
 
 
+MAX_CONFIG_BYTES = 64 * 1024
 BUILTIN_IMAGES = ("ubuntu", "claude", "codex")
 MANAGEMENT_VERBS = ("images", "profiles", "build", "ls", "shell", "stop", "rm")
 
@@ -53,38 +55,78 @@ def open_private_directory(
         os.close(directory)
 
 
+class ConfigLoader(yaml.SafeLoader):
+    def compose_node(self, parent, index):
+        event = self.peek_event()
+        if event.anchor is not None or event.tag is not None:
+            raise yaml.YAMLError("tags, anchors and aliases are not supported")
+        node = super().compose_node(parent, index)
+        if node.tag == "tag:yaml.org,2002:bool" and node.value not in ("true", "false"):
+            raise yaml.YAMLError("expected true or false")
+        return node
+
+    def construct_mapping(self, node, deep=False):
+        mapping = {}
+        for key, value in node.value:
+            if key.tag != "tag:yaml.org,2002:str" or key.value in mapping:
+                raise yaml.YAMLError("expected unique string keys")
+            mapping[key.value] = self.construct_object(value, deep=deep)
+        return mapping
+
+    def get_single_data(self):
+        # An empty file has no node; an explicit YAML null is not a mapping.
+        node = self.get_single_node()
+        return {} if node is None else self.construct_document(node)
+
+
+def parse_defaults(data: bytes) -> dict[str, str]:
+    try:
+        defaults = yaml.load(data.decode("utf-8"), Loader=ConfigLoader)
+    except (yaml.YAMLError, ValueError, OverflowError, RecursionError):
+        raise ValueError("expected valid UTF-8 YAML with unique string keys and no tags or aliases") from None
+    if not isinstance(defaults, dict) or defaults.keys() - {"default_image"}:
+        raise ValueError("expected a mapping with only the optional default_image setting")
+    if "default_image" in defaults:
+        image = defaults["default_image"]
+        if not isinstance(image, str):
+            raise ValueError("expected a string for default_image")
+        if image not in BUILTIN_IMAGES:
+            try:
+                validate_user_name(image)
+            except ValueError:
+                raise ValueError("invalid name for default_image") from None
+    return defaults
+
+
 def load_defaults() -> dict[str, str]:
     def open_file(path: str, flags: int) -> int:
         return os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=root)
 
     with ExitStack() as stack:
         try:
-            # Another first launch can create state/ while we read config.toml.
+            # Another first launch can create state/ while we read the defaults.
             root = stack.enter_context(open_private_directory(Path.home() / ".sandbox", check_entries=False))
-            info = os.stat("config.toml", dir_fd=root, follow_symlinks=False)
+            try:
+                os.stat("config.toml", dir_fd=root, follow_symlinks=False)
+            except FileNotFoundError:
+                info = os.stat("config.yaml", dir_fd=root, follow_symlinks=False)
+            else:
+                raise ValueError("migrate ~/.sandbox/config.toml manually to config.yaml and move the old file aside")
         except FileNotFoundError:
             return {}
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-            raise ValueError("config.toml must be a regular file without links")
-        validate_private_permissions("config.toml", info)
+            raise ValueError("config.yaml must be a regular file without links")
+        if info.st_uid != os.getuid() or info.st_mode & 0o077:
+            raise ValueError("config.yaml must be owned by you and private; use chmod 600 ~/.sandbox/config.yaml")
         version = get_file_version(info)
-        with open("config.toml", "rb", opener=open_file) as file:
+        with open("config.yaml", "rb", opener=open_file) as file:
             if get_file_version(os.fstat(file.fileno())) != version:
-                raise ValueError("config.toml changed during capture; retry")
-            try:
-                defaults = tomllib.load(file)
-            except (ValueError, RecursionError):
-                raise ValueError("expected valid UTF-8 TOML") from None
-        current = os.stat("config.toml", dir_fd=root, follow_symlinks=False)
+                raise ValueError("config.yaml changed during capture; retry")
+            data = file.read(MAX_CONFIG_BYTES + 1)
+            if len(data) > MAX_CONFIG_BYTES:
+                raise ValueError("config.yaml exceeds 64 KiB")
+            defaults = parse_defaults(data)
+        current = os.stat("config.yaml", dir_fd=root, follow_symlinks=False)
         if get_file_version(current) != version:
-            raise ValueError("config.toml changed during capture; retry")
-    for key, name in defaults.items():
-        if key not in ("default_image", "default_profile") or not isinstance(name, str):
-            raise ValueError("expected default_image and/or default_profile names")
-        if key == "default_image" and name in BUILTIN_IMAGES:
-            continue
-        try:
-            validate_user_name(name)
-        except ValueError:
-            raise ValueError(f"invalid name for {key}") from None
+            raise ValueError("config.yaml changed during capture; retry")
     return defaults

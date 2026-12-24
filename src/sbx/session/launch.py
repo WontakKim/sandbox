@@ -16,21 +16,21 @@ from .verification import recheck_workspace, resolve_workspace
 
 def resolve_selection(
     image: str | None, profiles: list[str | None] | None, on_error: Callable[[str], Never],
-    *, persistent_workspace: Path | None = None,
-) -> tuple[str | None, Profile | None]:
+    *, use_config: bool, persistent_workspace: Path | None = None,
+) -> tuple[str, Profile | None]:
     if profiles and len(profiles) > 1:
         on_error("specify a profile option only once")
+    profile_name = profiles[0] if profiles else None
+    if not use_config and profile_name is not None:
+        on_error("--no-config cannot be combined with --profile")
     try:
-        defaults = load_defaults()
+        defaults = load_defaults() if use_config else {}
     except (OSError, ValueError) as error:
-        on_error(f"cannot load ~/.sandbox/config.toml: {error}")
-    profile_name = profiles[0] if profiles else defaults.get("default_profile")
+        on_error(f"cannot load ~/.sandbox/config.yaml: {error}")
     if image is None:
-        image = defaults.get("default_image")
+        image = defaults.get("default_image", "ubuntu")
     if profile_name is None:
         return image, None
-    if image is None:
-        image = "ubuntu"
     try:
         return image, capture_profile(profile_name)
     except (OSError, ValueError) as error:
@@ -56,15 +56,13 @@ def get_container(*, should_prepare: bool = True) -> Path:
 
 def launch(
     directory: str, image: str | None, profiles: list[str | None] | None, ports: list[int],
-    *, is_ephemeral: bool, on_error: Callable[[str], Never],
+    *, is_ephemeral: bool, use_config: bool, on_error: Callable[[str], Never],
 ) -> int:
     workspace, identity = resolve_workspace(directory, on_error)
     image, profile = resolve_selection(
-        image, profiles, on_error, persistent_workspace=None if is_ephemeral else workspace,
+        image, profiles, on_error, use_config=use_config, persistent_workspace=None if is_ephemeral else workspace,
     )
-    if image is None and not is_ephemeral:
-        image = "ubuntu"
-    if image is not None and image not in BUILTIN_IMAGES:
+    if image not in BUILTIN_IMAGES:
         try:
             if not has_user_image_record(image):
                 name = profile.name if profile else None

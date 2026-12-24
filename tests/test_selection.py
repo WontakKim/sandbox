@@ -1,8 +1,9 @@
 from contextlib import chdir, redirect_stderr, redirect_stdout
 import io
 import os
-import tomllib
 from unittest.mock import patch
+
+import yaml
 
 from test_build import UBUNTU
 from test_launch import LaunchCase
@@ -13,22 +14,62 @@ from test_trust import TrustCase
 class SelectionTests(LaunchCase, TrustCase):
     def setUp(self):
         super().setUp()
-        self.config = self.home / ".sandbox/config.toml"
+        self.config = self.home / ".sandbox/config.yaml"
+
+    def write_config(self, text):
+        self.config.write_text(text)
+        self.config.chmod(0o600)
 
     def test_help_explains_defaults_even_if_config_is_broken(self):
-        self.config.write_text("private-marker = [")
+        self.write_config("private-marker: [")
         for args in [("--help",), ("build", "--help")]:
             with self.subTest(args=args), redirect_stdout(io.StringIO()) as output:
                 with self.assertRaises(SystemExit) as help_exit:
                     self.launch(*args)
                 self.assertEqual(help_exit.exception.code, 0)
-                for term in ("--profile", "--no-profile", "config.toml", "default_profile", "pinned", "parents"):
+                for term in ("--profile", "--no-profile", "--no-config", "config.yaml", "default_image", "pinned", "parents"):
                     self.assertIn(term, output.getvalue())
                 self.assertNotIn("private-marker", output.getvalue())
         self.assertEqual(self.calls, [])
 
+    def test_legacy_config_requires_manual_migration_even_with_yaml_or_cli_overrides(self):
+        legacy = self.home / ".sandbox/config.toml"
+        legacy.write_text('default_image = "private-marker"')
+        for has_yaml in (False, True):
+            if has_yaml:
+                self.write_config("default_image: codex")
+            for args in [("build", "ubuntu"), ("-e", "ubuntu", self.workspace)]:
+                with self.subTest(has_yaml=has_yaml, args=args), redirect_stderr(io.StringIO()) as errors:
+                    with self.assertRaises(SystemExit):
+                        self.launch(*args)
+                    for term in ("config.toml", "config.yaml", "migrate", "manually"):
+                        self.assertIn(term, errors.getvalue())
+                    self.assertNotIn("private-marker", errors.getvalue())
+                    self.assertEqual(legacy.read_text(), 'default_image = "private-marker"')
+                    if has_yaml:
+                        self.assertEqual(self.config.read_text(), "default_image: codex")
+                    else:
+                        self.assertFalse(self.config.exists())
+        self.assertEqual(self.calls, [])
+
+    def test_no_config_ignores_defaults_and_preserves_an_explicit_image(self):
+        self.write_config("default_image: claude")
+        self.assertEqual(self.launch("-e", self.workspace, "--no-config"), 37)
+        self.write_config("private-marker: [")
+        self.assertEqual(self.launch("--no-config", "-e", "codex", self.workspace), 37)
+        self.assertEqual(self.commands, [["/bin/bash"], ["codex"]])
+        self.assertEqual([ref for _, ref in self.tags], [UBUNTU, "sbx/codex:latest"])
+
+    def test_no_config_skips_yaml_and_legacy_defaults_for_build(self):
+        self.write_config("private-marker: [")
+        self.assertEqual(self.build("ubuntu", "--no-config"), 0)
+        (self.home / ".sandbox/config.toml").write_text('default_profile = "company"')
+        self.assertEqual(self.build("--no-config", "codex"), 0)
+        self.assertEqual([ref for _, ref in self.tags], [UBUNTU, "sbx/codex:latest"])
+        self.assertEqual(len(self.builds), 2)
+
     def test_disposable_default_image_yields_to_an_explicit_image(self):
-        self.config.write_text('default_image = "codex"')
+        self.write_config("default_image: codex")
         self.assertEqual(self.launch(self.workspace, "--ephemeral"), 37)
         self.assertEqual(self.launch("--ephemeral", "ubuntu", self.workspace), 37)
         self.assertEqual(self.commands, [["codex"], ["/bin/bash"]])
@@ -36,7 +77,7 @@ class SelectionTests(LaunchCase, TrustCase):
     def test_short_ephemeral_keeps_the_profile_with_an_explicit_or_default_image(self):
         self.expected_downloads["sbx/codex"] = CA
         self.assertEqual(self.launch("-e", "codex", "-p", "company", self.workspace), 37)
-        self.config.write_text('default_image = "codex"')
+        self.write_config("default_image: codex")
         self.assertEqual(self.launch("-p", "company", self.workspace, "-e"), 37)
         self.assertEqual(list(self.contexts[-1][1].values()), [CA])
         variant = self.builds[-1][0]
@@ -44,10 +85,10 @@ class SelectionTests(LaunchCase, TrustCase):
         self.assertEqual(self.commands, [["codex"], ["codex"]])
         self.assertEqual(self.deleted, [name for name, _, _ in self.created])
 
-    def test_build_applies_default_profile_only_to_requested_final_image(self):
-        self.config.write_text('default_image = "other"\ndefault_profile = "company"')
+    def test_build_applies_explicit_profile_only_to_requested_final_image(self):
+        self.write_config("default_image: other")
         self.expected_downloads["sbx/claude"] = CA
-        self.assertEqual(self.build("claude"), 0)
+        self.assertEqual(self.build("claude", "-p", "company"), 0)
         (base, _), (agent, _), (_, recipe) = self.builds
         self.assertEqual(self.tags, [(base, UBUNTU), (agent, "sbx/claude:latest")])
         self.assertEqual([list(files.values()) for _, files in self.contexts], [[], [], [CA]])
@@ -56,27 +97,22 @@ class SelectionTests(LaunchCase, TrustCase):
         self.assertEqual(len(self.builds), 4)
         self.assertEqual(self.tags[-1], (self.builds[-1][0], "sbx/claude:latest"))
 
-    def test_launch_profile_only_default_and_clear_with_default_image(self):
-        self.config.write_text('default_profile = "company"')
-        self.assertEqual(self.launch("--ephemeral", self.workspace), 37)
-        self.config.write_text('default_image = "claude"\ndefault_profile = "company"')
+    def test_launch_explicit_profile_with_and_without_default_image(self):
+        self.assertEqual(self.launch("--ephemeral", "-p", "company", self.workspace), 37)
+        self.write_config("default_image: claude")
         self.expected_downloads["sbx/claude"] = CA
-        self.assertEqual(self.launch(self.workspace, "--ephemeral"), 37)
+        self.assertEqual(self.launch(self.workspace, "--ephemeral", "-p", "company"), 37)
         self.assertEqual(self.launch("--ephemeral", "--no-profile", self.workspace), 37)
         (_, _), (trusted_base, _), (agent, _), (trusted_agent, _) = self.builds
         self.assertEqual([stage for _, _, stage in self.created], [trusted_base, trusted_agent, agent])
 
-    def test_missing_defaults_fail_before_runtime_unless_overridden(self):
-        self.config.write_text('default_image = "missing"')
+    def test_missing_default_image_fails_before_runtime_unless_overridden(self):
+        self.write_config("default_image: missing")
         with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             self.launch("--ephemeral", self.workspace)
-        self.config.write_text('default_profile = "missing"')
-        for args in [("build", "ubuntu"), ("--ephemeral", self.workspace)]:
-            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
-                self.launch(*args)
         self.assertEqual(self.calls, [])
         self.assertEqual(self.build("ubuntu", "-p", "company"), 0)
-        self.assertEqual(self.launch("--profile", "company", "--ephemeral", self.workspace), 37)
+        self.assertEqual(self.launch("--profile", "company", "--ephemeral", "ubuntu", self.workspace), 37)
         self.assertEqual(len(self.builds), 2)
         self.assertEqual(self.created[0][2], self.builds[1][0])
 
@@ -86,29 +122,53 @@ class SelectionTests(LaunchCase, TrustCase):
             with self.subTest(args=args), redirect_stderr(io.StringIO()) as errors:
                 with self.assertRaises(SystemExit):
                     self.launch(*args)
-                self.assertIn("config.toml", errors.getvalue())
+                self.assertIn("config.yaml", errors.getvalue())
                 self.assertNotIn("private-marker", errors.getvalue())
         self.assertEqual(self.calls, [])
 
     def test_malformed_config_is_never_ignored_or_echoed(self):
-        for data in (b"private-marker = [", b"private-marker = '\xff'", b"private-marker = 1\nprivate-marker = 2"):
+        for data in (
+            b"private-marker: [", b"private-marker: '\xff'", b'default_image = "ubuntu"',
+            b"default_image: ubuntu\n---\ndefault_image: codex", b"[" * 2000,
+        ):
             with self.subTest(data=data):
                 self.config.write_bytes(data)
+                self.config.chmod(0o600)
                 self.assert_invalid_config()
 
-    def test_only_valid_image_and_profile_names_are_settings_even_with_cli_overrides(self):
+    def test_only_valid_image_names_are_settings_even_with_cli_overrides(self):
         for text in (
-            'private-marker = "ubuntu"', '[private-marker]', 'default_image = 1',
-            'default_image = "../private-marker"', 'default_image = "ls"', 'default_image = ""',
-            'default_profile = ["company"]', 'default_profile = "ubuntu"', 'default_profile = "sbx-private-marker"',
+            'default_profile = "company"', 'default_profile: company', 'private-marker: ubuntu',
+            '[private-marker]', 'null', 'default_image: 1', 'default_image: false', 'default_image: null',
+            'default_image: [codex]', 'default_image: {}', 'default_image: "../private-marker"',
+            'default_image: ls', 'default_image: sbx-private-marker', 'default_image: ""',
+            'default_image: ubuntu\n"default_image": codex',
         ):
             with self.subTest(text=text):
-                self.config.write_text(text)
+                self.write_config(text)
                 self.assert_invalid_config()
+
+    def test_tags_and_aliases_cannot_change_the_interpretation_of_defaults(self):
+        for text in (
+            "default_image: !!str codex", "!!str default_image: codex", "!!map {default_image: ubuntu}",
+            "default_image: ! codex", "default_image: !!str []", "default_image: !private-marker codex",
+            "default_image: &name codex", "&name default_image: *name", "&root {default_image: *root}",
+        ):
+            with self.subTest(text=text):
+                self.write_config(text)
+                self.assert_invalid_config()
+
+    def test_config_is_limited_to_64_kib_even_for_comments(self):
+        data = "default_image: codex\n#".ljust(64 * 1024, "x")
+        self.write_config(data)
+        self.assertEqual(self.launch("-e", self.workspace), 37)
+        self.assertEqual(self.commands, [["codex"]])
+        self.write_config(data + "x")
+        self.assert_invalid_config()
 
     def test_config_requires_private_ownership_and_regular_unlinked_input(self):
         self.config.touch()
-        for mode in (0o620, 0o602):
+        for mode in (0o620, 0o602, 0o640, 0o604, 0o644, 0o611):
             with self.subTest(mode=mode):
                 self.config.chmod(mode)
                 self.assert_invalid_config()
@@ -137,35 +197,37 @@ class SelectionTests(LaunchCase, TrustCase):
         self.assert_invalid_config()
         self.assertEqual(set(os.listdir("/dev/fd")), descriptors)
 
-    def test_replacement_while_opening_config_rejects_even_valid_new_toml(self):
+    def test_replacement_while_opening_config_rejects_even_valid_new_yaml(self):
         original_open = os.open
 
         def replace_before_open(path, flags, *args, **kwargs):
-            if os.path.basename(path) == "config.toml":
+            if os.path.basename(path) == "config.yaml":
                 replacement = self.home / "replacement"
-                replacement.write_text('default_image = "codex"')
+                replacement.write_text("default_image: codex")
+                replacement.chmod(0o600)
                 replacement.replace(self.config)
             return original_open(path, flags, *args, **kwargs)
 
-        self.config.touch()
+        self.write_config("")
         with patch("os.open", side_effect=replace_before_open):
             self.assert_invalid_config()
-        self.assertEqual(self.config.read_text(), 'default_image = "codex"')
+        self.assertEqual(self.config.read_text(), "default_image: codex")
 
     def test_changes_during_config_capture_are_not_treated_as_missing_defaults(self):
-        load = tomllib.load
+        load = yaml.load
 
-        def change_during_parse(file):
-            defaults = load(file)
+        def change_during_parse(*args, **kwargs):
+            defaults = load(*args, **kwargs)
             if replace:
                 self.config.unlink()
+                self.config.touch(mode=0o600)
             with self.config.open("a") as changed:
                 changed.write("# changed\n")
             return defaults
 
-        self.config.touch()
+        self.write_config("")
         for replace in (False, True):
-            with self.subTest(replace=replace), patch("tomllib.load", side_effect=change_during_parse):
+            with self.subTest(replace=replace), patch("yaml.load", side_effect=change_during_parse):
                 self.assert_invalid_config()
 
     def test_first_startup_can_create_state_while_another_reads_missing_config(self):
@@ -189,7 +251,7 @@ class SelectionTests(LaunchCase, TrustCase):
         for flags in [
             ("-p",), ("--profile=",), ("--prof", "company"), ("--profile", "missing"),
             ("-p", "company", "--no-profile"), ("--no-profile", "--no-profile"),
-            ("--profile", "company", "-p", "company"),
+            ("--profile", "company", "-p", "company"), ("--no-config", "-p", "company"),
         ]:
             for args in [("build", "ubuntu"), ("ubuntu", self.workspace, "--ephemeral")]:
                 with self.subTest(flags=flags, args=args), redirect_stderr(io.StringIO()):

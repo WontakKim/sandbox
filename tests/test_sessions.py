@@ -296,25 +296,47 @@ class SessionTests(unittest.TestCase):
         self.wait_for_publication(port, False)
 
     def test_default_image_without_profile_resumes_named_disk(self):
-        self.create_profile()
-        config = self.home / ".sandbox/config.toml"
-        config.write_text('default_image = "codex"')
+        config = self.home / ".sandbox/config.yaml"
+        config.parent.mkdir(mode=0o700)
+        config.write_text("default_image: codex")
+        config.chmod(0o600)
         self.assertEqual(self.cli(self.workspace), 0)
         self.assertEqual(self.cli("codex", self.workspace), 0)
-        config.write_text('default_image = "codex"\ndefault_profile = "company"')
         self.assertEqual(self.cli("--no-profile", self.workspace), 0)
         self.assertEqual(len(self.calls("create")), 1)
         name = self.calls("start")[0][1]
         self.assertEqual(self.container.guest_commands, [(name, ["codex"])] * 3)
 
-    def test_default_profile_uses_matching_ubuntu_disk_separate_from_unprofiled(self):
+    def test_no_config_resumes_its_ubuntu_disk_even_during_migration(self):
+        self.assertEqual(self.cli("--no-config", "ubuntu", self.workspace), 0)
+        (self.home / ".sandbox/config.toml").write_text('default_image = "codex"')
+        self.assertEqual(self.cli("--no-config", self.workspace), 0)
+        first, resumed = self.calls("start")
+        self.assertEqual(resumed, first)
+        self.assertEqual(len(self.calls("create")), 1)
+
+    def test_management_works_with_legacy_or_broken_defaults(self):
+        for filename in ("config.toml", "config.yaml"):
+            with self.subTest(filename=filename):
+                self.assertEqual(self.cli(self.workspace), 0)
+                name = self.calls("start")[-1][1]
+                config = self.home / ".sandbox" / filename
+                config.write_text("private-marker: [")
+                config.chmod(0o600)
+                self.assertEqual(self.cli("ls"), 0)
+                self.assert_inventory_row(name, "stopped", 0)
+                self.assertNotIn("private-marker", self.output.getvalue() + self.errors.getvalue())
+                self.assertEqual(self.cli("stop", name), 0)
+                self.confirm("rm", name)
+                self.assertEqual(self.calls("delete")[-1], ["delete", name])
+                config.unlink()
+
+    def test_explicit_profile_uses_matching_ubuntu_disk_separate_from_unprofiled(self):
         self.create_profile()
-        config = self.home / ".sandbox/config.toml"
-        config.write_text('default_profile = "company"')
-        self.assertEqual(self.cli(self.workspace), 0)
+        self.assertEqual(self.cli("-p", "company", self.workspace), 0)
         self.assertEqual(self.cli("ubuntu", self.workspace, "--no-profile"), 0)
         self.assertEqual(self.cli("--no-profile", self.workspace), 0)
-        config.write_text("")
+        (self.home / ".sandbox/config.yaml").touch(mode=0o600)
         self.assertEqual(self.cli(self.workspace), 0)
         base, variant = self.calls("build")
         trusted, ordinary = self.calls("create")
@@ -327,24 +349,26 @@ class SessionTests(unittest.TestCase):
 
     def test_profiled_disk_verifies_its_own_stage_not_a_newer_build(self):
         self.create_profile()
-        (self.home / ".sandbox/config.toml").write_text('default_image = "codex"\ndefault_profile = "company"')
-        self.assertEqual(self.cli(self.workspace), 0)
+        config = self.home / ".sandbox/config.yaml"
+        config.write_text("default_image: codex")
+        config.chmod(0o600)
+        self.assertEqual(self.cli("-p", "company", self.workspace), 0)
         create, = self.calls("create")
         alias = self.home / "link"
         alias.symlink_to(self.workspace)
-        self.assertEqual(self.cli("build", "codex"), 0)
+        self.assertEqual(self.cli("build", "codex", "-p", "company"), 0)
         self.assertEqual(self.cli("ls"), 0)
         name = self.calls("start")[0][1]
         self.assert_inventory_row(name, "stopped", 0, "update", image="codex", profile="profile=company")
         self.assertEqual(self.cli("codex", alias, "-p", "company"), 0)
         self.assertEqual(self.cli("build", "codex", "--no-profile"), 0)
-        self.assertEqual(self.cli(self.workspace), 0)
+        self.assertEqual(self.cli("-p", "company", self.workspace), 0)
         stage = self.home / ("tag-" + create[-2].replace("/", "-"))
         row = json.loads(stage.read_text())
         row["variants"][0]["digest"] = "sha256:" + "9" * 64
         stage.write_text(json.dumps(row))
         with self.assertRaises(SystemExit):
-            self.cli(self.workspace)
+            self.cli("-p", "company", self.workspace)
         self.assertEqual(len(self.calls("build")), 5)
         self.assertEqual(self.calls("create"), [create])
         clients = [args for args in self.calls("exec") if args[1] == "-it"]
@@ -590,7 +614,7 @@ class SessionTests(unittest.TestCase):
         help_text = " ".join(self.output.getvalue().split())
         for phrase in (
             "persistent", "default", "ubuntu", "credentials", "writable",
-            "--ephemeral", "disposable", "stock", "sbx ls", "short IDs", "sbx stop", "--recover", "sbx rm",
+            "--ephemeral", "disposable", "same image", "managed Ubuntu", "sbx ls", "short IDs", "sbx stop", "--recover", "sbx rm",
             "--publish PORT", "127.0.0.1", "until this terminal exits", "any local client can connect",
         ):
             self.assertIn(phrase, help_text)

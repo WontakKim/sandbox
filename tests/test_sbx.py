@@ -70,13 +70,14 @@ if arguments[0] == "inspect":
     if ["delete", "--force", name] in calls and os.environ.get("DELETE") in (None, "race"):
         sys.exit(f"Error: container not found: {name}")
     key, token = run[run.index("--label") + 1].split("=", 1)
+    image = json.loads((Path.home() / ("tag-" + run[-2].replace("/", "-"))).read_text())["configuration"]
     config = {
         "id": name, "labels": {key: token}, "useInit": True,
         "platform": {"os": "linux", "architecture": "arm64"},
-        "image": {"reference": "docker.io/library/ubuntu:24.04", "descriptor": {"digest": "sha256:" + "a" * 64}},
+        "image": {"reference": image["name"], "descriptor": image["descriptor"]},
         "initProcess": {"executable": "/usr/bin/sleep", "arguments": ["infinity"], "terminal": False,
-                        "workingDirectory": "/workspace", "environment": ["PATH=/usr/bin"],
-                        "user": {"raw": {"userString": "0:0"}}},
+                        "workingDirectory": "/workspace", "environment": ["PATH=/usr/bin", "HOME=/home/sandbox"],
+                        "user": {"raw": {"userString": "sandbox"}}},
         "mounts": [{"type": {"virtiofs": {}}, "options": [], "destination": "/workspace",
                     "source": (root / "source").read_text()}],
         "ssh": False, "publishedSockets": [], "publishedPorts": [], "readOnly": False,
@@ -124,7 +125,18 @@ if arguments[0] == "delete":
         sys.exit("delete failed")
 """
 
-CONTAINER_STUB = CONTAINER_SETUP + """
+IMAGE_STUB = """
+if arguments[0] in ("image", "build"):
+    sys.path.insert(0, tests)
+    from session_runtime import Container
+    result = Container()(["/fake/" + Path(sys.argv[0]).name, *arguments])
+    if arguments[0] == "image" and arguments[1] in ("inspect", "list"):
+        sys.stdout.buffer.write(result.stdout or b"")
+    sys.stderr.buffer.write(result.stderr or b"")
+    sys.exit(result.returncode)
+"""
+
+CONTAINER_STUB = """
 if arguments[0] == "exec":
     assert (Path.home() / ("network-" + arguments[2])).exists()
     if "CRASH" in os.environ:
@@ -162,6 +174,17 @@ def install_network(root):
     helper.chmod(0o755)
 
 
+def install_client(root, script):
+    install_network(root)
+    executable = root / "container"
+    header = f"#!{sys.executable} -I\ntests = {str(Path(__file__).parent)!r}\n"
+    executable.write_text(header + CONTAINER_SETUP + script + IMAGE_STUB)
+    executable.chmod(0o755)
+    builder = root / "sbx-builder"
+    if not builder.is_symlink():
+        builder.symlink_to(executable)
+
+
 class SandboxTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -176,14 +199,14 @@ class SandboxTests(unittest.TestCase):
         self.running = json.dumps({"status": "running", "paths": {"appRoot": str(self.root)}})
 
     def install_container(self):
-        install_network(self.root)
-        executable = self.root / "container"
-        executable.write_text(f"#!{sys.executable} -I\n" + CONTAINER_STUB)
-        executable.chmod(0o755)
+        install_client(self.root, CONTAINER_STUB)
 
     def calls(self):
         log = self.root / "calls"
         return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+    def session_actions(self, calls):
+        return [call for call in calls if call[0] not in ("image", "build")]
 
     def get_actions_after_status(self):
         calls = self.calls()
@@ -215,11 +238,12 @@ class SandboxTests(unittest.TestCase):
             "init", "name=", "label=", "platform=", "mount=", "workdir=", "user=", "entrypoint=",
             "network=", "dns=", "cap-add=",
         ])
-        self.assertEqual(command, ["ubuntu:24.04", "infinity"])
+        self.assertRegex(command[0], r"^sbx/ubuntu:[a-f0-9]{32}$")
+        self.assertEqual(command[1:], ["infinity"])
         options = dict(flags)
         self.assertEqual(len(options), len(flags), flags)
         self.assertEqual(options["--entrypoint"], "/usr/bin/sleep")
-        self.assertEqual(options["--user"], "0:0")
+        self.assertEqual(options["--user"], "sandbox")
         self.assertEqual(options["--network"], "none")
         self.assertEqual(options["--dns"], "192.168.127.1")
         self.assertEqual(options["--cap-add"], "NET_ADMIN")
@@ -261,21 +285,17 @@ class SandboxTests(unittest.TestCase):
         self.assertEqual(install, INSTALL_KERNEL)
         self.assert_session_cleanup(calls)
 
-    def test_clearing_trust_without_an_image_runs_stock_and_ignores_project_and_environment(self):
+    def test_default_ubuntu_ignores_project_and_environment_settings(self):
         self.install_container()
-        (self.root / ".sandbox").mkdir()
-        (self.root / ".sandbox/config.toml").write_text('default_image = "codex"')
-        for profile in (None, "missing"):
-            if profile:
-                config = self.home / ".sandbox/config.toml"
-                config.parent.mkdir(mode=0o700, exist_ok=True)
-                config.write_text(f'default_profile = "{profile}"')
-                config.chmod(0o600)
-            result = self.launch("--ephemeral", ".", "--no-profile", SBX_DEFAULT_IMAGE="claude")
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assert_session_cleanup(self.get_actions_after_status()[1:])
+        config = self.root / ".sandbox/config.yaml"
+        config.parent.mkdir(mode=0o700)
+        config.write_text("default_image: codex")
+        config.chmod(0o600)
+        result = self.launch("--ephemeral", ".", "--no-profile", SBX_DEFAULT_IMAGE="claude")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_session_cleanup(self.get_actions_after_status()[1:])
 
-    def test_stock_refuses_missing_or_broken_gateway_without_a_fallback(self):
+    def test_disposable_refuses_missing_or_broken_gateway_without_a_fallback(self):
         self.install_container()
         (self.root / "sbx-network").unlink()
         result = self.launch("--ephemeral", ".")
@@ -286,22 +306,23 @@ class SandboxTests(unittest.TestCase):
         result = self.launch("--ephemeral", ".", NETWORK_REPLY="NO\n")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("network", result.stderr)
-        _, create, *actions = self.get_actions_after_status()
+        _, create, *actions = self.session_actions(self.get_actions_after_status())
         name = self.assert_sandbox_run(create)["--name"]
         self.assertEqual(actions[:3], [["inspect", name], ["start", name], ["inspect", name]])
         self.assert_owned_deletion(actions[3:], name)
 
-    def test_stock_rejects_nic_before_network_setup(self):
+    def test_disposable_rejects_nic_before_network_setup(self):
         self.install_container()
         for phase in ("nic", "running-nic"):
             with self.subTest(phase=phase):
                 result = self.launch("--ephemeral", ".", BEFORE_EXEC=phase)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("network", result.stderr)
-                self.assertFalse((self.home / "calls").exists())
+                helpers = [json.loads(line) for line in (self.home / "calls").read_text().splitlines()]
+                self.assertEqual(self.session_actions(helpers), [])
                 self.assertFalse(any(args[0] in ("run", "exec") for args in self.calls()))
 
-    def test_unsafe_private_root_is_not_reported_as_bad_toml(self):
+    def test_unsafe_private_root_is_not_reported_as_bad_yaml(self):
         self.install_container()
         private = self.home / ".sandbox"
         private.mkdir()
@@ -317,10 +338,10 @@ class SandboxTests(unittest.TestCase):
         self.install_container()
         private = self.home / ".sandbox"
         private.mkdir(mode=0o700)
-        os.mkfifo(private / "config.toml", mode=0o600)
+        os.mkfifo(private / "config.yaml", mode=0o600)
         result = self.launch("--ephemeral", ".")
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("config.toml", result.stderr)
+        self.assertIn("config.yaml", result.stderr)
         self.assertNotIn("Traceback", result.stderr)
         self.assertEqual(self.calls(), [])
 
@@ -440,7 +461,7 @@ class SandboxTests(unittest.TestCase):
 
     def assert_workspace_mount(self, result, calls, directory):
         self.assert_session_cleanup(calls)
-        options = self.assert_sandbox_run(calls[0])
+        options = self.assert_sandbox_run(self.session_actions(calls)[0])
         fields = options["--mount"].split(",")
         mount = dict(field.split("=", 1) for field in fields)
         self.assertEqual(len(mount), len(fields), fields)
@@ -456,7 +477,7 @@ class SandboxTests(unittest.TestCase):
         self.assertEqual(self.calls(), [SYSTEM_STATUS])
 
     def assert_session(self, calls):
-        run, *actions = calls
+        run, *actions = self.session_actions(calls)
         options = self.assert_sandbox_run(run)
         name = options.get("--name")
         self.assertTrue(name)
@@ -466,7 +487,7 @@ class SandboxTests(unittest.TestCase):
         self.assertNotIn(token, name)
         self.assertEqual(actions[:4], [
             ["inspect", name], ["start", name], ["inspect", name],
-            ["exec", "-it", name, "/usr/bin/setpriv", "--bounding-set=-net_admin", "--no-new-privs", "--", "/bin/bash"],
+            ["exec", "-it", name, "/usr/bin/setpriv", "--no-new-privs", "--", "/bin/bash"],
         ])
         helpers = [json.loads(line) for line in (self.home / "calls").read_text().splitlines()]
         self.assertEqual(helpers[-1], ["network", str(self.root / "container"), name])

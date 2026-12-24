@@ -187,11 +187,9 @@ class Container:
             assert fields.get("--cap-add") == "NET_ADMIN"
             assert fields["--mount"] == "type=bind,source=.,target=/workspace"
             name = fields["--name"]
-            if stage == "ubuntu:24.04":
-                image_row = image("library/ubuntu:24.04", 1)
-                assert fields["--user"] == "0:0"
-            else:
-                image_row = json.loads(tag(stage).read_text())
+            if not name.startswith("sbx-p-"):
+                assert fields["--user"] == "sandbox"
+            image_row = json.loads(tag(stage).read_text())
             source = image_row["configuration"]
             process = {
                 "executable": fields["--entrypoint"], "arguments": [idle], "terminal": False,
@@ -237,8 +235,10 @@ class Container:
         if args[:2] == ["exec", "-it"]:
             row = json.loads((self.root / ("vm-" + args[2])).read_text())
             assert row["status"]["state"] == "running"
-            if row["configuration"]["image"]["reference"] == "docker.io/library/ubuntu:24.04":
-                assert args[3:] == ["/usr/bin/setpriv", "--bounding-set=-net_admin", "--no-new-privs", "--", "/bin/bash"]
+            if not args[2].startswith("sbx-p-"):
+                stage = row["configuration"]["image"]["reference"].removeprefix("docker.io/")
+                guest = json.loads(tag(stage).read_text())["variants"][0]["config"]["config"]["Cmd"]
+                assert args[3:] == ["/usr/bin/setpriv", "--no-new-privs", "--", *guest]
                 return subprocess.CompletedProcess(command, self.status)
             nonce, *guest_command = args[args.index("-c") + 3:]
             assert nonce.isalnum()

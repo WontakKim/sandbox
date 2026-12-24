@@ -2,7 +2,7 @@
 name = "sbx"
 version = "0.1.2"
 requires-python = ">=3.11"
-dependencies = ["rich>=15.0.0,<16"]
+dependencies = ["pyyaml>=6.0.3,<7", "rich>=15.0.0,<16"]
 
 [project.scripts]
 sbx = "sbx:main"

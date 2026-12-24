@@ -17,7 +17,7 @@ from rich.text import Text
 
 import sbx
 from test_profiles import CA
-from test_sbx import CONTAINER_SETUP, install_network
+from test_sbx import install_client
 
 
 RUN_WITH_CONTAINER = """
@@ -79,10 +79,7 @@ class DiagnosticTests(unittest.TestCase):
         kernel = self.home / "runtime/kernels/default.kernel-arm64"
         kernel.parent.mkdir(parents=True)
         kernel.touch()
-        install_network(self.home)
-        container = self.home / "container"
-        container.write_text(f"#!{sys.executable} -I\n" + CONTAINER_SETUP + script)
-        container.chmod(0o755)
+        install_client(self.home, script)
 
     def test_disconnected_stderr_preserves_usage_exit_without_writing_to_stdout(self):
         reader, writer = os.pipe()
@@ -196,7 +193,7 @@ class DiagnosticTests(unittest.TestCase):
 
     def test_numeric_failures_leave_client_and_guest_output_alone(self):
         self.install_client('''
-if arguments[0] == os.environ["FAIL_ACTION"]:
+if arguments[0] == os.environ.get("FAIL_ACTION"):
     if arguments[0] == "exec":
         print("guest output", end="")
     print(os.environ["DETAIL"], file=sys.stderr)
@@ -350,11 +347,7 @@ class TerminalTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             (root / "work").mkdir()
-            install_network(root)
-            executable = root / "container"
-            stub = CONTAINER_SETUP + 'if arguments[0] == "exec":\n' + textwrap.indent(client, "    ")
-            executable.write_text(f"#!{sys.executable} -I\n" + stub)
-            executable.chmod(0o755)
+            install_client(root, 'if arguments[0] == "exec":\n' + textwrap.indent(client, "    "))
             result = subprocess.run(
                 [sys.executable, "-I", "-c", RUN_SHELL, failure],
                 cwd=root, env={"HOME": str(root), "PATH": str(root)},
