@@ -319,14 +319,16 @@ def list_projects(container: Path) -> int:
                          display_workspace(project["workspace"]), " ".join(notices) or "-"))
     if is_terminal:
         headers = ("ID", "IMAGE", "PROFILE", "STATE", "SESSIONS", "WORKSPACE")
-        # Reserve 40 columns for ubuntu, PROFILE, SESSIONS, WORKSPACE and five two-space gaps.
         id_width = max((len(row[0]) for row in rows), default=12)
         state_width = max((len(row[3]) for row in rows), default=7)
-        minimum_width = id_width + state_width + 40
+        # ID, STATE and SESSIONS take five padding cells. Rich shrinks the other wide
+        # columns evenly, so each needs room for the last column's longest word and its left pad.
+        minimum_width = id_width + state_width + len("SESSIONS") + 5
         if any(row[-1] != "-" for row in rows):
             headers += ("NOTES",)
-            minimum_width += len("  stale-trust")
+            minimum_width += 4 * (len("stale-trust") + 1)
         else:
+            minimum_width += 3 * (len("WORKSPACE") + 1)
             rows = [row[:-1] for row in rows]
         print_table(headers, rows, right_align=("SESSIONS",), stack_below=minimum_width, status_colors=colors)
     return result

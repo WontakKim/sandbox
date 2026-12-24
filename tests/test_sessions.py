@@ -15,6 +15,7 @@ import time
 import unittest
 from unittest.mock import patch
 
+from rich.cells import cell_len
 from rich.color import Color
 from rich.console import Console
 from rich.text import Text
@@ -373,6 +374,31 @@ class SessionTests(unittest.TestCase):
                 table = self.terminal_inventory(width)
                 self.assert_color(table, "stale-trust", "red")
                 self.assert_color(table, "update", "yellow")
+
+    def test_long_inventory_values_keep_headers_and_notices_intact(self):
+        image, profile = "x" * 63, "y" * 63
+        anchor = self.create_profile(profile)
+        recipe = self.home / ".sandbox/images" / image / "Containerfile"
+        recipe.parent.mkdir(parents=True)
+        recipe.write_text('FROM ubuntu:24.04\nUSER sandbox\nCMD ["/bin/bash"]\n')
+        workspace = self.workspace.rename(self.home / ("한글" * 32))
+        self.assertEqual(self.cli("build", image, "-p", profile), 0)
+        self.assertEqual(self.cli(image, "-p", profile, workspace), 0)
+        short = self.calls("start")[0][1][6:18]
+        for has_notes in (False, True):
+            if has_notes:
+                self.assertEqual(self.cli("build", image, "--no-profile"), 0)
+                anchor.write_bytes(CA.rstrip())
+            for width in (59, 62, 72, 73, 80):
+                with self.subTest(width=width, has_notes=has_notes):
+                    text = self.terminal_inventory(width).plain
+                    self.assertLessEqual(max(map(cell_len, text.splitlines())), width)
+                    for word in (short, "ID", "IMAGE", "PROFILE", "STATE", "SESSIONS", "WORKSPACE"):
+                        self.assertIn(word, text.split())
+                    if has_notes:
+                        for word in ("NOTES", "stale-trust", "update"):
+                            self.assertIn(word, text.split())
+                    self.assertEqual((text.count("x"), text.count("y"), text.count("한")), (63, 63, 32))
 
     def test_named_none_profile_and_no_profile_are_distinct_in_inventory(self):
         anchor = self.create_profile("none")
