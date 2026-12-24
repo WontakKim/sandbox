@@ -267,7 +267,10 @@ class Container:
             if self.on_guest:
                 entries = row["configuration"]["initProcess"]["environment"]
                 environment = dict(entry.split("=", 1) for entry in entries)
-                environment.update((key, options["env"][key]) for _, key in flags)
+                # Apple appends --env entries; a dict would silently resolve duplicates.
+                for _, key in flags:
+                    assert key not in environment, f"duplicate environment variable: {key}"
+                    environment[key] = options["env"][key]
                 status = self.on_guest(guest_command, environment)
             else:
                 assert not flags
