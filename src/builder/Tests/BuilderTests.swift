@@ -49,8 +49,8 @@ private let image = ImageDescription(
     #expect(build.tags == ["docker.io/" + stage])
     #expect(build.platforms == [Platform(arch: "arm64", os: "linux", variant: "v8")])
     #expect(!build.pull)
-    #expect(build.exports.map(\.type) == ["oci"])
-    #expect(build.exports.allSatisfy { $0.destination == nil && $0.additionalFields.isEmpty })
+    let outputs = try build.exports.map { try $0.stringValue }
+    #expect(outputs == ["type=oci"])
     #expect(build.cacheIn.isEmpty && build.cacheOut.isEmpty)
     #expect(build.ssh.isEmpty)
 }
