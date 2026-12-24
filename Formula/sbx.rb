@@ -1,4 +1,6 @@
 class Sbx < Formula
+  include Language::Python::Virtualenv
+
   desc "Run project sandboxes in Linux VMs on Apple Silicon"
   # Begin stable release (scripts/bottle.py)
   url "https://github.com/WontakKim/sandbox/archive/00a61db5aaafc11a8b4c78b5b64b53b3205abec2.tar.gz"
@@ -19,10 +21,33 @@ class Sbx < Formula
   depends_on "container"
   depends_on "python@3.14"
 
+  resource "markdown-it-py" do
+    url "https://files.pythonhosted.org/packages/c9/31/5f0ac2f1a1c67423c995c731a11cd4ad05d081a2be969d74f868bdb9cc70/markdown_it_py-4.3.0-py3-none-any.whl"
+    sha256 "7aa1511a46c39138de78d9eba92ce47e63124d8003fc98b3a351909e04239efa"
+  end
+
+  resource "mdurl" do
+    url "https://files.pythonhosted.org/packages/b3/38/89ba8ad64ae25be8de66a6d463314cf1eb366222074cfda9ee839c56a4b4/mdurl-0.1.2-py3-none-any.whl"
+    sha256 "84008a41e51615a49fc9966191ff91509e3c40b939176e643fd50a5c2196b8f8"
+  end
+
+  resource "pygments" do
+    url "https://files.pythonhosted.org/packages/71/46/17f022dd3e953bf20a04a028a21ec746d942f8d2af30fa0f124fa0e6a684/pygments-2.21.0-py3-none-any.whl"
+    sha256 "2363c69b61c4a97c838da3b130dcd6468f4848992b21a82f2a63ec34377137d9"
+  end
+
+  resource "rich" do
+    url "https://files.pythonhosted.org/packages/82/3b/64d4899d73f91ba49a8c18a8ff3f0ea8f1c1d75481760df8c68ef5235bf5/rich-15.0.0-py3-none-any.whl"
+    sha256 "33bd4ef74232fb73fe9279a257718407f169c09b78a87ad3d296f548e27de0bb"
+  end
+
   def install
+    ENV["PIP_NO_INDEX"] = "1"
+    venv = virtualenv_create(libexec, "python3.14", system_site_packages: false)
+    venv.pip_install resources
     libexec.install "src/sbx"
     (bin/"sbx").write <<~PYTHON
-      #!#{Formula["python@3.14"].opt_bin}/python3.14 -I
+      #!#{libexec}/bin/python -I
       import sys
       sys.path.insert(0, "#{libexec}")
       from sbx import main

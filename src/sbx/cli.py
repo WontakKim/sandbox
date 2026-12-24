@@ -8,6 +8,7 @@ from .session import persistent
 from .session.launch import get_container, launch, resolve_selection
 from .settings import MANAGEMENT_VERBS
 from .state import state_lock
+from .terminal import print_table
 
 
 def parse_port(value: str) -> int:
@@ -29,7 +30,13 @@ def add_profile_options(parser: argparse.ArgumentParser) -> None:
 
 def list_images() -> int:
     rows, status = get_image_inventory()
-    rows.insert(0, ("NAME", "SOURCE", "STATUS"))
+    headers = ("NAME", "SOURCE", "STATUS")
+    if sys.stdout.isatty():
+        print_table(headers, rows, status_colors={
+            "built": "green", "not built": "cyan", "pending": "yellow", "missing": "red", "unknown": "yellow",
+        })
+        return status
+    rows.insert(0, headers)
     name_width = max(len(name) for name, _, _ in rows)
     source_width = max(len(source) for _, source, _ in rows)
     for name, source, state in rows:
