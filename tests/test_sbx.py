@@ -66,6 +66,9 @@ if arguments[0] == "create":
 if arguments[0] == "inspect":
     run = next(call for call in calls if call[0] == "create")
     name = run[run.index("--name") + 1]
+    assert arguments == ["inspect", name]
+    if ["delete", "--force", name] in calls and os.environ.get("DELETE") in (None, "race"):
+        sys.exit(f"Error: container not found: {name}")
     key, token = run[run.index("--label") + 1].split("=", 1)
     config = {
         "id": name, "labels": {key: token}, "useInit": True,
@@ -110,7 +113,7 @@ if arguments[0] == "inspect":
         sys.exit()
     elif scenario == "other-missing":
         sys.exit("Error: container not found: other")
-    elif scenario == "missing" or (os.environ.get("DELETE") == "race" and ["delete", "--force", name] in calls):
+    elif scenario == "missing":
         sys.exit(f"Error: container not found: {name}")
     print(json.dumps([instance, instance] if scenario == "multiple" else [instance]))
     if scenario == "failed":
@@ -285,8 +288,8 @@ class SandboxTests(unittest.TestCase):
         self.assertIn("network", result.stderr)
         _, create, *actions = self.get_actions_after_status()
         name = self.assert_sandbox_run(create)["--name"]
-        self.assertEqual(actions, [["inspect", name], ["start", name], ["inspect", name],
-                                   ["inspect", name], ["delete", "--force", name]])
+        self.assertEqual(actions[:3], [["inspect", name], ["start", name], ["inspect", name]])
+        self.assert_owned_deletion(actions[3:], name)
 
     def test_stock_rejects_nic_before_network_setup(self):
         self.install_container()
@@ -469,9 +472,14 @@ class SandboxTests(unittest.TestCase):
         self.assertEqual(helpers[-1], ["network", str(self.root / "container"), name])
         return name, token, actions[4:]
 
+    def assert_owned_deletion(self, cleanup, name):
+        self.assertEqual(cleanup[:2], [["inspect", name], ["delete", "--force", name]])
+        for call in cleanup[2:]:
+            self.assertEqual(call, ["inspect", name])
+
     def assert_session_cleanup(self, calls):
         name, token, cleanup = self.assert_session(calls)
-        self.assertEqual(cleanup, [["inspect", name], ["delete", "--force", name]])
+        self.assert_owned_deletion(cleanup, name)
         return name, token
 
     def test_termination_cleans_up_only_the_affected_session(self):

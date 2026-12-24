@@ -55,11 +55,12 @@ class LaunchCase(BuildCase):
         self.calls.append([action, *args])
         if action == "delete":
             self.assertEqual(args, ["--force", self.created[-1][0]])
+            self.assertIsNotNone(self.instance)
             self.deleted.append(args[1])
-            if not self.delete_status:
+            if not self.delete_status or self.auto_remove_during_delete:
                 (self.home / ("network-" + args[1])).unlink(missing_ok=True)
-            if self.auto_remove_during_delete:
                 self.instance = None
+            if self.auto_remove_during_delete:
                 return subprocess.CompletedProcess(command, 1, b"", b"already removed")
             return subprocess.CompletedProcess(command, self.delete_status, b"", b"failed" if self.delete_status else b"")
         if action == "start":
@@ -86,10 +87,10 @@ class LaunchCase(BuildCase):
                     fcntl.flock(competitor, fcntl.LOCK_SH | fcntl.LOCK_NB)
                 except BlockingIOError:
                     self.inspected_under_lock.add(args[0])
-            if self.inspection:
-                return subprocess.CompletedProcess(command, *self.inspection)
             if self.instance is None:
                 return subprocess.CompletedProcess(command, 1, b"", f"Error: container not found: {args[0]}\n".encode())
+            if self.inspection:
+                return subprocess.CompletedProcess(command, *self.inspection)
             return subprocess.CompletedProcess(command, 0, json.dumps([self.instance]).encode(), b"")
 
         with (self.state / "images.lock").open() as competitor, self.assertRaises(BlockingIOError):
