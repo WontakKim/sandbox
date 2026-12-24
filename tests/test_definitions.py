@@ -13,7 +13,7 @@ from unittest.mock import patch
 
 from sbx.cli import list_images
 from sbx.image.definitions import _iter_instructions, load_definition, validate_recipe
-from test_profiles import simulate_owner
+from fixtures import simulate_owner
 
 
 # These release pins are independent of the recipes under test.

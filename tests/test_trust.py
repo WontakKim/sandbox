@@ -12,36 +12,42 @@ from unittest.mock import patch
 from sbx.image import trust
 from sbx.image.definitions import Definition, _iter_instructions
 from sbx.image.generations import current_image
-from sbx.profiles import capture_profile
+from sbx.host_cas import capture_host_cas
+from sbx.progress import Progress
 from sbx.state import state_lock
+from fixtures import CA, OTHER_CA
 from test_build import BuildCase, image, RECIPES, UBUNTU, USER_RECIPE
-from test_profiles import CA
 
 
 class TrustCase(BuildCase):
     def setUp(self):
         super().setUp()
         self.addCleanup(os.umask, os.umask(0o022))
-        self.certs = self.home / ".sandbox/profiles/company/certs"
-        self.certs.mkdir(parents=True)
-        self.anchor = self.certs / "root.crt"
-        self.anchor.write_bytes(CA)
+        (self.home / ".sandbox").mkdir()
+        self.host_cas = CA
         self.contexts = []
+        self.variant_parent = None
         self.on_build = self.set_variant_metadata
 
     def set_variant_metadata(self, stage):
         if self.contexts[-1][1]:
-            # Supply inspection metadata independently of the submitted Containerfile.
-            parent, _ = self.tags[-1]
+            # Expected parent metadata is independent of the submitted Containerfile.
+            parent = self.variant_parent or self.tags[-1][0]
             config = deepcopy(self.images[parent]["variants"][0]["config"])
             config["rootfs"]["diff_ids"].append("sha256:" + "f" * 64)
             self.images[stage]["variants"][0]["config"] = config
 
-    def lookup(self, profile, name="ubuntu"):
+    def lookup(self, roots, name="ubuntu"):
         container = Path("/fake/container")
         with state_lock("images") as state:
             base = current_image(container, state, name)
-            return trust.current_variant(container, state, name, base, profile)
+            return trust.current_variant(container, state, name, base, roots)
+
+    def refresh_variant(self, name="ubuntu"):
+        container = Path("/fake/container")
+        with state_lock("images") as state, Progress(f"Building {name}") as progress:
+            base = current_image(container, state, name)
+            return trust.build_variant(container, state, name, base, capture_host_cas(), progress)
 
     def check_context(self, context):
         with (self.state / "images.lock").open() as contender, self.assertRaises(BlockingIOError):
@@ -57,22 +63,19 @@ class TrustCase(BuildCase):
 class TrustTests(TrustCase):
     def replace_after_capture(self, command, **options):
         if command[1] == "system":
-            self.anchor.write_bytes(b"replaced")
+            self.host_cas = b"replaced"
         return self.container(command, **options)
 
     def test_derived_build_uses_only_captured_bytes_and_retained_ordinary_parent(self):
-        self.assertEqual(self.build("ubuntu"), 0)
-        (parent, _), = self.tags
-        second = CA.replace(b"\n", b"\r\n")
-        (self.certs / "other.crt").write_bytes(second)
-
+        self.host_cas = OTHER_CA + CA
         with patch("subprocess.run", side_effect=self.replace_after_capture):
-            self.assertEqual(self.build("ubuntu", "-p", "company"), 0)
-        self.assertEqual(self.tags, [(parent, UBUNTU)])
+            self.assertEqual(self.build("ubuntu"), 0)
+        (parent, target), = self.tags
+        self.assertEqual(target, UBUNTU)
         (_, ordinary), (context, certificates) = self.contexts
         self.assertFalse(ordinary)
         self.assertFalse(context.exists())
-        self.assertCountEqual(certificates.values(), [CA, second])
+        self.assertCountEqual(certificates.values(), [CA, OTHER_CA])
         stage, data = self.builds[-1]
         self.assertEqual([call[call.index("--tag") + 1] for call in self.builder_calls], [parent, stage])
         self.assertEqual(self.builder_calls[0][1:6], self.builder_calls[1][1:6])
@@ -141,77 +144,72 @@ class TrustTests(TrustCase):
                     self.assertIn(f"anchors/{name}", arguments)
 
     def test_lookup_requires_the_exact_base_and_trust_snapshot_without_building(self):
-        company = capture_profile("company")
-        self.assertEqual(self.build("ubuntu", "-p", "company"), 0)
+        roots = capture_host_cas()
+        self.assertEqual(self.build("ubuntu"), 0)
         stage, _ = self.builds[-1]
-        generation = self.lookup(company)
+        generation = self.lookup(roots)
         self.assertEqual(generation["stage"], stage)
         self.assertEqual(generation["identity"]["manifest"], self.images[stage]["variants"][0]["digest"])
         for field, value in [("PLATFORM", "linux/amd64"), ("RECIPE_VERSION", "future")]:
             with patch.object(trust, field, value):
-                self.assertIsNone(self.lookup(company))
+                self.assertIsNone(self.lookup(roots))
         for record in self.state.glob("*.json"):
             self.assertEqual(stat.S_IMODE(record.stat().st_mode), 0o600)
             self.assertNotIn(b"CERTIFICATE", record.read_bytes())
-        self.anchor.write_bytes(CA.rstrip())
-        self.assertIsNone(self.lookup(capture_profile("company")))
-        self.anchor.write_bytes(CA)
-        self.anchor.rename(self.certs / "renamed.crt")
-        self.assertIsNone(self.lookup(capture_profile("company")))
-        (self.certs / "renamed.crt").rename(self.anchor)
-        self.certs.parent.rename(self.certs.parent.with_name("other"))
-        self.assertIsNone(self.lookup(capture_profile("other")))
-        self.assertEqual(self.lookup(company), generation)
-        self.assertEqual(self.build("ubuntu", "--no-profile"), 0)
-        self.assertIsNone(self.lookup(company))
+        for changed in (OTHER_CA, OTHER_CA + CA):
+            self.host_cas = changed
+            self.assertIsNone(self.lookup(capture_host_cas()))
+        self.assertEqual(self.lookup(roots), generation)
+        self.assertEqual(self.build("ubuntu", "--no-config"), 0)
+        self.assertIsNone(self.lookup(roots))
         self.assertEqual(len(self.builds), 3)
         self.assertIn(stage, self.images)
 
     def test_replaced_or_missing_generation_cannot_be_selected_or_republished(self):
-        company = capture_profile("company")
-        self.build("ubuntu", "-p", "company")
+        roots = capture_host_cas()
+        self.build("ubuntu")
         stage, _ = self.builds[-1]
         self.images[stage]["variants"][0]["digest"] = "sha256:" + "c" * 64
         with self.assertRaises(SystemExit):
-            self.lookup(company)
+            self.lookup(roots)
         del self.images[stage]
         with self.assertRaises(SystemExit):
-            self.lookup(company)
+            self.lookup(roots)
         with self.assertRaises(SystemExit):
-            self.build("ubuntu", "-p", "company")
+            self.refresh_variant()
         self.assertEqual(len(self.builds), 2)
 
-    def test_one_profile_mapping_cannot_authorize_another(self):
-        self.build("ubuntu", "-p", "company")
+    def test_one_trust_mapping_cannot_authorize_another(self):
+        self.build("ubuntu")
         original, _ = self.builds[-1]
         record, = [file for file in self.state.glob("*.json") if original in file.read_text()]
-        company = capture_profile("company")
-        self.anchor.write_bytes(CA.rstrip())
-        self.build("ubuntu", "-p", "company")
-        changed = self.lookup(capture_profile("company"))
-        self.assertEqual(self.lookup(company)["stage"], original)
+        roots = capture_host_cas()
+        self.host_cas = OTHER_CA
+        self.refresh_variant()
+        changed = self.lookup(capture_host_cas())
+        self.assertEqual(self.lookup(roots)["stage"], original)
         record.write_text(json.dumps(changed))
         with self.assertRaises(SystemExit):
-            self.lookup(company)
+            self.lookup(roots)
 
-    def test_missing_agent_prepares_only_ordinary_parents(self):
-        first = CA.rstrip().replace(b"\n", b"\r\n")
-        (self.certs / "first.crt").write_bytes(first)
-        self.expected_downloads["sbx/codex"] = first + b"\n" + CA
-
-        with patch("subprocess.run", side_effect=self.replace_after_capture):
-            self.assertEqual(self.build("--profile", "company", "codex"), 0)
-        self.assertCountEqual(self.contexts[-1][1].values(), [first, CA])
-        self.anchor.write_bytes(CA)
-        self.assertEqual(self.build("-p", "company", "codex"), 0)
-        self.assertEqual([target for _, target in self.tags], [UBUNTU, "sbx/codex:latest"])
-        self.assertEqual([bool(files) for _, files in self.contexts], [False, False, True, True])
-        (_, _), (codex, _), (first, _), (second, _) = self.builds
+    def test_explicit_refresh_rebuilds_the_agent_using_captured_download_roots(self):
+        for _ in range(2):
+            self.host_cas = OTHER_CA + CA
+            self.expected_downloads["sbx/codex"] = self.host_cas
+            with patch("subprocess.run", side_effect=self.replace_after_capture):
+                self.assertEqual(self.build("codex"), 0)
+            self.assertEqual(self.expected_downloads, {})
+            self.assertCountEqual(self.contexts[-1][1].values(), [OTHER_CA, CA])
+        self.assertEqual([target for _, target in self.tags], [UBUNTU, "sbx/codex:latest", "sbx/codex:latest"])
+        self.assertEqual([bool(files) for _, files in self.contexts], [False, False, True, False, True])
+        _, (first, _), (variant, recipe), (second, _), (other, updated) = self.builds
         self.assertNotEqual(first, second)
-        for _, recipe in self.builds[2:]:
-            self.assertEqual(recipe.splitlines()[0], f"FROM {codex}".encode())
+        self.assertNotEqual(variant, other)
+        self.assertEqual(recipe.splitlines()[0], f"FROM {first}".encode())
+        self.assertEqual(updated.splitlines()[0], f"FROM {second}".encode())
 
-    def test_user_extension_and_its_missing_agent_parent_receive_no_download_cas(self):
+    def test_only_missing_agent_parent_gets_download_secret_not_ubuntu_or_user_recipe(self):
+        self.expected_downloads["sbx/claude"] = CA
         recipes = {name: (RECIPES / name / "Containerfile").read_bytes() for name in ("ubuntu", "claude")}
         recipes["extension"] = b"FROM sbx/claude:latest\nRUN true\n"
         self.write_recipe("extension", recipes["extension"])
@@ -226,14 +224,15 @@ class TrustTests(TrustCase):
                 self.tag("sbx/claude:latest", stage)
 
         self.on_build = inherit
-        self.assertEqual(self.build("extension", "-p", "company"), 0)
+        self.assertEqual(self.build("extension"), 0)
+        self.assertFalse(self.expected_downloads)
         self.assertEqual([target for _, target in self.tags], [UBUNTU, "sbx/claude:latest", "sbx/extension:latest"])
         self.assertEqual([list(files.values()) for _, files in self.contexts], [[], [], [], [CA]])
 
     def test_user_variant_requires_the_original_command_arguments_and_search_path(self):
         self.write_recipe("dev", USER_RECIPE.replace(b'"/bin/bash"]', b'"/bin/bash", "--noprofile"]'))
         command = ["/bin/bash", "--noprofile"]
-        profile = capture_profile("company")
+        roots = capture_host_cas()
         changes = {"Env": ["HOME=/home/sandbox", "PATH=/opt/tools:/usr/bin", "LANG=C"]}
 
         def configure(stage):
@@ -245,19 +244,19 @@ class TrustTests(TrustCase):
                 startup.update(Cmd=command, Env=["HOME=/home/sandbox", "PATH=/opt/tools:/usr/bin"])
 
         self.on_build = configure
-        self.assertEqual(self.build("dev", "-p", "company"), 0)
-        original = self.lookup(profile, "dev")
+        self.assertEqual(self.build("dev"), 0)
+        original = self.lookup(roots, "dev")
         self.assertEqual(original["identity"]["command"], command)
         for changes in [{"Env": ["HOME=/home/sandbox", "PATH=/opt/bin"]}, {"Cmd": ["/bin/bash"]}]:
             with self.subTest(changes=changes):
                 with self.assertRaises(SystemExit):
-                    self.build("dev", "-p", "company")
-                self.assertEqual(self.lookup(profile, "dev"), original)
+                    self.refresh_variant("dev")
+                self.assertEqual(self.lookup(roots, "dev"), original)
         self.assertEqual([target for _, target in self.tags], ["sbx/dev:latest"])
 
     def test_output_must_extend_parent_and_preserve_sandbox_startup(self):
-        self.build("ubuntu")
-        profile = capture_profile("company")
+        self.build("ubuntu", "--no-config")
+        roots = capture_host_cas()
 
         def corrupt(stage):
             self.set_variant_metadata(stage)
@@ -274,31 +273,31 @@ class TrustTests(TrustCase):
                        {"Env": ["HOME=/root", "PATH=/usr/bin"]}, {"Env": ["HOME=/home/sandbox", "PATH=/other"]}]:
             with self.subTest(change=change):
                 with self.assertRaises(SystemExit):
-                    self.build("ubuntu", "-p", "company")
-                self.assertIsNone(self.lookup(profile))
+                    self.refresh_variant()
+                self.assertIsNone(self.lookup(roots))
 
     def test_failed_refresh_preserves_previous_mapping_and_generations(self):
-        self.build("ubuntu", "-p", "company")
-        company = capture_profile("company")
-        original = self.lookup(company)
+        self.build("ubuntu")
+        roots = capture_host_cas()
+        original = self.lookup(roots)
         for status, expected in [(127, 127), (-9, 137)]:
             self.build_status = status
             with self.assertRaises(SystemExit) as failure:
-                self.build("ubuntu", "-p", "company")
+                self.refresh_variant()
             self.assertEqual(failure.exception.code, expected)
-            self.assertEqual(self.lookup(company), original)
+            self.assertEqual(self.lookup(roots), original)
         self.build_status = 0
         with patch("os.replace", side_effect=OSError("failed publication")):
-            with self.assertRaisesRegex(SystemExit, "failed publication"):
-                self.build("ubuntu", "-p", "company")
-        self.assertEqual(self.lookup(company), original)
-        self.assertEqual(self.build("ubuntu", "-p", "company"), 0)
-        self.assertEqual(self.lookup(company)["stage"], self.builds[-1][0])
+            with self.assertRaisesRegex(OSError, "failed publication"):
+                self.refresh_variant()
+        self.assertEqual(self.lookup(roots), original)
+        self.refresh_variant()
+        self.assertEqual(self.lookup(roots)["stage"], self.builds[-1][0])
         self.assertIn(original["stage"], self.images)
         self.assertNotEqual(self.builds[-1][0], original["stage"])
 
     def test_changed_ordinary_parent_blocks_publication(self):
-        self.build("ubuntu")
+        self.build("ubuntu", "--no-config")
         parent, _ = self.builds[0]
         original = self.images[parent]
 
@@ -308,32 +307,30 @@ class TrustTests(TrustCase):
 
         self.on_build = replace
         with self.assertRaisesRegex(SystemExit, "ubuntu"):
-            self.build("ubuntu", "-p", "company")
+            self.refresh_variant()
         self.images[parent] = original
-        self.assertIsNone(self.lookup(capture_profile("company")))
+        self.assertIsNone(self.lookup(capture_host_cas()))
 
     def test_foreign_base_or_stage_is_not_used_or_overwritten(self):
         self.images[UBUNTU] = image(UBUNTU)
         with self.assertRaisesRegex(SystemExit, UBUNTU):
-            self.build("ubuntu", "-p", "company")
+            self.build("ubuntu")
         self.assertEqual(self.builds, [])
         del self.images[UBUNTU]
-        self.assertEqual(self.build("ubuntu"), 0)
+        self.assertEqual(self.build("ubuntu", "--no-config"), 0)
         self.reserved_stages = True
         with self.assertRaisesRegex(SystemExit, "already exists"):
-            self.build("ubuntu", "-p", "company")
+            self.refresh_variant()
         self.assertEqual(len(self.builds), 1)
 
-    def test_profile_errors_are_reported_before_runtime_setup(self):
-        self.anchor.write_bytes(b"bad certificate")
-        for options, reason in [
-            (("-p", "company"), "root.crt"),
-            (("--profile", ""), "profile"),
-            (("--no-profile", "-p", "company"), "not allowed"),
-        ]:
-            with self.subTest(options=options), redirect_stderr(io.StringIO()) as errors:
-                with self.assertRaises(SystemExit):
-                    self.build("ubuntu", *options)
-                self.assertIn(reason, errors.getvalue())
-                self.assertNotIn("bad certificate", errors.getvalue())
+    def test_capture_errors_stop_build_before_runtime_setup(self):
+        self.host_cas = b"private-marker"
+        with redirect_stderr(io.StringIO()) as errors, self.assertRaises(SystemExit):
+            self.build("ubuntu")
+        self.assertIn("host CA", errors.getvalue())
+        self.assertNotIn("private-marker", errors.getvalue())
+        with patch("shutil.which", return_value=None), redirect_stderr(io.StringIO()) as errors:
+            with self.assertRaises(SystemExit):
+                self.build("codex")
+            self.assertIn("sbx-builder", errors.getvalue())
         self.assertEqual(self.calls, [])

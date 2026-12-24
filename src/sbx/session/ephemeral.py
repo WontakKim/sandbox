@@ -3,20 +3,20 @@ from pathlib import Path
 from typing import Never
 from uuid import uuid4
 
+from ..host_cas import HostCAs, has_current_host_cas
 from ..image.selection import missing_build, resolve_generation
-from ..profiles import Profile
 from ..progress import Lifecycle
 from ..runtime.container import Instance, cleanup_disposable, run_transition
 from ..runtime.network import network_executable, start_network
 from ..runtime.process import read_terminal, run_interactive
 from ..state import state_lock
 from .publish import publish_ports
-from .verification import has_matching_profile, verify_created_generation
+from .verification import verify_created_generation
 
 
 def launch(
-    container: Path, image: str, profile: Profile | None, checked_workspace: Callable[[], Path],
-    ports: list[int], on_error: Callable[[str], Never],
+    container: Path, image: str, host_cas: HostCAs | None, checked_workspace: Callable[[], Path],
+    ports: list[int], on_error: Callable[[str], Never], *, use_config: bool,
 ) -> int:
     instance = None
     helper = None
@@ -26,26 +26,20 @@ def launch(
         sandbox = f"Sandbox  {image}"
         with Lifecycle("Running", is_ephemeral=True, has_ports=bool(ports)) as progress:
             with state_lock("images") as state:
-                selection = resolve_generation(container, state, image, profile)
+                selection = resolve_generation(container, state, image, host_cas)
                 if selection is None:
-                    on_error(missing_build(image, profile))
+                    on_error(missing_build(image, use_config))
                 base, generation = selection
                 workspace = checked_workspace()
                 instance = Instance(f"sbx-{uuid4().hex}", uuid4().hex, workspace, generation)
                 progress.operation(sandbox, "Creating", "Created")
                 instance.create(container)
-                verify_created_generation(container, state, image, base, generation, profile)
+                verify_created_generation(container, state, image, base, generation, host_cas)
 
             def check_admission() -> None:
                 checked_workspace()
-                if profile is None:
-                    return
-                try:
-                    is_current = has_matching_profile(profile.name, profile.fingerprint)
-                except (OSError, ValueError) as error:
-                    on_error(f"cannot recheck profile for {instance.name}: {error}")
-                if not is_current:
-                    on_error(f"profile changed for {instance.name}; check the profile and retry")
+                if not has_current_host_cas(host_cas):
+                    on_error(f"host CAs changed or cannot be verified for {instance.name}; check trust and retry")
 
             check_admission()
             progress.operation(sandbox, "Starting", "Started")

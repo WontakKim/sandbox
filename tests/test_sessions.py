@@ -1,6 +1,7 @@
 from contextlib import chdir, redirect_stderr, redirect_stdout
 import errno
 import fcntl
+from hashlib import sha256
 import io
 import json
 import os
@@ -22,9 +23,10 @@ from rich.console import Console
 from rich.text import Text
 
 import sbx
+from fixtures import CA, OTHER_CA
 from session_runtime import Container
+from test_build import image
 from test_launch import redirect_descriptor
-from test_profiles import CA
 
 
 def change_last_hex_digit(value):
@@ -70,20 +72,20 @@ class SessionTests(unittest.TestCase):
         self.assertIsNotNone(style.color)
         self.assertEqual(style.color.number, Color.parse(color).number)
 
-    def assert_inventory_row(self, name, status, count, *notices, image="ubuntu", profile="none", workspace=None):
+    def assert_inventory_row(self, name, status, count, *notices, image="ubuntu", trust="host", workspace=None):
         rows = (line.split(maxsplit=6) for line in self.output.getvalue().splitlines())
         matches = [row for row in rows if row[:1] == [name]]
         self.assertEqual(len(matches), 1, self.output.getvalue())
         row = matches[0]
-        self.assertEqual(row[:6], [name, image, profile, "rw", status, str(count)])
+        self.assertEqual(row[:6], [name, image, trust, "rw", status, str(count)])
         path, end = json.JSONDecoder().raw_decode(row[6])
         self.assertEqual(path, str(workspace or self.workspace))
         self.assertCountEqual(row[6][end:].split(), notices)
 
-    def create_profile(self, name="company"):
+    def enable_roots(self):
         self.addCleanup(os.umask, os.umask(0o077))
-        anchor = self.home / ".sandbox/profiles" / name / "certs/root.crt"
-        anchor.parent.mkdir(parents=True)
+        (self.home / ".sandbox").mkdir(exist_ok=True)
+        anchor = self.home / "host-cas"
         anchor.write_bytes(CA)
         return anchor
 
@@ -295,14 +297,14 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(self.cli("--ephemeral", self.workspace, "--publish", port), 0)
         self.wait_for_publication(port, False)
 
-    def test_default_image_without_profile_resumes_named_disk(self):
+    def test_default_image_resumes_named_disk(self):
         config = self.home / ".sandbox/config.yaml"
         config.parent.mkdir(mode=0o700)
         config.write_text("default_image: codex")
         config.chmod(0o600)
         self.assertEqual(self.cli(self.workspace), 0)
         self.assertEqual(self.cli("codex", self.workspace), 0)
-        self.assertEqual(self.cli("--no-profile", self.workspace), 0)
+        self.assertEqual(self.cli(self.workspace), 0)
         self.assertEqual(len(self.calls("create")), 1)
         name = self.calls("start")[0][1]
         self.assertEqual(self.container.guest_commands, [(name, ["codex"])] * 3)
@@ -324,101 +326,202 @@ class SessionTests(unittest.TestCase):
                 config.write_text("private-marker: [")
                 config.chmod(0o600)
                 self.assertEqual(self.cli("ls"), 0)
-                self.assert_inventory_row(name, "stopped", 0)
+                self.assert_inventory_row(name, "stopped", 0, "stale-trust")
                 self.assertNotIn("private-marker", self.output.getvalue() + self.errors.getvalue())
                 self.assertEqual(self.cli("stop", name), 0)
                 self.confirm("rm", name)
                 self.assertEqual(self.calls("delete")[-1], ["delete", name])
                 config.unlink()
 
-    def test_explicit_profile_uses_matching_ubuntu_disk_separate_from_unprofiled(self):
-        self.create_profile()
-        self.assertEqual(self.cli("-p", "company", self.workspace), 0)
-        self.assertEqual(self.cli("ubuntu", self.workspace, "--no-profile"), 0)
-        self.assertEqual(self.cli("--no-profile", self.workspace), 0)
+    def legacy_disk(self, profile):
+        def digest(value):
+            return sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+        self.assertEqual(self.cli(self.workspace), 0)
+        name = self.calls("start")[-1][1]
+        state = self.home / ".sandbox/state"
+        index = state / f"{name}.json"
+        source = state / (json.loads(index.read_text())["key"] + ".json")
+        current = json.loads(source.read_text())["instance"]
+        instance = {key: current[key] for key in ("id", "token", "device", "inode", "generation")}
+        # Reproduce the old on-disk format and label contract, independent of the new key.
+        project = {"image": "ubuntu", "workspace": str(self.workspace), "access": "rw", "profile": profile}
+        instance["project"] = project
+        if profile is not None:
+            instance["base"] = current["base"]
+            instance["trust"] = sha256(profile.encode() + b"\0root.crt\0" + CA).hexdigest()
+        key = "project-" + digest(project)
+        record = {"instance": instance, "intent": None, "sessions": []}
+        record["checksum"] = digest({key: record})
+        target = source.rename(state / f"{key}.json")
+        target.write_text(json.dumps(record))
+        index.write_text(json.dumps({"key": key, "token": instance["token"]}))
+        disk = self.home / f"vm-{name}"
+        row = json.loads(disk.read_text())
+        row["configuration"]["labels"] = {"sbx.instance": digest(instance), "sbx.project": digest(project)}
+        disk.write_text(json.dumps(row))
+        return name, {file: file.read_bytes() for file in (target, index, disk)}
+
+    def test_legacy_null_profile_is_never_repurposed(self):
+        legacy, files = self.legacy_disk(None)
+        self.assertEqual(self.cli(self.workspace), 0)
+        self.assertEqual(self.cli("--no-config", self.workspace), 0)
+        self.assertEqual(len({name for _, name in self.calls("start")}), 3)
+        self.assertFalse(self.calls("delete"))
+        self.assertEqual({file: file.read_bytes() for file in files}, files)
+        self.assertEqual(self.cli("ls"), 0)
+        self.assert_inventory_row(legacy, "stopped", 0, trust="legacy")
+        self.assertEqual(self.cli("stop", legacy), 0)
+        self.confirm("rm", legacy)
+        self.assertEqual(self.calls("delete"), [["delete", legacy]])
+
+    def test_no_config_reuses_a_separate_disk_even_without_eligible_roots(self):
+        self.assertEqual(self.cli(self.workspace), 0)
+        self.assertEqual(self.cli("ubuntu", self.workspace, "--no-config"), 0)
+        self.assertEqual(self.cli("--no-config", self.workspace), 0)
         (self.home / ".sandbox/config.yaml").touch(mode=0o600)
         self.assertEqual(self.cli(self.workspace), 0)
+        integrated, plain, resumed, blank = self.calls("start")
+        self.assertNotEqual(integrated, plain)
+        self.assertEqual(plain, resumed)
+        self.assertEqual(integrated, blank)
+        self.assertEqual(len(self.calls("create")), 2)
+        self.assertEqual(len(self.calls("build")), 1)
+        self.assertFalse(self.calls("delete"))
+        self.assertEqual(self.cli("ls"), 0)
+        self.assert_inventory_row(integrated[1], "stopped", 0)
+        self.assert_inventory_row(plain[1], "stopped", 0, trust="bare")
+
+    def test_integrated_disk_uses_host_variant_and_no_config_selects_ordinary(self):
+        self.enable_roots()
+        self.assertEqual(self.cli(self.workspace), 0)
+        self.assertEqual(self.cli("--no-config", self.workspace), 0)
+        self.assertEqual(self.cli("ubuntu", self.workspace), 0)
         base, variant = self.calls("build")
         trusted, ordinary = self.calls("create")
         self.assertEqual(trusted[-2], variant[variant.index("--tag") + 1])
         self.assertEqual(ordinary[-2], base[base.index("--tag") + 1])
-        profiled, named, cleared, blank = self.calls("start")
-        self.assertNotEqual(profiled, named)
-        self.assertEqual(cleared, named)
-        self.assertEqual(blank, named)
+        first, other, resumed = self.calls("start")
+        self.assertNotEqual(first, other)
+        self.assertEqual(first, resumed)
+        for record in (self.home / ".sandbox/state").glob("*.json"):
+            self.assertNotIn(b"CERTIFICATE", record.read_bytes())
 
-    def test_profiled_disk_verifies_its_own_stage_not_a_newer_build(self):
-        self.create_profile()
+    def test_trusted_disk_verifies_its_own_stage_not_a_newer_build(self):
+        self.enable_roots()
         config = self.home / ".sandbox/config.yaml"
         config.write_text("default_image: codex")
         config.chmod(0o600)
-        self.assertEqual(self.cli("-p", "company", self.workspace), 0)
+        self.assertEqual(self.cli(self.workspace), 0)
         create, = self.calls("create")
         alias = self.home / "link"
         alias.symlink_to(self.workspace)
-        self.assertEqual(self.cli("build", "codex", "-p", "company"), 0)
+        # A cache hit leaves the ordinary generation unchanged; only the variant can cause the notice.
+        latest = self.home / "tag-sbx-codex:latest"
+        original = latest.read_bytes()
+
+        def cached_agent(stage, number):
+            if not stage.startswith("sbx/codex:"):
+                return image(stage, number)
+            row = json.loads(original)
+            row["configuration"]["name"] = "docker.io/" + stage
+            return row
+
+        with patch("session_runtime.image", side_effect=cached_agent):
+            self.assertEqual(self.cli("build", "codex"), 0)
+        self.assertEqual(latest.read_bytes(), original)
         self.assertEqual(self.cli("ls"), 0)
         name = self.calls("start")[0][1]
-        self.assert_inventory_row(name, "stopped", 0, "update", image="codex", profile="profile=company")
-        self.assertEqual(self.cli("codex", alias, "-p", "company"), 0)
-        self.assertEqual(self.cli("build", "codex", "--no-profile"), 0)
-        self.assertEqual(self.cli("-p", "company", self.workspace), 0)
+        self.assert_inventory_row(name, "stopped", 0, "update", image="codex")
+        self.assertEqual(self.cli("codex", alias), 0)
+        self.assertEqual(self.cli("build", "codex", "--no-config"), 0)
+        self.assertEqual(self.cli(self.workspace), 0)
         stage = self.home / ("tag-" + create[-2].replace("/", "-"))
         row = json.loads(stage.read_text())
         row["variants"][0]["digest"] = "sha256:" + "9" * 64
         stage.write_text(json.dumps(row))
         with self.assertRaises(SystemExit):
-            self.cli("-p", "company", self.workspace)
-        self.assertEqual(len(self.calls("build")), 5)
+            self.cli(self.workspace)
+        self.assertEqual(len(self.calls("build")), 6)
         self.assertEqual(self.calls("create"), [create])
         clients = [args for args in self.calls("exec") if args[1] == "-it"]
         self.assertEqual([(args[2], args[-1]) for args in clients], [(create[create.index("--name") + 1], "codex")] * 3)
         self.assertEqual(list((self.home / ".sandbox/state").glob("*.lease")), [])
 
-    def assert_stale_profile(self, name):
+    def assert_stale_trust(self, name):
         with self.assertRaises(SystemExit) as failure:
-            self.cli("-p", "company", self.workspace)
+            self.cli(self.workspace)
         message = self.errors.getvalue() + str(failure.exception)
         self.assertIn(name, message)
         self.assertIn("recreate", message)
         self.assertNotIn("private-marker", message)
 
-    def test_changed_profile_rejects_stopped_disk_without_rebuild_or_replacement(self):
-        anchor = self.create_profile()
-        self.assertEqual(self.cli("-p", "company", self.workspace), 0)
+    def test_disabled_and_empty_snapshots_each_block_trust_changes(self):
+        config = self.home / ".sandbox/config.yaml"
+        roots = self.enable_roots()
+        roots.write_bytes(b"")
+        config.touch(mode=0o600)
+        for enabled in (True, False):
+            with self.subTest(enabled=enabled):
+                config.write_text(f"trust_host_cas: {str(enabled).lower()}")
+                self.assertEqual(self.cli(self.workspace), 0)
+                name = self.calls("start")[-1][1]
+                before = self.calls("build", "create", "start", "exec", "stop", "delete")
+                config.write_text(f"trust_host_cas: {str(not enabled).lower()}")
+                self.assert_stale_trust(name)
+                self.assertEqual(self.cli("ls"), 0)
+                self.assert_inventory_row(name, "stopped", 0, "stale-trust", trust="host" if enabled else "off")
+                roots.write_bytes(CA)
+                self.assert_stale_trust(name)
+                if enabled:
+                    config.write_text("trust_host_cas: true")
+                    self.assert_stale_trust(name)
+                roots.write_bytes(b"")
+                self.assertEqual(self.calls("build", "create", "start", "exec", "stop", "delete"), before)
+                self.confirm("rm", name)
+
+    def test_changed_trust_rejects_stopped_disk_without_rebuild_or_replacement(self):
+        anchor = self.enable_roots()
+        self.assertEqual(self.cli(self.workspace), 0)
         name = self.calls("start")[0][1]
         before = self.calls("build", "create", "start", "exec", "stop", "delete")
-        anchor.write_bytes(CA.rstrip())
-        self.assert_stale_profile(name)
+        for snapshot in (OTHER_CA, b""):
+            anchor.write_bytes(snapshot)
+            self.assert_stale_trust(name)
+        anchor.write_bytes(CA)
+        config = self.home / ".sandbox/config.yaml"
+        config.touch(mode=0o600)
+        config.write_text("trust_host_cas: false")
+        self.assert_stale_trust(name)
         self.assertEqual(self.calls("build", "create", "start", "exec", "stop", "delete"), before)
         self.assertEqual(list((self.home / ".sandbox/state").glob("*.lease")), [])
 
-    def test_profile_inventory_compares_against_ordinary_base_independently_of_trust(self):
-        anchor = self.create_profile()
-        self.assertEqual(self.cli("-p", "company", self.workspace), 0)
+    def test_trust_inventory_compares_against_ordinary_base_independently_of_trust(self):
+        anchor = self.enable_roots()
+        self.assertEqual(self.cli(self.workspace), 0)
         name = self.calls("start")[0][1]
         self.assertEqual(self.cli("ls"), 0)
-        self.assert_inventory_row(name, "stopped", 0, profile="profile=company")
-        self.assertEqual(self.cli("build", "ubuntu", "--no-profile"), 0)
+        self.assert_inventory_row(name, "stopped", 0)
+        self.assertEqual(self.cli("build", "ubuntu", "--no-config"), 0)
         self.assertEqual(self.cli("ls"), 0)
-        self.assert_inventory_row(name, "stopped", 0, "update", profile="profile=company")
-        self.assertEqual(self.cli("-p", "company", self.workspace), 0)
+        self.assert_inventory_row(name, "stopped", 0, "update")
+        self.assertEqual(self.cli(self.workspace), 0)
         self.assertEqual(self.calls("start"), [["start", name]] * 2)
         self.assertEqual(len(self.calls("build")), 3)
-        anchor.write_bytes(CA.rstrip())
+        anchor.write_bytes(OTHER_CA)
         self.assertEqual(self.cli("ls"), 0)
-        self.assert_inventory_row(name, "stopped", 0, "update", "stale-trust", profile="profile=company")
+        self.assert_inventory_row(name, "stopped", 0, "update", "stale-trust")
         self.assertEqual(self.output.getvalue(), (
-            f"{name} ubuntu profile=company rw stopped 0 {json.dumps(str(self.workspace))} stale-trust update\n"
+            f"{name} ubuntu host rw stopped 0 {json.dumps(str(self.workspace))} stale-trust update\n"
         ))
-        self.assertEqual(self.cli("--no-profile", self.workspace), 0)
+        self.assertEqual(self.cli("--no-config", self.workspace), 0)
         table = self.terminal_inventory()
         header, *rows = table.plain.splitlines()
-        self.assertEqual(header.split(), ["ID", "IMAGE", "PROFILE", "STATE", "SESSIONS", "WORKSPACE", "NOTES"])
-        profiled, = (row for row in rows if row.startswith(name[6:18]))
-        self.assertEqual(profiled.split()[2], "company")
-        self.assertCountEqual(profiled.split()[-2:], ["stale-trust", "update"])
-        self.assertTrue(any(row.split()[2] == row.split()[-1] == "-" for row in rows))
+        self.assertEqual(header.split(), ["ID", "IMAGE", "TRUST", "STATE", "SESSIONS", "WORKSPACE", "NOTES"])
+        trusted, = (row for row in rows if row.startswith(name[6:18]))
+        self.assertEqual(trusted.split()[2], "host")
+        self.assertCountEqual(trusted.split()[-2:], ["stale-trust", "update"])
+        self.assertTrue(any(row.split()[2] == "bare" and row.split()[-1] == "-" for row in rows))
         for width in (80, 48, 32):
             with self.subTest(width=width):
                 table = self.terminal_inventory(width)
@@ -426,106 +529,105 @@ class SessionTests(unittest.TestCase):
                 self.assert_color(table, "update", "yellow")
 
     def test_long_inventory_values_keep_headers_and_notices_intact(self):
-        image, profile = "x" * 63, "y" * 63
-        anchor = self.create_profile(profile)
+        image = "q" * 63
+        anchor = self.enable_roots()
+        self.legacy_disk("z" * 63)
         recipe = self.home / ".sandbox/images" / image / "Containerfile"
         recipe.parent.mkdir(parents=True)
         recipe.write_text('FROM ubuntu:24.04\nUSER sandbox\nCMD ["/bin/bash"]\n')
         workspace = self.workspace.rename(self.home / ("한글" * 32))
-        self.assertEqual(self.cli("build", image, "-p", profile), 0)
-        self.assertEqual(self.cli(image, "-p", profile, workspace), 0)
-        short = self.calls("start")[0][1][6:18]
+        self.assertEqual(self.cli("build", image), 0)
+        self.assertEqual(self.cli(image, workspace), 0)
+        short = self.calls("start")[-1][1][6:18]
         for has_notes in (False, True):
             if has_notes:
-                self.assertEqual(self.cli("build", image, "--no-profile"), 0)
-                anchor.write_bytes(CA.rstrip())
+                self.assertEqual(self.cli("build", image, "--no-config"), 0)
+                anchor.write_bytes(OTHER_CA)
             for width in (59, 62, 72, 73, 80):
                 with self.subTest(width=width, has_notes=has_notes):
                     text = self.terminal_inventory(width).plain
                     self.assertLessEqual(max(map(cell_len, text.splitlines())), width)
-                    for word in (short, "ID", "IMAGE", "PROFILE", "STATE", "SESSIONS", "WORKSPACE"):
+                    for word in (short, "ID", "IMAGE", "TRUST", "STATE", "SESSIONS", "WORKSPACE"):
                         self.assertIn(word, text.split())
                     if has_notes:
                         for word in ("NOTES", "stale-trust", "update"):
                             self.assertIn(word, text.split())
-                    self.assertEqual((text.count("x"), text.count("y"), text.count("한")), (63, 63, 32))
+                    self.assertEqual((text.count("q"), text.count("z"), text.count("한")), (63, 63, 32))
 
-    def test_named_none_profile_and_no_profile_are_distinct_in_inventory(self):
-        anchor = self.create_profile("none")
-        self.create_profile()
-        for flags in [("--no-profile",), ("-p", "none"), ("--profile", "company")]:
-            self.assertEqual(self.cli("ubuntu", self.workspace, *flags), 0)
-        plain, named, company = [args[1] for args in self.calls("start")]
-        self.assertEqual(len({plain, named, company}), 3)
-        self.assertEqual(self.cli("ls"), 0)
-        self.assert_inventory_row(plain, "stopped", 0)
-        self.assert_inventory_row(named, "stopped", 0, profile="profile=none")
-        self.assert_inventory_row(company, "stopped", 0, profile="profile=company")
-        anchor.unlink()
-        self.assertEqual(self.cli("ls"), 0)
-        self.assert_inventory_row(plain, "stopped", 0)
-        self.assert_inventory_row(named, "stopped", 0, "stale-trust", profile="profile=none")
-        self.assert_inventory_row(company, "stopped", 0, profile="profile=company")
+    def test_named_legacy_disks_are_identifiable_and_manageable_without_host_access(self):
+        self.enable_roots()
+        legacy, files = self.legacy_disk("none")
+        self.assertEqual(self.cli(self.workspace), 0)
+        current = self.calls("start")[-1][1]
+        self.assertNotEqual(legacy, current)
+        with patch("shutil.which", side_effect=lambda name: None if name == "sbx-builder" else f"/fake/{name}"):
+            self.assertEqual(self.cli("ls"), 0)
+            self.assert_inventory_row(legacy, "stopped", 0, trust="legacy=none")
+            self.assert_inventory_row(current, "stopped", 0, "stale-trust")
+            self.assertEqual(self.cli("stop", legacy), 0)
+            self.assertEqual({file: file.read_bytes() for file in files}, files)
+        self.confirm("rm", legacy)
+        self.assertEqual(self.calls("delete"), [["delete", legacy]])
+        self.assertEqual(self.cli(self.workspace), 0)
+        self.assertEqual(self.calls("start")[-1][1], current)
 
-    def test_unavailable_profile_identifies_retained_disk_before_runtime(self):
-        anchor = self.create_profile()
-        self.assertEqual(self.cli("-p", "company", self.workspace), 0)
+    def test_unavailable_host_cas_identify_retained_disk_before_runtime(self):
+        anchor = self.enable_roots()
+        self.assertEqual(self.cli(self.workspace), 0)
         name = self.calls("start")[0][1]
         self.run_container.reset_mock()
-        anchor.chmod(0o622)
-        self.assert_stale_profile(name)
-        anchor.chmod(0o600)
-        anchor.write_bytes(b"private-marker")
-        self.assert_stale_profile(name)
-        anchor.unlink()
-        self.assert_stale_profile(name)
+        with patch("shutil.which", side_effect=lambda name: None if name == "sbx-builder" else f"/fake/{name}"):
+            self.assert_stale_trust(name)
         self.run_container.assert_not_called()
+        anchor.write_bytes(b"private-marker")
+        self.assert_stale_trust(name)
+        self.assertEqual([call.args[0][1:] for call in self.run_container.call_args_list], [["host-cas"]])
 
-    def test_profile_drift_during_start_rolls_back_only_the_unlaunched_session(self):
-        anchor = self.create_profile()
+    def test_trust_drift_during_start_rolls_back_only_the_unlaunched_session(self):
+        anchor = self.enable_roots()
 
         def change_at_start(args):
             if args[0] == "start":
-                anchor.write_bytes(CA.rstrip())
+                anchor.write_bytes(OTHER_CA)
 
         self.container.before = change_at_start
         with self.assertRaises(SystemExit) as failure:
-            self.cli("-p", "company", self.workspace)
+            self.cli(self.workspace)
         name = self.calls("start")[0][1]
         self.assertIn(name, str(failure.exception))
         self.assertEqual(self.calls("exec", "stop", "delete"), [["stop", name]])
         self.assertEqual(list((self.home / ".sandbox/state").glob("*.lease")), [])
-        self.assert_stale_profile(name)
+        self.assert_stale_trust(name)
         self.assertEqual(len(self.calls("start")), 1)
 
-    def test_user_profile_requires_exact_build_only_for_a_new_disk(self):
-        self.create_profile()
+    def test_user_variant_requires_exact_build_only_for_a_new_disk(self):
+        self.enable_roots()
         recipe = self.home / ".sandbox/images/studio/Containerfile"
         recipe.parent.mkdir(parents=True)
         recipe.write_text('FROM ubuntu:24.04\nUSER sandbox\nCMD ["/bin/bash", "--noprofile"]\n')
-        args = ("studio", "-p", "company", self.workspace)
+        args = ("studio", self.workspace)
         for count in (0, 1):
             if count:
-                self.assertEqual(self.cli("build", "studio", "--no-profile"), 0)
+                self.assertEqual(self.cli("build", "studio", "--no-config"), 0)
             with self.assertRaises(SystemExit) as missing:
                 self.cli(*args)
-            self.assertRegex(self.errors.getvalue() + str(missing.exception), "sbx build studio (-p|--profile) company")
+            self.assertRegex(self.errors.getvalue() + str(missing.exception), "`sbx build studio`")
             if not count:
                 self.run_container.assert_not_called()
             else:
                 self.assertEqual(len(self.calls("build")), 1)
                 self.assertEqual(self.calls("create"), [])
-        self.assertEqual(self.cli("build", "studio", "-p", "company"), 0)
+        self.assertEqual(self.cli("build", "studio"), 0)
         self.assertEqual(self.cli(*args), 0)
         recipe.unlink()
         (self.home / ".sandbox/state/image-studio.json").unlink()
         self.assertEqual(self.cli(*args), 0)
-        self.assertEqual(len(self.calls("build", "create")), 3)
+        self.assertEqual(len(self.calls("build", "create")), 4)
         clients = [args for args in self.calls("exec") if args[1] == "-it"]
         self.assertEqual([args[-2:] for args in clients], [["/bin/bash", "--noprofile"]] * 2)
 
-    def test_profile_build_releases_the_project_lock_but_create_and_last_stop_hold_it(self):
-        self.create_profile()
+    def test_variant_build_releases_the_project_lock_but_create_and_last_stop_hold_it(self):
+        self.enable_roots()
         observed = []
 
         def contend(args):
@@ -541,11 +643,11 @@ class SessionTests(unittest.TestCase):
             observed.append(args[0])
 
         self.container.before = contend
-        self.assertEqual(self.cli("-p", "company", self.workspace), 0)
+        self.assertEqual(self.cli(self.workspace), 0)
         self.assertEqual(observed, ["build", "build", "create", "stop"])
 
-    def test_competing_creator_rechecks_profile_disk_before_preparing_another_variant(self):
-        self.create_profile()
+    def test_competing_creator_rechecks_trusted_disk_before_preparing_another_variant(self):
+        self.enable_roots()
         images = self.home / ".sandbox/state/images.lock"
         flock = fcntl.flock
         won = False
@@ -554,20 +656,20 @@ class SessionTests(unittest.TestCase):
             nonlocal won
             if not won and images.exists() and os.path.samefile(fd, images):
                 won = True
-                self.assertEqual(self.cli("-p", "company", self.workspace), 0)
-                self.assertEqual(self.cli("build", "ubuntu", "--no-profile"), 0)
+                self.assertEqual(self.cli(self.workspace), 0)
+                self.assertEqual(self.cli("build", "ubuntu", "--no-config"), 0)
             return flock(fd, operation)
 
         with patch("fcntl.flock", side_effect=competing_launch):
-            self.assertEqual(self.cli("-p", "company", self.workspace), 0)
+            self.assertEqual(self.cli(self.workspace), 0)
         self.assertTrue(won)
         self.assertEqual(len(self.calls("create")), 1)
         self.assertEqual(len(self.calls("build")), 3)
         self.assertEqual(self.calls("start")[0], self.calls("start")[1])
 
-    def test_profile_loss_during_join_keeps_running_peer_and_exact_id_management(self):
-        anchor = self.create_profile()
-        first = self.process("-p", "company", self.workspace, WAIT="exec", NAME="first")
+    def test_trust_loss_during_join_keeps_running_peer_and_exact_id_management(self):
+        anchor = self.enable_roots()
+        first = self.process(self.workspace, WAIT="exec", NAME="first")
         marker = self.wait_for(first, "first")
         name = self.calls("start")[0][1]
 
@@ -576,12 +678,12 @@ class SessionTests(unittest.TestCase):
                 anchor.unlink(missing_ok=True)
 
         self.container.before = lose_trust
-        self.assert_stale_profile(name)
+        self.assert_stale_trust(name)
         self.assertEqual(len(self.calls("exec")), 1)
         self.assertEqual(self.calls("stop", "delete"), [])
         (self.home / ".sandbox/config.toml").write_text("private-marker = [")
         self.assertEqual(self.cli("ls"), 0)
-        self.assert_inventory_row(name, "running", 1, "stale-trust", profile="profile=company")
+        self.assert_inventory_row(name, "running", 1, "stale-trust")
         self.assertNotIn("private-marker", self.output.getvalue() + self.errors.getvalue())
         marker.unlink()
         self.finish(first, 0)
@@ -594,8 +696,8 @@ class SessionTests(unittest.TestCase):
         self.confirm("rm", name)
         self.assertEqual(self.calls("delete"), [["delete", name]])
 
-    def test_profile_binding_lost_during_persistent_create_blocks_start(self):
-        self.create_profile()
+    def test_trust_binding_lost_during_persistent_create_blocks_start(self):
+        self.enable_roots()
 
         def lose_binding(args):
             if args[0] == "create":
@@ -604,7 +706,7 @@ class SessionTests(unittest.TestCase):
 
         self.container.before = lose_binding
         with self.assertRaises(SystemExit):
-            self.cli("ubuntu", self.workspace, "-p", "company")
+            self.cli("ubuntu", self.workspace)
         self.assertEqual(len(self.calls("create")), 1)
         self.assertEqual(self.calls("start", "exec", "delete"), [])
 
@@ -636,14 +738,14 @@ class SessionTests(unittest.TestCase):
         name = self.calls("start")[0][1]
         with patch.dict(os.environ, FORCE_COLOR="1"):
             self.assertEqual(self.cli("ls"), 0)
-        self.assertEqual(self.output.getvalue(), f"{name} ubuntu none rw stopped 0 {json.dumps(str(workspace))}\n")
+        self.assertEqual(self.output.getvalue(), f"{name} ubuntu host rw stopped 0 {json.dumps(str(workspace))}\n")
 
         table = self.terminal_inventory()
         header, row = table.plain.splitlines()
-        self.assertEqual(header.split(), ["ID", "IMAGE", "PROFILE", "STATE", "SESSIONS", "WORKSPACE"])
+        self.assertEqual(header.split(), ["ID", "IMAGE", "TRUST", "STATE", "SESSIONS", "WORKSPACE"])
         self.assertTrue(table.get_style_at_offset(Console(), header.index("ID")).bold)
         self.assertEqual(row.rstrip().split(maxsplit=5), [
-            name[6:18], "ubuntu", "-", "stopped", "0", r"~/한 글 [red]x\x1b[2J\n\t\u202e-end",
+            name[6:18], "ubuntu", "host", "stopped", "0", r"~/한 글 [red]x\x1b[2J\n\t\u202e-end",
         ])
         self.assertTrue(table.get_style_at_offset(Console(), table.plain.index("stopped")).dim)
         self.assertTrue(row.isprintable())
@@ -692,7 +794,7 @@ class SessionTests(unittest.TestCase):
     def test_persistent_user_image_requires_explicit_build_before_runtime(self):
         with self.assertRaises(SystemExit):
             self.cli("studio", self.workspace)
-        self.assertIn("sbx build studio --no-profile", self.errors.getvalue())
+        self.assertIn("`sbx build studio`", self.errors.getvalue())
         self.run_container.assert_not_called()
 
     def build_studio(self, command):
@@ -702,7 +804,7 @@ class SessionTests(unittest.TestCase):
         recipe.write_text(f"FROM ubuntu:24.04\nUSER sandbox\nCMD {json.dumps(command)}\n")
         recipe.chmod(0o600)
         self.container.studio_command = command
-        self.assertEqual(self.cli("build", "studio", "--no-profile"), 0)
+        self.assertEqual(self.cli("build", "studio", "--no-config"), 0)
         return recipe
 
     def test_built_user_command_and_nondefault_absolute_path_survive_recipe_removal(self):
@@ -726,7 +828,7 @@ class SessionTests(unittest.TestCase):
                 path.unlink()
 
         self.container.before = remove_record
-        with self.assertRaisesRegex(SystemExit, "sbx build studio --no-profile"):
+        with self.assertRaisesRegex(SystemExit, "`sbx build studio`"):
             self.cli("studio", self.workspace)
         self.assertEqual(self.calls("build", "create", "start"), [])
 
@@ -1001,7 +1103,7 @@ class SessionTests(unittest.TestCase):
         self.disk().unlink()
         self.assertEqual(self.cli("ls"), 1)
         self.assertEqual(self.output.getvalue(),
-                         f"{name} ubuntu none rw unknown unknown {json.dumps(str(self.workspace))}\n")
+                         f"{name} ubuntu host rw unknown unknown {json.dumps(str(self.workspace))}\n")
         self.assertEqual(self.errors.getvalue(), f"sbx: missing sandbox {name}\n")
         table = self.terminal_inventory(status=1)
         self.assert_color(table, "missing", "red")
@@ -1366,8 +1468,8 @@ class SessionTests(unittest.TestCase):
 
     def test_terminal_confirmation_previews_the_target_and_consequences_on_stderr(self):
         workspace = self.workspace.rename(self.home / "한 글 [red]x\n\x1b[2J-end")
-        self.create_profile()
-        self.finish(self.process("-p", "company", workspace, TRANSPORT="1"), 1)
+        self.enable_roots()
+        self.finish(self.process(workspace, TRANSPORT="1"), 1)
         name = self.calls("start")[0][1]
         for args, state, consequences in (
             (("stop", "--recover"), "running", ("kill", "unseen jobs")),
@@ -1388,9 +1490,9 @@ class SessionTests(unittest.TestCase):
                 preview, warning, rest = output.partition("WARNING")
                 self.assertTrue(warning, output)
                 header, row = preview.splitlines()[-2:]
-                self.assertEqual(header.split(), ["ID", "IMAGE", "PROFILE", "STATE", "WORKSPACE"])
+                self.assertEqual(header.split(), ["ID", "IMAGE", "TRUST", "STATE", "WORKSPACE"])
                 self.assertEqual(row.rstrip().split(maxsplit=4), [
-                    name, "ubuntu", "company", state, r"~/한 글 [red]x\n\x1b[2J-end",
+                    name, "ubuntu", "host", state, r"~/한 글 [red]x\n\x1b[2J-end",
                 ])
                 message, prompt, result = rest.partition(f"Type {name} to confirm: ")
                 self.assertTrue(prompt, rest)
@@ -1483,7 +1585,7 @@ class SessionTests(unittest.TestCase):
                 table = self.terminal_inventory(width).plain
                 self.assertIn(name, table.split())
                 self.assertNotIn(retired, table)
-                for label in ("ID", "IMAGE", "PROFILE", "STATE", "SESSIONS", "WORKSPACE", "stopped"):
+                for label in ("ID", "IMAGE", "TRUST", "STATE", "SESSIONS", "WORKSPACE", "stopped"):
                     self.assertIn(label, table)
         before = self.calls("inspect", "stop", "delete")
         for args in (("stop",), ("stop", "--recover"), ("rm",)):

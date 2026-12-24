@@ -1,6 +1,7 @@
 from collections.abc import Callable
 from contextlib import ExitStack, suppress
 import fcntl
+from functools import cache
 import hashlib
 import json
 import os
@@ -11,18 +12,19 @@ import time
 from uuid import uuid4
 
 from ..diagnostics import DiagnosticError, format_diagnostic, write_diagnostic
+from ..host_cas import HostCAs, get_host_cas, has_current_host_cas
 from ..image.generations import has_image_update, verify_generation
 from ..image.selection import missing_build, resolve_generation
 from ..image.trust import has_variant_update, verify_variant
-from ..profiles import Profile
 from ..progress import Lifecycle
 from ..runtime.container import Instance, run_transition
 from ..runtime.network import network_executable, start_network
 from ..runtime.process import read_terminal
+from ..settings import load_defaults
 from ..state import check_private_file, read_state, state_lock, write_state
 from ..terminal import print_table
 from .client import ClientNotStarted, remove_receipt, run_guest, verify_started
-from .verification import has_matching_profile, verify_created_generation
+from .verification import verify_created_generation
 
 
 FULL_ID = re.compile(r"sbx-p-(?P<short>[0-9a-f]{12})[0-9a-f]{20}")
@@ -133,6 +135,15 @@ def display_workspace(value: str) -> str:
     return str(Path("~") / workspace.relative_to(home)) if workspace.is_relative_to(home) else value
 
 
+def trust_mode(instance: dict) -> str:
+    project = instance["project"]
+    if "profile" in project:
+        return f"legacy={project['profile']}" if project["profile"] else "legacy"
+    if not project["use_config"]:
+        return "bare"
+    return "host" if instance["trust"] is not None else "off"
+
+
 def confirm(instance: dict, status: str, action: str) -> None:
     name = instance["id"]
     if not sys.stdin.isatty():
@@ -141,9 +152,9 @@ def confirm(instance: dict, status: str, action: str) -> None:
         raise SystemExit(f"sbx: cannot display confirmation for {name}")
     if sys.stderr.isatty():
         project = instance["project"]
-        row = (name, project["image"], project["profile"] or "-", status, display_workspace(project["workspace"]))
+        row = (name, project["image"], trust_mode(instance), status, display_workspace(project["workspace"]))
         # Allow 24 columns for the workspace alongside a full ID and the standard labels.
-        print_table(("ID", "IMAGE", "PROFILE", "STATE", "WORKSPACE"), [row],
+        print_table(("ID", "IMAGE", "TRUST", "STATE", "WORKSPACE"), [row],
                     status_colors=PROJECT_COLORS, stack_below=90, stderr=True)
         warning = (
             "Stopping may kill unseen jobs." if action == "recover"
@@ -258,26 +269,23 @@ def complete_transition(container: Path, state: int, key: str, record: dict) -> 
     save_project(state, key, record)
 
 
-def has_current_trust(instance: dict) -> bool:
-    name = instance["project"]["profile"]
-    if name is None:
-        return True
-    try:
-        return has_matching_profile(name, instance["trust"])
-    except (OSError, ValueError):
-        return False
-
-
 def stale_trust(instance: dict) -> SystemExit:
     problem = f"stale trust on {instance['id']}"
     return DiagnosticError(
-        f"{problem}; review the profile and recreate the sandbox",
-        terminal=f"{problem}: profile {instance['project']['profile']} changed or cannot be verified. "
-                 "Review it with sbx profiles.",
+        f"{problem}; review host CAs and recreate the sandbox",
+        terminal=f"{problem}: host CAs changed or cannot be verified. Check macOS trust settings and trust_host_cas.",
     )
 
 
 def list_projects(container: Path) -> int:
+    @cache
+    def current_trust() -> str | None:
+        try:
+            roots = get_host_cas(load_defaults(), use_config=True)
+        except (OSError, ValueError):
+            return "unverified"
+        return roots.fingerprint if roots is not None else None
+
     is_terminal = sys.stdout.isatty()
     rows = []
     colors = PROJECT_COLORS.copy()
@@ -295,7 +303,9 @@ def list_projects(container: Path) -> int:
             intent = record["intent"]
             status = "unresolved-" + intent["operation"] if intent else "unknown"
             count = "?" if is_terminal else "unknown"
-            notices = [] if has_current_trust(instance) else ["stale-trust"]
+            notices = []
+            if project.get("use_config") and instance["trust"] != current_trust():
+                notices.append("stale-trust")
             try:
                 if not intent:
                     status = make_instance(instance).inspect(container)
@@ -307,7 +317,7 @@ def list_projects(container: Path) -> int:
                 base = instance.get("base", instance["generation"])
                 if has_image_update(state, project["image"], base):
                     notices.append("update")
-                elif project["profile"] and has_variant_update(
+                elif "base" in instance and has_variant_update(
                     state, project["image"], base, instance["trust"], instance["generation"],
                 ):
                     notices.append("update")
@@ -317,8 +327,7 @@ def list_projects(container: Path) -> int:
                 write_diagnostic(str(error))
                 result = 1
             if not is_terminal:
-                profile = f"profile={project['profile']}" if project["profile"] else "none"
-                print(instance["id"], project["image"], profile, project["access"],
+                print(instance["id"], project["image"], trust_mode(instance), project["access"],
                       status, count, json.dumps(project["workspace"]), *notices)
                 continue
             if intent:
@@ -326,10 +335,10 @@ def list_projects(container: Path) -> int:
             name = instance["id"]
             if (match := FULL_ID.fullmatch(name)) and reservations.get(match["short"]) == [name]:
                 name = match["short"]
-            rows.append((name, project["image"], project["profile"] or "-", status, count,
+            rows.append((name, project["image"], trust_mode(instance), status, count,
                          display_workspace(project["workspace"]), " ".join(notices) or "-"))
     if is_terminal:
-        headers = ("ID", "IMAGE", "PROFILE", "STATE", "SESSIONS", "WORKSPACE")
+        headers = ("ID", "IMAGE", "TRUST", "STATE", "SESSIONS", "WORKSPACE")
         id_width = max((len(row[0]) for row in rows), default=12)
         state_width = max((len(row[3]) for row in rows), default=7)
         # ID, STATE and SESSIONS take five padding cells. Rich shrinks the other wide
@@ -354,13 +363,13 @@ def create(container: Path, state: int, key: str, record: dict) -> None:
     runtime.create(container)
 
 
-def project_identity(image: str, workspace: Path, profile: str | None) -> tuple[str, dict]:
-    project = {"image": image, "workspace": str(workspace), "profile": profile, "access": "rw"}
+def project_identity(image: str, workspace: Path, use_config: bool) -> tuple[str, dict]:
+    project = {"image": image, "workspace": str(workspace), "access": "rw", "use_config": use_config}
     return "project-" + fingerprint(project), project
 
 
-def retained_instance(image: str, workspace: Path, profile: str | None) -> dict | None:
-    key, _ = project_identity(image, workspace, profile)
+def retained_instance(image: str, workspace: Path, use_config: bool) -> dict | None:
+    key, _ = project_identity(image, workspace, use_config)
     try:
         if not (Path.home() / ".sandbox/state" / f"{key}.json").is_file():
             return None
@@ -372,12 +381,13 @@ def retained_instance(image: str, workspace: Path, profile: str | None) -> dict 
 
 
 def launch(
-    container: Path, image: str, profile: Profile | None, identity: os.stat_result, checked_workspace: Callable[[], Path],
-    ports: list[int],
+    container: Path, image: str, host_cas: HostCAs | None, identity: os.stat_result,
+    checked_workspace: Callable[[], Path], ports: list[int], *, use_config: bool,
 ) -> int:
     workspace = checked_workspace()
     network = network_executable()
-    key, project = project_identity(image, workspace, profile.name if profile else None)
+    key, project = project_identity(image, workspace, use_config)
+    trust = host_cas.fingerprint if host_cas is not None else None
     terminal = read_terminal()
     nonce = uuid4().hex
     with ExitStack() as resources:
@@ -394,9 +404,9 @@ def launch(
             record = read_project(state, key)
             if record is None:
                 lookup.close()
-                selection = resolve_generation(container, images, image, profile)
+                selection = resolve_generation(container, images, image, host_cas)
                 if selection is None:
-                    raise SystemExit(f"sbx: {missing_build(image, profile)}")
+                    raise SystemExit(f"sbx: {missing_build(image, use_config)}")
                 base, generation = selection
                 state = locks.enter_context(state_lock(key))
                 record = read_project(state, key)
@@ -409,7 +419,7 @@ def launch(
             if (instance["project"] != project or instance["device"] != identity.st_dev
                     or instance["inode"] != identity.st_ino):
                 raise SystemExit(f"sbx: workspace changed for {instance['id']}")
-            if profile and profile.fingerprint != instance["trust"]:
+            if trust != instance["trust"]:
                 raise stale_trust(instance)
             if record["intent"]:
                 raise SystemExit(f"sbx: unresolved {record['intent']['operation']} for {instance['id']}")
@@ -424,11 +434,10 @@ def launch(
         else:
             instance = {
                 "id": "sbx-p-" + uuid4().hex, "token": uuid4().hex, "project": project,
-                "device": identity.st_dev, "inode": identity.st_ino, "generation": generation,
+                "device": identity.st_dev, "inode": identity.st_ino, "generation": generation, "trust": trust,
             }
-            if profile:
+            if host_cas and host_cas.certificates:
                 instance["base"] = base
-                instance["trust"] = profile.fingerprint
             record = {"instance": instance, "sessions": [nonce]}
         fd = os.open(nonce + ".lease", os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=state)
         resources.callback(os.close, fd)
@@ -443,9 +452,9 @@ def launch(
                 progress.operation(sandbox, "Creating", "Created")
                 create(container, state, key, record)
                 verify_created_generation(
-                    container, state, image, instance.get("base", instance["generation"]), generation, profile,
+                    container, state, image, instance.get("base", instance["generation"]), generation, host_cas,
                 )
-            elif profile is None:
+            elif "base" not in instance:
                 verify_generation(container, image, instance["generation"])
             else:
                 verify_variant(container, image, instance["base"], instance["generation"])
@@ -469,7 +478,7 @@ def launch(
                 start_gateway(network, container, state, instance["id"])
                 if checked_workspace() != workspace:
                     raise SystemExit("sbx: workspace path changed during setup")
-            if not has_current_trust(instance):
+            if not has_current_host_cas(host_cas):
                 raise stale_trust(instance)
             if not is_live(state, "network-" + instance["id"]):
                 raise SystemExit(f"sbx: network unavailable for {instance['id']}")

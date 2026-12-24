@@ -5,12 +5,12 @@ import shutil
 import sys
 from typing import Never, TextIO
 
-from .diagnostics import format_diagnostic, is_terminal as is_terminal_stream, write_diagnostic, write_stderr
+from .diagnostics import format_diagnostic, is_terminal as is_terminal_stream, write_stderr
+from .host_cas import get_host_cas
 from .image.inventory import get_image_inventory
 from .image.selection import build_selected_image, load_build_definition
-from .profiles import get_profile_inventory
 from .session import persistent
-from .session.launch import get_container, launch, resolve_selection
+from .session.launch import get_container, get_defaults, launch, prepare_container
 from .settings import MANAGEMENT_VERBS
 from .state import state_lock
 from .terminal import print_table
@@ -50,15 +50,9 @@ def parse_port(value: str) -> int:
 
 def add_selection_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--no-config", dest="use_config", action="store_false",
-                        help="ignore ~/.sandbox/config.yaml and legacy config.toml; cannot be used with --profile")
-    selection = parser.add_mutually_exclusive_group()
-    selection.add_argument(
-        "-p", "--profile", action="append",
-        help="use a separate image with these CAs; trust them for the pinned HTTPS download only on the "
-             "first ordinary build of a directly selected claude or codex image, never for parents or user recipes",
-    )
-    selection.add_argument("--no-profile", dest="profile", action="append_const", const=None,
-                           help="use the ordinary image without a CA profile (default)")
+                        help="ignore ~/.sandbox/config.yaml and legacy config.toml; disable trust_host_cas "
+                             "(default: use eligible host roots for the guest and pinned agent downloads, "
+                             "never as a secret for user recipes)")
 
 
 def list_images() -> int:
@@ -95,44 +89,15 @@ def main() -> int:
 
 
 def _run() -> int:
-    if len(sys.argv) > 1 and sys.argv[1] in ("images", "profiles"):
-        parser = ArgumentParser(prog=f"sbx {sys.argv[1]}")
-        if sys.argv[1] == "images":
-            parser.description = (
-                "List ordinary images. 'built' means the local sbx/<name>:latest tag exists, not that it can launch. "
-                "An absent tag is 'missing' for a recorded build or 'not built' otherwise. "
-                "'pending' means publication or use as a parent is unconfirmed. 'unknown' means the check failed."
-            )
-        else:
-            parser.description = (
-                "Check local CA profiles. A terminal shows certificate counts and validation status. "
-                "Redirected output lists one name per line only if all profiles pass."
-            )
-        parser.parse_args(sys.argv[2:])
-        if sys.argv[1] == "images":
-            return list_images()
-        is_terminal = sys.stdout.isatty()
-        try:
-            rows, warnings = get_profile_inventory(include_invalid=is_terminal)
-        except (OSError, ValueError) as error:
-            message = str(error)
-            if is_terminal or is_terminal_stream(sys.stderr):
-                from .terminal import escape_controls
-
-                message = escape_controls(message)
-            parser.error(f"cannot list profiles: {message}")
-        if not is_terminal:
-            for name, _, _ in rows:
-                print(name)
-            return 0
-        print_table(("NAME", "CERTS", "STATUS"), rows, right_align=("CERTS",), status_colors={
-            "valid": "green", "invalid": "red",
-        })
-        for warning in warnings:
-            write_diagnostic(f"sbx: WARNING: {warning}", is_warning=True)
-        return 2 if warnings else 0
-
     verb = sys.argv[1] if len(sys.argv) > 1 else None
+    if verb == "images":
+        parser = ArgumentParser(prog="sbx images", description=(
+            "List ordinary images. 'built' means the local sbx/<name>:latest tag exists, not that it can launch. "
+            "An absent tag is 'missing' for a recorded build or 'not built' otherwise. "
+            "'pending' means publication or use as a parent is unconfirmed. 'unknown' means the check failed."
+        ))
+        parser.parse_args(sys.argv[2:])
+        return list_images()
     if verb in ("ls", "stop", "rm"):
         parser = ArgumentParser(
             prog=f"sbx {verb}", allow_abbrev=False,
@@ -153,16 +118,21 @@ def _run() -> int:
     elif verb == "build":
         parser = ArgumentParser(
             prog="sbx build", allow_abbrev=False,
-            description="Build the named image, not default_image. A selected CA profile reuses the ordinary build if available.",
+            description="Build the named image, not default_image.",
         )
         parser.add_argument("image", help="packaged or trusted local image name")
         add_selection_options(parser)
         options = parser.parse_args(sys.argv[2:])
-        image, profile = resolve_selection(options.image, options.profile, parser.error, use_config=options.use_config)
+        image = options.image
+        defaults = get_defaults(options.use_config, parser.error)
         try:
             definition = load_build_definition(image)
         except (OSError, ValueError) as error:
             parser.error(f"cannot load user image {image!r}: {error}")
+        try:
+            host_cas = get_host_cas(defaults, options.use_config)
+        except (OSError, ValueError) as error:
+            parser.error(f"cannot load host CAs: {error}")
     else:
         parser = ArgumentParser(
             prog="sbx", allow_abbrev=False,
@@ -177,7 +147,6 @@ def _run() -> int:
             epilog=(
                 "Commands:\n"
                 "  sbx images             List image sources and local tag status.\n"
-                "  sbx profiles           List local CA profiles.\n"
                 "  sbx build IMAGE        Build a packaged or trusted user image.\n"
                 "  sbx ls                 Show IDs and session counts. Terminals show short IDs\n"
                 "                         when unique; redirected output always uses full IDs.\n"
@@ -214,19 +183,20 @@ def _run() -> int:
         if options.image is None and directory in MANAGEMENT_VERBS and sys.argv[-2:] != ["--", directory]:
             parser.error(f"reserved command: {directory}; use ./{directory} for a directory")
         return launch(
-            directory, options.image, options.profile, options.publish,
+            directory, options.image, options.publish,
             is_ephemeral=bool(options.ephemeral), use_config=options.use_config, on_error=parser.error,
         )
 
-    container = get_container(should_prepare=verb != "ls")
+    container = get_container()
     try:
         if verb == "ls":
             return persistent.list_projects(container)
+        prepare_container(container)
         if verb in ("stop", "rm"):
             action = "recover" if verb == "stop" and args.recover else verb
             return persistent.manage(container, action, args.id)
         with state_lock("images") as state:
-            build_selected_image(container, state, image, definition, profile)
+            build_selected_image(container, state, image, definition, host_cas)
         return 0
     except OSError as error:
         raise SystemExit(f"sbx: cannot launch container: {error}") from None

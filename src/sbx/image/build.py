@@ -8,7 +8,7 @@ import time
 from uuid import uuid4
 
 from ..diagnostics import DiagnosticError
-from ..profiles import Profile
+from ..host_cas import HostCAs
 from ..progress import Progress
 from ..runtime.process import check_status
 from ..settings import BUILTIN_IMAGES
@@ -61,7 +61,7 @@ def build_stage(
 
 def build_image(
     container: Path, state: int, name: str, definition: Definition, progress: Progress,
-    *, download_profile: Profile | None = None,
+    *, download_host_cas: HostCAs | None = None,
 ) -> dict:
     progress.step(f"[internal] check {name}")
     latest = f"sbx/{name}:latest"
@@ -74,8 +74,11 @@ def build_image(
             progress.reused()
         else:
             if definition.parent not in BUILTIN_IMAGES:
-                raise SystemExit(f"sbx: missing parent; run `sbx build {definition.parent} --no-profile` first")
-            parent = build_image(container, state, definition.parent, load_builtin(definition.parent), progress)
+                raise SystemExit(f"sbx: missing parent; run `sbx build {definition.parent} --no-config` first")
+            parent = build_image(
+                container, state, definition.parent, load_builtin(definition.parent), progress,
+                download_host_cas=download_host_cas,
+            )
     progress.step(f"[image] build {name}")
     stage = f"sbx/{name}:{uuid4().hex}"
     if inspect_image(container, stage) is not None:
@@ -92,8 +95,8 @@ def build_image(
                 # COPY installs root-owned files. The context itself remains private (0700).
                 os.fchmod(file.fileno(), 0o644)
         download_ca = None
-        if download_profile and name in ("claude", "codex") and previous is None:
-            download_ca = b"\n".join(data for _, data in download_profile.certificates)
+        if download_host_cas and download_host_cas.certificates and name in ("claude", "codex"):
+            download_ca = b"".join(download_host_cas.certificates)
         build_stage(container, state, stage, context, (definition.parent, parent) if parent else None,
                     download_ca=download_ca)
     progress.step(f"[internal] verify {name}")

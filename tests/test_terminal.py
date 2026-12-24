@@ -16,7 +16,7 @@ from unittest.mock import patch
 from rich.text import Text
 
 import sbx
-from test_profiles import CA
+from fixtures import CA
 from test_sbx import install_client
 
 
@@ -150,24 +150,23 @@ class DiagnosticTests(unittest.TestCase):
                 self.assertNotRegex(error, "missing or incompatible|sbx build")
                 self.assertIn(action, error)
 
-    def test_stale_trust_identifies_the_disk_and_profile_without_exposing_certificates(self):
+    def test_stale_trust_identifies_the_disk_and_host_trust_without_exposing_certificates(self):
         self.addCleanup(os.umask, os.umask(0o077))
-        anchor = self.home / ".sandbox/profiles/company/certs/root.crt"
-        anchor.parent.mkdir(parents=True)
+        anchor = self.home / "host-cas"
         anchor.write_bytes(CA)
-        launch = ("-p", "company", ".")
+        launch = (".",)
         self.cli(*launch, use_runtime=True, status=0, is_stderr_tty=False)
         disk, = self.home.glob("vm-*")
         name = disk.name.removeprefix("vm-")
         anchor.write_bytes(b"private-marker")
-        legacy = f"sbx: stale trust on {name}; review the profile and recreate the sandbox\n"
+        legacy = f"sbx: stale trust on {name}; review host CAs and recreate the sandbox\n"
         self.assertEqual(self.cli(*launch, use_runtime=True, is_stderr_tty=False), legacy.encode())
         error = self.cli(*launch, use_runtime=True, NO_COLOR="1").decode()
         self.assertIn("ERROR: stale trust", error)
         self.assertIn(name, error)
-        self.assertIn("company", error)
+        self.assertIn("host CAs", error)
         self.assertRegex(error, "cannot be verified|cannot be validated|unverifiable")
-        self.assertIn("sbx profiles", error)
+        self.assertIn("trust_host_cas", error)
         self.assertNotRegex(error, "private-marker|sbx rm|recreate")
 
     def test_gateway_timeout_reports_the_missing_handshake_after_cleanup(self):
@@ -290,11 +289,11 @@ if arguments[0] == os.environ.get("FAIL_ACTION"):
         for name in ("sbx-builder", "sbx-network"):
             with self.subTest(name=name):
                 options = {"use_runtime": True, "MISSING": name, "NO_COLOR": "1"}
-                pipe = self.cli("build", "ubuntu", is_stderr_tty=False, **options)
+                pipe = self.cli("build", "ubuntu", "--no-config", is_stderr_tty=False, **options)
                 legacy = b"sbx: install sbx-builder and sbx-network on PATH before building\n"
                 self.assertEqual(pipe.splitlines(keepends=True)[-1], legacy)
                 self.assertEqual(pipe.count(legacy), 1)
-                error = self.cli("build", "ubuntu", **options)
+                error = self.cli("build", "ubuntu", "--no-config", **options)
                 self.assertEqual(error.count(b"ERROR: "), 1)
                 self.assertIn(name.encode(), error)
                 self.assertIn(b"PATH", error)
@@ -317,6 +316,8 @@ if failure:
 
 # Observe the launcher's TTY, not the cleanup client's redirected stdin.
 def run_client(command, **options):
+    if command[1] == "host-cas":
+        return run(command, **options)
     is_blocking = os.get_blocking(0)
     result = run(command, **options)
     if command[1] == "delete" and result.returncode == 0:

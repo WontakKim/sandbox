@@ -15,9 +15,9 @@ from rich.console import Console
 from rich.text import Text
 
 from sbx.progress import Progress
+from fixtures import CA, OTHER_CA
 from test_build import BuildCase
 from test_launch import LaunchCase, redirect_descriptor
-from test_profiles import CA
 from test_trust import TrustCase
 
 
@@ -61,49 +61,59 @@ class AutoBuildProgressTests(LaunchCase, TrustCase):
             return 37
 
         self.on_start = guest
-        args = ("--ephemeral", "ubuntu", "-p", "company", self.workspace)
+        args = ("--ephemeral", "ubuntu", self.workspace)
         with (redirect_stderr(io.StringIO()) as errors, patch.object(errors, "isatty", return_value=True),
               patch.dict(os.environ, NO_COLOR="1", COLUMNS="100")):
             self.assertEqual(self.launch(*args), 37)
             first = at_guest[0]
             self.assertIn("[+] Building ubuntu", first)
             self.assertEqual(len(re.findall(r"\[\+\] Building ubuntu [^\r\n]*FINISHED", first)), 1)
-            self.assertRegex(first, r"(?s)FINISHED.*\[image\] build ubuntu.*\[profile\].*company")
+            self.assertRegex(first, r"(?s)FINISHED.*\[image\] build ubuntu.*\[trust\].*host CAs")
             self.assertNotIn("REUSED", first)
             self.assertEqual(self.launch(*args), 37)
             self.assertEqual(errors.getvalue().count("[+] Building"), first.count("[+] Building"))
-            self.anchor.write_bytes(CA.rstrip())
+            self.host_cas = OTHER_CA
             self.assertEqual(self.launch(*args), 37)
             changed = errors.getvalue()[len(first):]
             self.assertIn("REUSED", changed)
             self.assertNotIn("[image] build ubuntu", changed)
-            self.assertIn("[profile] build", changed)
+            self.assertIn("[trust] build", changed)
         self.assertEqual(len(self.builds), 3)
 
     def test_redirected_first_launch_is_silent_even_with_forced_color(self):
         with redirect_stderr(io.StringIO()) as errors, patch.dict(os.environ, FORCE_COLOR="1"):
-            self.assertEqual(self.launch("--ephemeral", "ubuntu", "-p", "company", self.workspace), 37)
+            self.assertEqual(self.launch("--ephemeral", "ubuntu", self.workspace), 37)
         self.assertEqual(len(self.builds), 2)
         self.assertEqual(errors.getvalue(), "")
 
 
-class ProfileProgressTests(TrustCase):
-    def test_profile_build_reports_real_stages_and_reuse_without_ca_material(self):
+class TrustProgressTests(TrustCase):
+    def test_trust_build_reports_real_stages_and_reuse_without_ca_material(self):
         self.expected_downloads["sbx/codex"] = CA
         with redirect_stderr(io.StringIO()) as first:
-            self.assertEqual(self.build("codex", "-p", "company"), 0)
+            self.assertEqual(self.build("codex"), 0)
         self.assertNotIn("REUSED", first.getvalue())
         self.assertNotIn("CERTIFICATE", first.getvalue())
         self.assertNotIn("root.crt", first.getvalue())
-        self.assertRegex(first.getvalue(), r"(?s)build ubuntu.*build codex.*\[profile\].*company.*verify.*publish")
+        self.assertRegex(first.getvalue(), r"(?s)build ubuntu.*build codex.*\[trust\].*host CAs.*verify.*publish")
+        self.expected_downloads["sbx/codex"] = CA
         with redirect_stderr(io.StringIO()) as second:
-            self.assertEqual(self.build("codex", "-p", "company"), 0)
-        self.assertRegex(second.getvalue(), r"(?s)base codex.*REUSED.*\[profile\].*build.*company")
+            self.assertEqual(self.build("codex"), 0)
+        self.assertRegex(second.getvalue(), r"(?s)parent ubuntu.*REUSED.*build codex.*\[trust\].*build.*host CAs")
         self.assertEqual(second.getvalue().count("REUSED"), 1)
-        with (patch("os.replace", side_effect=OSError("failed publication")),
+
+        replace = os.replace
+
+        def fail_publication(source, target, **options):
+            if target.startswith("trust-"):
+                raise OSError("failed publication")
+            return replace(source, target, **options)
+
+        self.expected_downloads["sbx/codex"] = CA
+        with (patch("os.replace", side_effect=fail_publication),
               redirect_stderr(io.StringIO()) as failed, self.assertRaisesRegex(SystemExit, "failed publication")):
-            self.build("codex", "-p", "company")
-        self.assertRegex(failed.getvalue(), r"\[profile\].*publish.*\n#\d+ ERROR")
+            self.build("codex")
+        self.assertRegex(failed.getvalue(), r"\[trust\].*publish.*\n#\d+ ERROR")
 
 
 class BuildProgressTests(BuildCase):

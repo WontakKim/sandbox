@@ -6,11 +6,13 @@ Each sandbox runs in a Linux ARM64 VM on an Apple Silicon Mac and starts in the 
 
 **The directory is writable, not a copy.** Changes and deletions affect your Mac immediately and survive exit. Choose a project directory without secrets. `sbx` doesn't automatically share your environment, credentials or SSH agent, but files inside the selected directory are accessible to the guest. `sbx` refuses to share `~/.sandbox`, anything inside it or any directory that contains it (including your home), even before first use. `~/.sandbox` must not be a symlink.
 
+**Host CA trust is on by default**, even without a configuration file. Eligible public roots from macOS can authorize HTTPS connections in the guest and for packaged agent downloads. [Review the trust boundary](#control-host-ca-trust) or use `sbx --no-config .` to skip host trust and all configured defaults.
+
 ## Install with Homebrew
 
 Use an Apple Silicon Mac with macOS 26 or later and Homebrew 7 on your `PATH`. Homebrew supplies `python@3.14` and `container` to run `sbx`. **Image builds, including first-use builds, require [Apple Container](https://github.com/apple/container/releases) 1.8.0 exactly.** Homebrew's `container` formula isn't pinned. Review dependency changes before installing or upgrading. If Homebrew would install a different version, use Container 1.8.0, [install the helpers manually](#install-the-helpers) and [run from a checkout](#run-from-a-checkout) instead.
 
-**Stable v0.1.2** still uses TOML and starts stock Ubuntu for an unconfigured `sbx -e .`. To use YAML and `--no-config`, [run from a checkout](#run-from-a-checkout) and [migrate your defaults](#set-local-defaults) if you have a TOML file.
+**Stable v0.1.2** still uses TOML and starts stock Ubuntu for an unconfigured `sbx -e .`. To use YAML, host CAs and `--no-config`, [run from a checkout](#run-from-a-checkout) and [migrate your defaults](#set-local-defaults) if you have a TOML file.
 
 Choose one installation. A local `--HEAD` build and a release share the same `sbx` keg. Remove the previous installation before switching and check that nothing shadows `sbx`, `sbx-network` or `sbx-builder` on `PATH`.
 
@@ -125,9 +127,9 @@ sbx claude --ephemeral .   # Claude Code
 sbx codex . --ephemeral    # Codex
 ```
 
-To add [verified public CAs](#check-local-ca-profiles), use `sbx --ephemeral codex -p company .` or `sbx --profile company --ephemeral .`. A profile doesn't change the image selection. When creating a VM from a packaged image, `sbx` builds the selected [profile variant](#build-with-a-ca-profile) only if there's no matching variant record. If the record exists but the variant is gone, verification fails instead. `sbx` rechecks the profile before starting your command and refuses to start if trust changed during setup.
+With [host CA trust](#control-host-ca-trust) enabled, new packaged VMs use a separate image variant when there are eligible roots. `sbx` builds a missing variant on first use. If its record exists but the image is gone or changed, verification fails instead.
 
-For a [trusted user image](#inspect-image-definitions-and-build-records), build the exact selection first. For example, run `sbx build codex-java --no-profile`, then `sbx codex-java --no-profile .` to keep the disk or `sbx --ephemeral codex-java --no-profile .` for a disposable VM. To add a profile, run `sbx build codex-java -p company`, then `sbx codex-java -p company .`. Launch uses the recorded command, never builds a user recipe and won't substitute an ordinary image for a missing variant.
+For a [trusted user image](#inspect-image-definitions-and-build-records), run `sbx build codex-java` first, then `sbx codex-java .` to keep the disk or `sbx -e codex-java .` for a disposable VM. Launch uses the recorded command, never builds a user recipe and won't substitute an ordinary image for a missing variant. Rebuild after changing roots before creating a new VM.
 
 For managed images, `sbx` checks the selected build and the new VM's image and mount before starting the command. It won't switch to stock Bash if verification fails. Agent authentication and API access have not been verified end to end.
 
@@ -141,7 +143,7 @@ The helper uses guest root for network setup. Interactive commands run as `sandb
 
 ### Run from a checkout
 
-With [uv](https://docs.astral.sh/uv/) and Python 3.11+, run `uv run sbx .` from the checkout to use the Python source. This uses the same Homebrew helpers on `PATH`. If you don't use Homebrew, [install the helpers manually](#install-the-helpers) first. `uv tool install .` installs only the Python CLI; use `uv tool install --reinstall .` to refresh that copy after edits.
+With [uv](https://docs.astral.sh/uv/) and Python 3.11+, run `uv run sbx .` from the checkout to use the Python source. Use the matching helpers on `PATH`. If you have only the stable release or don't use Homebrew, [install the helpers manually](#install-the-helpers) from this checkout first. The old `sbx-builder` cannot export host CAs. `uv tool install .` installs only the Python CLI; use `uv tool install --reinstall .` to refresh that copy after edits.
 
 Run the CLI tests without launching VMs: `uv run python -m unittest discover -s tests -v`.
 
@@ -172,24 +174,26 @@ Disks created with the old default network cannot start or accept new sessions. 
 
 Open `sbx codex .` in two terminals for two processes on one disk. They share a guest home, including any credentials saved there, running services and temporary files. Each has its own terminal and exit code. Opening a new terminal doesn't reattach to a conversation. The last confirmed exit stops the VM, including background jobs. Reopen it with the same command to start a new process on the retained disk.
 
-Switching images, profile names or project directories selects another disk, but all writers to the same workspace still share the host files, including `.git`. Use separate checkouts for independent edits.
+`sbx` selects a disk by image, resolved workspace and access. A symlink to the same directory selects the same disk. `--no-config` selects a separate disk, even if the config file is empty. All writers to the same workspace still share host files, including `.git`. Use separate checkouts for independent edits.
+
+**Upgrading from a version with CA profiles?** All disks from that version, including ones with no profile, stay on disk under their original IDs. You can list, stop, recover or remove them, but a new launch never resumes them. Save important guest data before upgrading. New disks don't inherit the old guest home.
 
 ### Inspect, recover or discard a disk
 
-Run `sbx ls` to find a disk by image, profile and workspace. In a terminal, `-` means no profile or no notes. Under `SESSIONS`, `0` means no sessions were found and `?` means the count is uncertain. `NOTES` appears only when at least one disk has a notice.
+Run `sbx ls` to find a disk by image, trust mode and workspace. `TRUST` shows `host` (host trust enabled, possibly with no eligible roots), `off` (`trust_host_cas: false`), `bare` (`--no-config`), or `legacy` / `legacy=NAME` for an old disk. In a terminal, `0` under `SESSIONS` means no sessions were found and `?` means the count is uncertain. `NOTES` appears only when at least one disk has a notice.
 
-- `update` means a different ordinary build or profile variant is recorded. A refreshed ordinary build may still lack the matching CA variant. Existing disks keep their original image and command. Reopening a disk doesn't build anything.
-- `stale-trust` means the recorded profile has changed or can't be validated. New sessions are blocked, including on a running sandbox. Existing sessions aren't interrupted. Stopping alone doesn't remove old CAs.
+- `update` means a different ordinary build or CA variant is recorded. Existing disks keep their original image and command. Reopening a disk doesn't build anything.
+- `stale-trust` means host trust was enabled or disabled, the eligible roots changed, or the configuration or trust settings can't be verified. New sessions are blocked, even on a running VM. Existing sessions aren't interrupted. Stopping alone doesn't remove old CAs.
 
-**Before replacing a disk for either reason**, test the same image and profile shown by `sbx ls`. Replace `-p NAME` with `--no-profile` only if the disk has no profile.
+**Before replacing a disk:**
 
-1. [Review the CA profile](#check-local-ca-profiles) if the disk uses one. For a user image, build the exact selection if you haven't already: `sbx build IMAGE -p NAME`.
-2. The host directory is still writable. Test the replacement with `sbx --ephemeral IMAGE -p NAME DIRECTORY`. Specify the image explicitly to override any configured default.
+1. Check [host trust](#control-host-ca-trust) and correct any configuration or helper errors. For a user image, run `sbx build IMAGE` with the intended settings.
+2. Test the replacement with `sbx --ephemeral IMAGE DIRECTORY`. The host directory is still writable. For a `bare` disk, use `--no-config` on both build and launch.
 3. Keep the old disk until the expected agent or shell works and you've saved important guest data elsewhere. Then stop and remove the old disk as described below and repeat the launch without `--ephemeral`.
 
-For `ID` below, use the ID shown by `sbx ls`. In a terminal, that's the first 12 lowercase hexadecimal digits after `sbx-p-` unless another disk shares those digits, even one you've removed. In that case `sbx ls` shows the required full ID. At a confirmation prompt, check the image, profile, state and workspace before typing the full ID shown there.
+For `ID` below, use the ID shown by `sbx ls`. In a terminal, that's the first 12 lowercase hexadecimal digits after `sbx-p-` unless another disk shares those digits, even one you've removed. In that case `sbx ls` shows the required full ID. At a confirmation prompt, check the image, trust mode, state and workspace before typing the full ID shown there.
 
-Piping or redirecting `sbx ls` always gives the full ID, image, `profile=NAME` or `none`, `rw`, state, session count or `unknown`, JSON-quoted workspace and any notices.
+Piping or redirecting `sbx ls` always gives the full ID, image, trust mode, `rw`, state, session count or `unknown`, JSON-quoted workspace and any notices.
 
 Before checking whether the sandbox exists, `sbx stop` and `sbx rm` may start Container services or install the recommended Linux kernel if missing.
 
@@ -201,28 +205,26 @@ A fresh marker in guest `/tmp` indicates that `exec` reached the guest observer,
 
 ## Set local defaults
 
-**Migrating from TOML?** Launch and build stop if `~/.sandbox/config.toml` exists, even alongside YAML. Translate `default_image` manually into the YAML format below and move the TOML file aside. Don't just rename it. `default_profile` is no longer a setting. To use a [CA profile](#check-local-ca-profiles), specify `-p NAME` or `--profile NAME` when launching or building. `sbx` never merges or deletes your files.
+**Migrating from TOML?** Launch and build stop if `~/.sandbox/config.toml` exists, even alongside YAML. Translate `default_image` manually into the YAML format below and move the TOML file aside. Don't just rename it. Remove `default_profile` from your settings and replace `-p`, `--profile` and `--no-profile` in scripts with the [trust settings below](#control-host-ca-trust). `sbx profiles` is gone. `sbx` ignores old profile directories and never merges or deletes your configuration files.
 
-`~/.sandbox/config.yaml` is optional and applies across projects. You must own this regular file. Don't use symlinks or hard links. Restrict access to yourself (`chmod 600 ~/.sandbox/config.yaml`). Use UTF-8, limit the file to 64 KiB and don't include secrets. The only supported setting is `default_image`, a packaged or previously built user image name. Use a single YAML mapping without duplicate keys, tags, anchors or aliases. Quote names that YAML could interpret as numbers or booleans.
+`~/.sandbox/config.yaml` is optional and applies across projects. You must own this regular file. Don't use symlinks or hard links. Restrict access to yourself (`chmod 600 ~/.sandbox/config.yaml`). Use UTF-8, limit the file to 64 KiB and don't include secrets. `default_image` names a packaged or previously built user image. `trust_host_cas` takes only `true` or `false`. Use a single YAML mapping without duplicate keys, tags, anchors or aliases. Quote names that YAML could interpret as numbers or booleans.
 
 ```yaml
 default_image: codex
+trust_host_cas: true
 ```
 
 With this example, `sbx .` opens a persistent Codex disk and `sbx -e .` runs Codex in a disposable VM. `sbx ubuntu .` overrides the default. A missing or empty file selects managed Ubuntu. `sbx build IMAGE` always builds the named image. `sbx` doesn't read project or environment defaults.
 
-Launch and build validate the file even with an explicit image. To bypass both files for one command, use `sbx --no-config .` or `sbx build --no-config IMAGE`. You can still specify an image, but not a CA profile. Help, `sbx images`, `sbx profiles`, `sbx ls`, `sbx stop` and `sbx rm` don't require valid defaults. You can stop or discard a disk even if its profile is missing.
+Launch and build validate the file even with an explicit image. To bypass both files for one command, use `sbx --no-config .` or `sbx build --no-config IMAGE`. This also disables host CA import. You can still specify an image. Help, `sbx images`, `sbx ls`, `sbx stop` and `sbx rm` don't require valid defaults.
 
-## Check local CA profiles
+## Control host CA trust
 
-Run `sbx profiles` to check local CA profiles without starting Container, displaying certificates or adding trust. In a terminal, `NAME`, `CERTS` and `STATUS` show each profile, its public CA count and whether it passed. An `invalid` profile shows `?` for the count. Check the warning on stderr, fix the problem and rerun the command. With no profiles, only the header appears.
+By default, `sbx-builder` reads the macOS user and administrator trust settings. It exports only public root CA certificates eligible for unrestricted TLS server trust, not private keys, leaf certificates or the whole keychain. A restriction in either domain can exclude a root. This adds trust to the image's existing roots; it doesn't reproduce macOS trust policy or remove roots already in the image.
 
-If any profile is invalid, `sbx profiles` exits with status 2. When you pipe or redirect stdout, you get one name per line if all profiles pass and no output if any fail or none exist. To open a directory named `profiles`, use `sbx ./profiles` or `sbx -- profiles`.
+**Only enable this for guests you trust.** The certificates are visible to the guest and may identify your organization. A trusted CA can authorize a TLS inspection proxy. To skip import while keeping other defaults, set `trust_host_cas: false`. For a single build or launch, use `--no-config` instead. Neither option erases certificates from existing disks, images or builder caches.
 
-`valid` means the local directory structure, ownership, permissions and CA certificate type passed the checks below. It doesn't check expiration, test a TLS connection or establish that a CA is trustworthy. Only use public CA certificates whose source you have verified. Never put private keys, credentials or other files in a profile.
-
-- Put one or more `.crt` files in `~/.sandbox/profiles/company/certs/`, one PEM CA certificate per file. Replace `company` with up to 63 lowercase ASCII letters, digits or internal hyphens. Command names, `ubuntu`, `claude`, `codex` and names starting with `sbx-` are reserved.
-- Start filenames with a letter or digit and use only ASCII letters, digits, dots, underscores and hyphens. Names must differ by more than case. Use regular files, not links. You must own the files and directories from `~/.sandbox` down; group and others must not have write permission.
+With no eligible roots, `sbx` uses the ordinary image. If the helper is missing, fails or returns invalid data, `sbx` stops instead of silently dropping trust. It rechecks the roots before running your command. A persistent disk records the trust setting and a fingerprint, not the certificates. Changing the setting, adding a first root or removing the last one can all require [replacing the disk](#inspect-recover-or-discard-a-disk).
 
 ## Inspect image definitions and build records
 
@@ -267,33 +269,29 @@ Builds require `sbx-builder`, `sbx-network` with its guest binary, and Apple Con
 
 Builds take turns using one private cache per `~/.sandbox`. The builder normally stops after each build; its disk retains cache data, potentially including copied files and certificates. A killed build can leave it running. If `sbx` reports a busy or mismatched builder, don't edit `~/.sandbox/state/builder.json` or remove containers by prefix. Check the exact ID and ownership and confirm no builds are active before stopping a leftover builder.
 
-`sbx build IMAGE --no-profile` builds or refreshes an ordinary Linux ARM64 image from a packaged or trusted user recipe. This is also the default if you omit `--no-profile`. The builder receives a private snapshot of the checked `Containerfile` and only the files named by `COPY`. These files become readable data files (`0644`), not executables. Use `sbx ./build` to open a directory named `build`.
+`sbx build IMAGE` builds or refreshes the ordinary Linux ARM64 image from a packaged or trusted user recipe, then builds the [host CA variant](#how-builds-use-host-cas) when needed. The builder receives a private snapshot of the checked `Containerfile` and only the files named by `COPY`. These files become readable data files (`0644`), not executables. Use `sbx ./build` to open a directory named `build`.
 
 For a user image, finish as `USER sandbox` with `HOME=/home/sandbox` and an absolute `PATH`. Inherit the parent's command or set an argument list such as `CMD ["/bin/bash", "--noprofile"]`. Use a program name or absolute path and no `ENTRYPOINT`. Keep the executable and search path outside `/workspace`. `sbx` checks the image metadata, not the contents of the image or whether the program works.
 
 ```sh
-sbx build ubuntu --no-profile
+sbx build ubuntu
 sbx build claude
 sbx build codex
 ```
 
 Build progress goes to standard error. In a terminal, `sbx` shows elapsed time and counts completed steps out of those started so far. `REUSED` means `sbx` used a verified parent or base image, or kept the current generation after verifying identical output. Redirect standard error from `sbx build` for a numbered plain-text log. Automatic builds during launch show progress only in a terminal.
 
-An agent build prepares `sbx/ubuntu:latest` if its status is `not built`. For the example above, `sbx build codex-java` applies the same rule to packaged parents (`ubuntu`, then `codex`) before building the extension. If a recipe starts with `FROM sbx/dev:latest` and `dev` is a user image, run `sbx build dev --no-profile` first. `sbx` never builds a user parent automatically. To update a parent, rebuild it first and then rebuild the images that use it.
+An agent build prepares `sbx/ubuntu:latest` if its status is `not built`. For the example above, `sbx build codex-java` applies the same rule to packaged parents (`ubuntu`, then `codex`) before building the extension. If a recipe starts with `FROM sbx/dev:latest` and `dev` is a user image, run `sbx build dev --no-config` first. `sbx` never builds a user parent automatically. To update a parent, rebuild it first and then rebuild the images that use it.
 
 After verification, the local tag is `sbx/<name>:latest`. Leave the unique generation tags and `~/.sandbox/state` in place. `sbx` retains previous generations and refuses to replace unknown or changed tags.
 
 If an interruption leaves a `:latest` update or use of a parent image recorded as pending, `sbx` blocks builds that need that image until it can verify completion. Staging an image without a managed parent leaves no such record. Don't delete state or retag images to bypass the check.
 
-### Build with a CA profile
+### How builds use host CAs
 
-[Check your profile](#check-local-ca-profiles) first. `sbx build codex -p company` (or `sbx build --profile company codex`) installs those public CAs in a **separate local image**. This works with packaged and compatible user images. It reuses the ordinary build if available. To refresh the ordinary image first, run `sbx build codex --no-profile`.
+When [host CA trust](#control-host-ca-trust) is enabled, only the packaged Claude Code and Codex HTTPS download steps receive the roots as a temporary BuildKit secret. This includes a missing packaged parent and explicit rebuilds. The download still verifies TLS and the pinned SHA-256. User recipes and the Ubuntu build never receive that secret. A user recipe's own downloads must work with the ordinary base image's trust store.
 
-If you select `claude` or `codex` directly, `sbx build` and launch use the selected profile for the agent's HTTPS download only when they need to build its ordinary image for the first time. The download step mounts the CAs as a temporary BuildKit secret alongside Ubuntu's public roots. It verifies TLS and the pinned SHA-256 before installation. The profile stays out of the ordinary build context and image, so the same ordinary build can be reused with another profile or none.
-
-Parent builds and user recipes never receive this secret. If you're behind a TLS proxy and an extension needs an agent parent listed as `not built`, build the agent directly with the appropriate profile first. Without a profile, downloads use only Ubuntu's roots. `sbx` doesn't import host trust or bypass verification.
-
-The separate image needs Ubuntu's `update-ca-certificates` and OpenSSL to install and verify the certificates. Clients that ignore the system trust store may need their own setup. Rebuild the variant after changing certificates or refreshing the ordinary image. Old images and caches can still contain previous certificates.
+The ordinary `:latest` image doesn't gain these roots. `sbx` installs them in a separate local variant of the requested image, not its parents. Compatible user images need Ubuntu's `update-ca-certificates` and OpenSSL for installation and verification. Clients that ignore the system trust store may need their own setup.
 
 ## Install the helpers
 

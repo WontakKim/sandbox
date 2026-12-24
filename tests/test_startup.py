@@ -20,6 +20,8 @@ import json
 from pathlib import Path
 import sys
 
+if sys.argv[1:] == ["host-cas"] and Path(sys.argv[0]).name == "sbx-builder":
+    sys.exit(0)
 root = Path(__file__).parent
 (root / "called").touch()
 kernel = root / "kernels/default.kernel-arm64"

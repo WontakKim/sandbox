@@ -5,7 +5,7 @@ import re
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
-from ..profiles import Profile
+from ..host_cas import HostCAs
 from ..progress import Progress
 from ..state import read_state, write_state
 from .build import build_stage
@@ -51,15 +51,15 @@ def _variant_identity(container: Path, name: str, base: dict, stage: str) -> dic
     return identity
 
 
-def current_variant(container: Path, state: int, name: str, base: dict, profile: Profile) -> dict | None:
+def current_variant(container: Path, state: int, name: str, base: dict, host_cas: HostCAs) -> dict | None:
     """Look up an exact variant under the image lock, given a verified ordinary generation."""
-    key = variant_key(name, base, profile.fingerprint)
+    key = variant_key(name, base, host_cas.fingerprint)
     generation = read_state(state, f"trust-{key}")
     if generation is None:
         return None
     stage = generation.get("stage")
     if not isinstance(stage, str) or not re.fullmatch(rf"sbx/sbx-trust:{key}-[0-9a-f]{{32}}", stage):
-        raise SystemExit(f"sbx: invalid trust generation for {name} with profile {profile.name}")
+        raise SystemExit(f"sbx: invalid trust generation for {name} with host CAs")
     verify_variant(container, name, base, generation)
     return generation
 
@@ -76,21 +76,21 @@ def _write_input(path: Path, data: bytes) -> None:
         file.write(data)
 
 
-def build_variant(container: Path, state: int, name: str, base: dict, profile: Profile, progress: Progress) -> dict:
+def build_variant(container: Path, state: int, name: str, base: dict, host_cas: HostCAs, progress: Progress) -> dict:
     """Derive from a verified ordinary generation while holding the image lock."""
-    progress.step(f"[profile] build {profile.name} for {name}")
-    current_variant(container, state, name, base, profile)
-    key = variant_key(name, base, profile.fingerprint)
+    progress.step(f"[trust] build host CAs for {name}")
+    current_variant(container, state, name, base, host_cas)
+    key = variant_key(name, base, host_cas.fingerprint)
     stage = f"sbx/sbx-trust:{key}-{uuid4().hex}"
     if inspect_image(container, stage) is not None:
         raise SystemExit(f"sbx: staging image already exists: {stage}")
     with TemporaryDirectory() as context:
         directory = Path(context)
         anchors = "/usr/local/share/ca-certificates/"
-        prefix = f"sbx-{profile.fingerprint}-"
+        prefix = f"sbx-{host_cas.fingerprint}-"
         pattern = f"{anchors}{prefix}*.crt"
         recipe = f"FROM {base['stage']}\nUSER root\n"
-        for index, (_, data) in enumerate(profile.certificates):
+        for index, data in enumerate(host_cas.certificates):
             filename = f"{prefix}{index}.crt"
             _write_input(directory / filename, data)
             recipe += f"COPY {filename} {anchors}\n"
@@ -101,12 +101,12 @@ def build_variant(container: Path, state: int, name: str, base: dict, profile: P
         )
         _write_input(directory / "Containerfile", recipe.encode())
         build_stage(container, state, stage, context)
-    progress.step(f"[profile] verify {profile.name} for {name}")
+    progress.step(f"[trust] verify host CAs for {name}")
     identity = _variant_identity(container, name, base, stage)
     if current_image(container, state, name) != base:
         raise SystemExit(f"sbx: ordinary image changed: {name}")
     generation = {"stage": stage, "identity": identity}
-    progress.step(f"[profile] publish {profile.name} for {name}")
+    progress.step(f"[trust] publish host CAs for {name}")
     # No mutable runtime alias: the atomic record alone publishes the retained stage.
     write_state(state, f"trust-{key}", generation)
     return generation

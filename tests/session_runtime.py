@@ -118,6 +118,11 @@ class Container:
 
     def __call__(self, command, **options):
         executable, *args = map(str, command)
+        if args == ["host-cas"]:
+            assert executable == "/fake/sbx-builder"
+            self.before(args)
+            path = self.root / "host-cas"
+            return subprocess.CompletedProcess(command, 0, path.read_bytes() if path.exists() else b"", b"")
         assert executable == ("/fake/sbx-builder" if args[0] == "build" else "/fake/container")
         with (self.root / "calls").open("a") as log:
             print(json.dumps(args), file=log)

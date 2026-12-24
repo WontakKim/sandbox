@@ -34,7 +34,7 @@ set -e
 agent=$1
 issuer=$2
 rm -rf /opt/codex /tmp/claude /tmp/codex.tar.gz /usr/local/bin/"$agent" /run/secrets/sbx-download-ca
-if [ "$3" = profile ]; then printf profile > /run/secrets/sbx-download-ca; fi
+if [ "$3" = host-root ]; then printf host-root > /run/secrets/sbx-download-ca; fi
 curl() {
     options=$(getopt -u -o fsSLo: -l fail,silent,show-error,location,proto:,cacert:,capath:,output: -- "$@") || return 2
     set -- $options
@@ -125,11 +125,11 @@ class DownloadIntegrationTests(unittest.TestCase):
         hashes = {Path(path).name: digest for digest, path in map(str.split, fixtures.stdout.splitlines())}
         cases = (
             ("public", "public", "success"),
-            ("profile", "profile", "success"),
-            ("profile", "public", "success"),
-            ("public", "profile", "untrusted"),
+            ("host-root", "host-root", "success"),
+            ("host-root", "public", "success"),
+            ("public", "host-root", "untrusted"),
             ("public", "public", "corrupt"),
-            ("profile", "profile", "corrupt"),
+            ("host-root", "host-root", "corrupt"),
         )
         for agent, (url, pin) in AGENT_PINS.items():
             command = download_command(load_definition(agent).recipe)

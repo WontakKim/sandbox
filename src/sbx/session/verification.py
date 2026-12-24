@@ -5,9 +5,9 @@ from pathlib import Path
 import stat
 from typing import Never
 
+from ..host_cas import HostCAs
 from ..image.generations import verify_generation
 from ..image.trust import current_variant
-from ..profiles import Profile, capture_profile
 from ..runtime.container import canonical_path
 
 
@@ -50,13 +50,9 @@ def recheck_workspace(
 
 
 def verify_created_generation(
-    container: Path, state: int, image: str, base: dict, generation: dict, profile: Profile | None,
+    container: Path, state: int, image: str, base: dict, generation: dict, host_cas: HostCAs | None,
 ) -> None:
-    if profile is None:
+    if host_cas is None or not host_cas.certificates:
         verify_generation(container, image, base)
-    elif current_variant(container, state, image, base, profile) != generation:
+    elif current_variant(container, state, image, base, host_cas) != generation:
         raise SystemExit("sbx: trust generation changed during creation")
-
-
-def has_matching_profile(name: str, fingerprint: str) -> bool:
-    return capture_profile(name).fingerprint == fingerprint

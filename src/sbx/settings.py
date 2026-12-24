@@ -79,13 +79,15 @@ class ConfigLoader(yaml.SafeLoader):
         return {} if node is None else self.construct_document(node)
 
 
-def parse_defaults(data: bytes) -> dict[str, str]:
+def parse_defaults(data: bytes) -> dict:
     try:
         defaults = yaml.load(data.decode("utf-8"), Loader=ConfigLoader)
     except (yaml.YAMLError, ValueError, OverflowError, RecursionError):
         raise ValueError("expected valid UTF-8 YAML with unique string keys and no tags or aliases") from None
-    if not isinstance(defaults, dict) or defaults.keys() - {"default_image"}:
-        raise ValueError("expected a mapping with only the optional default_image setting")
+    if not isinstance(defaults, dict) or defaults.keys() - {"default_image", "trust_host_cas"}:
+        raise ValueError("expected a mapping with only default_image and trust_host_cas")
+    if "trust_host_cas" in defaults and not isinstance(defaults["trust_host_cas"], bool):
+        raise ValueError("expected true or false for trust_host_cas")
     if "default_image" in defaults:
         image = defaults["default_image"]
         if not isinstance(image, str):
@@ -98,7 +100,7 @@ def parse_defaults(data: bytes) -> dict[str, str]:
     return defaults
 
 
-def load_defaults() -> dict[str, str]:
+def load_defaults() -> dict:
     def open_file(path: str, flags: int) -> int:
         return os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=root)
 

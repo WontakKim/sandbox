@@ -189,7 +189,7 @@ class LaunchTests(LaunchCase):
         self.write_recipe("dev")
         with redirect_stderr(io.StringIO()) as error, self.assertRaises(SystemExit):
             self.launch("--ephemeral", "dev", self.workspace)
-        self.assertIn("sbx build dev --no-profile", error.getvalue())
+        self.assertIn("`sbx build dev`", error.getvalue())
         self.assertEqual(self.calls, [])
 
     def test_user_launch_uses_the_built_command_without_loading_a_recipe(self):
@@ -199,7 +199,7 @@ class LaunchTests(LaunchCase):
 
         self.on_build = custom_command
         recipe = self.write_recipe("dev", USER_RECIPE.replace(b'"/bin/bash"]', b'"/bin/bash", "--noprofile", "-i"]'))
-        self.assertEqual(self.build("dev", "--no-profile"), 0)
+        self.assertEqual(self.build("dev", "--no-config"), 0)
         recipe.unlink()
         self.assertEqual(self.launch("dev", "--ephemeral", self.workspace), 37)
         self.assertEqual(len(self.builds), 1)

@@ -29,6 +29,8 @@ def signal_launcher(signum):
         os.kill(parent, signum)
 
 arguments = sys.argv[1:]
+if arguments == ["host-cas"] and Path(sys.argv[0]).name == "sbx-builder":
+    sys.exit(0)
 root = Path(__file__).parent
 app_root = root / "runtime"
 kernel = app_root / "kernels/default.kernel-arm64"
@@ -291,7 +293,7 @@ class SandboxTests(unittest.TestCase):
         config.parent.mkdir(mode=0o700)
         config.write_text("default_image: codex")
         config.chmod(0o600)
-        result = self.launch("--ephemeral", ".", "--no-profile", SBX_DEFAULT_IMAGE="claude")
+        result = self.launch("--ephemeral", ".", SBX_DEFAULT_IMAGE="claude")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assert_session_cleanup(self.get_actions_after_status()[1:])
 
@@ -391,9 +393,9 @@ class SandboxTests(unittest.TestCase):
     def test_rejects_private_tree_and_aliases(self):
         self.install_container()
         private = self.home / ".sandbox"
-        nested = private / "profiles" / "company"
+        nested = private / "images" / "local"
         nested.mkdir(parents=True)
-        alias = self.root / "profile-link"
+        alias = self.root / "private-link"
         alias.symlink_to(nested)
         for directory in (self.home, private, nested, alias):
             with self.subTest(directory=directory):
@@ -599,6 +601,7 @@ class SandboxTests(unittest.TestCase):
         self.assertEqual(cleanup, [["inspect", name]])
 
     def test_broken_container_reports_launch_error(self):
+        (self.root / "sbx-builder").symlink_to("/usr/bin/true")
         executable = self.root / "container"
         executable.write_text("#!/nonexistent/interpreter\n")
         executable.chmod(0o755)
@@ -641,7 +644,7 @@ class SandboxTests(unittest.TestCase):
         self.assertTrue(heading, result.stdout)
         self.assertIn("-e", options.replace(",", " ").split())
         self.assertIn("--ephemeral", options)
-        for command in ("images", "profiles", "build IMAGE", "ls", "stop ID", "stop --recover ID", "rm ID"):
+        for command in ("images", "build IMAGE", "ls", "stop ID", "stop --recover ID", "rm ID"):
             self.assertIn(f"sbx {command}", commands)
 
     def test_repeated_ephemeral_flags_are_rejected_before_accessing_container(self):

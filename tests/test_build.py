@@ -63,6 +63,8 @@ class BuildCase(unittest.TestCase):
         self.enterContext(patch("shutil.which", side_effect=lambda name: f"/fake/{name}"))
         self.enterContext(patch("signal.signal"))
         self.enterContext(patch("subprocess.run", side_effect=self.container))
+        self.host_cas = b""
+        self.exports = 0
         self.calls = []
         self.builder_calls = []
         self.builds = []
@@ -78,6 +80,10 @@ class BuildCase(unittest.TestCase):
 
     def container(self, command, **options):
         executable, *args = command
+        if args == ["host-cas"]:
+            self.assertEqual(str(executable), "/fake/sbx-builder")
+            self.exports += 1
+            return subprocess.CompletedProcess(command, 0, self.host_cas, b"")
         self.assertEqual(str(executable), "/fake/sbx-builder" if args[0] == "build" else "/fake/container")
         self.calls.append(args)
         if args == ["system", "status", "--format", "json"]:
@@ -180,7 +186,7 @@ class BuildTests(BuildCase):
             with self.subTest(missing=missing), patch("shutil.which", side_effect=lambda name: (
                 None if name == missing else f"/fake/{name}"
             )), self.assertRaisesRegex(SystemExit, missing):
-                self.build("codex")
+                self.build("codex", "--no-config")
         self.assertEqual(len(self.builds), 1)
         self.assertEqual(self.build("ubuntu"), 0)
 
@@ -200,7 +206,7 @@ class BuildTests(BuildCase):
         self.assertEqual(self.build("dev"), 0)
         updated = USER_RECIPE + b"ENV PROJECT=demo\n"
         path.write_bytes(updated)
-        self.assertEqual(self.build("--no-profile", "dev"), 0)
+        self.assertEqual(self.build("--no-config", "dev"), 0)
         self.assertEqual([recipe for _, recipe in self.builds], [USER_RECIPE, updated])
         self.assertEqual([target for _, target in self.tags], ["sbx/dev:latest"] * 2)
 
@@ -288,7 +294,7 @@ class BuildTests(BuildCase):
     def test_user_parent_requires_an_explicit_ordinary_build(self):
         self.write_recipe("base")
         self.write_recipe("child", b"FROM sbx/base:latest\n")
-        with self.assertRaisesRegex(SystemExit, "sbx build base --no-profile"):
+        with self.assertRaisesRegex(SystemExit, "sbx build base --no-config"):
             self.build("child")
         self.images["sbx/base:latest"] = image("sbx/base:latest")
         with self.assertRaisesRegex(SystemExit, "unowned"):
@@ -449,7 +455,7 @@ class BuildTests(BuildCase):
     def test_help_includes_build_alongside_inventory_commands(self):
         with patch("sys.argv", ["sbx", "--help"]), redirect_stdout(io.StringIO()) as output, self.assertRaises(SystemExit):
             sbx.main()
-        for verb in ("images", "profiles", "build"):
+        for verb in ("images", "build"):
             self.assertIn(f"sbx {verb}", output.getvalue())
         self.assertEqual(self.calls, [])
 
@@ -480,8 +486,7 @@ class BuildTests(BuildCase):
         self.assertEqual(self.builds[0][1], original)
 
     def test_invalid_build_requests_do_not_prepare_runtime(self):
-        for args in ((), ("../ubuntu",), ("other",), ("ubuntu", "."), ("ubuntu", "--no"),
-                     ("ubuntu", "-p", "work"), ("ubuntu", "--profile", "work")):
+        for args in ((), ("../ubuntu",), ("other",), ("ubuntu", "."), ("ubuntu", "--no")):
             with self.subTest(args=args), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 self.build(*args)
         self.assertEqual(self.calls, [])
@@ -549,7 +554,7 @@ class BuildTests(BuildCase):
         lock.touch(mode=0o600)
 
         def check_locks(command, **options):
-            if command[1] != "system":
+            if command[1] not in ("system", "host-cas"):
                 with (self.state / "startup.lock").open() as startup:
                     fcntl.flock(startup, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 with lock.open() as competitor, self.assertRaises(BlockingIOError):
@@ -614,7 +619,7 @@ class BuildTests(BuildCase):
         with patch("os.fsync", sync), patch("os.replace", rename):
             self.assertEqual(self.build("ubuntu"), 0)
             previous = json.loads(record.read_bytes())["current"]
-            self.assertEqual(self.build("--no-profile", "ubuntu"), 0)
+            self.assertEqual(self.build("--no-config", "ubuntu"), 0)
         with patch("os.fsync", side_effect=OSError("disk error")), self.assertRaisesRegex(SystemExit, "disk error"):
             self.build("ubuntu")
         self.assertEqual(len(self.tags), 2)
@@ -836,8 +841,8 @@ class BuildTests(BuildCase):
         self.assertEqual(failure.exception.code, 17)
         self.assertEqual(self.tags, [])
 
-    def test_explicit_no_profile_builds_the_ordinary_image(self):
-        self.assertEqual(self.build("ubuntu", "--no-profile"), 0)
+    def test_explicit_no_config_builds_the_ordinary_image(self):
+        self.assertEqual(self.build("ubuntu", "--no-config"), 0)
         self.assertEqual([target for _, target in self.tags], [UBUNTU])
 
     def test_builds_packaged_ubuntu_and_tags_locally(self):
