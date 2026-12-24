@@ -607,7 +607,7 @@ class SessionTests(unittest.TestCase):
         self.run_container.assert_not_called()
 
     def test_terminal_inventory_shows_compact_ids_and_literal_workspaces_only_on_tty(self):
-        workspace = self.workspace.rename(self.home / "한 글 [red]x\x1b[2J\n\t\u202e")
+        workspace = self.workspace.rename(self.home / "한 글 [red]x\x1b[2J\n\t\u202e-end")
         self.assertEqual(self.cli(workspace), 0)
         name = self.calls("start")[0][1]
         with patch.dict(os.environ, FORCE_COLOR="1"):
@@ -618,9 +618,10 @@ class SessionTests(unittest.TestCase):
         header, row = table.plain.splitlines()
         self.assertEqual(header.split(), ["ID", "IMAGE", "PROFILE", "STATE", "SESSIONS", "WORKSPACE"])
         self.assertTrue(table.get_style_at_offset(Console(), header.index("ID")).bold)
-        self.assertEqual(row.split(maxsplit=5)[:5], [name[6:18], "ubuntu", "-", "stopped", "0"])
+        self.assertEqual(row.rstrip().split(maxsplit=5), [
+            name[6:18], "ubuntu", "-", "stopped", "0", r"~/한 글 [red]x\x1b[2J\n\t\u202e-end",
+        ])
         self.assertTrue(table.get_style_at_offset(Console(), table.plain.index("stopped")).dim)
-        self.assertIn("한 글 [red]x", row)
         self.assertTrue(row.isprintable())
         self.terminal_inventory(NO_COLOR="", FORCE_COLOR="1")
         self.assertEqual(self.output.getvalue().splitlines(), [header, row])
@@ -1340,7 +1341,7 @@ class SessionTests(unittest.TestCase):
             os.close(terminal)
 
     def test_terminal_confirmation_previews_the_target_and_consequences_on_stderr(self):
-        workspace = self.workspace.rename(self.home / "한 글 [red]x\n\x1b[2J")
+        workspace = self.workspace.rename(self.home / "한 글 [red]x\n\x1b[2J-end")
         self.create_profile()
         self.finish(self.process("-p", "company", workspace, TRANSPORT="1"), 1)
         name = self.calls("start")[0][1]
@@ -1364,8 +1365,9 @@ class SessionTests(unittest.TestCase):
                 self.assertTrue(warning, output)
                 header, row = preview.splitlines()[-2:]
                 self.assertEqual(header.split(), ["ID", "IMAGE", "PROFILE", "STATE", "WORKSPACE"])
-                self.assertEqual(row.split()[:4], [name, "ubuntu", "company", state])
-                self.assertIn("한 글 [red]x\\n", row)
+                self.assertEqual(row.rstrip().split(maxsplit=4), [
+                    name, "ubuntu", "company", state, r"~/한 글 [red]x\n\x1b[2J-end",
+                ])
                 message, prompt, result = rest.partition(f"Type {name} to confirm: ")
                 self.assertTrue(prompt, rest)
                 for word in consequences:
