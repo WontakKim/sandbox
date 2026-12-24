@@ -7,8 +7,9 @@ from pathlib import Path
 import socket
 import struct
 import subprocess
-import sys
 import threading
+
+from ..diagnostics import write_diagnostic
 
 
 # Linux prints each 32-bit address word in native byte order. Only guest
@@ -137,7 +138,7 @@ async def relay(container: Path, name: str, family: str, port: int, clients: set
             writer.close()
             await writer.wait_closed()
     except (OSError, asyncio.IncompleteReadError):
-        print(f"sbx: cannot relay 127.0.0.1:{port}", file=sys.stderr)
+        write_diagnostic(f"sbx: cannot relay 127.0.0.1:{port}", is_warning=True)
     finally:
         clients.remove(task)
         # An interrupted connection must not keep the port reserved in TIME_WAIT.
@@ -189,7 +190,8 @@ async def serve(container: Path, name: str, ports: list[int]) -> None:
                             listeners[port] = state, server, clients
                         except OSError as error:
                             if port not in warned:
-                                print(f"sbx: cannot publish 127.0.0.1:{port}: {error}", file=sys.stderr)
+                                write_diagnostic(f"sbx: cannot publish 127.0.0.1:{port}: {error}",
+                                                 is_warning=True, start_new_line=True)
                                 warned.add(port)
                 await asyncio.sleep(0.5)
     finally:
@@ -218,7 +220,7 @@ def publish_ports(
         try:
             asyncio.run(watch())
         except OSError:
-            print(f"sbx: cannot publish ports for {name}", file=sys.stderr)
+            write_diagnostic(f"sbx: cannot publish ports for {name}", is_warning=True, start_new_line=True)
 
     worker = threading.Thread(target=run)
     try:

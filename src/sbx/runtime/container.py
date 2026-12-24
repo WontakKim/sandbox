@@ -1,4 +1,3 @@
-from contextlib import suppress
 from dataclasses import dataclass
 import fcntl
 import json
@@ -7,7 +6,7 @@ from pathlib import Path
 import shutil
 import subprocess
 
-from ..diagnostics import DiagnosticError, format_diagnostic
+from ..diagnostics import DiagnosticError, write_diagnostic
 from ..settings import is_image_path
 from .process import check_status
 
@@ -193,8 +192,8 @@ def cleanup_disposable(container: Path, instance: Instance) -> bool:
         if result.returncode and instance.inspect(container) is not None:
             raise OSError(result.stderr.decode(errors="replace").strip() or "delete failed")
     except (OSError, SystemExit) as error:
-        with suppress(OSError):
-            message = format_diagnostic(f"sbx: cannot confirm cleanup of {instance.name}: {error}", is_warning=True)
-            os.write(2, (message + "\n").encode())
+        # The removal progress row is still live until this check returns.
+        write_diagnostic(f"sbx: cannot confirm cleanup of {instance.name}: {error}",
+                         is_warning=True, start_new_line=True)
         return False
     return True

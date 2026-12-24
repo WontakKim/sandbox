@@ -1,12 +1,11 @@
 import argparse
-from contextlib import suppress
 from gettext import gettext
 import os
 import shutil
 import sys
 from typing import Never, TextIO
 
-from .diagnostics import format_diagnostic, is_terminal as is_terminal_stream
+from .diagnostics import format_diagnostic, is_terminal as is_terminal_stream, write_diagnostic, write_stderr
 from .image.inventory import get_image_inventory
 from .image.selection import build_selected_image, load_build_definition
 from .profiles import get_profile_inventory
@@ -32,13 +31,7 @@ class ArgumentParser(argparse.ArgumentParser):
             detail = f"{format_diagnostic(message)}\n"
         else:
             detail = gettext("%(prog)s: error: %(message)s\n") % {"prog": self.prog, "message": message}
-        output = self.format_usage() + detail
-        with suppress(OSError, ValueError):
-            if stream is sys.__stderr__:
-                # Retrying buffered stderr at interpreter shutdown can replace exit 2 with 120.
-                os.write(stream.fileno(), output.encode(stream.encoding, stream.errors))
-            else:
-                stream.write(output)
+        write_stderr(self.format_usage() + detail)
         self.exit(2)
 
 
@@ -134,7 +127,7 @@ def _run() -> int:
             "valid": "green", "invalid": "red",
         })
         for warning in warnings:
-            print(f"sbx: WARNING: {warning}", file=sys.stderr)
+            write_diagnostic(f"sbx: WARNING: {warning}", is_warning=True)
         return 2 if warnings else 0
 
     verb = sys.argv[1] if len(sys.argv) > 1 else None

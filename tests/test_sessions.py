@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import termios
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -168,9 +169,9 @@ class SessionTests(unittest.TestCase):
             self.assertIn(f"127.0.0.1:{address[1]}", self.errors.getvalue())
             self.wait_for_publication(other, False)
 
-    def assert_publish_without_exec_noise(self, port):
+    def assert_publish_without_exec_noise(self, port, *, is_terminal=False):
         with tempfile.TemporaryFile() as errors, redirect_descriptor(2, errors.fileno()):
-            self.assertEqual(self.cli("--ephemeral", self.workspace, "--publish", port), 0)
+            self.assertEqual(self.cli("--ephemeral", self.workspace, "--publish", port, is_terminal=is_terminal), 0)
             errors.seek(0)
             self.assertNotIn(b"private-marker", errors.read())
         self.assertNotIn("private-marker", self.errors.getvalue())
@@ -182,7 +183,7 @@ class SessionTests(unittest.TestCase):
             if args[:2] != ["exec", "-it"]:
                 return
             deadline = time.monotonic() + 5
-            while not self.errors.getvalue():
+            while "cannot publish ports" not in self.errors.getvalue():
                 if time.monotonic() > deadline:
                     self.fail("no diagnostic for invalid guest response")
                 time.sleep(0.02)
@@ -202,6 +203,28 @@ class SessionTests(unittest.TestCase):
                 self.assert_publish_without_exec_noise(port)
                 self.assertEqual(attempts, [])
                 self.assertIn("publish", self.errors.getvalue())
+
+        start = threading.Thread.start
+
+        def start_worker(thread):
+            start(thread)
+            # The worker can fail before the parent finishes its startup progress line.
+            if not thread.daemon:
+                thread.join(timeout=4)
+                self.assertFalse(thread.is_alive())
+
+        (self.home / "invalid").write_bytes(b"4\nprivate-marker")
+        for timing in (start_worker, start):
+            with (self.subTest(timing=timing), patch.dict(os.environ, NO_COLOR="1"),
+                  patch.object(threading.Thread, "start", timing)):
+                self.assert_publish_without_exec_noise(port, is_terminal=True)
+                name = self.calls("start")[-1][1]
+                warning = f"WARNING: cannot publish ports for {name}"
+                errors = self.errors.getvalue()
+                self.assertEqual(errors.splitlines().count(warning), 1)
+                if timing is start_worker:
+                    self.assertRegex(errors, r"✘ Port +monitor +Failed")
+                    self.assertNotIn("Monitoring", errors)
 
     def test_publish_ignores_guest_reply_after_terminal_exit(self):
         port = self.available_port()
@@ -909,11 +932,15 @@ class SessionTests(unittest.TestCase):
         self.disk().write_text(json.dumps(row))
         self.assertNotEqual(self.cli("ls"), 0)
         self.assert_inventory_row(row["id"], "unknown", "unknown")
-        errors = self.errors.getvalue()
+        problem = f"cannot verify container {row['id']}"
+        self.assertEqual(self.errors.getvalue(), f"sbx: {problem}\n")
         table = self.terminal_inventory(status=1)
         self.assert_color(table, "unknown", "yellow")
         self.assertIn("?", table.plain.split())
-        self.assertEqual(self.errors.getvalue(), errors)
+        diagnostic = Text.from_ansi(self.errors.getvalue())
+        self.assertEqual(diagnostic.plain.splitlines(), [f"ERROR: {problem}"])
+        self.assert_color(diagnostic, "ERROR:", "red")
+        self.assertTrue(diagnostic.get_style_at_offset(Console(), 0).bold)
         for action in ("stop", "rm"):
             for target in (row["id"], row["id"].removeprefix("sbx-p-")[:12]):
                 with self.assertRaisesRegex(SystemExit, "verify"):
@@ -931,8 +958,11 @@ class SessionTests(unittest.TestCase):
         self.container.before = fail_inspection
         self.assertEqual(self.cli("ls"), 1)
         self.assertEqual(self.errors.getvalue(), message + "\n")
-        self.terminal_inventory(status=1)
-        self.assertEqual(self.errors.getvalue(), "inspection failed\\n\\x1b[2Jhidden\n")
+        self.terminal_inventory(status=1, NO_COLOR="1")
+        self.assertEqual(self.errors.getvalue(), "ERROR: inspection failed\\n\\x1b[2Jhidden\n")
+        message = "ERROR: inspection failed"
+        self.terminal_inventory(status=1, NO_COLOR="1")
+        self.assertEqual(self.errors.getvalue(), message + "\n")
 
     def test_missing_runtime_is_red_on_terminal_but_keeps_the_unknown_pipe_record(self):
         self.assertEqual(self.cli(self.workspace), 0)
@@ -945,7 +975,9 @@ class SessionTests(unittest.TestCase):
         table = self.terminal_inventory(status=1)
         self.assert_color(table, "missing", "red")
         self.assertIn("?", table.plain.split())
-        self.assertEqual(self.errors.getvalue(), f"sbx: missing sandbox {name}\n")
+        diagnostic = Text.from_ansi(self.errors.getvalue())
+        self.assertEqual(diagnostic.plain.splitlines(), [f"ERROR: missing sandbox {name}"])
+        self.assert_color(diagnostic, "ERROR:", "red")
 
     def test_inconsistent_id_index_rejects_both_entry_and_management(self):
         self.assertEqual(self.cli("ubuntu", self.workspace), 0)
@@ -984,6 +1016,23 @@ class SessionTests(unittest.TestCase):
         self.addCleanup(child.communicate, timeout=4)
         self.addCleanup(child.kill)
         return child
+
+    def test_terminal_restore_error_keeps_cleanup_and_fails_the_launch(self):
+        with patch.dict(os.environ, NO_COLOR="1"), patch("os.set_blocking", side_effect=OSError("lost\nterminal")):
+            self.assertEqual(self.cli("-e", self.workspace, is_terminal=True), 1)
+        self.assertEqual(self.errors.getvalue().splitlines().count("ERROR: cannot restore terminal: lost\\nterminal"), 1)
+        self.assertEqual(len(self.calls("delete")), 1)
+
+    def test_lost_transport_warns_without_replacing_the_signal(self):
+        self.assertEqual(self.cli("build", "ubuntu"), 0)
+        self.container.transport = -9
+        with patch.dict(os.environ, NO_COLOR="1"), self.assertRaises(SystemExit) as failure:
+            self.cli(self.workspace, is_terminal=True)
+        self.assertEqual(failure.exception.code, 137)
+        name = self.calls("start")[0][1]
+        warning = f"WARNING: uncertain session; check sbx stop --recover {name}"
+        self.assertEqual(self.errors.getvalue().splitlines().count(warning), 1)
+        self.assertEqual(self.calls("stop", "delete"), [])
 
     def test_lost_transport_restores_pty_and_quarantines_even_with_receipt(self):
         master, terminal = os.openpty()
@@ -1195,6 +1244,15 @@ class SessionTests(unittest.TestCase):
         self.finish(first, 0)
         self.assertEqual(self.calls("stop"), [["stop", name]])
 
+    def test_terminal_cleanup_warning_preserves_guest_failure(self):
+        self.container.status = 37
+        self.container.failed_stop_state = "running"
+        with patch.dict(os.environ, NO_COLOR="1"):
+            self.assertEqual(self.cli(self.workspace, is_terminal=True), 37)
+        name = self.calls("start")[0][1]
+        self.assertEqual(self.errors.getvalue().splitlines().count(f"WARNING: cleanup failed for {name}: 9"), 1)
+        self.assertEqual(self.calls("stop"), [["stop", name]])
+
     def test_stop_failure_reports_cleanup_and_preserves_guest_failure(self):
         for code, state in ((37, "running"), (0, "running"), (37, "stopped"), (0, "stopped")):
             directory = self.home / f"{code}-{state}"
@@ -1313,6 +1371,22 @@ class SessionTests(unittest.TestCase):
                 self.confirm(*args, name)
         self.assertEqual(self.calls("delete"), [])
 
+    def test_terminal_confirmation_highlights_only_the_warning_label(self):
+        self.assertEqual(self.cli(self.workspace), 0)
+        name = self.calls("start")[0][1]
+        with (
+            patch.dict(os.environ, {"HOME": str(self.home), "TERM": "xterm"}, clear=True),
+            patch("sys.stdin", io.StringIO("no\n")) as answer, patch.object(answer, "isatty", return_value=True),
+            self.assertRaisesRegex(SystemExit, "cancelled"),
+        ):
+            self.cli("rm", name, is_terminal=True)
+        preview = Text.from_ansi(self.errors.getvalue())
+        self.assertEqual(preview.plain.count("WARNING:"), 1)
+        self.assert_color(preview, "WARNING:", "yellow")
+        self.assertTrue(preview.get_style_at_offset(Console(), preview.plain.index("WARNING:")).bold)
+        self.assertIsNone(preview.get_style_at_offset(Console(), preview.plain.index("guest disk")).color)
+        self.assertEqual(self.calls("delete"), [])
+
     def test_failed_preview_does_not_consume_consent_or_remove_the_disk(self):
         self.assertEqual(self.cli(self.workspace), 0)
         name = self.calls("start")[0][1]
@@ -1327,6 +1401,23 @@ class SessionTests(unittest.TestCase):
                 sbx.main()
             self.assertEqual(answer.tell(), 0)
             self.assertEqual(self.calls("delete"), [])
+
+    def test_incomplete_confirmation_does_not_read_consent(self):
+        self.assertEqual(self.cli(self.workspace), 0)
+        name = self.calls("start")[0][1]
+        for terminal in (True, False):
+            for part in ("guest disk", "Type "):
+                answer = io.StringIO(name + "\n")
+                with (
+                    self.subTest(terminal=terminal, part=part), patch("sys.argv", ["sbx", "rm", name]),
+                    patch("sys.stdin", answer), patch.object(answer, "isatty", return_value=True),
+                    redirect_stderr(io.StringIO()) as errors, patch.object(errors, "isatty", return_value=terminal),
+                    patch.object(errors, "write", side_effect=lambda text: len(text) - int(part in text)),
+                    self.assertRaises(SystemExit),
+                ):
+                    sbx.main()
+                self.assertEqual(answer.tell(), 0)
+                self.assertEqual(self.calls("delete"), [])
 
     def test_short_id_recovery_and_removal_require_full_confirmation(self):
         self.finish(self.process(self.workspace, TRANSPORT="1"), 1)

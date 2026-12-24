@@ -103,6 +103,8 @@ All launches need `sbx-network` and its guest binary, including stock `sbx --eph
 
 Concurrent launches take turns checking and preparing Container, not running shells. Leave `~/.sandbox/state/startup.lock` in place, even between runs. You must own `~/.sandbox` and be the only user who can write to it. `sbx` creates `state` (`0700`) and its lock file (`0600`) if missing and refuses links or unsafe permissions instead of changing them.
 
+`sbx` checks stdout and stderr separately for a terminal. Set `NO_COLOR=1` to disable `sbx` styling while keeping the terminal layout and live build progress.
+
 Pass one relative or absolute directory:
 
 ```sh

@@ -5,10 +5,10 @@ import re
 import shutil
 import stat
 import subprocess
-import sys
 
 from rich import filesize
 
+from ..diagnostics import write_diagnostic
 from ..settings import BUILTIN_IMAGES, open_private_directory, validate_user_name
 from .definitions import get_sandbox_root, get_user_images, load_definition
 from .generations import read_image_status
@@ -29,7 +29,7 @@ def _list_image_records() -> dict[str, str]:
                     validate_user_name(name)
                 records[name] = read_image_status(directory, name)
             except (OSError, ValueError, RecursionError, SystemExit) as error:
-                print(f"sbx: cannot read image record {name!r}: {error}", file=sys.stderr)
+                write_diagnostic(f"sbx: cannot read image record {name!r}: {error}")
                 records[name] = "invalid"
     return records
 
@@ -59,7 +59,7 @@ def _list_image_tags() -> dict[str, dict | None] | None:
                     raise ValueError("invalid image configuration.name")
         return tags
     except (OSError, ValueError, RecursionError, subprocess.TimeoutExpired) as error:
-        print(f"sbx: warning: cannot list local Container images: {error}", file=sys.stderr)
+        write_diagnostic(f"sbx: warning: cannot list local Container images: {error}", is_warning=True)
         return None
 
 
@@ -118,7 +118,7 @@ def get_image_inventory(*, include_metadata: bool = False) -> tuple[list[tuple[s
     except FileNotFoundError:
         users = []
     except (OSError, ValueError) as error:
-        print(f"sbx: cannot list user images: {error}", file=sys.stderr)
+        write_diagnostic(f"sbx: cannot list user images: {error}")
         users = []
         status = 1
     for origin, names in (("packaged", BUILTIN_IMAGES), ("user", users)):
@@ -128,7 +128,7 @@ def get_image_inventory(*, include_metadata: bool = False) -> tuple[list[tuple[s
                     validate_user_name(name)
                 load_definition(name)
             except (OSError, ValueError) as error:
-                print(f"sbx: invalid {origin} image {name!r}: {error}", file=sys.stderr)
+                write_diagnostic(f"sbx: invalid {origin} image {name!r}: {error}")
                 status = 1
                 continue
             sources[name] = origin
@@ -137,7 +137,7 @@ def get_image_inventory(*, include_metadata: bool = False) -> tuple[list[tuple[s
     except FileNotFoundError:
         records = {}
     except (OSError, ValueError) as error:
-        print(f"sbx: cannot list image records: {error}", file=sys.stderr)
+        write_diagnostic(f"sbx: cannot list image records: {error}")
         status = 1
         records = dict.fromkeys(sources, "invalid")
     for name, record in records.items():

@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -42,10 +43,10 @@ class ImageTableTests(unittest.TestCase):
         }, clear=True))
         self.enterContext(patch("sys.argv", ["sbx", "images"]))
 
-    def images(self, *, is_terminal=True):
+    def images(self, *, is_terminal=True, status=0):
         os.environ["LISTING"] = json.dumps(self.listing)
         with redirect_stdout(io.StringIO()) as output, patch.object(output, "isatty", return_value=is_terminal):
-            self.assertEqual(sbx.main(), 0)
+            self.assertEqual(sbx.main(), status)
         if (self.home / "container").exists():
             calls = self.home / "calls"
             self.assertEqual(calls.read_text().splitlines(), ["image", "list", "--format", "json"])
@@ -146,6 +147,56 @@ class ImageTableTests(unittest.TestCase):
         self.assertEqual([row.split()[2:] for row in table.plain.splitlines()[1:]], [
             ["pending", "?", "?"], ["unknown", "?", "?"], ["unknown", "?", "?"],
         ])
+
+    def test_invalid_inventory_entries_and_directories_are_errors_not_warnings(self):
+        root = self.home / ".sandbox"
+        (root / "images/[red]").mkdir(parents=True)
+        state = root / "state"
+        state.mkdir(mode=0o700)
+        record = state / "image-ubuntu.json"
+        record.write_text("{}")
+        record.chmod(0o600)
+        os.environ["NO_COLOR"] = "1"
+        for problem, expected in (
+            ("entries", ("invalid user image '[red]'", "cannot read image record 'ubuntu'")),
+            ("directories", ("cannot list user images", "cannot list image records")),
+        ):
+            if problem == "directories":
+                root.rename(self.home / "retired")
+                root.touch()
+            with (self.subTest(problem=problem), redirect_stderr(io.StringIO()) as errors,
+                  patch.object(errors, "isatty", return_value=True)):
+                self.assertIn("ubuntu", self.images(status=1))
+                for line, cause in zip(errors.getvalue().splitlines(), expected, strict=True):
+                    with self.subTest(cause=cause):
+                        self.assertTrue(line.startswith(f"ERROR: {cause}: "), line)
+
+    def test_lookup_warning_follows_stderr_and_keeps_container_errors_literal(self):
+        detail = "[red]offline[/red]\n\x1b[2Jretry"
+        result = subprocess.CompletedProcess([], 1, b"", detail.encode())
+        with (patch("subprocess.run", return_value=result), redirect_stdout(io.StringIO()) as output,
+              redirect_stderr(io.StringIO()) as errors, patch.object(errors, "isatty", return_value=True)):
+            self.assertEqual(sbx.main(), 0)
+        self.assertNotIn("\x1b", output.getvalue())
+        self.assertIn("unknown", output.getvalue())
+        warning = Text.from_ansi(errors.getvalue())
+        self.assertEqual(warning.plain.splitlines(), [
+            r"WARNING: cannot list local Container images: [red]offline[/red]\n\x1b[2Jretry",
+        ])
+        style = warning.get_style_at_offset(Console(), 0)
+        self.assertTrue(style.bold)
+        self.assertEqual(style.color.number, Color.parse("yellow").number)
+        self.assertIsNone(warning.get_style_at_offset(Console(), warning.plain.index("offline")).color)
+
+    def test_lookup_warning_cannot_replace_the_result_on_a_disconnected_pipe(self):
+        reader, writer = os.pipe()
+        self.addCleanup(os.close, writer)
+        os.close(reader)
+        (self.home / "container").unlink()
+        result = subprocess.run([sys.executable, "-I", "-c", "import sys, sbx; sys.exit(sbx.main())", "images"],
+                                stdout=subprocess.PIPE, stderr=writer, timeout=5)
+        self.assertEqual(result.returncode, 0)
+        self.assertIn(b"unknown", result.stdout)
 
     def test_terminal_wraps_a_maximum_length_name_without_losing_its_status(self):
         name = "a" * 63

@@ -10,7 +10,7 @@ import sys
 import time
 from uuid import uuid4
 
-from ..diagnostics import DiagnosticError
+from ..diagnostics import DiagnosticError, format_diagnostic, write_diagnostic
 from ..image.generations import has_image_update, verify_generation
 from ..image.selection import missing_build, resolve_generation
 from ..image.trust import has_variant_update, verify_variant
@@ -20,7 +20,7 @@ from ..runtime.container import Instance, run_transition
 from ..runtime.network import network_executable, start_network
 from ..runtime.process import read_terminal
 from ..state import check_private_file, read_state, state_lock, write_state
-from ..terminal import escape_controls, print_table
+from ..terminal import print_table
 from .client import ClientNotStarted, remove_receipt, run_guest, verify_started
 from .verification import has_matching_profile, verify_created_generation
 
@@ -137,6 +137,8 @@ def confirm(instance: dict, status: str, action: str) -> None:
     name = instance["id"]
     if not sys.stdin.isatty():
         raise SystemExit(f"sbx: confirmation for {name} requires a terminal")
+    if sys.stderr is None or sys.stderr.closed:
+        raise SystemExit(f"sbx: cannot display confirmation for {name}")
     if sys.stderr.isatty():
         project = instance["project"]
         row = (name, project["image"], project["profile"] or "-", status, display_workspace(project["workspace"]))
@@ -147,11 +149,13 @@ def confirm(instance: dict, status: str, action: str) -> None:
             "Stopping may kill unseen jobs." if action == "recover"
             else "This permanently deletes the guest disk, not the host workspace."
         )
-        print(f"WARNING: {warning}", file=sys.stderr)
+        warning = format_diagnostic(warning, is_warning=True) + "\n"
     else:
-        warning = "Stopping may kill unobserved jobs." if action == "recover" else "Permanently discard the guest disk."
-        print(warning, end=" ", file=sys.stderr)
-    print(f"Type {name} to confirm: ", end="", file=sys.stderr, flush=True)
+        warning = "Stopping may kill unobserved jobs. " if action == "recover" else "Permanently discard the guest disk. "
+    prompt = f"{warning}Type {name} to confirm: "
+    if sys.stderr.write(prompt) != len(prompt):
+        raise SystemExit(f"sbx: cannot display confirmation for {name}")
+    sys.stderr.flush()
     if sys.stdin.readline() != name + "\n":
         raise SystemExit("sbx: cancelled")
 
@@ -310,7 +314,7 @@ def list_projects(container: Path) -> int:
             except (SystemExit, OSError) as error:
                 if isinstance(error, SystemExit) and isinstance(error.code, int):
                     raise
-                print(escape_controls(str(error)) if sys.stderr.isatty() else error, file=sys.stderr)
+                write_diagnostic(str(error))
                 result = 1
             if not is_terminal:
                 profile = f"profile={project['profile']}" if project["profile"] else "none"
@@ -481,14 +485,12 @@ def launch(
             finish(container, key, instance, nonce)
             raise
         except (SystemExit, OSError):
-            with suppress(OSError):
-                os.write(2, f"sbx: uncertain session; check sbx stop --recover {instance['id']}\n".encode())
+            write_diagnostic(f"sbx: uncertain session; check sbx stop --recover {instance['id']}", is_warning=True)
             raise
         try:
             finish(container, key, instance, nonce, has_receipt=True)
         except (SystemExit, OSError) as error:
-            with suppress(OSError):
-                print(f"sbx: cleanup failed for {instance['id']}: {error}", file=sys.stderr)
+            write_diagnostic(f"sbx: cleanup failed for {instance['id']}: {error}", is_warning=True)
             return status or (error.code if isinstance(error, SystemExit) and isinstance(error.code, int) else 1)
         return status
 

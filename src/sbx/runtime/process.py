@@ -1,9 +1,10 @@
-from contextlib import suppress
 import os
 from pathlib import Path
 import signal
 import subprocess
 import termios
+
+from ..diagnostics import write_diagnostic
 
 
 def check_status(status: int) -> None:
@@ -40,9 +41,7 @@ def restore_terminal(terminal: list | None, is_blocking: bool) -> bool:
         except termios.error as error:
             errors.append(error)
     for error in errors:
-        # Buffered stderr can fail at shutdown and replace the signal exit with 120.
-        with suppress(OSError):
-            os.write(2, f"sbx: cannot restore terminal: {error}\n".encode())
+        write_diagnostic(f"sbx: cannot restore terminal: {error}")
     return not errors
 
 

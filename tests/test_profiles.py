@@ -319,13 +319,13 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(original.certificates, (("root.crt", CA),))
         self.assertEqual(combined.certificates, (("another.crt", windows), ("root.crt", CA)))
 
-    def terminal_profiles(self, **environment):
+    def terminal_profiles(self, *, is_stderr_tty=False, **environment):
         with (
             patch.dict(os.environ, {"HOME": str(self.home), "PATH": str(self.root),
                                     "TERM": "xterm", "COLUMNS": "80", **environment}, clear=True),
             patch("sys.argv", ["sbx", "profiles"]),
             redirect_stdout(io.StringIO()) as output, patch.object(output, "isatty", return_value=True),
-            redirect_stderr(io.StringIO()) as errors,
+            redirect_stderr(io.StringIO()) as errors, patch.object(errors, "isatty", return_value=is_stderr_tty),
         ):
             try:
                 code = sbx.main()
@@ -380,6 +380,14 @@ class ProfileTests(unittest.TestCase):
         style = table.get_style_at_offset(Console(), table.plain.index("invalid"))
         self.assertEqual(style.color.number, Color.parse("red").number)
         self.assertEqual(errors.count("WARNING"), 3)
+        self.assertEqual(errors.count("sbx: WARNING: "), 3)
+        code, table_output, warnings = self.terminal_profiles(is_stderr_tty=True)
+        self.assertEqual((code, table_output), (2, output))
+        diagnostics = Text.from_ansi(warnings)
+        self.assertEqual(diagnostics.plain.splitlines(), [line.removeprefix("sbx: ") for line in errors.splitlines()])
+        label = diagnostics.get_style_at_offset(Console(), 0)
+        self.assertTrue(label.bold)
+        self.assertEqual(label.color.number, Color.parse("yellow").number)
         self.assertIn("alias", errors)
         self.assertRegex(errors, r"empty.*certs/")
         self.assertRegex(errors, r"leaf.*second\.crt.*public PEM CA certificate")

@@ -313,5 +313,8 @@ class DisposableProgressTests(LaunchCase):
         self.assertIn("[+] Running 3/3 (ephemeral)", text)
         self.assertRegex(text, r"(?s)\[\+\] Removing 0/1.*✘ Sandbox +codex +Failed +\d+\.\ds")
         self.assertNotIn("Removed", text)
+        warning = f"WARNING: cannot confirm cleanup of {self.instance['id']}: failed"
+        self.assertEqual(text.splitlines().count(warning), 1)
+        self.assertEqual(text.count(self.instance["id"]), 1)
         self.errors.seek(0)
-        self.assertIn(self.instance["id"], self.errors.read().decode())
+        self.assertEqual(self.errors.read(), b"")
