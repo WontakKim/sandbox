@@ -1,0 +1,317 @@
+from contextlib import redirect_stderr, redirect_stdout
+import io
+import json
+import os
+from pathlib import Path
+import tempfile
+import threading
+import unittest
+from unittest.mock import patch
+
+from rich.color import Color
+from rich.console import Console
+from rich.text import Text
+
+import sbx
+from session_runtime import Container
+from test_launch import LaunchCase, redirect_descriptor
+
+
+class LifecycleTests(unittest.TestCase):
+    def setUp(self):
+        self.home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.workspace = self.home / "project"
+        self.workspace.mkdir()
+        self.enterContext(patch.dict(os.environ, HOME=str(self.home), NO_COLOR="1", COLUMNS="90"))
+        self.enterContext(patch("shutil.which", side_effect=lambda name: f"/fake/{name}"))
+        self.enterContext(patch("signal.signal"))
+        self.container = Container()
+        self.container.status = 37
+        self.enterContext(patch("subprocess.run", side_effect=self.container))
+        self.enterContext(patch("subprocess.Popen", self.container.client))
+        self.output = self.enterContext(redirect_stdout(io.StringIO()))
+        self.errors = self.enterContext(redirect_stderr(io.StringIO()))
+        self.errors.isatty = lambda: True
+
+    def launch(self, *args):
+        with patch("sys.argv", ["sbx", *args, str(self.workspace)]):
+            return sbx.main()
+
+    def test_stock_disposable_reports_setup_before_guest_and_removal_afterwards(self):
+        at_guest = []
+
+        def observe(args):
+            if args[:2] == ["exec", "-it"]:
+                at_guest.append(self.errors.getvalue())
+            if args[:2] == ["delete", "--force"]:
+                self.assertIn("[+] Removing", self.errors.getvalue())
+                self.assertNotIn("Removed", self.errors.getvalue())
+
+        self.container.before = observe
+        self.assertEqual(self.launch("-e"), 37)
+        start, = at_guest
+        self.assertIn("[+] Running 3/3 (ephemeral)", start)
+        self.assertNotRegex(start, "Remov|Stopping|Building")
+        self.assertRegex(start, r"(?s)✔ Sandbox +ubuntu:24\.04 +Created.*✔ Sandbox +ubuntu:24\.04 +Started")
+        self.assertRegex(start, r"✔ Network +gateway +Ready +\d+\.\ds")
+        self.assertRegex(self.errors.getvalue()[len(start):], r"✔ Sandbox +ubuntu:24\.04 +Removed +\d+\.\ds")
+        self.assertEqual(self.output.getvalue(), "")
+
+    def test_new_and_retained_sandbox_report_only_measured_work_before_guest(self):
+        at_guest = []
+
+        def observe(args):
+            if args[0] in ("create", "start"):
+                clock.return_value += 0.4 if args[0] == "create" else 0.7
+            if args[:2] == ["exec", "-it"]:
+                at_guest.append(self.errors.getvalue())
+
+        self.container.before = observe
+        with patch("sbx.progress.monotonic", return_value=100) as clock:
+            for _ in range(2):
+                self.errors.seek(0)
+                self.errors.truncate()
+                self.assertEqual(self.launch(), 37)
+        first, resumed = at_guest
+        self.assertRegex(first, r"(?s)FINISHED.*\[\+\] Running 3/3.*✔ Sandbox +ubuntu +Created +0\.4s")
+        self.assertIn("[+] Running 2/2", resumed)
+        self.assertNotRegex(resumed, "Created|Reused")
+        for receipt in at_guest:
+            self.assertRegex(receipt, r"✔ Sandbox +ubuntu +Started +0\.7s")
+            self.assertRegex(receipt, r"✔ Network +gateway +Ready +\d+\.\ds")
+            self.assertNotRegex(receipt, "Stopping|READY|\x1b")
+        self.assertEqual(self.output.getvalue(), "")
+
+    def test_elapsed_time_advances_while_create_is_blocked(self):
+        refreshed = threading.Event()
+        write = self.errors.write
+
+        def record(value):
+            if "Creating 1.0s" in value:
+                refreshed.set()
+            return write(value)
+
+        def wait_for_update(args):
+            if args[0] == "create":
+                clock.return_value += 1
+                self.assertTrue(refreshed.wait(3), "no elapsed update during creation")
+                self.assertNotIn("Created", self.errors.getvalue())
+
+        self.container.before = wait_for_update
+        with patch.object(self.errors, "write", record), patch("sbx.progress.monotonic", return_value=100) as clock:
+            self.assertEqual(self.launch(), 37)
+        self.assertRegex(self.errors.getvalue(), r"✔ Sandbox +ubuntu +Created +1\.0s")
+
+    def test_guest_line_is_not_overwritten_by_cleanup(self):
+        def guest(args):
+            if args[:2] == ["exec", "-it"]:
+                self.errors.write("guest without newline")
+
+        self.container.before = guest
+        for mode in ((), ("-e",)):
+            with self.subTest(mode=mode):
+                self.assertEqual(self.launch(*mode), 37)
+                self.assertIn("guest without newline\n", self.errors.getvalue())
+                self.errors.seek(0)
+                self.errors.truncate()
+
+    def test_redirected_or_broken_stderr_never_changes_admission_or_cleanup(self):
+        (self.home / "listening").write_text("")
+        with patch.dict(os.environ, FORCE_COLOR="1"), patch.object(self.errors, "isatty", return_value=False):
+            self.assertEqual(self.launch("--publish", "3000"), 37)
+            self.assertEqual(self.launch("-e"), 37)
+            self.assertEqual(self.errors.getvalue(), "")
+        with patch.object(self.errors, "write", side_effect=BrokenPipeError):
+            self.assertEqual(self.launch(), 37)
+        with redirect_stderr(None):
+            self.assertEqual(self.launch("-e"), 37)
+        disk, = self.home.glob("vm-*")
+        self.assertEqual(json.loads(disk.read_text())["status"]["state"], "stopped")
+        self.assertEqual(self.output.getvalue(), "")
+
+    def test_last_exit_reports_stop_only_after_confirmation_and_preserves_guest_status(self):
+        def observe(args):
+            if args[0] == "stop":
+                self.assertIn("[+] Stopping", self.errors.getvalue())
+                self.assertNotIn("Stopped", self.errors.getvalue())
+                clock.return_value += 0.6
+
+        self.container.before = observe
+        with patch("sbx.progress.monotonic", return_value=100) as clock:
+            self.assertEqual(self.launch(), 37)
+            self.assertRegex(self.errors.getvalue(), r"(?s)\[\+\] Stopping 1/1.*✔ Sandbox +ubuntu +Stopped +0\.6s")
+            self.errors.seek(0)
+            self.errors.truncate()
+            self.container.failed_stop_state = "stopped"
+            self.assertEqual(self.launch(), 37)
+        text = self.errors.getvalue()
+        self.assertRegex(text, r"(?s)\[\+\] Stopping 0/1.*✘ Sandbox +ubuntu +Failed +0\.6s")
+        self.assertNotIn("Stopped", text)
+        self.assertIn("cleanup", text)
+
+    def test_port_monitoring_is_counted_once_per_worker_port_before_guest(self):
+        (self.home / "listening").write_text("")
+        at_guest = []
+
+        def observe(args):
+            if args[:2] == ["exec", "-it"]:
+                at_guest.append(self.errors.getvalue())
+
+        self.container.before = observe
+        for mode in ((), ("-e",)):
+            self.errors.seek(0)
+            self.errors.truncate()
+            with self.subTest(mode=mode):
+                self.assertEqual(self.launch(*mode, "--publish", "3000", "--publish", "5173", "--publish", "3000"), 37)
+                receipt = at_guest.pop()
+                self.assertIn("[+] Running 5/5", receipt)
+                self.assertEqual(receipt.count("Monitoring"), 2)
+                for port in (3000, 5173):
+                    self.assertRegex(receipt, rf"(?m)✔ Port +127\.0\.0\.1:{port} +Monitoring *$")
+                self.assertNotRegex(receipt, "Published|Bound")
+
+    def test_unavailable_worker_never_reports_monitoring(self):
+        attempts = []
+
+        def join(args):
+            if args[:2] == ["exec", "-it"]:
+                self.container.before = lambda args: None
+                offset = self.errors.tell()
+                with patch.object(threading.Thread, "start", side_effect=RuntimeError("no threads")):
+                    with self.assertRaisesRegex(RuntimeError, "no threads"):
+                        self.launch("--publish", "3000")
+                attempts.append(self.errors.getvalue()[offset:])
+
+        self.container.before = join
+        self.assertEqual(self.launch(), 37)
+        attempt, = attempts
+        self.assertNotIn("Monitoring", attempt)
+        self.assertRegex(attempt, r"✘ Port +monitor +Failed")
+
+    def test_join_reuses_live_sandbox_and_detaches_with_remaining_session_count(self):
+        joined = []
+
+        def join(args):
+            if args[:2] == ["exec", "-it"]:
+                self.container.before = lambda args: None
+                offset = self.errors.tell()
+                self.assertEqual(self.launch(), 37)
+                joined.append(self.errors.getvalue()[offset:])
+
+        self.container.before = join
+        self.assertEqual(self.launch(), 37)
+        receipt, = joined
+        self.assertRegex(receipt, r"(?s)\[\+\] Running 1/1.*✔ Sandbox +ubuntu +Reused")
+        self.assertNotRegex(receipt, "Creat|Start|Stopp")
+        self.assertRegex(receipt, r"Detached.*1 session remaining")
+        self.assertEqual(self.errors.getvalue().count("Stopped"), 1)
+        self.assertEqual(len(self.container.guest_commands), 2)
+
+    def test_uncertain_guest_neither_stops_nor_detaches(self):
+        self.container.receipt = b"bad receipt"
+        with tempfile.TemporaryFile() as error, redirect_descriptor(2, error.fileno()):
+            with self.assertRaisesRegex(SystemExit, "uncertain"):
+                self.launch()
+        self.assertNotRegex(self.errors.getvalue(), "Stopping|Stopped|Detached")
+        name, _ = self.container.guest_commands[0]
+        state = self.home / ".sandbox/state"
+        key = json.loads((state / f"{name}.json").read_text())["key"]
+        nonce, = json.loads((state / f"{key}.json").read_text())["sessions"]
+        self.assertTrue((state / f"{nonce}.lease").is_file())
+
+    def manage(self, *args, answer=""):
+        self.errors.seek(0)
+        self.errors.truncate()
+        terminal = io.StringIO(answer + "\n")
+        terminal.isatty = lambda: True
+        with patch("sys.argv", ["sbx", *args]), patch("sys.stdin", terminal):
+            return sbx.main()
+
+    def test_management_recovery_stops_once(self):
+        self.container.transport = 1
+        with tempfile.TemporaryFile() as error, redirect_descriptor(2, error.fileno()), self.assertRaises(SystemExit):
+            self.launch()
+        name, _ = self.container.guest_commands[0]
+        self.assertEqual(self.manage("stop", "--recover", name, answer=name), 0)
+        self.assertRegex(self.errors.getvalue(), r"(?s)\[\+\] Stopping 1/1.*✔ Sandbox +ubuntu +Stopped")
+        self.assertEqual(self.manage("stop", name), 0)
+        self.assertEqual(self.errors.getvalue(), "")
+
+    def test_management_removal_requires_confirmation(self):
+        self.assertEqual(self.launch(), 37)
+        name, _ = self.container.guest_commands[0]
+        with self.assertRaisesRegex(SystemExit, "cancelled"):
+            self.manage("rm", name, answer="no")
+        self.assertNotRegex(self.errors.getvalue(), "Removing|Removed")
+        self.assertEqual(self.manage("rm", name, answer=name), 0)
+        self.assertRegex(self.errors.getvalue(), r"(?s)\[\+\] Removing 1/1.*✔ Sandbox +ubuntu +Removed")
+
+    def test_management_stop_failure_is_not_reported_as_stopped(self):
+        self.assertEqual(self.launch(), 37)
+        disk, = self.home.glob("vm-*")
+        row = json.loads(disk.read_text())
+        row["status"]["state"] = "running"
+        disk.write_text(json.dumps(row))
+        self.container.failed_stop_state = "stopped"
+        with self.assertRaises(SystemExit) as failure:
+            self.manage("stop", row["id"])
+        self.assertEqual(failure.exception.code, 9)
+        self.assertRegex(self.errors.getvalue(), r"(?s)\[\+\] Stopping 0/1.*✘ Sandbox +ubuntu +Failed")
+        self.assertNotIn("Stopped", self.errors.getvalue())
+
+    def test_failed_inspection_does_not_confirm_create_or_start(self):
+        def unavailable(args):
+            nonlocal pending
+            if args[0] in ("create", "start"):
+                pending = args[0]
+            if args[0] == "inspect" and pending == phase:
+                raise OSError("inspection unavailable")
+
+        self.container.before = unavailable
+        for phase, result, count in (("create", "Created", "0/1"), ("start", "Started", "1/2")):
+            pending = None
+            self.workspace = self.home / phase
+            self.workspace.mkdir()
+            self.errors.seek(0)
+            self.errors.truncate()
+            with self.subTest(phase=phase):
+                with self.assertRaisesRegex(SystemExit, "inspection unavailable"):
+                    self.launch()
+                text = self.errors.getvalue()
+                self.assertIn(f"[+] Running {count}", text)
+                self.assertRegex(text, r"✘ Sandbox +ubuntu +Failed +\d+\.\ds")
+                self.assertNotIn(result, text)
+                self.assertNotIn("Ready", text)
+        self.assertFalse(self.container.guest_commands)
+
+    def test_dead_gateway_reports_failure_not_readiness(self):
+        os.environ.pop("NO_COLOR")
+        with patch.dict(os.environ, TERM="xterm", NETWORK_REPLY="ERROR\n", EXIT_NETWORK="1"):
+            with self.assertRaisesRegex(SystemExit, "network"):
+                self.launch()
+        receipt = Text.from_ansi(self.errors.getvalue())
+        self.assertRegex(receipt.plain, r"✘ Network +gateway +Failed +\d+\.\ds")
+        self.assertNotIn("Ready", receipt.plain)
+        self.assertFalse(self.container.guest_commands)
+        console = Console()
+        header = receipt.get_style_at_offset(console, receipt.plain.index("Running"))
+        self.assertTrue(header.bold)
+        self.assertEqual(header.color.number, Color.parse("cyan").number)
+        for status, color in (("Started", "green"), ("Failed", "red")):
+            style = receipt.get_style_at_offset(console, receipt.plain.index(status))
+            self.assertEqual(style.color.number, Color.parse(color).number)
+        self.assertTrue(receipt.get_style_at_offset(console, receipt.plain.rindex("s")).dim)
+
+
+class DisposableProgressTests(LaunchCase):
+    def test_failed_removal_does_not_hide_guest_failure_or_report_removed(self):
+        self.delete_status = 1
+        with (redirect_stderr(io.StringIO()) as errors, patch.object(errors, "isatty", return_value=True),
+              patch.dict(os.environ, NO_COLOR="1", COLUMNS="90")):
+            self.assertEqual(self.launch("-e", "codex", self.workspace), 37)
+        text = errors.getvalue()
+        self.assertIn("[+] Running 3/3 (ephemeral)", text)
+        self.assertRegex(text, r"(?s)\[\+\] Removing 0/1.*✘ Sandbox +codex +Failed +\d+\.\ds")
+        self.assertNotIn("Removed", text)
+        self.errors.seek(0)
+        self.assertIn(self.instance["id"], self.errors.read().decode())

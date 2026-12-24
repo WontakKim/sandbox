@@ -1,4 +1,5 @@
 import asyncio
+from collections.abc import Callable
 from concurrent.futures import Future
 from contextlib import asynccontextmanager, contextmanager
 from functools import partial
@@ -197,15 +198,18 @@ async def serve(container: Path, name: str, ports: list[int]) -> None:
 
 
 @contextmanager
-def publish_ports(container: Path, name: str, ports: list[int]):
+def publish_ports(
+    container: Path, name: str, ports: list[int], *, on_monitoring: Callable[[list[int]], None] | None = None,
+):
     if not ports:
         yield
         return
+    ports = list(dict.fromkeys(ports))
     stopped = Future()
 
     async def watch() -> None:
         # asyncio.run cancels and drains every relay when either side leaves.
-        monitor = asyncio.create_task(serve(container, name, list(dict.fromkeys(ports))))
+        monitor = asyncio.create_task(serve(container, name, ports))
         await asyncio.wait((monitor, asyncio.wrap_future(stopped)), return_when=asyncio.FIRST_COMPLETED)
         if monitor.done():
             monitor.result()
@@ -218,7 +222,11 @@ def publish_ports(container: Path, name: str, ports: list[int]):
 
     worker = threading.Thread(target=run)
     try:
-        worker.start()
+        try:
+            worker.start()
+        finally:
+            if on_monitoring:
+                on_monitoring(ports if worker.is_alive() else [])
         yield
     finally:
         stopped.set_result(None)

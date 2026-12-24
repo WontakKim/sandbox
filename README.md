@@ -127,6 +127,8 @@ For a [trusted user image](#inspect-image-definitions-and-build-records), build 
 
 For managed images, `sbx` checks the selected build and the new VM's image and mount before starting the command. It won't switch to stock Bash if verification fails. Agent authentication and API access have not been verified end to end.
 
+When standard error is a terminal, `sbx` shows launch and cleanup progress. `Reused` means you joined a running sandbox. `Detached` shows how many sessions remain. `Stopped` keeps the disk; `Removed` does not.
+
 In disposable mode, `sbx` tries to remove the VM when you exit the agent or close Bash with `exit` or Ctrl+D. Guest files outside `/workspace`, including credentials stored there, are lost only when removal succeeds. If `sbx` reports `cannot confirm cleanup` or the launcher is killed, check `container list --all` for a leftover disposable container. Verify ownership before removing only its exact ID. Never remove a persistent `sbx-p-` disk this way.
 
 Both modes use Apple Container's default CPU and memory, but **not its default network**. Each VM uses one [sandbox gateway](#test-the-standalone-network-helper) for outbound IPv4 TCP and UDP, with DNS at `192.168.127.1`. No host ports are published by default. Before forwarding, the host checks direct IPv4 destinations against the Mac's current interface addresses and rejects matches. This check doesn't run at connection time or guarantee the Mac is unreachable. Other reachable private networks are not isolated. If the helper fails, there's no fallback. Close remaining terminals and restart the project to get a fresh gateway.
@@ -154,7 +156,7 @@ sbx --ephemeral --publish 3000 --publish 5173 .
 
 Start the server on guest localhost or a wildcard address. For example, open `http://127.0.0.1:3000/` on the Mac once an HTTP server is listening on guest port 3000. Use decimal ports from 1024 to 65535. There's no address or port mapping. If the port is busy, `sbx` reports the conflict and retries without replacing the existing listener. Until the port is free, you may reach a different service.
 
-The requesting terminal watches for the service to start, stop or restart. Closing that terminal ends its forwarding even if other terminals keep the project running. You can add forwarding by joining the same project with `--publish`; it doesn't select a different disk. Builds never publish ports.
+`Monitoring` means the requesting terminal is watching for the service to start, stop or restart. It doesn't mean the port is open on the Mac. Closing that terminal ends its forwarding even if other terminals keep the project running. You can add forwarding by joining the same project with `--publish`; it doesn't select a different disk. Builds never publish ports.
 
 Forwarding uses the guest's `/usr/bin/perl` with `Socket`, `IO::Handle` and `IO::Select` (included in stock Ubuntu 24.04). If the monitor fails, the shell keeps running without forwarding. This relay is for development: blocked writes can time out, and a client that half-closes its connection has up to 10 seconds to receive the rest of the response.
 

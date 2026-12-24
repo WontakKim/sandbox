@@ -60,18 +60,21 @@ class Progress:
     def step(self, label: str) -> None:
         with self.lock:
             self._finish()
-            self.since = monotonic()
-            self.label = escape_controls(label)
-            self.is_reused = False
-            self.number += 1
-            if not self.console:
-                self._write(f"#{self.number} {self.label}\n")
-                return
-            self._show()
-            if self.number == 1 and self.file:
-                # Step transitions still render if a periodic refresh thread is unavailable.
-                with suppress(RuntimeError):
-                    self.timer.start()
+            self._start(label)
+
+    def _start(self, label: str) -> None:
+        self.since = monotonic()
+        self.label = escape_controls(label)
+        self.is_reused = False
+        self.number += 1
+        if not self.console:
+            self._write(f"#{self.number} {self.label}\n")
+            return
+        self._show()
+        if self.number == 1 and self.file:
+            # Step transitions still render if a periodic refresh thread is unavailable.
+            with suppress(RuntimeError):
+                self.timer.start()
 
     def _refresh(self) -> None:
         while not self.stop.wait(0.25):
@@ -108,8 +111,22 @@ class Progress:
         row = Text.assemble(f" => {self.label}", (note, "dim"))
         if failure:
             row.append(f" {failure}", "bold red")
+        self._append_row(row, duration)
+
+    def _append_row(self, row: Text, duration: str) -> None:
         row.append(" " * max(1, self.console.width - row.cell_len - len(duration)) + duration, "dim")
         self.rows.append(row)
+
+    def _receipt(self, failure: str) -> None:
+        header = self._header(monotonic(), self.number - bool(failure))
+        header.append(f" {failure or 'FINISHED'}", "bold red" if failure else "bold green")
+        self._print_receipt(header)
+
+    def _print_receipt(self, header: Text) -> None:
+        header.pad_right(max(0, self.console.width - header.cell_len))
+        with self.console.capture() as receipt:
+            self.console.print(header, *self.rows, sep="\n", overflow="fold")
+        self._write("\r" + receipt.get())
 
     def __exit__(self, exc_type, exc, traceback) -> None:
         if self.console:
@@ -121,9 +138,53 @@ class Progress:
             failure = "CANCELED"
         self._finish(failure)
         if self.console and self.number:
-            header = self._header(monotonic(), self.number - bool(failure))
-            header.append(f" {failure or 'FINISHED'}", "bold red" if failure else "bold green")
-            header.pad_right(max(0, self.console.width - header.cell_len))
-            with self.console.capture() as receipt:
-                self.console.print(header, *self.rows, sep="\n", overflow="fold")
-            self._write("\r" + receipt.get())
+            self._receipt(failure)
+
+
+class Lifecycle(Progress):
+    def __init__(self, title: str, *, is_ephemeral: bool = False, has_ports: bool = False):
+        super().__init__(title)
+        self.has_ports = has_ports
+        self.is_ephemeral = is_ephemeral
+        self.has_failed = False
+
+    def resume(self) -> None:
+        # The guest may have left an unterminated line on the same terminal.
+        self._write("\n")
+
+    def operation(self, resource: str, action: str, result: str) -> None:
+        if not self.console:
+            return
+        with self.lock:
+            self._finish()
+            self.resource = escape_controls(resource)
+            self.result = result
+            self._start(f"{resource} {action}")
+
+    def _header(self, now: float, done: int) -> Text:
+        suffix = " (ephemeral)" if self.is_ephemeral else ""
+        return Text(f"[+] {self.title} {done}/{self.number}{suffix}", style="bold cyan")
+
+    def _receipt(self, failure: str) -> None:
+        # Stop the timer at admission, but count ports only once the monitor has started.
+        if self.has_failed or not self.has_ports:
+            self._print_receipt(self._header(monotonic(), self.number - self.has_failed))
+
+    def monitoring(self, ports: list[int]) -> None:
+        if not self.console:
+            return
+        for port in ports:
+            self.rows.append(Text.assemble((" ✔ ", "green"), f"Port     127.0.0.1:{port}", (" Monitoring", "green")))
+        completed = len(self.rows)
+        if not ports:
+            self.rows.append(Text.assemble((" ✘ ", "red"), "Port     monitor", (" Failed", "red")))
+        self.number = len(self.rows)
+        self._print_receipt(self._header(monotonic(), completed))
+
+    def _finish(self, failure: str = "") -> None:
+        if not self.number:
+            return
+        self.has_failed = self.has_failed or bool(failure)
+        symbol, status, style = ("✘", "Failed", "red") if self.has_failed else ("✔", self.result, "green")
+        row = Text.assemble((f" {symbol} ", style), self.resource, (f" {status}", style))
+        self._append_row(row, format_duration(monotonic() - self.since))

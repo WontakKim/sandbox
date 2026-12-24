@@ -15,6 +15,7 @@ from ..image.generations import has_image_update, verify_generation
 from ..image.selection import missing_build, resolve_generation
 from ..image.trust import has_variant_update, verify_variant
 from ..profiles import Profile
+from ..progress import Lifecycle
 from ..runtime.container import Instance, run_transition
 from ..runtime.network import network_executable, start_network
 from ..runtime.process import read_terminal
@@ -227,7 +228,13 @@ def inspect(container: Path, instance: dict, *, for_launch: bool = False) -> str
 
 def transition(container: Path, state: int, key: str, record: dict, action: str) -> None:
     begin(state, key, record, action)
-    complete_transition(container, state, key, record)
+    if action == "start":
+        complete_transition(container, state, key, record)
+        return
+    title, result = ("Stopping", "Stopped") if action == "stop" else ("Removing", "Removed")
+    with Lifecycle(title) as progress:
+        progress.operation(f"Sandbox  {record['instance']['project']['image']}", title, result)
+        complete_transition(container, state, key, record)
 
 
 def complete_transition(container: Path, state: int, key: str, record: dict) -> None:
@@ -424,7 +431,12 @@ def launch(
         try:
             check_private_file(fd)
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            sandbox = f"Sandbox  {image}"
+            progress = locks.enter_context(Lifecycle("Running", has_ports=bool(ports)))
+            if is_running:
+                progress.operation(sandbox, "Reusing", "Reused")
             if is_new:
+                progress.operation(sandbox, "Creating", "Created")
                 create(container, state, key, record)
                 verify_created_generation(
                     container, state, image, instance.get("base", instance["generation"]), generation, profile,
@@ -436,6 +448,7 @@ def launch(
             if is_running:
                 save_project(state, key, record)
             else:
+                progress.operation(sandbox, "Starting", "Started")
                 transition(container, state, key, record, "start")
         except (OSError, SystemExit):
             committed = read_project(state, key)
@@ -448,6 +461,7 @@ def launch(
             if checked_workspace() != workspace:
                 raise SystemExit("sbx: workspace path changed during setup")
             if not is_running:
+                progress.operation("Network  gateway", "Starting", "Ready")
                 start_gateway(network, container, state, instance["id"])
                 if checked_workspace() != workspace:
                     raise SystemExit("sbx: workspace path changed during setup")
@@ -456,12 +470,13 @@ def launch(
             if not is_live(state, "network-" + instance["id"]):
                 raise SystemExit(f"sbx: network unavailable for {instance['id']}")
         except (SystemExit, OSError):
+            progress.has_failed = True
             locks.close()
             finish(container, key, instance, nonce)
             raise
         locks.close()
         try:
-            status = run_guest(container, instance, nonce, terminal, ports)
+            status = run_guest(container, instance, nonce, terminal, ports, on_monitoring=progress.monitoring)
         except ClientNotStarted:
             finish(container, key, instance, nonce)
             raise
@@ -486,14 +501,23 @@ def finish(container: Path, key: str, instance: dict, nonce: str, *, has_receipt
         if inspect(container, instance) != "running":
             raise SystemExit(f"sbx: unexpected stop for {instance['id']}")
         record["sessions"].remove(nonce)
-        if record["sessions"]:
-            save_project(state, key, record)
-        else:
-            begin(state, key, record, "stop")
-        try:
-            os.unlink(nonce + ".lease", dir_fd=state)
+        remaining = len(record["sessions"])
+        sandbox = f"Sandbox  {instance['project']['image']}"
+        with Lifecycle("Detaching" if remaining else "Stopping") as progress:
             if has_receipt:
-                remove_receipt(container, instance["id"], nonce)
-        finally:
-            if not record["sessions"]:
-                complete_transition(container, state, key, record)
+                progress.resume()
+            if remaining:
+                if has_receipt:
+                    noun = "session" if remaining == 1 else "sessions"
+                    progress.operation(sandbox, "Detaching", f"Detached ({remaining} {noun} remaining)")
+                save_project(state, key, record)
+            else:
+                progress.operation(sandbox, "Stopping", "Stopped")
+                begin(state, key, record, "stop")
+            try:
+                os.unlink(nonce + ".lease", dir_fd=state)
+                if has_receipt:
+                    remove_receipt(container, instance["id"], nonce)
+            finally:
+                if not remaining:
+                    complete_transition(container, state, key, record)

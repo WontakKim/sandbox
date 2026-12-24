@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from pathlib import Path
 import re
 import subprocess
@@ -56,12 +57,15 @@ class ClientNotStarted(OSError):
     pass
 
 
-def run_guest(container: Path, instance: dict, nonce: str, terminal: tuple, ports: list[int]) -> int:
+def run_guest(
+    container: Path, instance: dict, nonce: str, terminal: tuple, ports: list[int], *,
+    on_monitoring: Callable[[list[int]], None] | None = None,
+) -> int:
     name = instance["id"]
     command = instance["generation"]["identity"]["command"]
     args = [container, "exec", "-it", name, *BASH, OBSERVER, "observer", nonce, *command]
     try:
-        with publish_ports(container, name, ports):
+        with publish_ports(container, name, ports, on_monitoring=on_monitoring):
             try:
                 child = subprocess.Popen(args)
             except OSError as error:
