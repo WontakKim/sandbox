@@ -27,6 +27,10 @@ from test_launch import redirect_descriptor
 from test_profiles import CA
 
 
+def change_last_hex_digit(value):
+    return value[:-1] + ("1" if value[-1] == "0" else "0")
+
+
 class SessionTests(unittest.TestCase):
     def setUp(self):
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
@@ -811,8 +815,11 @@ class SessionTests(unittest.TestCase):
     def test_rejects_wrong_runtime_ownership_or_context(self):
         self.assertEqual(self.cli("ubuntu", self.workspace), 0)
         original = self.disk().read_text()
+        labels = json.loads(original)["configuration"]["labels"]
         for key, value in (
             ("id", "another"), ("configuration.id", "another"), ("configuration.labels", {}),
+            ("configuration.labels", {**labels, "sbx.instance": change_last_hex_digit(labels["sbx.instance"])}),
+            ("configuration.labels", {**labels, "sbx.project": change_last_hex_digit(labels["sbx.project"])}),
             ("configuration.image.reference", "sbx/ubuntu:latest"),
             ("configuration.image.descriptor.digest", "sha256:" + "e" * 64),
             ("configuration.mounts", []), ("configuration.useInit", False), ("configuration.ssh", True),
@@ -835,7 +842,7 @@ class SessionTests(unittest.TestCase):
                 parent = parent[part]
             parent[field] = value
             self.disk().write_text(json.dumps(row))
-            with self.subTest(key=key), self.assertRaises(SystemExit):
+            with self.subTest(key=key, value=value), self.assertRaises(SystemExit):
                 self.cli("ubuntu", self.workspace)
         self.assertEqual(len(self.calls("start", "delete")), 1)
         row = json.loads(original)
@@ -929,7 +936,7 @@ class SessionTests(unittest.TestCase):
         row = json.loads(self.disk().read_text())
         row["configuration"]["mounts"][0]["options"] = ["ro"]
         self.disk().write_text(json.dumps(row))
-        self.assertNotEqual(self.cli("ls"), 0)
+        self.assertEqual(self.cli("ls"), 1)
         self.assert_inventory_row(row["id"], "unknown", "unknown")
         problem = f"cannot verify container {row['id']}"
         self.assertEqual(self.errors.getvalue(), f"sbx: {problem}\n")
@@ -1632,6 +1639,18 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(self.cli("ubuntu", self.workspace), 0)
         self.assertEqual(len(self.calls("create")), 1)
         self.assertEqual(list((self.home / ".sandbox/state").glob("*.lease")), [])
+
+    def test_receipt_for_another_session_is_not_an_exit(self):
+        def change_nonce(args):
+            if args[:2] == ["exec", "-it"]:
+                nonce = args[-2]
+                self.assertRegex(nonce, r"^[0-9a-f]{32}$")
+                self.container.receipt = f"{change_last_hex_digit(nonce)} 0\n".encode()
+
+        self.container.before = change_nonce
+        with self.assertRaisesRegex(SystemExit, "uncertain"):
+            self.cli("ubuntu", self.workspace)
+        self.assertEqual(self.calls("stop", "delete"), [])
 
     def test_bad_or_hung_receipt_is_not_an_exit(self):
         for index, receipt in enumerate((b"", b"other 1\n", b"0" * 200, b"hang")):

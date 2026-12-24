@@ -104,6 +104,11 @@ class PublishIntegrationTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             client.verify_started(container, vm.name, [nonce])
 
+        # Recovery needs proof of delivery even if the observer never published an exit status.
+        pending = uuid4().hex
+        client.observe(container, vm.name, '/bin/mkdir -m 700 -- "$1"', "marker", f"/tmp/result-{pending}")
+        client.verify_started(container, vm.name, [pending])
+
     def test_guest_listener_restart_and_binary_half_close(self):
         container, vm = self.start_vm()
         with socket.socket() as probe:
