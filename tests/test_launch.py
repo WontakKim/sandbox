@@ -386,7 +386,7 @@ class LaunchTests(LaunchCase):
     def test_failed_cleanup_after_guest_success_returns_failure(self):
         self.delete_status = 1
         self.on_start = lambda: 0
-        self.assertNotEqual(self.launch("ubuntu", "--ephemeral", self.workspace), 0)
+        self.assertEqual(self.launch("ubuntu", "--ephemeral", self.workspace), 1)
         self.assertEqual(self.deleted, [self.instance["id"]])
         self.assertIsNotNone(self.helper.poll(), "gateway still running after failed deletion")
         self.errors.seek(0)

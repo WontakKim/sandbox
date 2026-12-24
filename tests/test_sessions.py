@@ -1267,9 +1267,7 @@ class SessionTests(unittest.TestCase):
             self.container.failed_stop_state = state
             with self.subTest(code=code, state=state):
                 result = self.cli("ubuntu", directory)
-                self.assertNotEqual(result, 0)
-                if code:
-                    self.assertEqual(result, code)
+                self.assertEqual(result, code or 9)
                 self.assertIn("cleanup", self.errors.getvalue())
                 name = self.calls("start")[-1][1]
                 self.assertEqual(self.cli("ls"), 0)

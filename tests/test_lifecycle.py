@@ -149,6 +149,31 @@ class LifecycleTests(unittest.TestCase):
         self.assertNotIn("Stopped", text)
         self.assertIn("cleanup", text)
 
+    def test_successful_stop_without_confirmation_reports_failure_and_preserves_guest_status(self):
+        stop_target = None
+        confirmed_stop_attempts = []
+
+        def still_running(args):
+            nonlocal stop_target
+            if args[0] == "stop":
+                stop_target = args[1]
+            elif args == ["inspect", stop_target]:
+                disk = self.home / ("vm-" + stop_target)
+                row = json.loads(disk.read_text())
+                if row["status"]["state"] == "stopped":
+                    confirmed_stop_attempts.append(stop_target)
+                    row["status"]["state"] = "running"
+                    disk.write_text(json.dumps(row))
+
+        self.container.before = still_running
+        self.assertEqual(self.launch(), 37)
+        name, _ = self.container.guest_commands[0]
+        self.assertEqual(confirmed_stop_attempts, [name])
+        text = self.errors.getvalue()
+        self.assertRegex(text, r"(?s)\[\+\] Stopping 0/1.*✘ Sandbox +ubuntu +Failed +\d+\.\ds")
+        self.assertNotIn("Stopped", text)
+        self.assertIn("cleanup", text)
+
     def test_port_monitoring_is_counted_once_per_worker_port_before_guest(self):
         (self.home / "listening").write_text("")
         at_guest = []
