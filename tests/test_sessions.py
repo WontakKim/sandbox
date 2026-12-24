@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import select
 import socket
 import subprocess
 import sys
@@ -813,8 +814,9 @@ class SessionTests(unittest.TestCase):
         self.assertNotEqual(self.cli("ls"), 0)
         self.assert_inventory_row(row["id"], "unknown", "unknown")
         for action in ("stop", "rm"):
-            with self.assertRaisesRegex(SystemExit, "verify"):
-                self.cli(action, row["id"])
+            for target in (row["id"], row["id"].removeprefix("sbx-p-")[:12]):
+                with self.assertRaisesRegex(SystemExit, "verify"):
+                    self.cli(action, target)
         self.assertEqual(self.calls("delete"), [])
 
     def test_inconsistent_id_index_rejects_both_entry_and_management(self):
@@ -824,7 +826,8 @@ class SessionTests(unittest.TestCase):
         row = json.loads(index.read_text())
         row["token"] = "different"
         index.write_text(json.dumps(row))
-        for args in (("ubuntu", self.workspace), ("stop", name), ("rm", name)):
+        short = name.removeprefix("sbx-p-")[:12]
+        for args in (("ubuntu", self.workspace), ("stop", name), ("rm", name), ("stop", short), ("rm", short)):
             with self.subTest(args=args), self.assertRaises(SystemExit):
                 self.cli(*args)
         self.assertEqual(len(self.calls("start", "delete")), 1)
@@ -1080,12 +1083,15 @@ class SessionTests(unittest.TestCase):
                     self.cli("ubuntu", directory)
         self.assertEqual(len(self.calls("stop")), 4)
 
-    def test_stop_idle_owned_disk_without_workspace_or_image(self):
+    def create_idle_vm(self):
         self.assertEqual(self.cli("ubuntu", self.workspace), 0)
         row = json.loads(self.disk().read_text())
-        name = row["id"]
         row["status"]["state"] = "running"
         self.disk().write_text(json.dumps(row))
+        return row["id"]
+
+    def test_stop_idle_owned_disk_without_workspace_or_image(self):
+        name = self.create_idle_vm()
         self.workspace.rename(self.home / "moved")
         for tag in self.home.glob("tag-*"):
             tag.unlink()
@@ -1096,20 +1102,119 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(self.cli("stop", name), 0)
         self.assertEqual(self.calls("stop", "delete"), [["stop", name]] * 2)
 
-    def confirm(self, *args, answer=None, rejection=None):
+    def test_management_id_syntax_is_exact_before_runtime_setup(self):
+        short = "012345abcdef"
+        for args in (("stop",), ("stop", "--recover"), ("rm",)):
+            for value in (short[:-1], short + "0", short.upper(), short[:-1] + "g", "０" + short[1:],
+                          "sbx-p-" + short, "a" * 32, "sbx-p-" + "A" * 32, "sbx-p-" + "a" * 31):
+                with self.subTest(args=args, value=value), self.assertRaises(SystemExit) as error:
+                    self.cli(*args, value)
+                self.assertEqual(error.exception.code, 2)
+        self.run_container.assert_not_called()
+
+    def test_unknown_management_ids_never_target_a_vm(self):
+        for args in (("stop",), ("stop", "--recover"), ("rm",)):
+            for value in ("a" * 12, "sbx-p-" + "a" * 32):
+                with self.subTest(args=args, value=value), self.assertRaisesRegex(SystemExit, "unknown"):
+                    self.cli(*args, value)
+        self.assertEqual(self.calls("inspect", "stop", "delete"), [])
+
+    def test_short_id_stops_only_the_matching_idle_disk_by_full_id(self):
+        name = self.create_idle_vm()
+        self.assertEqual(self.cli("codex", self.workspace), 0)
+        state = self.home / ".sandbox/state"
+        for filename in (f"{name}.json.bak", f"{name[:-1]}.json", f"{name[:-1]}g.json"):
+            (state / filename).touch()
+        before = self.calls("stop", "delete")
+        self.assertEqual(self.cli("stop", name.removeprefix("sbx-p-")[:12]), 0)
+        self.assertEqual(self.calls("stop", "delete"), [*before, ["stop", name]])
+
+    def confirm(self, *args, answer=None, rejection=None, full_id=None):
         master, terminal = os.openpty()
         try:
             child = self.process(*args, stdin=terminal)
-            response = args[-1] if answer is None else answer
+            name = full_id or args[-1]
+            response = name if answer is None else answer
             os.write(master, (response + "\n").encode())
             _, stderr = child.communicate(timeout=5)
             self.assertEqual(child.returncode, 1 if rejection else 0, stderr)
-            self.assertIn(args[-1], stderr)
+            self.assertIn(name, stderr)
             if rejection:
                 self.assertIn(rejection, stderr)
         finally:
             os.close(master)
             os.close(terminal)
+
+    def test_short_id_recovery_and_removal_require_full_confirmation(self):
+        self.finish(self.process(self.workspace, TRANSPORT="1"), 1)
+        name = self.calls("start")[0][1]
+        short = name.removeprefix("sbx-p-")[:12]
+        for args in (("stop", "--recover"), ("rm",)):
+            before = self.calls("exec", "stop", "delete")
+            self.confirm(*args, short, full_id=name, answer=short, rejection="cancelled")
+            self.assertEqual(self.calls("exec", "stop", "delete"), before)
+            self.confirm(*args, short, full_id=name)
+        self.assertEqual([args[1] for args in self.calls("exec") if args[-2] == "start"], [name])
+        self.assertEqual(self.calls("stop", "delete"), [["stop", name], ["delete", name]])
+        with self.assertRaisesRegex(SystemExit, "stale"):
+            self.cli("stop", short)
+
+    def test_short_id_cannot_alias_a_replacement_disk(self):
+        self.assertEqual(self.cli(self.workspace), 0)
+        previous = self.calls("start")[0][1]
+        self.confirm("rm", previous)
+        self.assertEqual(self.cli(self.workspace), 0)
+        name = self.calls("start")[-1][1]
+        short = name.removeprefix("sbx-p-")[:12]
+        # Put the retired disk's reservation under a deliberately colliding ID.
+        state = self.home / ".sandbox/state"
+        retired = name[:-1] + ("1" if name.endswith("0") else "0")
+        (state / f"{previous}.json").rename(state / f"{retired}.json")
+        before = self.calls("inspect", "stop", "delete")
+        for args in (("stop",), ("stop", "--recover"), ("rm",)):
+            with self.subTest(args=args), self.assertRaisesRegex(SystemExit, "ambiguous"):
+                self.cli(*args, short)
+        with self.assertRaisesRegex(SystemExit, "stale"):
+            self.cli("stop", retired)
+        self.assertEqual(self.calls("inspect", "stop", "delete"), before)
+        self.confirm("rm", name)
+        self.assertEqual(self.calls("delete"), [["delete", previous], ["delete", name]])
+
+    def test_short_id_stop_cannot_race_a_new_reservation(self):
+        name = self.create_idle_vm()
+        short = name.removeprefix("sbx-p-")[:12]
+        state = self.home / ".sandbox/state"
+
+        def compete(args):
+            if args[0] == "inspect":
+                (state / f"sbx-p-{short}{'0' * 20}.json").touch(mode=0o600, exist_ok=False)
+
+        self.container.before = compete
+        with self.assertRaisesRegex(SystemExit, "ambiguous"):
+            self.cli("stop", short)
+        self.assertEqual(self.calls("stop", "delete"), [["stop", name]])
+
+    def test_short_id_rechecks_reservations_after_confirmation(self):
+        self.assertEqual(self.cli(self.workspace), 0)
+        name = self.calls("start")[0][1]
+        short = name.removeprefix("sbx-p-")[:12]
+        master, terminal = os.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, terminal)
+        child = self.process("rm", short, stdin=terminal)
+        self.assertTrue(select.select([child.stderr], [], [], 4)[0])
+        self.assertIn(name.encode(), os.read(child.stderr.fileno(), 4096))
+        state = self.home / ".sandbox/state"
+        project, = state.glob("project-*.lock")
+        with (state / "images.lock").open() as images, project.open() as disk:
+            fcntl.flock(images, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(disk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            (state / f"sbx-p-{short}{'0' * 20}.json").touch(mode=0o600, exist_ok=False)
+        os.write(master, (name + "\n").encode())
+        _, stderr = child.communicate(timeout=5)
+        self.assertEqual(child.returncode, 1, stderr)
+        self.assertIn("ambiguous", stderr)
+        self.assertEqual(self.calls("delete"), [])
 
     def test_rm_requires_tty_and_exact_confirmation_never_follows_replacement(self):
         file = self.workspace / "keep"
@@ -1139,8 +1244,9 @@ class SessionTests(unittest.TestCase):
         self.finish(self.process("ubuntu", self.workspace, TRANSPORT="1"), 1)
         name = self.calls("start")[0][1]
         for args in (("stop",), ("stop", "--recover"), ("rm",)):
-            with self.subTest(args=args), self.assertRaisesRegex(SystemExit, "active"):
-                self.cli(*args, name)
+            for target in (name, name.removeprefix("sbx-p-")[:12]):
+                with self.subTest(args=args, target=target), self.assertRaisesRegex(SystemExit, "active"):
+                    self.cli(*args, target)
         first.kill()
         self.finish(first, -9)
         nonces = [args[-2] for args in self.calls("exec") if args[1] == "-it"]

@@ -22,6 +22,9 @@ from .client import ClientNotStarted, remove_receipt, run_guest, verify_started
 from .verification import has_matching_profile, verify_created_generation
 
 
+FULL_ID = re.compile(r"sbx-p-(?P<short>[0-9a-f]{12})[0-9a-f]{20}")
+
+
 def is_live(state: int, nonce: str) -> bool:
     fd = os.open(nonce + ".lease", os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=state)
     try:
@@ -90,9 +93,29 @@ def reserve_id(state: int, key: str, instance: dict) -> None:
 
 
 def parse_id(value: str) -> str:
-    if not re.fullmatch(r"sbx-p-[0-9a-f]{32}", value):
-        raise ValueError("expected an exact persistent ID")
+    if not FULL_ID.fullmatch(value) and not re.fullmatch(r"[0-9a-f]{12}", value):
+        raise ValueError("expected a full persistent ID or 12 lowercase hexadecimal digits")
     return value
+
+
+def group_reserved_ids(state: int) -> dict[str, list[str]]:
+    # Deleted disks keep their reservations so an old short ID cannot select a new disk.
+    by_prefix: dict[str, list[str]] = {}
+    for path in os.listdir(state):
+        if path.endswith(".json") and (match := FULL_ID.fullmatch(path[:-5])):
+            by_prefix.setdefault(match["short"], []).append(match[0])
+    return by_prefix
+
+
+def resolve_id(state: int, value: str) -> str:
+    if FULL_ID.fullmatch(value):
+        return value
+    matches = group_reserved_ids(state).get(value, [])
+    if not matches:
+        raise SystemExit(f"sbx: unknown persistent ID {value}")
+    if len(matches) > 1:
+        raise SystemExit(f"sbx: ambiguous persistent ID {value}; use the full ID from sbx ls")
+    return matches[0]
 
 
 def confirm(name: str, warning: str) -> None:
@@ -103,8 +126,9 @@ def confirm(name: str, warning: str) -> None:
         raise SystemExit("sbx: cancelled")
 
 
-def manage(container: Path, action: str, name: str) -> int:
+def manage(container: Path, action: str, requested: str) -> int:
     with state_lock("startup") as state:
+        name = resolve_id(state, requested)
         index = read_state(state, name)
     if not index or not re.fullmatch(r"project-[0-9a-f]{64}", str(index.get("key"))):
         raise SystemExit(f"sbx: unknown persistent ID {name}")
@@ -127,6 +151,9 @@ def manage(container: Path, action: str, name: str) -> int:
             raise SystemExit(f"sbx: active or uncertain sessions on {name}")
         if action == "rm" and status != "stopped":
             raise SystemExit(f"sbx: stop {name} before removing it")
+        # Another project can reserve this prefix while we wait for the lock or confirmation.
+        if requested != name and resolve_id(state, requested) != name:
+            raise SystemExit(f"sbx: stale persistent ID {name}")
         return record, status
 
     with state_lock(key) as state:

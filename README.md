@@ -181,11 +181,13 @@ Run `sbx ls` for the exact ID, image, profile (`profile=NAME` or `none` for no p
 2. The host directory is still writable. Test the replacement with `sbx --ephemeral IMAGE -p NAME DIRECTORY`. Specify the image explicitly, even `ubuntu`, to avoid testing stock Bash.
 3. Keep the old disk until the expected agent or shell works and you've saved important guest data elsewhere. Then stop and remove the old disk as described below and repeat the launch without `--ephemeral`.
 
+For `ID` below, use the full ID from `sbx ls` or just the first 12 lowercase hexadecimal digits after `sbx-p-`. If another disk shares those digits, even one you've removed, use the full ID.
+
 Before checking whether the sandbox exists, `sbx stop` and `sbx rm` may start Container services or install the recommended Linux kernel if missing.
 
 - `sbx stop ID` stops only an idle sandbox and keeps its disk.
 - `sbx rm ID` permanently discards a stopped guest disk, not the workspace or images. Type the full ID at the terminal prompt. These commands also work after the workspace moves or the image tag disappears.
-- If the launcher was killed or a terminal was lost, the VM may still be running. An `unknown` count isn't proof that the VM is idle. If an uncertain session blocks reuse, close any remaining sessions, then use `sbx stop --recover ID` only if you accept killing unobserved jobs. Recovery requires a running VM, the full ID at a terminal, no live launchers and a matching marker for each uncertain session. It stops the VM but keeps the disk.
+- If the launcher was killed or a terminal was lost, the VM may still be running. An `unknown` count isn't proof that the VM is idle. If an uncertain session blocks reuse, close any remaining sessions, then use `sbx stop --recover ID` only if you accept killing unobserved jobs. Recovery requires a running VM, the full ID at the terminal prompt, no live launchers and a matching marker for each uncertain session. It stops the VM but keeps the disk.
 
 A fresh marker in guest `/tmp` indicates that `exec` reached the guest observer, not that the selected agent or shell started or finished. Jobs under the same guest user can interfere with these markers. If ownership, command delivery or a pending create, start, stop or delete cannot be verified, `sbx` blocks reuse. Confirmation cannot cancel a late request. Preserve `~/.sandbox/state` and seek operator assistance rather than removing locks, editing records or forcing deletion.
 
@@ -202,7 +204,7 @@ With these defaults, **`sbx .` opens a persistent Codex disk with the `company` 
 
 If you set only `default_profile`, `sbx --no-profile .` keeps a managed Ubuntu disk without that profile. `sbx --ephemeral --no-profile .` opens stock Bash instead.
 
-`sbx build IMAGE` always takes the image from the command line. Both launch and build use `default_profile` unless you specify `-p NAME`, `--profile NAME` or `--no-profile`. Invalid settings and unavailable selections stop the command. Help, `sbx images`, `sbx profiles`, `sbx ls` and exact-ID management don't require valid defaults. You can stop or discard a disk even if its profile is missing.
+`sbx build IMAGE` always takes the image from the command line. Both launch and build use `default_profile` unless you specify `-p NAME`, `--profile NAME` or `--no-profile`. Invalid settings and unavailable selections stop the command. Help, `sbx images`, `sbx profiles`, `sbx ls`, `sbx stop` and `sbx rm` don't require valid defaults. You can stop or discard a disk even if its profile is missing.
 
 ## Check local CA profiles
 
