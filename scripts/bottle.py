@@ -18,7 +18,7 @@ with the full SHA of this checkout:
                                  print the release formula for review.
 
 Use the lowercase OWNER/REPO tap name (omit a homebrew- or linuxbrew- prefix
-on REPO). With no existing tap or sbx keg, clone the tested commit into
+on REPO). With no existing tap or sbx keg, clone the source commit into
 $(brew --repository)/Library/Taps/owner/homebrew-repo. After prepare, review
 Formula/sbx.rb in the tap. If brew command trust succeeds, run
 brew trust --formula TAP/sbx. Next, run

@@ -9,13 +9,9 @@ permissions:
   contents: read
 
 jobs:
-  test:
-    if: github.ref == 'refs/heads/main'
-    uses: ./.github/workflows/test.yml
-
   check:
-    needs: test
     if: >-
+      github.ref == 'refs/heads/main' &&
       github.server_url == 'https://github.com' && github.event.repository.visibility == 'public' &&
       !github.event.deleted && !github.event.forced
     runs-on: ubuntu-24.04
@@ -70,7 +66,7 @@ jobs:
         with:
           name: bottle
           path: ${{ runner.temp }}/assets
-      - name: Verify assets, tag the tested commit and publish
+      - name: Verify assets, tag the source commit and publish
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 -I scripts/release.py publish

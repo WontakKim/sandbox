@@ -46,7 +46,7 @@ class Release:
         if created:
             expected.add(f"{self.commit}\t{ref}")
         elif output("git", "rev-parse", "HEAD") != self.commit:
-            raise SystemExit("The checkout does not match the tested commit.")
+            raise SystemExit("The checkout does not match the source commit.")
         refs = output("git", "ls-remote", "--refs", "origin", main, ref)
         if set(refs.splitlines()) != expected:
             raise SystemExit(f"Unexpected remote main or tag {tag}; refusing to publish.")
@@ -118,7 +118,7 @@ class Release:
         run("git", "clone", "--depth=1", "--branch", "main", f"https://github.com/{self.repository}.git", tap_dir)
         head = output("git", "rev-parse", "HEAD")
         if head != self.commit or output("git", "-C", tap_dir, "rev-parse", "HEAD") != head:
-            raise SystemExit("The tap does not match the tested commit.")
+            raise SystemExit("The tap does not match the source commit.")
 
         recipe = tap_dir / "Formula/sbx.rb"
         recipe.write_text(self.bottle("prepare", archive))
@@ -156,7 +156,7 @@ class Release:
             "user.email=41898282+github-actions[bot]@users.noreply.github.com",
             "commit", "-m", f"build: release sbx {tag}", "--", recipe)
 
-        # HEAD now includes the formula update. The tag belongs on the tested commit.
+        # HEAD now includes the formula update. The tag belongs on the source commit.
         credentials = dict(os.environ, GH_TOKEN=token)
         run("gh", "api", "--method", "POST", f"repos/{self.repository}/git/refs",
             "-f", f"ref=refs/tags/{tag}", "-f", f"sha={self.commit}", env=credentials)
