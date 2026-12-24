@@ -143,7 +143,7 @@ The helper uses guest root for network setup. Interactive commands run as `sandb
 
 ### Run from a checkout
 
-With [uv](https://docs.astral.sh/uv/) and Python 3.11+, run `uv run sbx .` from the checkout to use the Python source. Use the matching helpers on `PATH`. If you have only the stable release or don't use Homebrew, [install the helpers manually](#install-the-helpers) from this checkout first. The old `sbx-builder` cannot export host CAs. `uv tool install .` installs only the Python CLI; use `uv tool install --reinstall .` to refresh that copy after edits.
+[Install the helpers](#install-the-helpers) from this checkout unless matching versions are already first on `PATH`. In the stable v0.1.2 release, `sbx-builder` rejects the `host-cas` command for host CA import and `sbx-network` rejects the `--policy` flag for configured network rules. With [uv](https://docs.astral.sh/uv/) and Python 3.11+, run `uv run sbx .` from the checkout to use the Python source. `uv tool install .` installs only the Python CLI; use `uv tool install --reinstall .` to refresh that copy after edits.
 
 Run the CLI tests without launching VMs: `uv run python -m unittest discover -s tests -v`.
 
@@ -288,7 +288,7 @@ By default, `sbx-builder` reads the macOS user and administrator trust settings.
 
 **Only enable this for guests you trust.** The certificates are visible to the guest and may identify your organization. A trusted CA can authorize a TLS inspection proxy. To skip import while keeping other defaults, set `trust_host_cas: false`. For a single build or launch, use `--no-config` instead. Neither option erases certificates from existing disks, images or builder caches.
 
-With no eligible roots, `sbx` uses the ordinary image. If the helper is missing, fails or returns invalid data, `sbx` stops instead of silently dropping trust. It rechecks the roots before running your command. A persistent disk records the trust setting and a fingerprint, not the certificates. Changing the setting, adding a first root or removing the last one can all require [replacing the disk](#inspect-recover-or-discard-a-disk).
+With no eligible roots, `sbx` uses the ordinary image. If the helper is missing, fails or returns invalid data, `sbx` stops instead of silently dropping trust. It rechecks the roots before running your command. For each persistent sandbox, the metadata on your Mac records the trust setting and, when enabled, a fingerprint of the eligible roots. That metadata doesn't include the PEM certificates, but the guest disk can retain them after the VM stops. Changing the setting, adding a first root or removing the last one can all require [replacing the disk](#inspect-recover-or-discard-a-disk).
 
 ## Inspect image definitions and build records
 
@@ -359,7 +359,7 @@ The ordinary `:latest` image doesn't gain these roots. `sbx` installs them in a 
 
 ## Install the helpers
 
-Skip this manual installation if you [installed with Homebrew](#install-with-homebrew). With Swift 6.2 or later and Go 1.26, run these commands from a trusted checkout. Choose a trusted binary directory outside any shared workspace. Keep the two network binaries together and put `sbx-builder`, `sbx-network` and `container` on `PATH`.
+If you [installed with Homebrew](#install-with-homebrew), skip these steps only when its helpers match the `sbx` release or checkout you're using. With Swift 6.2 or later and Go 1.26, run these commands from a trusted checkout. Choose a trusted binary directory outside any shared workspace and keep the two network binaries together. On `PATH`, put the helper directory (`$HOME/.local/bin` below) ahead of older installations of `sbx-builder` and `sbx-network`. Keep `container` on `PATH` too.
 
 ```sh
 mkdir -p "$HOME/.local/bin"
@@ -376,7 +376,7 @@ cd ../..
 
 `sbx` starts the network helper for builds and launches. To test one VM separately with a trusted Linux ARM64 image such as Ubuntu 24.04, create it with `--network none --dns 192.168.127.1 --cap-add NET_ADMIN`. Use a non-root workload: the capability lets guest root change networking. The helper needs root for TAP setup, then relays as UID/GID 65534 with no new privileges.
 
-For a running VM, run `sbx-network /absolute/path/to/container ID` using the exact container ID. Wait for `READY` before using the network. Leave the helper running until the VM stops. It carries Ethernet over a private `container exec -i` stream, without a host listener. Before forwarding TCP connection attempts and UDP datagrams, the host checks direct IPv4 destinations against the Mac's current interface addresses. It rejects matches, loopback, link-local and the private `192.168.127.0/24` link except gateway DNS at `192.168.127.1:53`. The check happens before forwarding, not when the gateway opens a socket. It doesn't guarantee the Mac is unreachable. Other reachable networks, including private networks, are not isolated. IPv6 and fragmented packets are unsupported.
+The two-argument form of `sbx-network` doesn't read `~/.sandbox/config.yaml` or apply its `network` rules. For a running VM, run `sbx-network /absolute/path/to/container ID` using the exact container ID. Wait for `READY` before using the network. Leave the helper running until the VM stops. It carries Ethernet over a private `container exec -i` stream, without a host listener. Before forwarding TCP connection attempts and UDP datagrams, the host checks direct IPv4 destinations against the Mac's current interface addresses. It rejects matches, loopback, link-local and the private `192.168.127.0/24` link except gateway DNS at `192.168.127.1:53`. The check happens before forwarding, not when the gateway opens a socket. It doesn't guarantee the Mac is unreachable. Other reachable networks, including private networks, are not isolated. IPv6 and fragmented packets are unsupported.
 
 ## Design background
 
