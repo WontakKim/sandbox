@@ -7,6 +7,7 @@ from pathlib import Path
 import shutil
 import subprocess
 
+from ..diagnostics import DiagnosticError, format_diagnostic
 from ..settings import is_image_path
 from .process import check_status
 
@@ -14,7 +15,11 @@ from .process import check_status
 def container_executable() -> Path:
     executable = shutil.which("container")
     if not executable:
-        raise SystemExit("sbx: install Apple Container: https://github.com/apple/container/releases")
+        releases = "https://github.com/apple/container/releases"
+        raise DiagnosticError(
+            f"install Apple Container: {releases}",
+            terminal=f"container not found on PATH. Install Apple Container: {releases}",
+        )
     return Path(executable).absolute()
 
 
@@ -189,6 +194,7 @@ def cleanup_disposable(container: Path, instance: Instance) -> bool:
             raise OSError(result.stderr.decode(errors="replace").strip() or "delete failed")
     except (OSError, SystemExit) as error:
         with suppress(OSError):
-            os.write(2, f"sbx: cannot confirm cleanup of {instance.name}: {error}\n".encode())
+            message = format_diagnostic(f"sbx: cannot confirm cleanup of {instance.name}: {error}", is_warning=True)
+            os.write(2, (message + "\n").encode())
         return False
     return True

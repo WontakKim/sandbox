@@ -5,6 +5,7 @@ import re
 import subprocess
 from uuid import uuid4
 
+from ..diagnostics import DiagnosticError
 from ..runtime.process import check_status
 from ..settings import BUILTIN_IMAGES, is_image_path, validate_user_name
 from ..state import read_state, write_state
@@ -84,7 +85,12 @@ def image_identity(row: dict | None, reference: str, name: str) -> dict:
         command = get_session_command(startup, name)
         return {"index": index, "manifest": manifest, "layers": layers, "command": command}
     except (KeyError, TypeError, AttributeError, ValueError):
-        raise SystemExit(f"sbx: missing or incompatible Linux ARM64 sandbox image: {reference}") from None
+        image = f"Linux ARM64 sandbox image: {reference}"
+        if row is None:
+            terminal = f"missing {image}. Check local tags with container image list."
+        else:
+            terminal = f"incompatible {image}. Check its metadata with container image inspect."
+        raise DiagnosticError(f"missing or incompatible {image}", terminal=terminal) from None
 
 
 def verify_layers(parent: dict, child: dict, stage: str) -> None:

@@ -10,6 +10,7 @@ import sys
 import time
 from uuid import uuid4
 
+from ..diagnostics import DiagnosticError
 from ..image.generations import has_image_update, verify_generation
 from ..image.selection import missing_build, resolve_generation
 from ..image.trust import has_variant_update, verify_variant
@@ -230,7 +231,12 @@ def has_current_trust(instance: dict) -> bool:
 
 
 def stale_trust(instance: dict) -> SystemExit:
-    return SystemExit(f"sbx: stale trust on {instance['id']}; review the profile and recreate the sandbox")
+    problem = f"stale trust on {instance['id']}"
+    return DiagnosticError(
+        f"{problem}; review the profile and recreate the sandbox",
+        terminal=f"{problem}: profile {instance['project']['profile']} changed or cannot be verified. "
+                 "Review it with sbx profiles.",
+    )
 
 
 def list_projects(container: Path) -> int:

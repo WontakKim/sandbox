@@ -6,11 +6,16 @@ import subprocess
 import threading
 import time
 
+from ..diagnostics import DiagnosticError
+
 
 def network_executable() -> Path:
     executable = shutil.which("sbx-network")
     if not executable:
-        raise SystemExit("sbx: install sbx-network and sbx-network-guest")
+        raise DiagnosticError(
+            "install sbx-network and sbx-network-guest",
+            terminal="sbx-network not found on PATH. Install it alongside sbx-network-guest.",
+        )
     return Path(executable).absolute()
 
 
@@ -27,7 +32,11 @@ def start_network(executable: Path, container: Path, name: str, *, errors: int =
             while reply != b"READY\n":
                 remaining = deadline - time.monotonic()
                 if remaining <= 0 or not select.select([ready], [], [], remaining)[0]:
-                    raise SystemExit(f"sbx: sbx-network timed out for {name}")
+                    raise DiagnosticError(
+                        f"sbx-network timed out for {name}",
+                        terminal=f"network gateway timed out for {name}: no READY from sbx-network. "
+                                 "Check that sbx-network-guest is installed beside it.",
+                    )
                 data = os.read(ready.fileno(), 7)
                 reply += data
                 if not data or not b"READY\n".startswith(reply):

@@ -2,6 +2,7 @@ import argparse
 import shutil
 import sys
 
+from .diagnostics import format_diagnostic
 from .image.inventory import get_image_inventory
 from .image.selection import build_selected_image, load_build_definition
 from .profiles import list_profiles
@@ -51,6 +52,18 @@ def list_images() -> int:
 
 
 def main() -> int:
+    try:
+        return _run()
+    except SystemExit as error:
+        if not isinstance(error.code, str) or not error.code.startswith("sbx: "):
+            raise
+        message = format_diagnostic(error)
+        if message == error.code:
+            raise
+        raise SystemExit(message) from None
+
+
+def _run() -> int:
     if len(sys.argv) > 1 and sys.argv[1] in ("images", "profiles"):
         parser = argparse.ArgumentParser(prog=f"sbx {sys.argv[1]}")
         if sys.argv[1] == "images":

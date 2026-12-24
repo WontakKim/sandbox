@@ -7,6 +7,7 @@ from tempfile import TemporaryDirectory
 import time
 from uuid import uuid4
 
+from ..diagnostics import DiagnosticError
 from ..profiles import Profile
 from ..progress import Progress
 from ..runtime.process import check_status
@@ -27,7 +28,11 @@ def build_stage(
     builder = shutil.which("sbx-builder")
     network = shutil.which("sbx-network")
     if not builder or not network:
-        raise SystemExit("sbx: install sbx-builder and sbx-network on PATH before building")
+        missing = "sbx-builder" if not builder else "sbx-network"
+        raise DiagnosticError(
+            "install sbx-builder and sbx-network on PATH before building",
+            terminal=f"{missing} not found on PATH. Check the sbx helper installation.",
+        )
     owner = read_state(state, "builder")
     if owner is None:
         owner = {"id": f"sbx-b-{uuid4().hex}", "token": uuid4().hex, "created": int(time.time())}
