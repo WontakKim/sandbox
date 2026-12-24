@@ -84,7 +84,7 @@ brew untap local/sbx
 
 The [Release workflow](.github/workflows/release.yml) creates `vX.Y.Z` from `[project].version` in `pyproject.toml`. Use a **public GitHub.com repository** with a protected `main` as its default branch. The source archive and bottle must be public. Enable Actions and allow the publish job's `GITHUB_TOKEN` to write contents, create `v*` tags and push a formula-only fast-forward to `main`. Restrict tag creation to the release workflow and prevent tag moves and deletions.
 
-The [Test workflow](.github/workflows/test.yml) runs the full suite only on pull requests. Direct pushes to `main` and manual releases skip that suite. Release starts with a version and tag check on Linux.
+The [Test workflow](.github/workflows/test.yml) runs the non-VM test suite only on pull requests. Direct pushes to `main` and manual releases skip that suite. Release starts with a version and tag check on Linux.
 
 Before releasing, review the changes to `main`, including the workflow, and keep `main` unchanged during the run. Packaging uses a GitHub-hosted `macos-latest` runner. Check that the current image still produces an `arm64_tahoe` bottle and review which `container` version Homebrew will install. The formula is unpinned and publication stops unless `container --version` reports exactly 1.8.0. CI doesn't launch VMs or build guest images.
 
@@ -162,7 +162,7 @@ Start the server on guest localhost or a wildcard address. For example, open `ht
 
 `Monitoring` means the requesting terminal is watching for the service to start, stop or restart. It doesn't mean the port is open on the Mac. Closing that terminal ends its forwarding even if other terminals keep the project running. You can add forwarding by joining the same project with `--publish`; it doesn't select a different disk. Builds never publish ports.
 
-Forwarding uses the guest's `/usr/bin/perl` with `Socket`, `IO::Handle` and `IO::Select` (included in stock Ubuntu 24.04). If the monitor fails, the shell keeps running without forwarding. This relay is for development: blocked writes can time out, and a client that half-closes its connection has up to 10 seconds to receive the rest of the response.
+Forwarding uses the guest's `/usr/bin/perl` with `Socket`, `IO::Handle` and `IO::Select` (included in stock Ubuntu 24.04). If the monitor can't start, the shell may fail to launch. If the monitor fails after startup, the shell keeps running without forwarding. This relay is for development: blocked writes can time out, and a client that half-closes its connection has up to 10 seconds to receive the rest of the response.
 
 ## Keep a project sandbox
 
