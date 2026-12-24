@@ -134,13 +134,15 @@ class ReleaseTests(BottleFixture):
         return calls
 
     def test_check_compares_the_push_base_and_allows_manual_dispatch(self):
-        before = 'b' * 40
-        (self.root / 'before').write_text(self.project.read_text())
-        result = self.release('check', GITHUB_EVENT_NAME='push', BEFORE=before)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.output.read_text().strip(), 'tag=')
-        self.assertTrue(any(before + ':pyproject.toml' in args for _, args, _ in self.commands()))
-        self.output.unlink()
+        for before, version, tag in [('b' * 40, '1.2.9', ''), ('a' * 40, '1.2.8', 'v1.2.9')]:
+            with self.subTest(previous=version):
+                (self.root / 'before').write_text(f'[project]\nversion = "{version}"\n')
+                result = self.release('check', GITHUB_EVENT_NAME='push', BEFORE=before)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.output.read_text().strip(), f'tag={tag}')
+                self.assertTrue(any(tool == 'git' and before + ':pyproject.toml' in args
+                                    for tool, args, _ in self.commands()))
+            self.output.unlink(missing_ok=True)
         result = self.release('check')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.output.read_text().strip(), 'tag=v1.2.9')
