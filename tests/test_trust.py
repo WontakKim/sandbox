@@ -14,7 +14,7 @@ from sbx.image.definitions import Definition, _iter_instructions
 from sbx.image.generations import current_image
 from sbx.profiles import capture_profile
 from sbx.state import state_lock
-from test_build import BuildCase, image, UBUNTU, USER_RECIPE
+from test_build import BuildCase, image, RECIPES, UBUNTU, USER_RECIPE
 from test_profiles import CA
 
 
@@ -88,8 +88,14 @@ class TrustTests(TrustCase):
             self.assertIn(paths[-1], startup["Env"])
 
         anchors = "/usr/local/share/ca-certificates/"
-        copies = [instructions.index(f"COPY {name} {anchors}") for name in certificates]
-        start = max(instructions.index("USER root"), *copies) + 1
+        copies = {}
+        for index, line in enumerate(instructions):
+            if line.startswith("COPY "):
+                _, name, destination = line.split()
+                self.assertIn(destination, (anchors, anchors + name))
+                copies[name] = index
+        self.assertEqual(copies.keys(), certificates.keys())
+        start = max(instructions.index("USER root"), *copies.values()) + 1
         steps = instructions[start:instructions.index("USER sandbox")]
         commands = [line.removeprefix("RUN ") for line in steps if line.startswith("RUN ")]
         self.assertTrue(commands, "no active trust installation after COPY")
@@ -206,13 +212,18 @@ class TrustTests(TrustCase):
             self.assertEqual(recipe.splitlines()[0], f"FROM {codex}".encode())
 
     def test_user_extension_and_its_missing_agent_parent_receive_no_download_cas(self):
-        self.write_recipe("extension", b"FROM sbx/claude:latest\nRUN true\n")
+        recipes = {name: (RECIPES / name / "Containerfile").read_bytes() for name in ("ubuntu", "claude")}
+        recipes["extension"] = b"FROM sbx/claude:latest\nRUN true\n"
+        self.write_recipe("extension", recipes["extension"])
 
         def inherit(stage):
-            if stage.startswith("sbx/extension:"):
-                self.tag("sbx/claude:latest", stage)
-            else:
+            name = stage.removeprefix("sbx/").split(":")[0]
+            if name not in recipes:
                 self.set_variant_metadata(stage)
+                return
+            self.assertEqual(self.builds[-1][1], recipes[name])
+            if name == "extension":
+                self.tag("sbx/claude:latest", stage)
 
         self.on_build = inherit
         self.assertEqual(self.build("extension", "-p", "company"), 0)
