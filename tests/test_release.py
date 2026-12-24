@@ -21,7 +21,22 @@ with open('calls', 'a') as log:
 if os.environ.get('GH_TOKEN') not in (None, CANARY):
     sys.exit('Unexpected credential')
 if command == 'curl':
-    shutil.copy('source.tar.gz', args[args.index('--output') + 1])
+    parser = argparse.ArgumentParser(allow_abbrev=False)
+    parser.add_argument('-f', '--fail', action='store_true')
+    parser.add_argument('-L', '--location', action='store_true')
+    parser.add_argument('-s', '--silent', action='store_true')
+    parser.add_argument('-S', '--show-error', action='store_true')
+    parser.add_argument('--proto')
+    parser.add_argument('--proto-redir')
+    parser.add_argument('--retry')
+    parser.add_argument('-e', '--referer')
+    parser.add_argument('-o', '--output', required=True)
+    parser.add_argument('--url', action='append', dest='url_options', default=[])
+    parser.add_argument('urls', nargs='*')
+    request = parser.parse_args(args)
+    if request.url_options + request.urls != [SOURCE_URL]:
+        sys.exit('Expected only the tested commit archive URL')
+    shutil.copy('source.tar.gz', request.output)
 elif command == 'git':
     operation = args
     while operation[:1] == ['-c']:
@@ -68,10 +83,6 @@ class ReleaseTests(BottleFixture):
         self.bin = self.root / 'bin'
         self.bin.mkdir()
         self.canary = 'release-test-' + secrets.token_hex(16)
-        for name in ('git', 'gh', 'curl', 'brew'):
-            tool = self.bin / name
-            tool.write_text(f'#!{sys.executable} -I\nCANARY = {self.canary!r}\n' + TOOLS)
-            tool.chmod(0o700)
         self.temp = self.root / 'runner temp'
         self.temp.mkdir()
         self.assets = self.temp / 'assets'
@@ -86,6 +97,12 @@ class ReleaseTests(BottleFixture):
         self.git('add', 'Formula/sbx.rb', 'pyproject.toml')
         self.git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'Tested source')
         self.tested_commit = self.git('rev-parse', 'HEAD').strip()
+        self.source_url = f'https://github.com/{REPOSITORY}/archive/{self.tested_commit}.tar.gz'
+        script = f'#!{sys.executable} -I\nCANARY = {self.canary!r}\nSOURCE_URL = {self.source_url!r}\n' + TOOLS
+        for name in ('git', 'gh', 'curl', 'brew'):
+            tool = self.bin / name
+            tool.write_text(script)
+            tool.chmod(0o700)
 
     def git(self, *args):
         return subprocess.check_output([self.git_env['REAL_GIT'], *args], cwd=self.root, env=self.git_env, text=True)
@@ -137,7 +154,7 @@ class ReleaseTests(BottleFixture):
     def get_verified_formula(self):
         expected = self.bottle('verify', self.source, self.assets, commit=self.tested_commit)
         self.assertEqual(expected.returncode, 0, expected.stderr)
-        self.assertIn(f'/archive/{self.tested_commit}.tar.gz', expected.stdout)
+        self.assertIn(self.source_url, expected.stdout)
         return expected.stdout
 
     def test_verify_is_repeatable_and_leaves_the_checkout_alone(self):
