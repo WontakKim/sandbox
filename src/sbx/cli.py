@@ -1,8 +1,10 @@
 import argparse
+import os
 import shutil
 import sys
+from typing import Never, TextIO
 
-from .diagnostics import format_diagnostic
+from .diagnostics import format_diagnostic, is_terminal as is_terminal_stream
 from .image.inventory import get_image_inventory
 from .image.selection import build_selected_image, load_build_definition
 from .profiles import get_profile_inventory
@@ -11,6 +13,27 @@ from .session.launch import get_container, launch, resolve_selection
 from .settings import MANAGEMENT_VERBS
 from .state import state_lock
 from .terminal import print_table
+
+
+class ArgumentParser(argparse.ArgumentParser):
+    # Python 3.14 argparse checks stdout even for stderr usage and honors FORCE_COLOR on pipes.
+    def print_help(self, file: TextIO | None = None) -> None:
+        self.color = is_terminal_stream(sys.stdout if file is None else file) and "NO_COLOR" not in os.environ
+        super().print_help(file)
+
+    def error(self, message: str) -> Never:
+        self.color = False
+        if not is_terminal_stream(sys.stderr):
+            super().error(message)
+        self.print_usage(sys.stderr)
+        self.exit(2, f"{format_diagnostic(message)}\n")
+
+
+def parse_id_for_terminal(value: str) -> str:
+    try:
+        return persistent.parse_id(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(str(error)) from None
 
 
 def parse_port(value: str) -> int:
@@ -65,7 +88,7 @@ def main() -> int:
 
 def _run() -> int:
     if len(sys.argv) > 1 and sys.argv[1] in ("images", "profiles"):
-        parser = argparse.ArgumentParser(prog=f"sbx {sys.argv[1]}")
+        parser = ArgumentParser(prog=f"sbx {sys.argv[1]}")
         if sys.argv[1] == "images":
             parser.description = (
                 "List ordinary images. 'built' means the local sbx/<name>:latest tag exists, not that it can launch. "
@@ -103,7 +126,7 @@ def _run() -> int:
 
     verb = sys.argv[1] if len(sys.argv) > 1 else None
     if verb in ("ls", "stop", "rm"):
-        parser = argparse.ArgumentParser(
+        parser = ArgumentParser(
             prog=f"sbx {verb}", allow_abbrev=False,
             epilog=(
                 "Use the ID from sbx ls. A short ID is the first 12 lowercase hexadecimal digits after sbx-p-. "
@@ -116,10 +139,11 @@ def _run() -> int:
         if verb == "stop":
             parser.add_argument("--recover", action="store_true", help="confirm stopping uncertain sessions")
         if verb != "ls":
-            parser.add_argument("id", type=persistent.parse_id, metavar="ID")
+            parse_id = parse_id_for_terminal if is_terminal_stream(sys.stderr) else persistent.parse_id
+            parser.add_argument("id", type=parse_id, metavar="ID")
         args = parser.parse_args(sys.argv[2:])
     elif verb == "build":
-        parser = argparse.ArgumentParser(
+        parser = ArgumentParser(
             prog="sbx build", allow_abbrev=False,
             description="Build the named image. A selected CA profile reuses the ordinary build if available.",
         )
@@ -132,7 +156,7 @@ def _run() -> int:
         except (OSError, ValueError) as error:
             parser.error(f"cannot load user image {image!r}: {error}")
     else:
-        parser = argparse.ArgumentParser(
+        parser = ArgumentParser(
             prog="sbx", allow_abbrev=False,
             formatter_class=argparse.RawDescriptionHelpFormatter,
             description=(

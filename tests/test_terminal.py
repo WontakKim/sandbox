@@ -45,7 +45,7 @@ class DiagnosticTests(unittest.TestCase):
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         (self.home / "work").mkdir()
 
-    def cli(self, *args, is_stderr_tty=True, status=1, stdout=b"", use_runtime=False, **environment):
+    def run_cli(self, *args, is_stderr_tty=True, status=1, use_runtime=False, **environment):
         (self.home / "calls").unlink(missing_ok=True)
         command = [shutil.which("sbx")]
         if use_runtime:
@@ -68,7 +68,11 @@ class DiagnosticTests(unittest.TestCase):
             result = child.result()
         errors = output.replace(b"\r\n", b"\n") if is_stderr_tty else result.stderr
         self.assertEqual(result.returncode, status, errors)
-        self.assertEqual(result.stdout if is_stderr_tty else output, stdout)
+        return (result.stdout if is_stderr_tty else output), errors
+
+    def cli(self, *args, stdout=b"", **options):
+        output, errors = self.run_cli(*args, **options)
+        self.assertEqual(output, stdout)
         return errors
 
     def install_client(self, script):
@@ -79,6 +83,38 @@ class DiagnosticTests(unittest.TestCase):
         container = self.home / "container"
         container.write_text(f"#!{sys.executable} -I\n" + CONTAINER_SETUP + script)
         container.chmod(0o755)
+
+    def test_piped_help_ignores_forced_color(self):
+        output, errors = self.run_cli("--help", status=0, FORCE_COLOR="1")
+        self.assertEqual(errors, b"")
+        self.assertTrue(output.startswith(b"usage: sbx "), output)
+        self.assertNotIn(b"\x1b", output)
+
+    def test_piped_argument_errors_keep_original_bytes_even_with_forced_color(self):
+        option = "--bad\x1b[2J"
+        error = self.cli("ls", option, status=2, is_stderr_tty=False, FORCE_COLOR="1")
+        self.assertEqual(error, b"usage: sbx ls [-h]\nsbx ls: error: unrecognized arguments: " + option.encode() + b"\n")
+
+    def test_terminal_argument_errors_escape_controls_and_keep_command_usage(self):
+        option = "--bad\x1b[2J[red]text[/red]\n\u202e"
+        plain = self.cli("ls", option, status=2, NO_COLOR="", FORCE_COLOR="1")
+        self.assertTrue(plain.startswith(b"usage: sbx ls [-h]\nERROR: "), plain)
+        self.assertIn(rb"--bad\x1b[2J[red]text[/red]\n\u202e", plain)
+        self.assertNotIn(b"\x1b", plain)
+        colored = self.cli("ls", option, status=2)
+        self.assertIn(b"\x1b[", colored)
+        self.assertNotIn(b"\x1b[2J", colored)
+        self.assertEqual(Text.from_ansi(colored.decode()).plain.splitlines(), plain.decode().splitlines())
+
+    def test_invalid_id_explains_both_formats_only_on_a_terminal(self):
+        pipe = self.cli("rm", "BAD", status=2, is_stderr_tty=False)
+        self.assertEqual(pipe, b"usage: sbx rm [-h] ID\nsbx rm: error: argument ID: invalid parse_id value: 'BAD'\n")
+        error = self.cli("rm", "BAD", status=2, NO_COLOR="")
+        self.assertIn(b"usage: sbx rm", error)
+        self.assertIn(b"ERROR:", error)
+        self.assertIn(b"full persistent ID", error)
+        self.assertIn(b"12 lowercase hexadecimal digits", error)
+        self.assertNotIn(b"parse_id", error)
 
     def test_image_failure_distinguishes_a_missing_tag_from_incompatible_metadata(self):
         self.cli("build", "ubuntu", use_runtime=True, status=0, is_stderr_tty=False)
@@ -178,6 +214,19 @@ if arguments[0] == os.environ["FAIL_ACTION"]:
         self.assertTrue(diagnostic.removesuffix("\n").isprintable(), error)
         self.assertIn("[red]text[/red]", diagnostic)
         self.assertNotIn("gateway", diagnostic)
+
+    def test_unreadable_stderr_terminal_status_preserves_the_argument_error(self):
+        for failure in (OSError, ValueError):
+            stream = io.StringIO()
+            with (
+                self.subTest(failure=failure), patch.object(stream, "isatty", side_effect=failure),
+                patch.dict(os.environ, HOME=str(self.home), PATH=str(self.home)),
+                patch("sys.stderr", stream), patch("sys.argv", ["sbx", "rm", "BAD"]),
+            ):
+                with self.assertRaises(SystemExit) as error:
+                    sbx.main()
+                self.assertEqual(error.exception.code, 2)
+                self.assertIn("sbx rm: error:", stream.getvalue())
 
     def test_closed_stderr_does_not_replace_the_launch_failure(self):
         stream = io.StringIO()

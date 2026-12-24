@@ -1,5 +1,6 @@
 import os
 import sys
+from typing import TextIO
 
 from rich.console import Console
 from rich.text import Text
@@ -13,8 +14,15 @@ class DiagnosticError(SystemExit):
         self.terminal = terminal
 
 
+def is_terminal(stream: TextIO | None) -> bool:
+    try:
+        return stream is not None and not stream.closed and stream.isatty()
+    except (OSError, ValueError):
+        return False
+
+
 def format_diagnostic(message: str | SystemExit, *, is_warning: bool = False) -> str:
-    if sys.stderr is None or sys.stderr.closed or not sys.stderr.isatty():
+    if not is_terminal(sys.stderr):
         return str(message)
     label = ("WARNING:", "bold yellow") if is_warning else ("ERROR:", "bold red")
     detail = message.terminal if isinstance(message, DiagnosticError) else str(message).removeprefix("sbx: ")
