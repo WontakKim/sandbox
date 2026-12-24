@@ -68,14 +68,17 @@ func resolveGateway(t *testing.T, guest net.Conn) {
 }
 
 func TestRejectedFrameLength(t *testing.T) {
-	for _, input := range [][]byte{{0, 0}, {0xff, 0xff}, {42, 0}, {42}} {
+	oversized := encodeFrame(make([]byte, 1515))
+	for _, input := range [][]byte{{0, 0}, {0xff, 0xff}, {42, 0}, {42}, oversized} {
 		host, guest := net.Pipe()
 		guest.SetDeadline(time.Now().Add(5 * time.Second))
 		go func() {
 			guest.Write(input)
 			guest.Close()
 		}()
-		if err := serveGateway(host, io.Discard); err == nil {
+		err := serveGateway(host, io.Discard)
+		host.Close()
+		if err == nil {
 			t.Errorf("accepted malformed framing %x as clean EOF", input)
 		}
 	}

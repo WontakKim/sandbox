@@ -32,7 +32,8 @@ func TestFromTap(t *testing.T) {
 }
 
 func TestInvalidFraming(t *testing.T) {
-	for _, stream := range [][]byte{{0}, {0, 0}, {1, 0, 42}, {14, 0}, {14, 0, 1}, {0xeb, 5}} {
+	oversized := append([]byte{0xeb, 5}, make([]byte, 1515)...)
+	for _, stream := range [][]byte{{0}, {0, 0}, {1, 0, 42}, {14, 0}, {14, 0, 1}, {0xeb, 5}, oversized} {
 		var frames [][]byte
 		err := ToTap(bytes.NewReader(stream), recordPacket{&frames})
 		if err == nil || errors.Is(err, io.EOF) || len(frames) != 0 {
