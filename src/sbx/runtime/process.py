@@ -7,6 +7,7 @@ import termios
 from uuid import uuid4
 
 from ..diagnostics import write_diagnostic
+from .git import EXEC_GIT, build_git_config
 
 
 # Apple appends --env entries even when the image defines the same key.
@@ -45,21 +46,30 @@ def validate_environment(environment: dict[str, str]) -> None:
 
 
 def prepare_guest_exec(
-    container: Path, name: str, prefix: list[str], command: list[str], *, environment: dict[str, str] | None = None,
+    container: Path, name: str, prefix: list[str], command: list[str], *,
+    environment: dict[str, str] | None = None, git_user: dict[str, str] | None = None,
 ) -> tuple[list, dict[str, str] | None]:
     args = [container, "exec", "-it"]
-    if not environment:
+    if not environment and not git_user:
         return [*args, name, *prefix, *command], None
-    validate_environment(environment)
     host = os.environ.copy()
-    pairs = []
-    for key, value in environment.items():
+
+    def forward(value: str) -> str:
         carrier = f"SBX_EXEC_{uuid4().hex}"
         host[carrier] = value
         args.extend(["--env", carrier])
-        pairs.extend([key, carrier])
-    wrapper = ["/bin/bash", "--noprofile", "--norc", "-p", "-c", EXEC_ENVIRONMENT, "environment"]
-    return [*args, name, *prefix, *wrapper, *pairs, "--", *command], host
+        return carrier
+
+    bash = ["/bin/bash", "--noprofile", "--norc", "-p", "-c"]
+    if environment:
+        validate_environment(environment)
+        pairs = []
+        for key, value in environment.items():
+            pairs.extend([key, forward(value)])
+        command = [*bash, EXEC_ENVIRONMENT, "environment", *pairs, "--", *command]
+    if git_user and "GIT_CONFIG_SYSTEM" not in (environment or {}):
+        command = [*bash, EXEC_GIT, "git", forward(build_git_config(git_user)), *command]
+    return [*args, name, *prefix, *command], host
 
 
 def check_status(status: int) -> None:

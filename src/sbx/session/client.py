@@ -61,12 +61,13 @@ class ClientNotStarted(OSError):
 def run_guest(
     container: Path, instance: dict, nonce: str, terminal: tuple, ports: list[int], *,
     on_monitoring: Callable[[list[int]], None] | None = None, environment: dict[str, str] | None = None,
+    git_user: dict[str, str] | None = None,
 ) -> int:
     name = instance["id"]
     command = instance["generation"]["identity"]["command"]
     try:
         args, client_env = prepare_guest_exec(
-            container, name, [*BASH, OBSERVER, "observer", nonce], command, environment=environment,
+            container, name, [*BASH, OBSERVER, "observer", nonce], command, environment=environment, git_user=git_user,
         )
     except (OSError, ValueError) as error:
         raise ClientNotStarted(str(error)) from error
