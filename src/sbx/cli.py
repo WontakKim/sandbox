@@ -1,4 +1,6 @@
 import argparse
+from contextlib import suppress
+from gettext import gettext
 import os
 import shutil
 import sys
@@ -22,11 +24,22 @@ class ArgumentParser(argparse.ArgumentParser):
         super().print_help(file)
 
     def error(self, message: str) -> Never:
+        stream = sys.stderr
+        if stream is None:
+            self.exit(2)
         self.color = False
-        if not is_terminal_stream(sys.stderr):
-            super().error(message)
-        self.print_usage(sys.stderr)
-        self.exit(2, f"{format_diagnostic(message)}\n")
+        if is_terminal_stream(stream):
+            detail = f"{format_diagnostic(message)}\n"
+        else:
+            detail = gettext("%(prog)s: error: %(message)s\n") % {"prog": self.prog, "message": message}
+        output = self.format_usage() + detail
+        with suppress(OSError, ValueError):
+            if stream is sys.__stderr__:
+                # Retrying buffered stderr at interpreter shutdown can replace exit 2 with 120.
+                os.write(stream.fileno(), output.encode(stream.encoding, stream.errors))
+            else:
+                stream.write(output)
+        self.exit(2)
 
 
 def parse_id_for_terminal(value: str) -> str:
@@ -108,7 +121,7 @@ def _run() -> int:
             rows, warnings = get_profile_inventory(include_invalid=is_terminal)
         except (OSError, ValueError) as error:
             message = str(error)
-            if is_terminal or sys.stderr.isatty():
+            if is_terminal or is_terminal_stream(sys.stderr):
                 from .terminal import escape_controls
 
                 message = escape_controls(message)
