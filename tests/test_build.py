@@ -720,11 +720,15 @@ class BuildTests(BuildCase):
 
     def test_cache_hit_keeps_verified_generation_without_retagging(self):
         self.assertEqual(self.build("ubuntu"), 0)
-        original, _ = self.tags[0]
-        self.on_build = lambda stage: self.tag(original, stage)
+        container = Path("/fake/container")
+        with state_lock("images") as state:
+            original = current_image(container, state, "ubuntu")
+        self.on_build = lambda stage: self.tag(original["stage"], stage)
         self.assertEqual(self.build("ubuntu"), 0)
-        self.assertNotEqual(self.builds[-1][0], original)
-        self.assertEqual(self.tags, [(original, UBUNTU)])
+        self.assertNotEqual(self.builds[-1][0], original["stage"])
+        self.assertEqual(self.tags, [(original["stage"], UBUNTU)])
+        with state_lock("images") as state:
+            self.assertEqual(current_image(container, state, "ubuntu"), original)
 
     def test_indistinguishable_pending_tag_is_not_proof_of_completion(self):
         self.assertEqual(self.build("ubuntu"), 0)
