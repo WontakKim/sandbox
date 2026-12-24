@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -53,7 +54,7 @@ class LifecycleTests(unittest.TestCase):
         self.assertIn("[+] Running 3/3 (ephemeral)", start)
         self.assertNotRegex(start, "Remov|Stopping|Building")
         self.assertRegex(start, r"(?s)✔ Sandbox +ubuntu:24\.04 +Created.*✔ Sandbox +ubuntu:24\.04 +Started")
-        self.assertRegex(start, r"✔ Network +gateway +Ready +\d+\.\ds")
+        self.assertRegex(start, r"✔ Network +gateway +Ready +\d+\.\ds *\n\Z")
         self.assertRegex(self.errors.getvalue()[len(start):], r"✔ Sandbox +ubuntu:24\.04 +Removed +\d+\.\ds")
         self.assertEqual(self.output.getvalue(), "")
 
@@ -78,7 +79,7 @@ class LifecycleTests(unittest.TestCase):
         self.assertNotRegex(resumed, "Created|Reused")
         for receipt in at_guest:
             self.assertRegex(receipt, r"✔ Sandbox +ubuntu +Started +0\.7s")
-            self.assertRegex(receipt, r"✔ Network +gateway +Ready +\d+\.\ds")
+            self.assertRegex(receipt, r"✔ Network +gateway +Ready +\d+\.\ds *\n\Z")
             self.assertNotRegex(receipt, "Stopping|READY|\x1b")
         self.assertEqual(self.output.getvalue(), "")
 
@@ -105,13 +106,15 @@ class LifecycleTests(unittest.TestCase):
     def test_guest_line_is_not_overwritten_by_cleanup(self):
         def guest(args):
             if args[:2] == ["exec", "-it"]:
+                self.errors.write("guest start\n")
+                time.sleep(0.6)  # Leave the terminal with the guest across multiple refresh opportunities.
                 self.errors.write("guest without newline")
 
         self.container.before = guest
         for mode in ((), ("-e",)):
             with self.subTest(mode=mode):
                 self.assertEqual(self.launch(*mode), 37)
-                self.assertIn("guest without newline\n", self.errors.getvalue())
+                self.assertIn("guest start\nguest without newline\n", self.errors.getvalue())
                 self.errors.seek(0)
                 self.errors.truncate()
 
