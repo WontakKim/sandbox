@@ -731,6 +731,7 @@ class SessionTests(unittest.TestCase):
         help_text = " ".join(self.output.getvalue().split())
         for phrase in (
             "persistent", "default", "ubuntu", "credentials", "writable",
+            "known_hosts", "skills", "read-only", "--no-config", "SSH agent",
             "--ephemeral", "disposable", "same image", "managed Ubuntu", "sbx ls", "short IDs", "sbx stop", "--recover", "sbx rm",
             "--publish PORT", "127.0.0.1", "until this terminal exits", "any local client can connect",
         ):
@@ -821,6 +822,402 @@ class SessionTests(unittest.TestCase):
         self.container.studio_command = command
         self.assertEqual(self.cli("build", "studio", "--no-config"), 0)
         return recipe
+
+    def assert_no_leases(self):
+        self.assertEqual(list((self.home / ".sandbox/state").glob("*.lease")), [])
+
+    def share_file(self, relative):
+        path = self.home / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("private-marker")
+        return path
+
+    def assert_share_flags(self, create, *, files=(), directories=()):
+        volumes = [create[i + 1] for i, flag in enumerate(create) if flag == "--volume"]
+        mounts = [create[i + 1] for i, flag in enumerate(create) if flag == "--mount"]
+        self.assertCountEqual(volumes, [f"{self.home}/{path}:/home/sandbox/{path}:ro" for path in files])
+        self.assertCountEqual(mounts, [
+            "type=bind,source=.,target=/workspace",
+            *(f"type=bind,source={self.home}/{path},target=/home/sandbox/{path},readonly" for path in directories),
+        ])
+        self.assertNotIn("--ssh", create)
+
+    def test_share_defaults_follow_the_disposable_image_command(self):
+        known = ".ssh/known_hosts"
+        for path in (known, ".ssh/id_ed25519", ".claude/CLAUDE.md", ".claude/settings.json", ".claude/rules/style.md",
+                     ".claude/agents/test.md", ".claude/skills/write/SKILL.md", ".claude/.credentials.json",
+                     ".codex/AGENTS.md", ".agents/skills/lint/SKILL.md", ".codex/auth.json"):
+            self.share_file(path)
+        for image, files, directories in (
+            ("ubuntu", [known], []),
+            ("claude", [known, ".claude/CLAUDE.md"], [".claude/rules", ".claude/agents", ".claude/skills/write"]),
+            ("codex", [known, ".codex/AGENTS.md"], [".agents/skills/lint"]),
+        ):
+            with self.subTest(image=image):
+                self.assertEqual(self.cli("-e", image, self.workspace), 0)
+                self.assert_share_flags(self.calls("create")[-1], files=files, directories=directories)
+                self.assertEqual(self.cli("-e", "--no-config", image, self.workspace), 0)
+                self.assert_share_flags(self.calls("create")[-1])
+        self.assertFalse((self.home / ".claude/projects").exists())
+        self.assert_session_values_private("private-marker")
+
+    def share_settings(self, settings):
+        path = self.home / ".sandbox/config.yaml"
+        path.parent.mkdir(exist_ok=True)
+        path.write_text(settings)
+        path.chmod(0o600)
+        return path
+
+    def test_share_missing_explicit_source_blocks_disposable_before_create(self):
+        self.share_settings("claude: {settings: true}")
+        with self.assertRaisesRegex(SystemExit, "claude.settings"):
+            self.cli("-e", "claude", self.workspace)
+        self.assertFalse(self.calls("create", "start", "exec"))
+        self.assertEqual(self.cli("-e", "codex", self.workspace), 0)
+        self.assert_share_flags(self.calls("create")[0])
+
+    def test_share_disposable_rechecks_sources_before_start_and_command(self):
+        known = self.share_file(".ssh/known_hosts")
+        for phase in ("create", "start"):
+            def replace(args):
+                if args[0] == phase:
+                    known.rename(self.home / phase)
+                    known.write_text("replacement")
+
+            with self.subTest(phase=phase):
+                self.container.before = replace
+                with self.assertRaisesRegex(SystemExit, "share"):
+                    self.cli("-e", self.workspace)
+                create = self.calls("create")[-1]
+                self.assertEqual(self.calls("delete")[-1], ["delete", "--force", create[create.index("--name") + 1]])
+                self.assertEqual(len(self.calls("start")), int(phase == "start"))
+                self.assertFalse(self.calls("exec"))
+
+    def test_share_persistent_follows_retained_command_and_loaded_settings(self):
+        command = ["/opt/tools/claude", "--user", "example"]
+        self.build_studio(command)
+        for path in (".ssh/known_hosts", ".claude/CLAUDE.md", ".claude/skills/write/SKILL.md",
+                     ".claude/skills/skip/SKILL.md", ".claude/settings.json", ".codex/AGENTS.md"):
+            self.share_file(path)
+        settings = "ssh: {known_hosts: false}\nclaude: {instructions: false, settings: true, skills: [write]}"
+        config = self.share_settings(settings)
+
+        def replace_settings(args):
+            if args[0] == "system":
+                config.write_text("{}")
+
+        self.container.before = replace_settings
+        self.assertEqual(self.cli("studio", self.workspace), 0)
+        self.assert_share_flags(self.calls("create")[0], files=[".claude/settings.json"], directories=[".claude/skills/write"])
+        self.container.before = lambda args: None
+        config.write_text(settings)
+        self.build_studio(["codex"])
+        self.assertEqual(self.cli("studio", self.workspace), 0)
+        self.assertEqual(self.calls("start")[0], self.calls("start")[1])
+        self.assertEqual([guest for name, guest in self.container.guest_commands], [command, command])
+        self.assertEqual(self.cli("--no-config", "studio", self.workspace), 0)
+        self.assert_share_flags(self.calls("create")[1])
+        self.assert_session_values_private("private-marker")
+
+    def test_share_changes_block_restart_without_losing_management(self):
+        known = self.share_file(".ssh/known_hosts")
+        self.assertEqual(self.cli("claude", self.workspace), 0)
+        self.assert_share_flags(self.calls("create")[0], files=[".ssh/known_hosts"])
+        name = self.calls("start")[0][1]
+        known.write_text("in-place edit")
+        self.assertEqual(self.cli("claude", self.workspace), 0)
+        before = self.calls("create", "start", "exec", "stop", "delete")
+        config = self.share_settings("ssh: {known_hosts: false}")
+        with self.assertRaisesRegex(SystemExit, f"{name}.*recreate"):
+            self.cli("claude", self.workspace)
+        config.unlink()
+        skill = self.share_file(".claude/skills/new/SKILL.md")
+        with self.assertRaisesRegex(SystemExit, name):
+            self.cli("claude", self.workspace)
+        skill.unlink()
+        known.rename(self.home / "original")
+        known.write_text("in-place edit")
+        with self.assertRaisesRegex(SystemExit, name):
+            self.cli("claude", self.workspace)
+        known.unlink()
+        with self.assertRaisesRegex(SystemExit, name):
+            self.cli("claude", self.workspace)
+        self.assertEqual(self.calls("create", "start", "exec", "stop", "delete"), before)
+        self.assert_no_leases()
+        self.assertEqual(self.cli("ls"), 0)
+        self.assert_inventory_row(name, "stopped", 0, image="claude")
+        self.assertEqual(self.cli("stop", name), 0)
+        self.confirm("rm", name)
+        self.assertEqual(self.calls("delete"), [["delete", name]])
+
+    def test_share_loss_during_create_or_start_keeps_an_idle_manageable_disk(self):
+        for phase, message in (("create", "share"), ("start", "known_hosts")):
+            with self.subTest(phase=phase):
+                known = self.share_file(".ssh/known_hosts")
+                if phase == "start":
+                    self.share_settings("ssh: {known_hosts: true}")
+
+                def remove(args):
+                    if args[0] == phase:
+                        known.unlink()
+
+                self.container.before = remove
+                self.run_container.reset_mock()
+                with self.assertRaisesRegex(SystemExit, message):
+                    self.cli(self.workspace)
+                name = json.loads(self.disk().read_text())["id"]
+                expected = [["start", name], ["stop", name]] if phase == "start" else []
+                actions = [call.args[0][1:] for call in self.run_container.call_args_list]
+                self.assertEqual([call for call in actions if call[0] in ("start", "exec", "stop", "delete")], expected)
+                self.assert_no_leases()
+                self.assertEqual(self.cli("ls"), 0)
+                self.assert_inventory_row(name, "stopped", 0)
+                self.confirm("rm", name)
+
+    def test_share_refused_join_keeps_the_active_peer_and_its_lease(self):
+        known = self.share_file(".ssh/known_hosts")
+        first = self.process(self.workspace, WAIT="exec")
+        marker = self.wait_for(first, "exec")
+        name = self.calls("start")[0][1]
+        try:
+            config = self.share_settings("ssh: {known_hosts: false}")
+            with self.assertRaisesRegex(SystemExit, name):
+                self.cli(self.workspace)
+            config.unlink()
+            record, = (self.home / ".sandbox/state").glob("project-*.json")
+
+            def revoke_during_join(args):
+                if args[0] == "inspect" and len(json.loads(record.read_text())["sessions"]) == 2:
+                    known.chmod(0o666)
+
+            self.container.before = revoke_during_join
+            with self.assertRaisesRegex(SystemExit, "share"):
+                self.cli(self.workspace)
+            self.assertEqual(len(self.calls("exec")), 1)
+            self.assertFalse(self.calls("stop", "delete"))
+            self.assertEqual(self.cli("ls"), 0)
+            self.assert_inventory_row(name, "running", 1)
+        finally:
+            marker.unlink()
+            self.finish(first, 0)
+        self.assert_no_leases()
+
+    def test_share_sessions_only_binds_one_writable_project_and_checks_inspected_options(self):
+        self.share_settings("claude: {sessions: true}")
+        source = self.share_file(".claude/CLAUDE.md")
+        self.share_file(".claude/projects/-other/history.jsonl")
+        self.assertEqual(self.cli("claude", self.workspace), 0)
+        row = json.loads(self.disk().read_text())
+        mounts = row["configuration"]["mounts"]
+        instructions, workspace, history = mounts
+        self.assertEqual((instructions["source"], instructions["options"]), (str(source), ["ro"]))
+        self.assertEqual((workspace["source"], workspace["options"]), (str(self.workspace), []))
+        bucket = self.home / ".claude/projects" / "".join(c if c.isalnum() else "-" for c in str(self.workspace))
+        self.assertTrue(bucket.is_dir())
+        self.assertEqual((history["source"], history["destination"], history["options"]),
+                         (str(bucket), "/home/sandbox/.claude/projects/-workspace", []))
+        (bucket / "memory").write_text("new content")
+        self.assertEqual(self.cli("claude", self.workspace), 0)
+        for mount in (instructions, history):
+            with self.subTest(mount=mount["destination"]):
+                mount["options"] = [] if mount is instructions else ["ro"]
+                self.disk().write_text(json.dumps(row))
+                with self.assertRaisesRegex(SystemExit, "verify"):
+                    self.cli("claude", self.workspace)
+                mount["options"] = ["ro"] if mount is instructions else []
+        self.assertEqual(len(self.calls("start")), 2)
+        self.disk().write_text(json.dumps(row))
+        self.confirm("rm", row["id"])
+        self.assertEqual((bucket / "memory").read_text(), "new content")
+
+    def listen_agent(self):
+        path = str(self.home / "agent")
+        listener = self.enterContext(socket.socket(socket.AF_UNIX))
+        listener.bind(path)
+        listener.listen(64)
+        os.environ["SSH_AUTH_SOCK"] = path
+        return path
+
+    def observe_start_sockets(self):
+        sockets = []
+
+        def dispatch(command, **options):
+            if command[1] != "start":
+                return self.container(command, **options)
+            # An ambient change at dispatch must not redirect an admitted start.
+            with patch.dict(os.environ, SSH_AUTH_SOCK="late-change"):
+                sockets.append((options.get("env") or os.environ).get("SSH_AUTH_SOCK"))
+                return self.container(command, **options)
+
+        self.run_container.side_effect = dispatch
+        return sockets
+
+    def agent_events(self, name):
+        events = []
+        for call in self.calls("start", "exec"):
+            self.assertIn(name, call)
+            options = call[1:call.index(name)]
+            if call[0] == "start":
+                events.append("start")
+            elif "--user" in options:
+                self.assertEqual(options[options.index("--user") + 1], "0:0")
+                self.assertIn("/var/host-services/ssh-auth.sock", call[-1])
+                events.append("prepare")
+            elif "-it" in options:
+                events.append("guest")
+        return events
+
+    def test_share_agent_on_disposable_start(self):
+        path = self.listen_agent()
+        self.share_settings("ssh: {forward_agent: true}")
+        sockets = self.observe_start_sockets()
+        self.assertEqual(self.cli("-e", self.workspace), 0)
+        self.assertIn("--ssh", self.calls("create")[0])
+        self.assertEqual(sockets, [path])
+        self.assertEqual(self.agent_events(self.calls("start")[0][1]), ["start", "prepare", "guest"])
+        self.assert_session_values_private(path)
+        self.assertEqual(self.cli("-e", "--no-config", self.workspace), 0)
+        self.assert_share_flags(self.calls("create")[1])
+        self.assertEqual(len(self.calls("exec")), 3)
+
+    def test_share_agent_prepared_on_each_persistent_start_but_not_join(self):
+        path = self.listen_agent()
+        self.share_settings("ssh: {forward_agent: true}")
+        sockets = self.observe_start_sockets()
+        for _ in range(2):
+            self.assertEqual(self.cli(self.workspace), 0)
+        create, = self.calls("create")
+        self.assertIn("--ssh", create)
+        self.assertEqual(sockets, [path, path])
+        first = self.process(self.workspace, WAIT="exec", SSH_AUTH_SOCK=path)
+        marker = self.wait_for(first, "exec")
+        try:
+            self.assertEqual(self.cli(self.workspace), 0)
+            name = create[create.index("--name") + 1]
+            self.assertEqual(self.agent_events(name), ["start", "prepare", "guest"] * 3 + ["guest"])
+            self.assert_session_values_private(path)
+        finally:
+            marker.unlink()
+            self.finish(first, 0)
+
+    def test_share_agent_replacement_denies_join_and_restart(self):
+        path = self.listen_agent()
+        config = self.share_settings("ssh: {forward_agent: true}")
+        first = self.process(self.workspace, WAIT="exec", SSH_AUTH_SOCK=path)
+        marker = self.wait_for(first, "exec")
+        name = self.calls("start")[0][1]
+        try:
+            old = Path(path).rename(self.home / "old-agent")
+            with patch.dict(os.environ, SSH_AUTH_SOCK=str(old)), self.assertRaisesRegex(SystemExit, name):
+                self.cli(self.workspace)
+            self.listen_agent()
+            with self.assertRaisesRegex(SystemExit, name):
+                self.cli(self.workspace)
+            self.assertFalse(self.calls("stop", "delete"))
+        finally:
+            marker.unlink()
+            self.finish(first, 0)
+        with self.assertRaisesRegex(SystemExit, name):
+            self.cli(self.workspace)
+        config.unlink()
+        with self.assertRaisesRegex(SystemExit, name):
+            self.cli(self.workspace)
+        self.assertEqual(len(self.calls("start")), 1)
+        self.assertEqual(len([call for call in self.calls("exec") if call[1] == "-it"]), 1)
+        Path(path).unlink()
+        self.confirm("rm", name)
+
+    def test_share_agent_lost_at_inventory_blocks_create(self):
+        path = self.listen_agent()
+        self.share_settings("ssh: {forward_agent: true}")
+
+        def remove(args):
+            if args[0] == "list":
+                Path(path).unlink()
+
+        self.container.before = remove
+        with self.assertRaisesRegex(SystemExit, "SSH_AUTH_SOCK"):
+            self.cli(self.workspace)
+        self.assertFalse(self.calls("create", "start", "exec"))
+        self.assert_no_leases()
+
+    def test_share_agent_replaced_during_startup_blocks_guest_access(self):
+        path = Path(self.listen_agent())
+        self.share_settings("ssh: {forward_agent: true}")
+        for phase in ("create", "start"):
+            for flags in ((), ("-e",)):
+                with self.subTest(phase=phase, flags=flags):
+                    project = self.home / (phase + str(len(flags)))
+                    project.mkdir()
+
+                    def replace(args):
+                        if args[0] == phase:
+                            path.rename(project.with_suffix(".old"))
+                            self.listen_agent()
+
+                    self.container.before = replace
+                    self.run_container.reset_mock()
+                    with self.assertRaisesRegex(SystemExit, "share"):
+                        self.cli(*flags, project)
+                    actions = [call.args[0][1] for call in self.run_container.call_args_list]
+                    self.assertEqual(actions.count("start"), int(phase == "start"))
+                    self.assertNotIn("exec", actions)
+                    self.assert_no_leases()
+
+    def test_share_agent_preparation_failure_releases_only_owned_resources(self):
+        self.listen_agent()
+        self.share_settings("ssh: {forward_agent: true}")
+
+        def fail(command, **options):
+            if command[1] == "exec" and "--user" in command:
+                return subprocess.CompletedProcess(command, 1)
+            return self.container(command, **options)
+
+        self.run_container.side_effect = fail
+        for flags in ((), ("-e",)):
+            with self.subTest(flags=flags), self.assertRaisesRegex(SystemExit, "SSH agent"):
+                self.cli(*flags, self.workspace)
+        persistent, ephemeral = self.calls("start")
+        self.assertEqual(self.calls("exec", "stop", "delete"),
+                         [["stop", persistent[1]], ["delete", "--force", ephemeral[1]]])
+        self.assert_no_leases()
+        self.assertEqual(self.cli("ls"), 0)
+        self.assert_inventory_row(persistent[1], "stopped", 0)
+
+    def test_share_inspect_rechecks_actual_mounts_at_admission(self):
+        self.share_file(".ssh/known_hosts")
+        for phase in ("stopped", "running"):
+            for flags in ((), ("-e",)):
+                with self.subTest(phase=phase, flags=flags):
+                    project = self.home / (phase + str(len(flags)))
+                    project.mkdir()
+                    disk = None
+
+                    def change_mode(args):
+                        nonlocal disk
+                        if args[0] == "create":
+                            disk = self.home / ("vm-" + args[args.index("--name") + 1])
+                        if disk and (args[:2] == ["image", "inspect"] or args == ["host-cas"]):
+                            row = json.loads(disk.read_text())
+                            if row["status"]["state"] == phase:
+                                row["configuration"]["mounts"][0]["options"] = []
+                                disk.write_text(json.dumps(row))
+
+                    self.container.before = change_mode
+                    self.run_container.reset_mock()
+                    with self.assertRaisesRegex(SystemExit, "verify"):
+                        self.cli(*flags, project)
+                    actions = [call.args[0][1] for call in self.run_container.call_args_list]
+                    self.assertEqual(actions.count("start"), int(phase == "running"))
+                    self.assertNotIn("exec", actions)
+                    self.assertNotIn("delete", actions)
+                    if not flags:
+                        self.container.before = lambda args: None
+                        row = json.loads(disk.read_text())
+                        row["configuration"]["mounts"][0]["options"] = ["ro"]
+                        disk.write_text(json.dumps(row))
+                        self.assertEqual(self.cli("stop", row["id"]), 0)
+                        self.assert_no_leases()
 
     def test_missing_session_import_never_falls_back_to_the_image(self):
         self.build_studio(["/usr/bin/printenv"])

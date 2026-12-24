@@ -141,6 +141,10 @@ def _run() -> int:
                 "sbx DIRECTORY is now persistent by default. With no configuration it means\n"
                 "sbx ubuntu DIRECTORY. The last confirmed exit stops the VM, but its disk\n"
                 "can retain credentials. All modes share your writable checkout.\n\n"
+                "By default, share ~/.ssh/known_hosts read-only. Claude and Codex also get\n"
+                "their instructions and skills, plus rules and agents for Claude, when present.\n"
+                "SSH agent forwarding is opt-in. Use --no-config to skip home directory\n"
+                "shares, Git defaults and host trust, not the writable checkout.\n\n"
                 "A command-line image overrides default_image. If neither is set,\n"
                 "both launch modes use managed Ubuntu."
             ),

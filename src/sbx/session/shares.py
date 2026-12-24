@@ -60,6 +60,10 @@ class Shares:
     def forward_agent(self) -> bool:
         return self.agent is not None
 
+    @property
+    def agent_socket(self) -> str | None:
+        return self.agent[0] if self.agent else None
+
 
 def _capture_agent(workspace: os.stat_result) -> tuple[str, int, int]:
     path = os.environ.get("SSH_AUTH_SOCK", "")
@@ -271,3 +275,10 @@ def capture_shares(defaults: dict, command: list[str], workspace: Path, *, use_c
             raise ValueError(f"{mount.destination} changed during capture; retry")
         mount_ids.append((info.st_dev, info.st_ino))
     return Shares(tuple(mounts), tuple(mount_ids), agent)
+
+
+def require_shares(defaults: dict, generation: dict, workspace: Path, *, use_config: bool) -> Shares:
+    try:
+        return capture_shares(defaults, generation["identity"]["command"], workspace, use_config=use_config)
+    except (OSError, ValueError) as error:
+        raise SystemExit(f"sbx: cannot verify host shares: {error}") from None

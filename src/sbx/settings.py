@@ -135,12 +135,17 @@ def parse_environment(entries: object) -> dict[str, str | None]:
 
 
 def parse_defaults(data: bytes) -> dict:
+    # Share capture uses the private file and directory checks in this module.
+    from .session.shares import validate_share_settings
+
     try:
         defaults = yaml.load(data.decode("utf-8"), Loader=ConfigLoader)
     except (yaml.YAMLError, ValueError, OverflowError, RecursionError):
         raise ValueError("expected valid UTF-8 YAML with unique string keys and no tags or aliases") from None
-    if not isinstance(defaults, dict) or defaults.keys() - {"default_image", "trust_host_cas", "network", "env", "git"}:
-        raise ValueError("expected a mapping with only default_image, trust_host_cas, network, env and git")
+    fields = ("default_image", "trust_host_cas", "network", "env", "git", "ssh", "claude", "codex")
+    if not isinstance(defaults, dict) or defaults.keys() - set(fields):
+        raise ValueError(f"expected a mapping with only {', '.join(fields)}")
+    validate_share_settings(defaults)
     if "network" in defaults:
         defaults["network"] = encode_network_policy(defaults["network"])
     if "trust_host_cas" in defaults and not isinstance(defaults["trust_host_cas"], bool):

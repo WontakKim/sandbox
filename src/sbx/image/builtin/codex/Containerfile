@@ -13,5 +13,6 @@ RUN --mount=type=secret,id=sbx-download-ca ca=/run/secrets/sbx-download-ca \
     && rm /tmp/codex.tar.gz
 
 USER sandbox
-RUN command -v codex
+RUN command -v codex \
+    && mkdir -m 0700 "$HOME/.codex" "$HOME/.agents" "$HOME/.agents/skills"
 CMD ["codex"]

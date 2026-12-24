@@ -314,8 +314,9 @@ class SandboxTests(unittest.TestCase):
         self.assertIn("network", result.stderr)
         _, create, *actions = self.session_actions(self.get_actions_after_status())
         name = self.assert_sandbox_run(create)["--name"]
-        self.assertEqual(actions[:3], [["inspect", name], ["start", name], ["inspect", name]])
-        self.assert_owned_deletion(actions[3:], name)
+        actions = self.after_inspections(actions, name)
+        self.assertEqual(actions[:2], [["start", name], ["inspect", name]])
+        self.assert_owned_deletion(actions[2:], name)
 
     def test_disposable_rejects_nic_before_network_setup(self):
         self.install_container()
@@ -482,6 +483,13 @@ class SandboxTests(unittest.TestCase):
         self.assertNotIn("Traceback", result.stderr)
         self.assertEqual(self.calls(), [SYSTEM_STATUS])
 
+    def after_inspections(self, actions, name):
+        expected = ["inspect", name]
+        self.assertEqual(actions[0], expected)
+        while actions and actions[0] == expected:
+            actions = actions[1:]
+        return actions
+
     def assert_session(self, calls):
         run, *actions = self.session_actions(calls)
         options = self.assert_sandbox_run(run)
@@ -491,13 +499,13 @@ class SandboxTests(unittest.TestCase):
         key, token = options["--label"].split("=", 1)
         self.assertTrue(key and token)
         self.assertNotIn(token, name)
-        self.assertEqual(actions[:4], [
-            ["inspect", name], ["start", name], ["inspect", name],
-            ["exec", "-it", name, "/usr/bin/setpriv", "--no-new-privs", "--", "/bin/bash"],
-        ])
+        actions = self.after_inspections(actions, name)
+        self.assertEqual(actions[0], ["start", name])
+        actions = self.after_inspections(actions[1:], name)
+        self.assertEqual(actions[0], ["exec", "-it", name, "/usr/bin/setpriv", "--no-new-privs", "--", "/bin/bash"])
         helpers = [json.loads(line) for line in (self.home / "calls").read_text().splitlines()]
         self.assertEqual(helpers[-1], ["network", str(self.root / "container"), name])
-        return name, token, actions[4:]
+        return name, token, actions[1:]
 
     def assert_owned_deletion(self, cleanup, name):
         self.assertEqual(cleanup[:2], [["inspect", name], ["delete", "--force", name]])

@@ -9,5 +9,6 @@ RUN --mount=type=secret,id=sbx-download-ca ca=/run/secrets/sbx-download-ca \
     && rm /tmp/claude
 
 USER sandbox
-RUN command -v claude
+RUN command -v claude \
+    && mkdir -m 0700 "$HOME/.claude" "$HOME/.claude/skills" "$HOME/.claude/projects"
 CMD ["claude"]

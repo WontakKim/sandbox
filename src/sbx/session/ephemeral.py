@@ -11,6 +11,7 @@ from ..runtime.network import network_executable, start_network
 from ..runtime.process import prepare_guest_exec, read_terminal, run_interactive
 from ..state import state_lock
 from .publish import publish_ports
+from .shares import require_shares
 from .verification import verify_created_generation
 
 
@@ -31,24 +32,36 @@ def launch(
                     on_error(missing_build(image, use_config))
                 base, generation = selection
                 workspace = checked_workspace()
-                instance = Instance(f"sbx-{uuid4().hex}", uuid4().hex, workspace, generation)
+                shares = require_shares(defaults, generation, workspace, use_config=use_config)
+                instance = Instance(f"sbx-{uuid4().hex}", uuid4().hex, workspace, generation,
+                                    mounts=shares.mounts, forward_agent=shares.forward_agent)
                 progress.operation(sandbox, "Creating", "Created")
                 instance.create(container)
                 verify_created_generation(container, state, image, base, generation, host_cas)
 
-            def check_admission() -> None:
+            def check_shares() -> None:
+                if require_shares(defaults, generation, workspace, use_config=use_config) != shares:
+                    raise SystemExit(f"sbx: host shares changed for {instance.name}; review and retry")
+
+            def check_admission(expected: str) -> None:
                 checked_workspace()
                 if not has_current_host_cas(host_cas):
                     on_error(f"host CAs changed or cannot be verified for {instance.name}; check trust and retry")
+                if instance.inspect(container, for_launch=True) != expected:
+                    raise SystemExit(f"sbx: expected a {expected} container {instance.name}")
+                check_shares()
 
-            check_admission()
+            check_admission("stopped")
             progress.operation(sandbox, "Starting", "Started")
-            run_transition(container, "start", instance.name)
+            run_transition(container, "start", instance.name, agent_socket=shares.agent_socket)
             if instance.inspect(container, for_launch=True) != "running":
                 raise SystemExit(f"sbx: expected a running container {instance.name}")
+            if shares.forward_agent:
+                check_shares()
+                instance.prepare_ssh_agent(container)
             progress.operation("Network  gateway", "Starting", "Ready")
             helper = start_network(network, container, instance.name, policy=defaults.get("network"))
-            check_admission()
+            check_admission("running")
             if helper.poll() is not None:
                 raise SystemExit(f"sbx: network unavailable for {instance.name}")
         command, client_env = prepare_guest_exec(

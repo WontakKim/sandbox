@@ -4,9 +4,9 @@
 
 Each sandbox runs in a Linux ARM64 VM on an Apple Silicon Mac and starts in the directory shared at `/workspace`.
 
-**The directory is writable, not a copy.** Changes and deletions affect your Mac immediately and survive exit. Choose a project directory without secrets. `sbx` doesn't automatically share your environment, credentials or SSH agent, but files inside the selected directory are accessible to the guest. `sbx` refuses to share `~/.sandbox`, anything inside it or any directory that contains it (including your home), even before first use. `~/.sandbox` must not be a symlink.
+**The directory is writable, not a copy.** Changes and deletions affect your Mac immediately and survive exit. Choose a project directory without secrets. Even `--no-config` and `-e` expose everything in the workspace, including `.git`, `.env` and `.claude`. `sbx` refuses to share `~/.sandbox`, anything inside it or any directory that contains it (including your home), even before first use. `~/.sandbox` must not be a symlink.
 
-**Host CA trust and [Git identity defaults](#choose-a-git-identity) are on by default**, even without a configuration file. Eligible public roots from macOS can authorize HTTPS connections in the guest and for packaged agent downloads. Your global Git name and email may be visible to the guest. [Review the trust boundary](#control-host-ca-trust) or use `sbx --no-config .` to skip host trust, Git defaults and all configured settings.
+**Even without a configuration file**, both modes share `~/.ssh/known_hosts` and [selected tool files](#control-ssh-and-tool-sharing) read-only when present. The guest can read your instructions, skills and, for Claude, rules and agents. Your [global Git name and email](#choose-a-git-identity) may also be visible. Eligible [macOS roots](#control-host-ca-trust) can authorize HTTPS connections in the guest and for packaged agent downloads. Use `sbx --no-config .` to skip home directory shares, host trust, Git defaults and all configured settings. This isn't isolation from the workspace.
 
 ## Install with Homebrew
 
@@ -131,11 +131,13 @@ With [host CA trust](#control-host-ca-trust) enabled, new packaged VMs use a sep
 
 For a [trusted user image](#inspect-image-definitions-and-build-records), run `sbx build codex-java` first, then `sbx codex-java .` to keep the disk or `sbx -e codex-java .` for a disposable VM. Launch uses the recorded command, never builds a user recipe and won't substitute an ordinary image for a missing variant. Rebuild after changing roots before creating a new VM.
 
-For managed images, `sbx` checks the selected build and the new VM's image and mount before starting the command. It won't switch to stock Bash if verification fails. Agent authentication and API access have not been verified end to end.
+**Upgrading with cached images?** Before relying on OpenSSH or writable guest directories for tool settings, skills and hooks, run `sbx build ubuntu`, then `sbx build claude` or `sbx build codex` as needed. Rebuild derived images last. Older images can leave mount parents owned by root. Rebuilding doesn't change retained disks: test with `-e` and [replace the disk](#inspect-recover-or-discard-a-disk) only after saving important guest files.
+
+For managed images, `sbx` checks the selected build and the new VM's image and mounts before starting the command. It won't switch to stock Bash if verification fails. Agent authentication and API access have not been verified end to end.
 
 When standard error is a terminal, `sbx` shows launch and cleanup progress. `Reused` means you joined a running sandbox. `Detached` shows how many sessions remain. `Stopped` keeps the disk; `Removed` does not.
 
-In disposable mode, `sbx` tries to remove the VM when you exit the agent or close Bash with `exit` or Ctrl+D. Guest files outside `/workspace`, including credentials stored there, are lost only when removal succeeds. If `sbx` reports `cannot confirm cleanup` or the launcher is killed, check `container list --all` for a leftover disposable container. Verify ownership before removing only its exact ID. Never remove a persistent `sbx-p-` disk this way.
+In disposable mode, `sbx` tries to remove the VM when you exit the agent or close Bash with `exit` or Ctrl+D. Files on the guest disk, including credentials stored there, are lost only when removal succeeds. Host files in `/workspace` and any [shared Claude project directory](#share-claude-project-history) survive removal. If `sbx` reports `cannot confirm cleanup` or the launcher is killed, check `container list --all` for a leftover disposable container. Verify ownership before removing only its exact ID. Never remove a persistent `sbx-p-` disk this way.
 
 Both modes use Apple Container's default CPU and memory, but **not its default network**. Each VM uses one [sandbox gateway](#test-the-standalone-network-helper) for outbound IPv4 TCP and UDP, with DNS at `192.168.127.1`. No host ports are published by default. Before forwarding, the host checks direct IPv4 destinations against the Mac's current interface addresses and rejects matches. This check doesn't run at connection time or guarantee the Mac is unreachable. Other reachable private networks are allowed by default. You can [restrict outbound traffic](#restrict-outbound-traffic) by destination address. If the helper fails, there's no fallback. Close remaining terminals and restart the project to get a fresh gateway.
 
@@ -185,9 +187,11 @@ Run `sbx ls` to find a disk by image, trust mode and workspace. `TRUST` shows `h
 - `update` means a different ordinary build or CA variant is recorded. Existing disks keep their original image and command. Reopening a disk doesn't build anything.
 - `stale-trust` means host trust was enabled or disabled, the eligible roots changed, or the configuration or trust settings can't be verified. New sessions are blocked, even on a running VM. Existing sessions aren't interrupted. Stopping alone doesn't remove old CAs.
 
+A `stale shares` error at launch means the effective [home shares](#control-ssh-and-tool-sharing) no longer match the disk. Adding a skill, replacing a file by renaming over it, rotating an agent socket or disabling a share can block both restart and joining. Existing sessions keep their access; close them to stop sharing. Stopping doesn't change a disk's grants. You can still manage the disk by ID without the host files or agent.
+
 **Before replacing a disk:**
 
-1. Check [host trust](#control-host-ca-trust) and correct any configuration or helper errors. For a user image, run `sbx build IMAGE` with the intended settings.
+1. Check [host trust](#control-host-ca-trust), sharing settings and sources. Correct any configuration, permission or helper errors. If the original grants are still appropriate and available, restore them and retry. For a user image, run `sbx build IMAGE` with the intended settings.
 2. Test the replacement with `sbx --ephemeral IMAGE DIRECTORY`. The host directory is still writable. For a `bare` disk, use `--no-config` on both build and launch.
 3. Keep the old disk until the expected agent or shell works and you've saved important guest data elsewhere. Then stop and remove the old disk as described below and repeat the launch without `--ephemeral`.
 
@@ -216,7 +220,43 @@ trust_host_cas: true
 
 With this example, `sbx .` opens a persistent Codex disk and `sbx -e .` runs Codex in a disposable VM. `sbx ubuntu .` overrides the default. A missing or empty file selects managed Ubuntu. `sbx build IMAGE` always builds the named image. `sbx` doesn't select images from project files or environment variables.
 
-Launch and build validate the file even with an explicit image. `sbx build` doesn't resolve session variables or look up your Git identity. Neither explicit nor first-use builds receive these session settings. To bypass both files for one command, use `sbx --no-config .` or `sbx build --no-config IMAGE`. This also disables host CA import and Git defaults. You can still specify an image. Help, `sbx images`, `sbx ls`, `sbx stop` and `sbx rm` don't require valid defaults.
+Launch and build validate the file even with an explicit image. `sbx build` doesn't resolve session variables, look up your Git identity or require share sources. Neither explicit nor first-use builds receive these session settings. To bypass both files for one command, use `sbx --no-config .` or `sbx build --no-config IMAGE`. This also disables host CA import, Git defaults and home shares. You can still specify an image. Help, `sbx images`, `sbx ls`, `sbx stop` and `sbx rm` don't require valid defaults.
+
+### Control SSH and tool sharing
+
+Shares are live mounts, not copies. Every guest process with access can read them. Review the **whole** selected directories, including scripts and other files, before launching. Read-only doesn't prevent use, disclosure or copying onto the guest disk. Don't put secrets there.
+
+`ssh` applies to all commands. Tool sharing follows the executable name (`claude` or `codex`) in the selected build's command, including custom images and retained disks, not the image name. These defaults mount existing sources read-only at the same paths under the guest home (`/home/sandbox`):
+
+| Setting | Mac source |
+| --- | --- |
+| `ssh.known_hosts` | `~/.ssh/known_hosts` |
+| `claude.instructions`, `claude.rules`, `claude.agents` | `~/.claude/CLAUDE.md`, `~/.claude/rules/`, `~/.claude/agents/` |
+| `claude.skills` | Each skill under `~/.claude/skills/` |
+| `codex.instructions`, `codex.skills` | `~/.codex/AGENTS.md` and each skill under `~/.agents/skills/` |
+
+To turn these defaults off while keeping Git and host trust, add:
+
+```yaml
+ssh: {known_hosts: false}
+claude: {instructions: false, rules: false, agents: false, skills: []}
+codex: {instructions: false, skills: []}
+```
+
+Omit a setting in the table to use its default and skip missing sources. Explicit `true` requires the source. Under `claude` or `codex`, use `skills: [review, write-tests]` to require those exact directory names or `skills: ["*"]` to select all skills and require at least one match. Each must be a direct child containing `SKILL.md`. Use unique names ignoring case, starting with an ASCII letter, digit or `_`, followed by those characters, `.` or `-`.
+
+Keep sources outside the writable workspace, readable, owned by you and not writable by group or others. Don't use links, special files or untrusted parent directories. Unsafe sources can block launch even when selected by default. `sbx` rechecks the mounts and the identity of each source root on admission, not continuously. Editing in place can change what a running guest sees.
+
+- **SSH agent forwarding is off.** `ssh: {forward_agent: true}` gives the guest access to the whole agent's signing authority, not just a key for this repository. It requires a live, user-owned Unix socket in `SSH_AUTH_SOCK` outside the workspace. `sbx` doesn't mount private keys or the host `.ssh` directory. The packaged guest has its own writable `~/.ssh`; a shared `known_hosts` file is read-only, so disable that share to maintain a guest-only file.
+- **Claude settings are off.** `claude: {settings: true}` mounts the entire `~/.claude/settings.json` read-only, including any credentials or hooks. Hooks can run commands, and native `env` entries can override session values. `sbx` doesn't separately import tool login files, tokens or Codex configuration.
+
+### Share Claude project history
+
+**Off by default.** `claude: {sessions: true}` shares one whole project directory **read-write**, not just a conversation. It may include tool results, memory and other files. Guest writes and deletions affect the Mac and survive `-e` cleanup and `sbx rm`. Back it up and check the directory before enabling this across projects. Avoid simultaneous writers.
+
+`sbx` uses the resolved workspace path, limited to printable ASCII and at most 200 characters. Replacing every non-alphanumeric character with `-` gives the directory name under `~/.claude/projects/`. `sbx` creates it if missing and mounts it at `/home/sandbox/.claude/projects/-workspace`. The mapping is lossy: different paths can share a name. `sbx` rejects conflicting workspace bindings and conflicting `cwd` values it finds in the first 64 KiB of top-level `.jsonl` files. Missing metadata or `/workspace` can't prove ownership. Don't rely on this check for project isolation.
+
+Starting another session doesn't resume a conversation automatically. An offline check with Claude Code 2.1.352 opened a synthetic session by UUID using `--resume` and appended metadata. It didn't verify authenticated chat or interactive session selection.
 
 ### Set session variables
 

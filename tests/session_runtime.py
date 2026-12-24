@@ -195,17 +195,32 @@ class Container:
         if args[0] == "create":
             flags, target = getopt.getopt(args[1:], "", [
                 "name=", "label=", "platform=", "init", "entrypoint=", "mount=", "workdir=",
-                "network=", "dns=", "cap-add=", "user=",
+                "network=", "dns=", "cap-add=", "user=", "volume=", "ssh",
             ])
             stage, idle = target
             labels = dict(value.split("=", 1) for flag, value in flags if flag == "--label")
-            fields = {flag: value for flag, value in flags if flag != "--label"}
-            assert len(fields) + len(labels) == len(flags)
+            volumes = [value for flag, value in flags if flag == "--volume"]
+            binds = [value for flag, value in flags if flag == "--mount"]
+            fields = {flag: value for flag, value in flags if flag not in ("--label", "--mount", "--volume")}
+            assert len(fields) + len(labels) + len(volumes) + len(binds) == len(flags)
             assert fields["--platform"] == "linux/arm64"
             assert fields.get("--network") == "none"
             assert fields.get("--dns") == "192.168.127.1"
             assert fields.get("--cap-add") == "NET_ADMIN"
-            assert fields["--mount"] == "type=bind,source=.,target=/workspace"
+            assert binds[0] == "type=bind,source=.,target=/workspace"
+            mounts = []
+            for volume in volumes:
+                source, destination, mode = volume.split(":")
+                assert mode == "ro"
+                mounts.append({"type": {"virtiofs": {}}, "source": source, "destination": destination, "options": [mode]})
+            for bind in binds:
+                kind, source, target, *mode = bind.split(",")
+                assert kind == "type=bind" and source.startswith("source=") and target.startswith("target=")
+                assert mode in ([], ["readonly"])
+                path = Path(options["cwd"]) / source.removeprefix("source=")
+                mounts.append({"type": {"virtiofs": {}}, "source": str(path.resolve()),
+                               "destination": target.removeprefix("target="), "options": ["ro"] if mode else []})
+            assert len({mount["destination"] for mount in mounts}) == len(mounts)
             name = fields["--name"]
             if not name.startswith("sbx-p-"):
                 assert fields["--user"] == "sandbox"
@@ -219,12 +234,11 @@ class Container:
             config = {
                 "id": name, "labels": labels, "useInit": "--init" in args, "initProcess": process,
                 "platform": {"os": "linux", "architecture": "arm64"}, "readOnly": False,
-                "ssh": False, "publishedSockets": [], "publishedPorts": [],
+                "ssh": "--ssh" in fields, "publishedSockets": [], "publishedPorts": [],
                 "networks": [], "capAdd": ["CAP_NET_ADMIN"], "capDrop": [],
                 "dns": {"nameservers": ["192.168.127.1"], "options": [], "searchDomains": []},
                 "image": {"reference": source["name"], "descriptor": source["descriptor"]},
-                "mounts": [{"type": {"virtiofs": {}}, "options": [], "destination": "/workspace",
-                            "source": str(Path(options["cwd"]).resolve())}],
+                "mounts": mounts,
             }
             with (self.root / ("vm-" + name)).open("x") as file:
                 json.dump({"id": name, "configuration": config, "status": {"state": "stopped", "networks": []}}, file)
@@ -252,6 +266,12 @@ class Container:
                 row["status"]["state"] = "running" if action == "start" else "stopped"
                 path.write_text(json.dumps(row))
             return result(name)
+        if args[0] == "exec" and args[1] in ("--user", "--workdir"):
+            flags, (name, *target) = getopt.getopt(args[1:], "", ["workdir=", "user="])
+            assert dict(flags) == {"--workdir": "/", "--user": "0:0"}
+            row = json.loads((self.root / ("vm-" + name)).read_text())
+            assert row["configuration"]["ssh"] and row["status"]["state"] == "running"
+            return result(None)
         if args[:2] == ["exec", "-it"]:
             flags, (name, *target) = getopt.getopt(args[2:], "", ["env="])
             row = json.loads((self.root / ("vm-" + name)).read_text())
