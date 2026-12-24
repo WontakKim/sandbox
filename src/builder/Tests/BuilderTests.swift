@@ -21,6 +21,15 @@ private let image = ImageDescription(
     #expect(throws: BuildError.self) { try verifyShim(reference: image.reference, manifests: [changed]) }
     #expect(throws: BuildError.self) { try verifyShim(reference: image.reference, manifests: [official, changed]) }
     #expect(throws: BuildError.self) { try verifyShim(reference: "other:latest", manifests: [official]) }
+
+    let amd64 = Platform(arch: "amd64", os: "linux")
+    var other = changed
+    other.platform = amd64
+    try verifyShim(reference: image.reference, manifests: [official, other])
+    try verifyShim(reference: image.reference, manifests: [other, official])
+    var mislabeled = official
+    mislabeled.platform = amd64
+    #expect(throws: BuildError.self) { try verifyShim(reference: image.reference, manifests: [changed, mislabeled]) }
 }
 
 @Test func appleBuildUsesCheckedContextAndLocalOCIExport() throws {
@@ -186,6 +195,8 @@ private func readAcknowledgement(
     snapshot.status = .running
     #expect(throws: (any Error).self) { try verifyBuilder(snapshot, expected: config, status: .stopped) }
     try verifyBuilder(snapshot, expected: config, status: .running)
+    snapshot.configuration.labels["sbx.builder"] = "other"
+    #expect(throws: (any Error).self) { try verifyBuilder(snapshot, expected: config, status: .running) }
     snapshot.configuration.labels = [:]
     #expect(throws: (any Error).self) { try verifyBuilder(snapshot, expected: config, status: .running) }
     snapshot.configuration = config
