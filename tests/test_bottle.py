@@ -105,15 +105,14 @@ class BottleCase(BottleFixture):
                 self.assertRegex(result.stdout, rf'(?m)^\s*sha256 {cellar_pattern}arm64_tahoe: "{digest}"\s*$')
                 self.assertIn("  head " + self.formula.read_text().split("  head ")[1], result.stdout)
 
-    def assert_stable_fields(self, initial, formula, expected):
+    def assert_stable_section(self, initial, formula, expected):
         start = "  # Begin stable release (scripts/bottle.py)\n"
         end = "  # End stable release\n"
         prefix, rest = formula.split(start)
         stable, suffix = rest.split(end)
         self.assertEqual(prefix + start + end + suffix, initial)
-        fields = [line.strip() for line in stable.splitlines()
-                  if re.match(r"\s*(url|version|sha256|bottle|root_url)\b", line)]
-        self.assertCountEqual(fields, expected)
+        lines = [line.strip() for line in stable.splitlines() if line.strip()]
+        self.assertEqual(lines, expected)
 
     def test_successive_release_replaces_the_entire_previous_release(self):
         self.package()
@@ -134,16 +133,17 @@ class BottleCase(BottleFixture):
             'version "1.2.10"',
             f'sha256 "{hashlib.sha256(self.source.read_bytes()).hexdigest()}"',
         ]
-        self.assert_stable_fields(note + self.initial, prepared.stdout, source_fields)
+        self.assert_stable_section(note + self.initial, prepared.stdout, source_fields)
         self.package(version="1.2.10", commit=next_commit)
         result = self.bottle("verify", self.source, self.assets, commit=next_commit)
         self.assertEqual(result.returncode, 0, result.stderr)
         digest = hashlib.sha256(self.local.read_bytes()).hexdigest()
-        self.assert_stable_fields(note + self.initial, result.stdout, [
+        self.assert_stable_section(note + self.initial, result.stdout, [
             *source_fields,
             "bottle do",
             f'root_url "https://github.com/{REPOSITORY}/releases/download/v1.2.10"',
             f'sha256 cellar: :any, arm64_tahoe: "{digest}"',
+            "end",
         ])
 
     def test_local_pour_changes_only_the_bottle_root(self):
@@ -265,7 +265,7 @@ class BottleCase(BottleFixture):
     def test_prepare_first_release_without_changing_the_checkout(self):
         result = self.bottle("prepare", self.source)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assert_stable_fields(self.initial, result.stdout, [
+        self.assert_stable_section(self.initial, result.stdout, [
             f'url "{SOURCE_URL}"',
             'version "1.2.9"',
             f'sha256 "{hashlib.sha256(self.source.read_bytes()).hexdigest()}"',
