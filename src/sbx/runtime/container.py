@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+from typing import Literal
 
 from ..diagnostics import DiagnosticError, write_diagnostic
 from ..settings import is_image_path
@@ -82,12 +83,79 @@ def run_transition(container: Path, action: str, name: str) -> None:
 
 
 @dataclass(frozen=True)
+class BindMount:
+    source: str
+    destination: str
+    kind: Literal["file", "directory", "transcripts"]
+
+    def __post_init__(self) -> None:
+        # Validate the recorded spelling without requiring the host source to still exist.
+        for path in (self.source, self.destination):
+            if (not isinstance(path, str) or not path.startswith("/") or not path.isprintable()
+                    or path != path.rstrip() or any(char in path for char in ":,=")
+                    or any(part in ("", ".", "..") for part in path[1:].split("/"))):
+                raise ValueError("invalid bind mount path")
+        home = "/home/sandbox/"
+        if not self.destination.startswith(home) or self.destination.removeprefix(home) in (
+            ".ssh", ".codex", ".claude", ".agents", ".claude/skills", ".agents/skills", ".claude/projects",
+        ):
+            raise ValueError("expected a selected bind mount inside the sandbox home")
+        if self.kind == "transcripts":
+            if self.destination != "/home/sandbox/.claude/projects/-workspace":
+                raise ValueError("invalid writable transcript destination")
+        elif self.kind not in ("file", "directory"):
+            raise ValueError("unknown bind mount kind")
+
+    def configuration(self) -> dict:
+        return {
+            "type": {"virtiofs": {}}, "source": self.source, "destination": self.destination,
+            "options": [] if self.kind == "transcripts" else ["ro"],
+        }
+
+
+# Container 1.8 creates a new root-only socket on each start, not on each exec.
+PREPARE_SSH_AGENT = """
+set -eu
+socket=/var/host-services/ssh-auth.sock
+[ "$SSH_AUTH_SOCK" = "$socket" ]
+[ "$(/usr/bin/id -u)" = 0 ]
+uid=$(/usr/bin/id -u sandbox)
+gid=$(/usr/bin/id -g sandbox)
+[ "$uid" -gt 0 ]
+[ "$gid" -gt 0 ]
+check_socket() {
+    [ -S "$socket" ]
+    [ ! -L "$socket" ]
+    [ "$(/usr/bin/readlink -e -- "$socket")" = "$socket" ]
+    [ "$(/usr/bin/stat -c '%a:%u:%g' -- "$socket")" = "600:$1" ]
+}
+check_socket 0:0
+/usr/bin/chown -h -- "$uid:$gid" "$socket"
+check_socket "$uid:$gid"
+/usr/bin/setpriv --reuid="$uid" --regid="$gid" --clear-groups -- /usr/bin/test -w "$socket"
+"""
+
+
+@dataclass(frozen=True)
 class Instance:
     name: str
     token: str
     workspace: Path
     generation: dict | None
     project: str | None = None
+    mounts: tuple[BindMount, ...] = ()
+    forward_agent: bool = False
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.mounts, tuple) or not all(isinstance(mount, BindMount) for mount in self.mounts):
+            raise ValueError("expected a tuple of bind mounts")
+        if not isinstance(self.forward_agent, bool):
+            raise ValueError("expected a boolean for SSH agent forwarding")
+        if (self.mounts or self.forward_agent) and self.generation is None:
+            raise ValueError("host shares require a managed image")
+        destinations = {Path(mount.destination) for mount in self.mounts}
+        if len(destinations) != len(self.mounts) or any(destinations.intersection(p.parents) for p in destinations):
+            raise ValueError("overlapping bind mount destinations")
 
     def inspect(self, container: Path, *, for_launch: bool = False) -> str | None:
         result = _inspect_container(container, self.name)
@@ -134,17 +202,36 @@ class Instance:
     def create(self, container: Path) -> None:
         stage = "ubuntu:24.04" if self.generation is None else self.generation["stage"]
         selection = ["--user", self.user] if self.project is None else ["--label", f"sbx.project={self.project}"]
+        shares = ["--ssh"] if self.forward_agent else []
+        for mount in self.mounts:
+            if mount.kind == "file":
+                shares.extend(["--volume", f"{mount.source}:{mount.destination}:ro"])
+            else:
+                mode = "" if mount.kind == "transcripts" else ",readonly"
+                shares.extend(["--mount", f"type=bind,source={mount.source},target={mount.destination}{mode}"])
         # Resolve `.` in the child so path characters never enter --mount's grammar.
         result = subprocess.run([
             container, "create", "--init", "--name", self.name,
             "--label", f"sbx.instance={self.token}", *selection, "--platform", "linux/arm64",
             "--network", "none", "--dns", "192.168.127.1", "--cap-add", "NET_ADMIN",
-            "--mount", "type=bind,source=.,target=/workspace", "--workdir", "/workspace",
+            "--mount", "type=bind,source=.,target=/workspace", *shares, "--workdir", "/workspace",
             "--entrypoint", "/usr/bin/sleep", stage, "infinity",
         ], cwd=self.workspace, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
         check_status(result.returncode)
         if self.inspect(container, for_launch=True) != "stopped":
             raise SystemExit(f"sbx: expected a stopped container {self.name}")
+
+    def prepare_ssh_agent(self, container: Path) -> None:
+        if not self.forward_agent:
+            return
+        if self.inspect(container, for_launch=True) != "running":
+            raise SystemExit(f"sbx: expected a running container {self.name}")
+        result = subprocess.run([
+            container, "exec", "--workdir", "/", "--user", "0:0", self.name,
+            "/bin/bash", "--noprofile", "--norc", "-p", "-c", PREPARE_SSH_AGENT,
+        ], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+        if result.returncode:
+            raise SystemExit(f"sbx: cannot prepare forwarded SSH agent on {self.name}")
 
     def matches(self, instance: dict) -> bool:
         config = instance["configuration"]
@@ -175,10 +262,13 @@ class Instance:
             and all(is_image_path(directory) for directory in environment["PATH"].split(":"))
             and process["executable"] == "/usr/bin/sleep" and process["arguments"] == ["infinity"]
             and process["workingDirectory"] == "/workspace" and config["readOnly"] is False
-            and config["mounts"] == [{
-                "type": {"virtiofs": {}}, "source": str(self.workspace), "destination": "/workspace", "options": [],
-            }]
-            and config["ssh"] is False and config["publishedSockets"] == [] and config["publishedPorts"] == []
+            # Container 1.8 reports all --volume entries before --mount, regardless of flag order.
+            and config["mounts"] == [
+                *(mount.configuration() for mount in self.mounts if mount.kind == "file"),
+                {"type": {"virtiofs": {}}, "source": str(self.workspace), "destination": "/workspace", "options": []},
+                *(mount.configuration() for mount in self.mounts if mount.kind != "file"),
+            ]
+            and config["ssh"] is self.forward_agent and config["publishedSockets"] == [] and config["publishedPorts"] == []
         )
 
 
