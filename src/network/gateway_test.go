@@ -16,14 +16,14 @@ import (
 	"github.com/miekg/dns"
 )
 
-func serveGuest(t *testing.T) net.Conn {
+func serveGuest(t *testing.T, policy *egressPolicy) net.Conn {
 	t.Helper()
 	host, guest := net.Pipe()
 	if err := guest.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
 		t.Fatal(err)
 	}
 	done := make(chan error, 1)
-	go func() { done <- serveGateway(host, io.Discard) }()
+	go func() { done <- serveGateway(host, io.Discard, policy) }()
 	t.Cleanup(func() {
 		guest.Close()
 		select {
@@ -76,7 +76,7 @@ func TestRejectedFrameLength(t *testing.T) {
 			guest.Write(input)
 			guest.Close()
 		}()
-		err := serveGateway(host, io.Discard)
+		err := serveGateway(host, io.Discard, nil)
 		host.Close()
 		if err == nil {
 			t.Errorf("accepted malformed framing %x as clean EOF", input)
@@ -85,7 +85,7 @@ func TestRejectedFrameLength(t *testing.T) {
 }
 
 func TestGatewayARP(t *testing.T) {
-	resolveGateway(t, serveGuest(t))
+	resolveGateway(t, serveGuest(t, nil))
 }
 
 func guestIPv4(host string, protocol layers.IPProtocol) *layers.IPv4 {
@@ -139,7 +139,7 @@ func checkHostCanary(t *testing.T, ip net.IP) {
 	checkFilteredStream(t, frame)
 
 	// A direct link read cannot detect serveGateway bypassing the filter.
-	guest := serveGuest(t)
+	guest := serveGuest(t, nil)
 	resolveGateway(t, guest)
 	if _, err := guest.Write(frame); err != nil {
 		t.Fatal(err)
@@ -182,7 +182,35 @@ func checkFilteredStream(t *testing.T, forbidden []byte) {
 }
 
 func TestGatewayDNS(t *testing.T) {
-	guest := serveGuest(t)
+	checkGatewayDNS(t, serveGuest(t, nil))
+}
+
+func TestGatewayPolicy(t *testing.T) {
+	checkGatewayDNS(t, serveGuest(t, mustReadPolicy(t, `{"default":"deny","rules":[{"allow":"192.168.127.1"}]}`)))
+
+	guest := serveGuest(t, mustReadPolicy(t, `{"default":"deny","rules":[]}`))
+	resolveGateway(t, guest)
+	wire, err := new(dns.Msg).SetQuestion("localhost.", dns.TypeA).Pack()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := guest.Write(encodeFrame(datagram(t, "192.168.127.1", 53, wire))); err != nil {
+		t.Fatal(err)
+	}
+	if err := guest.SetReadDeadline(time.Now().Add(250 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := guest.Read(make([]byte, 1)); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("expected no reply to denied DNS request, got %v", err)
+	}
+	if err := guest.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	resolveGateway(t, guest)
+}
+
+func checkGatewayDNS(t *testing.T, guest net.Conn) {
+	t.Helper()
 	resolveGateway(t, guest)
 	query := new(dns.Msg).SetQuestion("localhost.", dns.TypeA)
 	wire, err := query.Pack()

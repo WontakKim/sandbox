@@ -46,9 +46,26 @@ func main() {
 	}
 }
 
+func readStartupPolicy(args []string, input io.Reader) (*egressPolicy, error) {
+	hasPolicy := len(args) == 3 && args[2] == "--policy"
+	if (len(args) != 2 && !hasPolicy) || !filepath.IsAbs(args[0]) ||
+		!regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]*$`).MatchString(args[1]) {
+		return nil, errors.New("usage: sbx-network /absolute/path/to/container ID [--policy]")
+	}
+	if !hasPolicy {
+		return nil, nil
+	}
+	policy, err := readPolicy(input)
+	if err != nil {
+		return nil, fmt.Errorf("invalid egress policy on stdin: %w", err)
+	}
+	return policy, nil
+}
+
 func run(args []string, ready io.Writer) error {
-	if len(args) != 2 || !filepath.IsAbs(args[0]) || !regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]*$`).MatchString(args[1]) {
-		return errors.New("usage: sbx-network /absolute/path/to/container ID")
+	policy, err := readStartupPolicy(args, os.Stdin)
+	if err != nil {
+		return err
 	}
 	executable, err := os.Executable()
 	if err != nil {
@@ -96,7 +113,7 @@ func run(args []string, ready io.Writer) error {
 	if err := conn.SetDeadline(time.Time{}); err != nil {
 		return err
 	}
-	return serveGateway(conn, ready)
+	return serveGateway(conn, ready, policy)
 }
 
 func startGuest(conn net.Conn, guest []byte) error {

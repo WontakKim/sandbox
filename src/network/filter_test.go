@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"net"
+	"strings"
 	"testing"
 
 	"github.com/google/gopacket"
@@ -32,6 +33,71 @@ func tcpFrame(t *testing.T, ip *layers.IPv4, tcp *layers.TCP) []byte {
 	}
 	ethernet := []byte{2, 0, 0, 0, 0, 1, 2, 0, 0, 0, 0, 2, 8, 0}
 	return append(ethernet, buf.Bytes()...)
+}
+
+func mustReadPolicy(t *testing.T, input string) *egressPolicy {
+	t.Helper()
+	policy, err := readPolicy(strings.NewReader(input))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return policy
+}
+
+func TestPolicyFrames(t *testing.T) {
+	guest := guestLink{interfaceAddrs: func() ([]net.Addr, error) {
+		return []net.Addr{&net.IPNet{IP: net.IPv4(203, 0, 113, 5), Mask: net.CIDRMask(24, 32)}}, nil
+	}}
+	for _, tc := range []struct {
+		input string
+		host  string
+		want  bool
+	}{
+		{`{"default":"deny","rules":[]}`, "198.51.100.23", false},
+		{`{"default":"deny","rules":[]}`, "192.168.127.1", false},
+		{`{"default":"allow","rules":[]}`, "198.51.100.23", true},
+		{`{"default":"allow","rules":[]}`, "192.168.127.1", true},
+		{`{"default":"deny","rules":[{"deny":"198.51.100.24"},{"allow":"198.51.100.23"}]}`, "198.51.100.23", true},
+		{`{"default":"deny","rules":[{"allow":"198.51.100.23"}]}`, "198.51.100.24", false},
+		{`{"rules":[{"deny":"198.51.100.23"}],"default":"allow"}`, "198.51.100.23", false},
+		{`{"default":"deny","rules":[{"allow":"192.168.127.1"}]}`, "192.168.127.1", true},
+		{`{"default":"allow","rules":[{"deny":"192.168.127.1"}]}`, "192.168.127.1", false},
+	} {
+		guest.policy = mustReadPolicy(t, tc.input)
+		port := 443
+		if tc.host == "192.168.127.1" {
+			port = 53
+		}
+		ack := tcpFrame(t, guestIPv4(tc.host, layers.IPProtocolTCP), &layers.TCP{SrcPort: 12345, DstPort: layers.TCPPort(port), DataOffset: 5, ACK: true})
+		for name, frame := range map[string][]byte{
+			"SYN": syn(t, tc.host, port),
+			"ACK": ack,
+			"UDP": datagram(t, tc.host, port, []byte("data")),
+			"DNS": datagram(t, tc.host, 53, []byte("query")),
+		} {
+			if guest.allows(frame) != tc.want {
+				t.Errorf("%s: want %s to %s allowed=%v", tc.input, name, tc.host, tc.want)
+			}
+		}
+	}
+}
+
+func TestPolicyCannotOverrideGatewayChecks(t *testing.T) {
+	guest := guestLink{
+		policy: mustReadPolicy(t, `{"default":"deny","rules":[{"allow":"203.0.113.5"},{"allow":"192.168.127.1"}]}`),
+		interfaceAddrs: func() ([]net.Addr, error) {
+			return []net.Addr{&net.IPNet{IP: net.IPv4(203, 0, 113, 5), Mask: net.CIDRMask(24, 32)}}, nil
+		},
+	}
+	for _, host := range []string{"203.0.113.5", "192.168.127.1"} {
+		if guest.allows(syn(t, host, 443)) || guest.allows(datagram(t, host, 443, nil)) {
+			t.Errorf("allow rule bypassed intrinsic protection for %s", host)
+		}
+	}
+	guest.interfaceAddrs = func() ([]net.Addr, error) { return nil, errors.New("lookup failed") }
+	if guest.allows(syn(t, "203.0.113.5", 443)) {
+		t.Error("allowed dialing without host address check")
+	}
 }
 
 func TestOnlyDNSOnPrivateLink(t *testing.T) {

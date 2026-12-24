@@ -12,7 +12,7 @@ import (
 	"github.com/containers/gvisor-tap-vsock/pkg/virtualnetwork"
 )
 
-func serveGateway(conn net.Conn, ready io.Writer) error {
+func serveGateway(conn net.Conn, ready io.Writer, policy *egressPolicy) error {
 	gateway, err := virtualnetwork.New(&types.Configuration{
 		MTU:               link.MTU,
 		Subnet:            link.Subnet.String(),
@@ -26,7 +26,7 @@ func serveGateway(conn net.Conn, ready io.Writer) error {
 	if _, err := io.WriteString(ready, "READY\n"); err != nil {
 		return err
 	}
-	err = gateway.AcceptStdio(context.Background(), &guestLink{Conn: conn, interfaceAddrs: net.InterfaceAddrs})
+	err = gateway.AcceptStdio(context.Background(), &guestLink{Conn: conn, interfaceAddrs: net.InterfaceAddrs, policy: policy})
 	if errors.Is(err, io.EOF) {
 		return nil
 	}

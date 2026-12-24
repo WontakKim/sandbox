@@ -15,6 +15,7 @@ import (
 type guestLink struct {
 	net.Conn
 	interfaceAddrs func() ([]net.Addr, error)
+	policy         *egressPolicy
 	frame          link.Frame
 	pending        []byte
 }
@@ -55,11 +56,14 @@ func (guest *guestLink) allows(frame header.Ethernet) bool {
 	}
 	destination := net.IP(ip.DestinationAddressSlice())
 	port := destinationPort(ip)
-	if port == 0 || destination[0] == 0 || !destination.IsGlobalUnicast() {
+	if port == 0 || !isRoutableIPv4(destination) {
 		return false
 	}
-	if link.Subnet.Contains(destination) {
-		return link.GatewayIP.Equal(destination) && port == 53
+	if guest.policy != nil && !guest.policy.allows([4]byte(destination)) {
+		return false
+	}
+	if link.GatewayIP.Equal(destination) {
+		return port == 53
 	}
 	// The pinned TCP forwarder only dials on SYN. Other segments cannot
 	// retarget an established socket. Every UDP datagram can start a flow.
@@ -84,6 +88,10 @@ func (guest *guestLink) allows(frame header.Ethernet) bool {
 		}
 	}
 	return true
+}
+
+func isRoutableIPv4(ip net.IP) bool {
+	return ip[0] != 0 && ip.IsGlobalUnicast() && (!link.Subnet.Contains(ip) || link.GatewayIP.Equal(ip))
 }
 
 func allowsARP(frame header.Ethernet, arp header.ARP) bool {
