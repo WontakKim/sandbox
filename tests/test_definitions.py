@@ -136,7 +136,7 @@ class DefinitionTests(unittest.TestCase):
         output, errors = StringIO(), StringIO()
         with (patch("sbx.image.definitions.PACKAGED", self.project), patch.dict(os.environ, PATH="/nonexistent"),
               redirect_stdout(output), redirect_stderr(errors)):
-            self.assertNotEqual(list_images(), 0)
+            self.assertEqual(list_images(), 1)
         self.assertIn("codex", errors.getvalue())
         self.assertNotIn("codex", output.getvalue())
 

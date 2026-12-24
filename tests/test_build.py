@@ -438,7 +438,7 @@ class BuildTests(BuildCase):
                 record.write_text('{')
             with (self.subTest(change=change), patch("sys.argv", ["sbx", "images"]),
                   redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as errors):
-                self.assertNotEqual(sbx.main(), 0)
+                self.assertEqual(sbx.main(), 1)
                 self.assertTrue(errors.getvalue())
                 rows = [line.split(maxsplit=2) for line in output.getvalue().splitlines()]
                 self.assertEqual([row for row in rows if row[0] == "ubuntu"], [["ubuntu", "packaged", "unknown"]])

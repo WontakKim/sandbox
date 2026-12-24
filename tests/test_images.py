@@ -17,7 +17,10 @@ from rich.console import Console
 from rich.text import Text
 
 import sbx
+from sbx.image.generations import begin_publication, image_identity, record_current
+from sbx.state import state_lock
 from sbx.terminal import print_table
+from test_build import image as inspected_image
 
 
 LINUX_ARM64 = {"os": "linux", "architecture": "arm64"}
@@ -128,12 +131,18 @@ class ImageTableTests(unittest.TestCase):
         self.assertIsNone(absent.color)
 
     def test_terminal_preserves_record_statuses_and_failed_lookups(self):
-        state = self.home / ".sandbox/state"
-        state.mkdir(mode=0o700, parents=True)
-        for name, key in (("ubuntu", "candidate"), ("claude", "current")):
-            record = state / f"image-{name}.json"
-            record.write_text(json.dumps({key: {"stage": "stage", "identity": {}}}))
-            record.chmod(0o600)
+        ubuntu = "sbx/ubuntu:" + "a" * 32
+        claude = "sbx/claude:" + "b" * 32
+        refresh = "sbx/ubuntu:" + "c" * 32
+        parent = image_identity(inspected_image(ubuntu), ubuntu, "ubuntu")
+        agent = inspected_image(claude, 2)
+        config = agent["variants"][0]["config"]
+        config["rootfs"]["diff_ids"] = parent["layers"] + ["sha256:" + "e" * 64]
+        config["config"]["Cmd"] = ["claude"]
+        with state_lock("images") as state:
+            record_current(state, "claude", {"stage": claude, "identity": image_identity(agent, claude, "claude")})
+            begin_publication(state, "ubuntu", {"stage": ubuntu, "identity": parent}, refresh,
+                              image_identity(inspected_image(refresh, 3), refresh, "ubuntu"))
         table = Text.from_ansi(self.images())
         for status, color in (("pending", "yellow"), ("missing", "red")):
             style = table.get_style_at_offset(Console(), table.plain.index(status))
