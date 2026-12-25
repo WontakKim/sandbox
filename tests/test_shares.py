@@ -194,11 +194,12 @@ class ShareTests(unittest.TestCase):
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, "skills"):
                 self.capture("codex", codex={"skills": [name]})
 
-    def test_refuses_symlinks_at_every_level_without_following_the_target(self):
+    def test_refuses_symlinks_at_every_level_of_a_skill_path(self):
         leaf = self.create_file(".agents/skills/demo/SKILL.md")
+        self.assertEqual(self.capture("codex").mounts, (self.mount(".agents/skills/demo", "directory"),))
         for path in (leaf, leaf.parent, leaf.parents[1], leaf.parents[2], self.home):
             with self.subTest(path=path):
-                original = path.rename(self.workspace / "original")
+                original = path.rename(self.home.parent / "original")
                 path.symlink_to(original)
                 try:
                     with self.assertRaises(ValueError):
@@ -208,7 +209,7 @@ class ShareTests(unittest.TestCase):
                 finally:
                     path.unlink()
                     original.rename(path)
-        alias = self.workspace / "alias"
+        alias = self.home.parent / "alias"
         alias.symlink_to(self.home.parent)
         for home in (alias / "home", Path("relative"), self.home / ".." / "home"):
             with self.subTest(home=home), patch.dict(os.environ, HOME=str(home)), self.assertRaises(ValueError):
