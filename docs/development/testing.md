@@ -4,50 +4,98 @@ Run the standard checks to verify the CLI, network helper, and builder without l
 
 ## Run the standard checks
 
-From the trusted checkout root on an Apple Silicon Mac, use `uv`, Python 3.14, Go 1.26, and Xcode 26 or later with Swift 6.2 or later. The first run may download tools and dependencies. You don't need a Homebrew installation of `sbx`.
+Run these checks from the root of a trusted checkout on an Apple Silicon Mac using `uv`, Python 3.14, Go 1.26, and Xcode 26 or later with Swift 6.2 or later. The first run may download tools and dependencies. You don't need a Homebrew installation of `sbx`.
 
-These commands match the [pull request workflow](../../.github/workflows/test.yml):
+The steps below match the [pull request workflow](../../.github/workflows/test.yml). Run each command separately, check its exit status, and stop if a check fails:
 
-```sh
-uv run --locked --python 3.14 python -m unittest discover -s tests -v
-go -C src/network test -mod=readonly ./...
-go -C src/network vet -mod=readonly ./...
-swift test --package-path src/builder --force-resolved-versions -c release
-```
+1. **Run the Python CLI test suite:**
 
-Run each command and check its exit status. Expect the Python, Go, and Swift suites to pass and `go vet` to report no diagnostics.
+   ```sh
+   uv run --locked --python 3.14 \
+     python -m unittest discover -s tests -v
+   ```
 
-Use `uv run` for the Python suite. Some tests start `sbx` by name, so importing the checkout's Python package alone doesn't guarantee the subprocess runs the same version. The packaging test runs `uv build --offline`. If it reports a missing build dependency, check that the required version is in the `uv` cache.
+2. **Run the Go network helper tests:**
 
-To try the CLI outside the tests, [install the matching helpers](../how-tos/install.md#install-matching-helpers) and use a separate writable project. Never give a guest write access to the launcher or test checkout.
+   ```sh
+   go -C src/network test -mod=readonly ./...
+   ```
+
+3. **Run `go vet` on the network helper.** Expect no diagnostics:
+
+   ```sh
+   go -C src/network vet -mod=readonly ./...
+   ```
+
+4. **Run the Swift builder tests:**
+
+   ```sh
+   swift test \
+     --package-path src/builder \
+     --force-resolved-versions \
+     -c release
+   ```
+
+Expect the Python, Go, and Swift suites to pass with zero errors.
+
+Always run the Python suite through `uv run`: some tests invoke `sbx` by name, so importing the checkout's Python package alone doesn't guarantee subprocesses run the same version. The packaging test runs `uv build --offline`; if it reports a missing build dependency, confirm that the required version is in your `uv` cache.
+
+To test the CLI interactively outside these suites, [install the matching helpers](../how-tos/install.md#install-matching-helpers) and point `sbx` at a separate writable project. Never give a guest write access to the checkout.
 
 ## Check a local Homebrew build
 
-Use this check only for the [local Homebrew installation](../../README.md#installation). `brew test` can persistently enable Homebrew developer mode, so future updates may track Homebrew's `main` instead of stable releases. If that change is acceptable, run `brew test --HEAD local/sbx/sbx`. Homebrew can reject mismatched dependency versions before the formula test runs.
+Use this check only for the [local Homebrew installation](../../README.md#installation). **Running `brew test` can persistently enable Homebrew developer mode**, so future updates may track Homebrew's `main` branch instead of stable releases. Homebrew can also reject mismatched dependency versions before the formula test runs.
 
-The formula test checks the installed CLI and helper layout using a simulated image inventory. It doesn't launch a guest.
+If that change is acceptable, run:
+
+```sh
+brew test --HEAD local/sbx/sbx
+```
+
+The formula test verifies the installed CLI and helper layout using a simulated image inventory. It doesn't launch a guest VM.
 
 ## Test with disposable VMs
 
-**These suites create and remove real VMs.** Run the Python checks first to prepare the environment. Have Apple Container 1.8.0 running with its default kernel installed. Cache both `ubuntu:24.04` and `ghcr.io/apple/containerization/vminit:0.60.1` before running the suites.
+**These suites create and remove real VMs.** Before running them:
 
-```sh
-uv run --offline --frozen python -I -m unittest discover -s tests -p integration_publish.py -v
-uv run --offline --frozen python -I -m unittest discover -s tests -p integration_download.py -v
-```
+- Run the Python standard checks first to prepare the environment.
+- Have Apple Container 1.8.0 running with its default kernel installed.
+- Cache both `ubuntu:24.04` and `ghcr.io/apple/containerization/vminit:0.60.1`.
 
-- `integration_publish.py` checks guest exit reporting and a binary round trip through a Mac loopback port.
-- `integration_download.py` uses local HTTPS fixtures in a VM without networking or host mounts. It checks trust selection, checksum failures, and installation without running an agent.
+Run each suite separately and stop if a prerequisite check fails:
+
+1. **Port forwarding and exit reporting.** Checks guest exit reporting and a binary round trip through a Mac loopback port:
+
+   ```sh
+   uv run --offline --frozen \
+     python -I -m unittest discover \
+     -s tests -p integration_publish.py -v
+   ```
+
+2. **HTTPS downloads and trust selection.** Uses local HTTPS fixtures in a VM without networking or host mounts to verify trust selection, checksum failures, and installation without running an agent:
+
+   ```sh
+   uv run --offline --frozen \
+     python -I -m unittest discover \
+     -s tests -p integration_download.py -v
+   ```
 
 If a prerequisite check fails, fix the reported prerequisite before retrying. A failure before VM startup doesn't test guest behavior.
 
 ## Test the standalone network helper
 
-Ordinary `sbx` launches start the gateway automatically. Use this diagnostic only with a separate, trusted Linux ARM64 test VM, never a managed project disk. The two-argument invocation below **doesn't apply `config.yaml` rules**. The [built-in exclusions](../reference/configuration.md#built-in-exclusions) still apply.
+Ordinary `sbx` launches start the network gateway automatically. Use this diagnostic only with a separate, trusted Linux ARM64 test VM—never with a managed project disk. The two-argument invocation below **doesn't apply `config.yaml` rules**, though [built-in exclusions](../reference/configuration.md#built-in-exclusions) still apply.
 
-1. [Install the network helpers](../how-tos/install.md#install-matching-helpers). Keep `sbx-network-guest` beside the actual `sbx-network` executable. If `sbx-network` is a symlink, use the directory of its resolved target, not the directory containing the link.
-2. Create a test VM with `--network none --dns 192.168.127.1 --cap-add NET_ADMIN`. Use a non-root workload. Guest root can change the network configuration.
-3. With the VM running, replace `/absolute/path/to/container` with the Container executable and `ID` with the exact test VM ID. Run `sbx-network /absolute/path/to/container ID` on the Mac.
-4. Wait for `READY` before testing guest connections. Leave the helper running until you stop the test VM.
+1. **[Install the network helpers](../how-tos/install.md#install-matching-helpers)** and keep `sbx-network-guest` beside the actual `sbx-network` executable. If `sbx-network` is a symlink, place `sbx-network-guest` in the directory of its resolved target, not the directory containing the link.
 
-The guest helper sets up TAP as root, then relays frames as UID/GID 65534 over a private `container exec -i` stream. `READY` indicates that the gateway has started, not that a particular destination is reachable.
+2. **Create and start a test VM** with `--network none --dns 192.168.127.1 --cap-add NET_ADMIN`. Run a non-root workload inside it, because guest root can change the network configuration.
+
+3. **On the Mac**, start the helper against the running VM. Replace `/absolute/path/to/container` with the Container executable path and `ID` with the exact test VM ID:
+
+   ```sh
+   sbx-network /absolute/path/to/container ID
+   ```
+
+4. **Wait for `READY`** before testing guest connections, and leave the helper running until you stop the test VM.
+
+The guest helper configures TAP as root, then relays frames as UID/GID 65534 over a private `container exec -i` stream. `READY` confirms that the gateway has started, not that a particular destination is reachable.
