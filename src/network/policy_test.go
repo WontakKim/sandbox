@@ -8,6 +8,25 @@ import (
 	"testing/iotest"
 )
 
+func TestReversePorts(t *testing.T) {
+	for _, input := range []string{
+		`{"default":"deny","rules":[],"reverse":[1024,65535]}`,
+		`{"reverse":[],"default":"allow","rules":[]}`,
+	} {
+		if _, err := readStartupPolicy([]string{"/container", "vm", "--policy"}, strings.NewReader(input)); err != nil {
+			t.Errorf("rejected valid policy %s: %v", input, err)
+		}
+	}
+	for _, ports := range []string{
+		`null`, `true`, `"2345"`, `2345.0`, `2e3`, `-1`, `0`, `53`, `1023`, `65536`, `2345,1024,2345`,
+	} {
+		input := `{"default":"deny","rules":[],"reverse":[` + ports + `]}`
+		if _, err := readPolicy(strings.NewReader(input)); err == nil {
+			t.Errorf("accepted invalid reverse ports [%s]", ports)
+		}
+	}
+}
+
 func TestInvalidPolicy(t *testing.T) {
 	for _, input := range []string{
 		``, `null`, `[]`, `{}`, `{"default":"deny"}`, `{"rules":[]}`,
@@ -18,6 +37,10 @@ func TestInvalidPolicy(t *testing.T) {
 		`{"default":null,"rules":[]}`, `{"default":true,"rules":[]}`,
 		`{"default":"deny","default":"allow","rules":[]}`,
 		`{"default":"allow","rules":[],"ru\u006ces":[]}`,
+		`{"default":"deny","reverse":[]}`, `{"rules":[],"reverse":[]}`,
+		`{"default":"deny","rules":[],"reverse":[],"rev\u0065rse":[2345]}`,
+		`{"default":"deny","rules":[],"reverse":null}`,
+		`{"default":"deny","rules":[],"reverse":2345}`,
 		`{"default":"deny","rules":[null]}`, `{"default":"deny","rules":[{}]}`,
 		`{"default":"allow","rules":[{"block":"198.51.100.23"}]}`,
 		`{"default":"deny","rules":[{"allow":123}]}`,

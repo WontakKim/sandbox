@@ -6,6 +6,7 @@ import (
 	"os"
 	"syscall"
 
+	"network/guest/hosts"
 	"network/link"
 
 	"github.com/vishvananda/netlink"
@@ -40,6 +41,7 @@ func main() {
 	var challenge link.Challenge
 	_, err := io.ReadFull(os.Stdin, challenge[:])
 	check(err)
+	check(hosts.Setup(os.Args[1:], "/etc", os.Stdout))
 	tap := openTap()
 	defer tap.Close()
 	// Linux credentials and no_new_privs are per-thread; use Go's all-thread wrappers.

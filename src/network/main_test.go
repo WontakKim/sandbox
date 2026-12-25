@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"io"
 	"net"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -40,15 +41,40 @@ func TestNetworkArguments(t *testing.T) {
 	}
 }
 
+func TestGuestCommand(t *testing.T) {
+	for _, tc := range []struct {
+		policy      *egressPolicy
+		wantReverse bool
+	}{
+		{nil, false},
+		{mustReadPolicy(t, `{"default":"deny","rules":[]}`), false},
+		{mustReadPolicy(t, `{"default":"allow","rules":[],"reverse":[]}`), false},
+		{mustReadPolicy(t, `{"default":"deny","rules":[],"reverse":[2345]}`), true},
+	} {
+		cmd, hasReverse := guestCommand([]string{"/container", "vm"}, 123, tc.policy)
+		if hasReverse != tc.wantReverse || slices.Contains(cmd.Args, "--reverse") != tc.wantReverse {
+			t.Errorf("guest setup request and expected acknowledgment must match reverse ports: %v", tc.policy)
+		}
+	}
+}
+
 func TestBootstrap(t *testing.T) {
-	for _, valid := range []bool{true, false} {
+	for _, tc := range []struct {
+		reverse, hostsReady, validReply, wantReady bool
+	}{
+		{false, false, true, true},
+		{false, false, false, false},
+		{true, false, true, false}, // An older helper only echoes the challenge.
+		{true, true, true, true},
+		{true, true, false, false},
+	} {
 		host, guest := net.Pipe()
 		deadline := time.Now().Add(2 * time.Second)
 		host.SetDeadline(deadline)
 		guest.SetDeadline(deadline)
 		binary := []byte{0, 1, 2, 0xff}
 		done := make(chan error, 1)
-		go func() { done <- startGuest(host, binary) }()
+		go func() { done <- startGuest(host, binary, tc.reverse) }()
 		got := make([]byte, len(binary))
 		if _, err := io.ReadFull(guest, got); err != nil || !bytes.Equal(binary, got) {
 			t.Fatalf("corrupt guest upload: %v", err)
@@ -62,14 +88,19 @@ func TestBootstrap(t *testing.T) {
 		if _, err := io.ReadFull(guest, reply[:]); err != nil {
 			t.Fatal(err)
 		}
-		if !valid {
+		if !tc.validReply {
 			reply[0] ^= 1
+		}
+		if tc.hostsReady {
+			if _, err := io.WriteString(guest, "host.sbx ready!\n"); err != nil {
+				t.Fatal(err)
+			}
 		}
 		if _, err := guest.Write(reply[:]); err != nil {
 			t.Fatal(err)
 		}
-		if err := <-done; (err == nil) != valid {
-			t.Errorf("guest acknowledgement valid=%v: %v", valid, err)
+		if err := <-done; (err == nil) != tc.wantReady {
+			t.Errorf("guest acknowledgement %+v: %v", tc, err)
 		}
 		host.Close()
 		guest.Close()

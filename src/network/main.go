@@ -33,7 +33,8 @@ rm "$dir/guest"
 rmdir "$dir"
 trap - EXIT
 printf +
-exec /proc/self/fd/3
+shift
+exec /proc/self/fd/3 "$@"
 `
 
 func main() {
@@ -92,8 +93,7 @@ func run(args []string, ready io.Writer) error {
 		return err
 	}
 	defer conn.Close()
-	cmd := exec.Command(args[0], "exec", "-i", "--user", "0:0", "--workdir", "/", args[1],
-		"/usr/bin/env", "-i", "PATH=/usr/bin:/bin", "/bin/sh", "-ceu", bootstrap, "sh", strconv.Itoa(len(guest)))
+	cmd, hasReverse := guestCommand(args, len(guest), policy)
 	cmd.Stdin, cmd.Stdout = child, child
 	err = cmd.Start()
 	child.Close()
@@ -107,7 +107,7 @@ func run(args []string, ready io.Writer) error {
 	if err := conn.SetDeadline(time.Now().Add(30 * time.Second)); err != nil {
 		return err
 	}
-	if err := startGuest(conn, guest); err != nil {
+	if err := startGuest(conn, guest, hasReverse); err != nil {
 		return fmt.Errorf("cannot start guest TAP: %w", err)
 	}
 	if err := conn.SetDeadline(time.Time{}); err != nil {
@@ -116,7 +116,17 @@ func run(args []string, ready io.Writer) error {
 	return serveGateway(conn, ready, policy)
 }
 
-func startGuest(conn net.Conn, guest []byte) error {
+func guestCommand(args []string, size int, policy *egressPolicy) (*exec.Cmd, bool) {
+	cmd := exec.Command(args[0], "exec", "-i", "--user", "0:0", "--workdir", "/", args[1],
+		"/usr/bin/env", "-i", "PATH=/usr/bin:/bin", "/bin/sh", "-ceu", bootstrap, "sh", strconv.Itoa(size))
+	hasReverse := policy != nil && len(policy.reverse) > 0
+	if hasReverse {
+		cmd.Args = append(cmd.Args, "--reverse")
+	}
+	return cmd, hasReverse
+}
+
+func startGuest(conn net.Conn, guest []byte, hasReverse bool) error {
 	if _, err := conn.Write(guest); err != nil {
 		return err
 	}
@@ -132,6 +142,13 @@ func startGuest(conn net.Conn, guest []byte) error {
 	rand.Read(challenge[:])
 	if _, err := conn.Write(challenge[:]); err != nil {
 		return err
+	}
+	// Older guest helpers echo the challenge without installing host.sbx.
+	if hasReverse {
+		var status [len(link.HostsReady)]byte
+		if _, err := io.ReadFull(conn, status[:]); err != nil || string(status[:]) != link.HostsReady {
+			return errors.New("guest did not confirm host.sbx setup")
+		}
 	}
 	if _, err := io.ReadFull(conn, reply[:]); err != nil {
 		return err

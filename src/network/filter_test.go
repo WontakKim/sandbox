@@ -25,7 +25,7 @@ func tcpFrame(t *testing.T, ip *layers.IPv4, tcp *layers.TCP) []byte {
 	}
 	buf := gopacket.NewSerializeBuffer()
 	// Preserve the advertised TCP data offset while fixing the outer IPv4 length.
-	if err := tcp.SerializeTo(buf, gopacket.SerializeOptions{ComputeChecksums: true}); err != nil {
+	if err := gopacket.SerializeLayers(buf, gopacket.SerializeOptions{ComputeChecksums: true}, tcp, gopacket.Payload(tcp.Payload)); err != nil {
 		t.Fatal(err)
 	}
 	if err := ip.SerializeTo(buf, gopacket.SerializeOptions{FixLengths: true, ComputeChecksums: true}); err != nil {
@@ -78,6 +78,41 @@ func TestPolicyFrames(t *testing.T) {
 			if guest.allows(frame) != tc.want {
 				t.Errorf("%s: want %s to %s allowed=%v", tc.input, name, tc.host, tc.want)
 			}
+		}
+	}
+}
+
+func TestReverseFrames(t *testing.T) {
+	const gateway = "192.168.127.1"
+	guest := guestLink{interfaceAddrs: func() ([]net.Addr, error) {
+		return []net.Addr{&net.IPNet{IP: net.IPv4(203, 0, 113, 5), Mask: net.CIDRMask(24, 32)}}, nil
+	}}
+	for _, tc := range []struct {
+		input        string
+		allowsDNS    bool
+		allowsRemote bool
+	}{
+		{`{"default":"deny","rules":[],"reverse":[1024,65535]}`, false, false},
+		{`{"default":"allow","rules":[{"deny":"192.168.127.1"}],"reverse":[1024,65535]}`, false, true},
+		{`{"default":"deny","rules":[{"allow":"192.168.127.1"}],"reverse":[1024,65535]}`, true, false},
+		{`{"default":"allow","rules":[],"reverse":[1024,65535]}`, true, true},
+	} {
+		guest.policy = mustReadPolicy(t, tc.input)
+		for _, port := range []int{53, 1024, 1025, 65535} {
+			ack := tcpFrame(t, guestIPv4(gateway, layers.IPProtocolTCP), &layers.TCP{SrcPort: 12345, DstPort: layers.TCPPort(port), DataOffset: 5, ACK: true})
+			wantDNS := port == 53 && tc.allowsDNS
+			wantTCP := wantDNS || port == 1024 || port == 65535
+			if guest.allows(syn(t, gateway, port)) != wantTCP || guest.allows(ack) != wantTCP || guest.allows(datagram(t, gateway, port, nil)) != wantDNS {
+				t.Errorf("%s: expected port %d TCP=%v, UDP=%v", tc.input, port, wantTCP, wantDNS)
+			}
+		}
+		for _, address := range []string{"127.0.0.1", "192.168.127.2", "203.0.113.5"} {
+			if guest.allows(syn(t, address, 1024)) {
+				t.Errorf("%s: reverse port bypassed exclusion for %s", tc.input, address)
+			}
+		}
+		if guest.allows(syn(t, "198.51.100.23", 1024)) != tc.allowsRemote {
+			t.Errorf("%s: reverse port changed external access", tc.input)
 		}
 	}
 }
