@@ -1,49 +1,49 @@
 # What the guest can access
 
-The VM separates Linux processes from macOS. It doesn't isolate the project directory you choose. At `/workspace` the guest sees the original Mac files, including `.git`, project settings, and any credentials stored there.
+The VM separates guest Linux processes from macOS, but it doesn't isolate the project directory you share with it. Inside `/workspace`, the guest works directly on your original Mac files—including `.git`, project settings, and any credentials stored in that directory.
 
-**Choose a project directory without secrets.** Keep the launcher checkout, its environment, and the helper binaries outside the writable workspace. Otherwise a guest could change code that runs on your Mac.
+**Choose a project directory without secrets.** Keep the `sbx` checkout, its `.venv`, and helper binaries outside the writable workspace; otherwise, a guest could modify code that your Mac runs later.
 
 ## Files and credentials
 
-Where a file lives determines which changes reach the Mac and what survives cleanup.
+Where a file lives determines which guest changes reach your Mac and what survives cleanup.
 
 | Location | Effect of a guest change |
 | --- | --- |
-| `/workspace/notes.txt` | Edits and deletions affect the Mac immediately, even with `-e`. |
-| `/home/sandbox/notes.txt` | An ordinary guest file survives a persistent VM stop. Removing the guest disk removes that copy. |
-| A shared home file or directory | This is a live host mount, not a copy. Discarding a guest doesn't roll back changes to writable mounts. |
+| `/workspace/notes.txt` | Edits and deletions affect your Mac immediately, even with `-e`. |
+| `/home/sandbox/notes.txt` | Ordinary guest files survive a persistent VM stop, and removing the guest disk deletes that copy. |
+| A shared home file or directory | Live host mount, not a copy. Discarding a guest doesn't roll back changes made through writable mounts. |
 
-By default, `sbx` mounts the Mac's `~/.ssh/known_hosts` and [selected tool files](../reference/configuration.md#ssh-and-tool-sharing) read-only when present. Tool selection follows the verified executable. For example, a custom image running `/opt/tools/claude` uses the Claude defaults regardless of the image name.
+By default, `sbx` mounts your Mac's `~/.ssh/known_hosts` and [selected tool files](../reference/configuration.md#ssh-and-tool-sharing) read-only when present. Tool selection follows the verified executable rather than the image name—for example, a custom image running `/opt/tools/claude` uses the Claude defaults regardless of what you name the image.
 
-Read-only prevents writes through the mount, not copying or disclosure. In-place edits can reach a running guest. Replacing a file can change its identity and block the next launch.
+Read-only mounts prevent writes through the mount, not copying or disclosure. In-place edits on your Mac can reach a running guest, while replacing a file at the same path can change its identity and block the next launch.
 
-By default, the guest can receive your Mac's global Git name and email. `sbx` reads those fields without following includes. They identify the commit author but don't authenticate you. Set [`git.user`](../reference/configuration.md#git-identity) to supply a different name and email without reading the Mac's Git configuration.
+By default, the guest can also receive your Mac's global Git name and email. `sbx` reads those fields without following includes; they identify the commit author but don't authenticate you. Set [`git.user`](../reference/configuration.md#git-identity) to supply a different name and email without reading your Mac's Git configuration.
 
-The guest doesn't inherit your entire shell environment, but it can read, print, and save [variables you pass](../reference/configuration.md#session-variables).
+The guest doesn't inherit your entire Mac shell environment, but it can read, print, and save any [variables you pass](../reference/configuration.md#session-variables).
 
-These permissions are off by default:
+The following permissions are off by default:
 
 - [SSH agent forwarding](../reference/configuration.md#ssh-and-tool-sharing) exposes the entire agent. The guest can request signatures from any key the agent makes available, not just a key for this project.
 - Sharing [Claude settings](../reference/configuration.md#ssh-and-tool-sharing) mounts the entire `~/.claude/settings.json` file read-only. The guest can read secrets in the file, and hooks can run commands.
-- Sharing [Claude project history](../reference/configuration.md#claude-project-history) gives the guest read-write access to the project's entire history directory, not just one conversation. Guest edits and deletions affect the Mac and survive disk removal.
+- Sharing [Claude project history](../reference/configuration.md#claude-project-history) gives the guest read-write access to the project's entire history directory, not just one conversation. Guest edits and deletions affect your Mac immediately and survive disk removal.
 
 ## Network and trust
 
-Each VM starts without Apple Container's default network. A guest helper sends traffic over a private `container exec` stream to a gateway on the Mac. A gateway startup failure stops the launch instead of falling back to the default network.
+Each VM starts without Apple Container's default network. A guest helper sends traffic over a private `container exec` stream to a gateway on your Mac. If the gateway fails to start, `sbx` stops the launch instead of falling back to Apple Container's default network.
 
 Three separate decisions affect an outbound HTTPS request:
 
-1. **Name lookup.** With `network.default: deny`, allow `192.168.127.1` to use gateway DNS. A successful lookup doesn't grant access to the addresses it returns.
-2. **Connection.** The gateway filters IPv4 TCP and UDP by [exact destination address](../reference/configuration.md#outbound-network-rules). It [checks the Mac's interface addresses](../reference/configuration.md#built-in-exclusions) before forwarding TCP SYN packets and UDP datagrams, not when opening a socket. This doesn't guarantee the Mac is unreachable. Other reachable private networks are allowed by default.
-3. **Certificate verification.** [Host CA trust](../reference/configuration.md#host-ca-trust) adds eligible public roots to a separate guest image variant. It can't fix DNS failures or refused connections. Clients that use their own trust stores may need separate configuration.
+1. **Name lookup.** With `network.default: deny`, allow `192.168.127.1` to use gateway DNS. A successful lookup doesn't grant access to the IP addresses it returns.
+2. **Connection.** The gateway filters IPv4 TCP and UDP by [exact destination address](../reference/configuration.md#outbound-network-rules). It [checks your Mac's interface addresses](../reference/configuration.md#built-in-exclusions) before forwarding TCP SYN packets and UDP datagrams, not when opening a socket. This doesn't guarantee your Mac is unreachable, and other reachable private networks are allowed by default.
+3. **Certificate verification.** [Host CA trust](../reference/configuration.md#host-ca-trust) adds eligible public roots to a separate guest image variant. It can't fix DNS failures or refused connections, and clients that use their own trust stores may need separate configuration.
 
-Session policies don't restrict image builds, including first-use builds. Only the [packaged agent download steps](../how-tos/build-an-image.md#how-builds-use-host-cas) receive eligible roots as a temporary build secret.
+Session network policies don't restrict image builds, including automatic first-use builds. Only the [packaged agent download steps](../how-tos/build-an-image.md#how-builds-use-host-cas) receive eligible roots as a temporary build secret.
 
-Inbound access is separate. No port opens on the Mac by default. [Publishing a port](../../README.md#reach-a-development-server-from-your-mac) exposes a listening guest service on Mac loopback to any local client. `Monitoring` means the launcher is watching for a service, not that the port is open.
+Inbound access is separate. `sbx` doesn't open any ports on your Mac by default. [Publishing a port](../../README.md#reach-a-development-server-from-your-mac) exposes a listening guest service on Mac loopback (`127.0.0.1`) to any local client. Seeing `Monitoring` means `sbx` is watching for a service, not that the port is open.
 
 ## Disposable guests and host defaults
 
-`-e` changes the guest disk's lifetime. It doesn't disable sharing. `--no-config` skips home shares, Git defaults, host trust, and configured settings **including outbound rules**. The gateway's [built-in exclusions](../reference/configuration.md#built-in-exclusions) still apply. Neither option makes the project read-only.
+`-e` (or `--ephemeral`) starts a fresh VM and tries to discard it on exit, rather than reusing a persistent disk. It doesn't disable shared Mac files or configured settings. By contrast, `--no-config` skips shared Mac home files, Git defaults, host CA trust, and configured settings—**including outbound network rules**—while the gateway's [built-in exclusions](../reference/configuration.md#built-in-exclusions) still apply. Neither option makes `/workspace` read-only.
 
 Before changing a running project, check [when each setting takes effect](../reference/setting-lifetimes.md).
