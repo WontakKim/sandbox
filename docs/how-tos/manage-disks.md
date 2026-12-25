@@ -40,7 +40,7 @@ If ownership or request delivery is uncertain, don't edit records, delete locks,
 
 ## Reopen a retained disk
 
-A stopped VM with `0` sessions isn't necessarily reusable. The current CLI can't reopen `legacy` or `legacy=NAME` disks. For other disks, check for [trust or share changes](#replace-a-disk-safely) before launching.
+A stopped VM with `0` sessions isn't necessarily reusable. The current CLI can't reopen disks marked `legacy` or `legacy=NAME`. It also can't start or join VMs that use Apple's old default network. For other disks, check for [trust or share changes](#replace-a-disk-safely) before launching.
 
 Use the image name and workspace from `sbx ls` in place of `IMAGE` and `DIRECTORY`. Naming the image explicitly avoids selecting a different disk if `default_image` has changed.
 
