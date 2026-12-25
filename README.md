@@ -1,20 +1,23 @@
 # sbx
 
-Run Bash, Claude Code, or Codex in a Linux ARM64 VM while you edit the same project on your Mac. Open a second terminal to run tests alongside a server. When the last session exits normally, the VM stops. Persistent sessions reuse the disk for the same project, image, and configuration mode (with or without `--no-config`).
+Run Bash, Claude Code, or Codex inside a Linux ARM64 VM while you edit the same project on your Mac. You can open a second terminal in the same VM to run tests alongside a dev server. When the last session exits normally, the VM stops.
 
-**The guest can change your original files.** `sbx` mounts the project read-write at `/workspace`, including `.git`, `.env`, and project settings. Even a disposable VM can edit or delete those files. Removing the VM doesn't undo those changes.
+**The guest can change your original files.** `sbx` mounts your project read-write at `/workspace`, including `.git`, `.env`, and project settings. Even a disposable VM can edit or delete those files, and removing the VM doesn't undo those changes.
 
-[Installation](#installation) · [Quick start](#quick-start) · [Usage](#usage) · [Documentation](#documentation)
+- [Installation](#installation)
+- [Quick start](#quick-start)
+- [Usage](#usage)
+- [Documentation](#documentation)
 
 ## Requirements
 
 - An Apple Silicon Mac running macOS 26 or later.
-- [Apple Container](https://github.com/apple/container/releases) **1.8.0**. Image builds, including automatic first-use builds, require this version.
-- Internet access for the first image downloads.
+- [Apple Container](https://github.com/apple/container/releases) **1.8.0**, which is required for image builds (including automatic first-use builds).
+- Internet access for initial image downloads.
 
 ## Installation
 
-**This guide describes the current checkout.** Homebrew stable v0.1.2 reads TOML and ignores `config.yaml`, **including network restrictions**. It has no `--no-config` or automatic host CA import. Without configured defaults, `sbx -e .` on that release opens a **root shell** in stock Ubuntu.
+**This guide describes the current Git checkout, not the published Homebrew release.** Homebrew stable v0.1.2 uses an older TOML configuration format and ignores `config.yaml`, **including network restrictions**. It also lacks `--no-config` and automatic host CA import. Without configured defaults, `sbx -e .` on that release opens a **root shell** in stock Ubuntu.
 
 | Goal | Installation |
 | --- | --- |
@@ -22,63 +25,100 @@ Run Bash, Claude Code, or Codex in a Linux ARM64 VM while you edit the same proj
 | Run uncommitted changes | [Run from a checkout with `uv`](docs/how-tos/install.md#run-from-a-checkout). |
 | Use the published version | [Install Homebrew stable](docs/how-tos/install.md#install-homebrew-stable) and follow the instructions for that version. |
 
-For the local build, use Homebrew 7 and select Xcode 26 or later. If you already have `sbx` installed, [check how to switch installations](docs/how-tos/install.md#before-you-switch) first. Homebrew supplies Python 3.14, Go for the build, and Container, but **doesn't pin Container to 1.8.0**.
+To build locally, use Homebrew 7 and have Xcode 26 or later selected. If you already have `sbx` installed, [check how to switch installations](docs/how-tos/install.md#before-you-switch) first. Homebrew installs Python 3.14, Go (for the build), and Container, but **doesn't pin Container to 1.8.0**.
 
-From the root of a trusted `sbx` checkout, review the committed `main` branch and its [formula](Formula/sbx.rb). Keep this checkout outside the project you share. Check that the `local/sbx` tap name is unused. These commands create a local tap from committed files only, trust its formula, and preview the install:
+Before installing from a trusted `sbx` checkout:
 
-```sh
-git clone --origin source --branch main --single-branch "file://$PWD" "$(brew --repository)/Library/Taps/local/homebrew-sbx" &&
-  brew trust --formula local/sbx/sbx &&
-  brew install --dry-run --HEAD local/sbx/sbx
-```
+- Review the committed `main` branch and its [formula](Formula/sbx.rb).
+- Keep the checkout outside any project you plan to share.
+- Confirm that the `local/sbx` tap name is unused.
 
-If the plan would install an incompatible Container version, stop and [use `uv` with matching helpers](docs/how-tos/install.md#run-from-a-checkout) instead. Otherwise, install and check the result:
+Run each step separately. If a command fails, stop and resolve the error before continuing.
 
-```sh
-brew install --HEAD local/sbx/sbx
-container --version
-sbx images
-```
+1. **Create the local tap** from the root of the `sbx` checkout. Only committed files from `main` are included.
 
-Check for Container `1.8.0` and `ubuntu`, `claude`, and `codex` with source `packaged`. [Image status](docs/how-tos/build-an-image.md#check-the-image-inventory) can be `not built` or `unknown` before the first launch.
+   ```sh
+   git clone \
+     --origin source \
+     --branch main \
+     --single-branch \
+     "file://$PWD" \
+     "$(brew --repository)/Library/Taps/local/homebrew-sbx"
+   ```
+
+2. **Trust the formula** you reviewed.
+
+   ```sh
+   brew trust --formula local/sbx/sbx
+   ```
+
+3. **Preview the installation** to check which dependencies Homebrew would install.
+
+   ```sh
+   brew install --dry-run --HEAD local/sbx/sbx
+   ```
+
+   If the dry run would install an incompatible Container version, stop and [use `uv` with matching helpers](docs/how-tos/install.md#run-from-a-checkout) instead.
+
+4. **Install `sbx`** from the local tap.
+
+   ```sh
+   brew install --HEAD local/sbx/sbx
+   ```
+
+5. **Check the Container version.** Expect `1.8.0`.
+
+   ```sh
+   container --version
+   ```
+
+6. **List the available images.** Look for `ubuntu`, `claude`, and `codex` with source `packaged`.
+
+   ```sh
+   sbx images
+   ```
+
+   The [image status](docs/how-tos/build-an-image.md#check-the-image-inventory) may show `not built` or `unknown` before the first launch.
 
 ## Quick start
 
-Choose an existing project without secrets. Replace `~/Projects/example` with its path. Don't share `~/.sandbox`, its contents, or any directory containing it, including your home. Keep the launcher checkout, its `.venv`, and helper binaries outside the workspace. Otherwise the guest could change code your Mac runs later.
+Choose an existing project without secrets, and replace `~/Projects/example` below with its path. Never share `~/.sandbox`, anything inside it, or any parent directory containing it (including your home directory). Keep the `sbx` checkout, its `.venv`, and helper binaries outside the workspace; placing them inside would let the guest modify launcher or helper code that your Mac runs later.
 
-Before launching, review [what the guest can access](docs/explanations/host-access.md). Even without a configuration file, the guest can read selected host files and may see your Git name and email. Eligible Mac root certificates can authorize TLS connections. If you're upgrading, [migrate any TOML defaults](docs/reference/configuration.md#migrate-from-toml) and [check your retained disks](docs/how-tos/manage-disks.md#replace-a-disk-safely) first.
+Before launching, review [what the guest can access](docs/explanations/host-access.md). Even without a configuration file, the guest can read selected host files, may see your Git name and email, and can trust eligible Mac root certificates for TLS connections.
 
-1. **On the Mac**, open an Ubuntu shell. The first launch may start Container services, install a kernel, and build images. [Session network rules](docs/reference/configuration.md#outbound-network-rules) don't restrict builds.
+If you're upgrading from an earlier version, [migrate any TOML defaults](docs/reference/configuration.md#migrate-from-toml) and [check your retained disks](docs/how-tos/manage-disks.md#replace-a-disk-safely) before starting a session.
+
+1. **On the Mac**, open an Ubuntu shell. The first launch may start Container services, install a kernel, and build images; [session network rules](docs/reference/configuration.md#outbound-network-rules) don't restrict image builds.
 
    ```sh
    sbx ubuntu ~/Projects/example
    ```
 
-2. **In the guest**, check the working directory and user, then exit:
+2. **In the guest**, check the working directory and user:
 
    ```sh
    pwd
    id -un
-   exit
    ```
 
-   Expect `/workspace`, then `sandbox`. After `exit`, you're back on the Mac.
+   Expect `/workspace` from `pwd` and `sandbox` from `id -un`. Run `exit` to return to your Mac.
 
-3. **On the Mac**, run `sbx ls`. If this was the only session, expect `stopped` and `0` sessions for your project. Repeat the launch command to open a new shell on the same disk.
+3. **On the Mac**, run `sbx ls`. If this was the only session, expect `stopped` and `0` sessions for your project. Run the launch command again whenever you want to open a new shell on the same disk.
 
 ## Usage
 
 ### Choose a command
 
 ```text
-sbx [IMAGE] [-e | --ephemeral] [--no-config] [--publish PORT] DIRECTORY
+sbx [IMAGE] [-e | --ephemeral] [--no-config]
+    [--publish PORT] DIRECTORY
 ```
 
-An explicit image overrides [`default_image`](docs/reference/configuration.md#defaults-and-precedence). If neither is set, you get managed Ubuntu. A missing packaged image can build on first use. [Build custom images](docs/how-tos/build-an-image.md) explicitly.
+Passing an `IMAGE` argument overrides [`default_image`](docs/reference/configuration.md#defaults-and-precedence); if neither is set, `sbx` uses its managed Ubuntu image. If a packaged image isn't built yet, `sbx` can build it on first use. [Custom images](docs/how-tos/build-an-image.md) must be built explicitly.
 
-Here `.` means the project, **not the launcher checkout**. With `uv`, run `uv run --locked sbx` from the checkout and pass the project's path instead of `.`.
+**`--no-config` skips configured network restrictions**, as well as files shared from your Mac home directory, Git defaults, and host CA trust. [Built-in network exclusions](docs/reference/configuration.md#built-in-exclusions) still apply, and neither `--no-config` nor `-e` makes the workspace read-only.
 
-**`--no-config` skips configured network restrictions** as well as home shares, Git defaults, and host trust. [Built-in network exclusions](docs/reference/configuration.md#built-in-exclusions) still apply. Neither `--no-config` nor `-e` makes the workspace read-only.
+In the examples below, `.` refers to your project directory, **not the `sbx` checkout**. If you run with `uv`, invoke `uv run --locked sbx` from the `sbx` checkout and pass your project's path instead of `.`.
 
 | Command | Result |
 | --- | --- |
@@ -88,34 +128,67 @@ Here `.` means the project, **not the launcher checkout**. With `uv`, run `uv ru
 | `sbx --no-config .` | Use a separate persistent Ubuntu disk, even with an empty config file. |
 | `sbx --no-config -e .` | Start a disposable Ubuntu VM without host defaults. |
 
-Use `sbx ./ls` or `sbx -- ls` for a directory named like a command, and `sbx -- -e` for a directory named `-e`. Run `sbx --help` for other commands. Agent sign-in and authenticated API calls haven't been verified end to end.
+Note that coding-agent sign-in and authenticated API calls haven't been verified end to end.
+
+For directory names that collide with a subcommand or flag, use `sbx ./ls` or `sbx -- ls` (for a directory named `ls`), and `sbx -- -e` (for a directory named `-e`). Run `sbx --help` to see other commands.
 
 ### Keep a project sandbox
 
-Run the same persistent launch command in two terminals to share a VM, including its guest home, credentials, and services. Each terminal starts a new process, not a resumed conversation. [Try it with two shells](docs/tutorials/two-terminals.md).
+By default, `sbx` keeps a persistent disk for each combination of project, image, and configuration mode (with or without `--no-config`). Run the same command without `-e` or `--ephemeral` in two terminals to share one VM, including its guest home directory, credentials, and running services. Each terminal starts a new process rather than resuming an existing conversation. [Try it with two shells](docs/tutorials/two-terminals.md).
 
-- `Reused` means you joined a running VM. `Detached` means another session still uses it.
-- `Stopped` means the last confirmed exit stopped the VM **and its background jobs**. Guest files remain on disk.
-- `Removed` means the disposable guest was removed. Container services and caches can remain on the Mac.
+Depending on what happens when a session starts or exits, your terminal may show one of these progress labels:
 
-Run `sbx ls` on the Mac to [inspect or manage a disk](docs/how-tos/manage-disks.md). If `SESSIONS` shows `?`, don't assume the VM is idle. [Check whether recovery is safe](docs/how-tos/recover-a-session.md).
+- `Reused`: You joined an already running VM.
+- `Detached`: Your session exited, while another session is still using the VM.
+- `Stopped`: The last confirmed exit stopped the VM **and its background jobs**; guest files remain on disk.
+- `Removed`: The disposable VM was removed, though Container services and caches can remain on the Mac.
+
+Run `sbx ls` on the Mac to [inspect or manage a disk](docs/how-tos/manage-disks.md). If `SESSIONS` shows `?`, don't assume the VM is idle—[check whether recovery is safe](docs/how-tos/recover-a-session.md) first.
 
 ### Reach a development server from your Mac
 
-No host ports open by default. `--publish` forwards a guest TCP port to the same port on `127.0.0.1` on the Mac. **Any local client can connect, and any process in that VM can serve the port.**
+`sbx` doesn't open any host ports by default. `--publish` forwards a guest TCP port to the same port on `127.0.0.1` on your Mac. **Any local client on the Mac can connect, and any process in that VM can serve the port.**
 
-`Monitoring` doesn't mean forwarding is active. If the Mac port is busy, `sbx` warns and retries without replacing the existing service. **Don't open the URL yet.** Your browser could send cookies to the wrong service.
+Seeing `Monitoring` next to a published port only means `sbx` is watching for a service—not that forwarding is active. If the Mac port is already in use, `sbx` warns and retries without replacing the existing service. **Don't open `http://127.0.0.1:<PORT>` yet**, because your browser could send cookies to the wrong local service.
 
-1. On the Mac, run `sbx ubuntu --publish 3000 ~/Projects/example`.
-2. In the guest, start your HTTP server on port `3000`, bound to localhost or a wildcard address.
-3. In another Mac terminal, run `lsof -nP -iTCP:3000 -sTCP:LISTEN`. For the `127.0.0.1:3000` listener, run `ps -p PID -o tty,command` with the listed PID. Check that it belongs to your `sbx` launch, which may appear as a Python process. If you can't confirm that, wait and check again or choose another port for both the server and `--publish`.
-4. Check the response without browser cookies: `curl -q --noproxy '*' --max-time 5 http://127.0.0.1:3000/`. Only open `http://127.0.0.1:3000/` in your browser if you recognize your application's response.
+1. **On the Mac**, launch a session with port forwarding:
 
-These checks help catch port conflicts, but they don't authenticate the service. Another process can imitate the response or take the port after you check. If forwarding stops or restarts, repeat steps 3 and 4 before opening or reloading the URL.
+   ```sh
+   sbx ubuntu --publish 3000 ~/Projects/example
+   ```
 
-Use ports `1024`–`65535`. Repeat the option for more ports, for example `--publish 3000 --publish 5173`. You can add forwarding by joining a running sandbox. Closing the requesting terminal ends its forwarding, even if the VM keeps running.
+2. **In the guest**, start your HTTP server on port `3000`, bound to localhost or a wildcard address.
 
-The guest needs `/usr/bin/perl` with `Socket`, `IO::Handle`, and `IO::Select`. A startup failure can prevent launch. If monitoring fails later, the shell continues without forwarding. Blocked writes can time out. A client that closes its sending side has up to 10 seconds to receive the remaining response.
+3. **In another Mac terminal**, list the process listening on port `3000`:
+
+   ```sh
+   lsof -nP -iTCP:3000 -sTCP:LISTEN
+   ```
+
+4. **On the Mac**, verify that the `127.0.0.1:3000` listener belongs to your `sbx` launch (which may appear as a Python process) by substituting its PID:
+
+   ```sh
+   ps -p PID -o tty,command
+   ```
+
+   If you can't confirm ownership, wait and check again, or choose another port for both the server and `--publish`.
+
+5. **On the Mac**, inspect the response without sending browser cookies:
+
+   ```sh
+   curl -q \
+     --noproxy '*' \
+     --max-time 5 \
+     http://127.0.0.1:3000/
+   ```
+
+   Open `http://127.0.0.1:3000/` in your browser only if you recognize your application's response.
+
+These checks help catch port conflicts, but they don't authenticate the service: another process can imitate the response or take the port after you check. If forwarding stops or restarts, repeat steps 3 through 5 before opening or reloading the URL.
+
+Choose ports in the range `1024`–`65535`, and repeat the flag to forward multiple ports (for example, `--publish 3000 --publish 5173`). You can also add forwarding when joining a running sandbox. If you close the terminal that added forwarding, forwarding stops even if the VM keeps running.
+
+Port forwarding requires `/usr/bin/perl` in the guest with the `Socket`, `IO::Handle`, and `IO::Select` modules. If port forwarding fails to start, launch can fail. If monitoring fails later, your shell continues without forwarding. Over a forwarded connection, blocked writes can time out, and a client that closes its sending side has up to 10 seconds to receive the remaining response.
 
 ## Documentation
 
