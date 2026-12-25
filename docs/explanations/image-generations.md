@@ -4,7 +4,7 @@ An **image** supplies the starting filesystem and command for a new guest disk. 
 
 ## A rebuild in practice
 
-Suppose you open a Codex sandbox, exit, and then build a newer Codex image. The two launches below use the same project but select different builds:
+Suppose you exit a persistent Codex sandbox and rebuild the image. If the verified image identity changes, these launches use different builds for the same project:
 
 | Launch | Build used |
 | --- | --- |
