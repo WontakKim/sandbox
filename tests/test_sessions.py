@@ -848,9 +848,13 @@ class SessionTests(unittest.TestCase):
                      ".claude/agents/test.md", ".claude/skills/write/SKILL.md", ".claude/.credentials.json",
                      ".codex/AGENTS.md", ".agents/skills/lint/SKILL.md", ".codex/auth.json"):
             self.share_file(path)
+        self.build_studio(["/opt/tools/claude"])
+        claude_files = [known, ".claude/CLAUDE.md"]
+        claude_directories = [".claude/rules", ".claude/agents", ".claude/skills/write"]
         for image, files, directories in (
             ("ubuntu", [known], []),
-            ("claude", [known, ".claude/CLAUDE.md"], [".claude/rules", ".claude/agents", ".claude/skills/write"]),
+            ("claude", claude_files, claude_directories),
+            ("studio", claude_files, claude_directories),
             ("codex", [known, ".codex/AGENTS.md"], [".agents/skills/lint"]),
         ):
             with self.subTest(image=image):
