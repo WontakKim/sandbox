@@ -11,7 +11,7 @@ Suppose you exit a persistent Codex sandbox and rebuild the image. If the verifi
 | Reopen the persistent sandbox | The original generation and command recorded for that disk. |
 | Start a disposable sandbox with `-e` | The current verified build for the selected settings. |
 
-The verified identity includes the digests of the image index, manifest, and filesystem layers, plus the startup command. If the rebuild produces the **same** identity, `sbx` can reuse the current generation.
+The verified identity includes the digests of the image index, manifest, and filesystem layers, plus the startup command. If the rebuilt ordinary image has the **same** identity, `sbx` reuses its current generation.
 
 The disposable VM still has write access to the same Mac project. Use a separate copy for independent edits. To adopt a different build permanently, [test it and save guest files before replacing the disk](../how-tos/manage-disks.md#replace-a-disk-safely).
 
