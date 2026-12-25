@@ -30,6 +30,8 @@ If the error is about trust, shares, or a changed network policy, [check the rel
 
 ## 2. Confirm the stop
 
+Recovery requires a running VM, at least one recorded uncertain session, and no live session leases.
+
 Confirmation requires a terminal (TTY) on stdin. Keep stderr attached to the terminal so you can see the preview and prompt. If you can't verify the target, don't confirm.
 
 ```sh
@@ -38,7 +40,7 @@ sbx stop --recover ID
 
 Check the preview. Type the **full ID** shown at the prompt only if it identifies the intended disk. A short ID isn't enough to confirm.
 
-The launcher rechecks the target and requires a running VM, no live session leases, and a matching guest start marker for each uncertain session. A marker indicates delivery, not completion. Other processes running as the guest user can interfere with markers. See [why an exit can be uncertain](../explanations/session-lifecycle.md#why-an-exit-can-be-uncertain).
+After you confirm, the launcher rechecks the target and verifies that each uncertain session has a matching guest start marker. A marker indicates delivery, not completion. Other processes running as the guest user can interfere with markers. See [why an exit can be uncertain](../explanations/session-lifecycle.md#why-an-exit-can-be-uncertain).
 
 ## 3. Verify the result
 

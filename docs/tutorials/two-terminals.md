@@ -27,6 +27,8 @@ pwd
 
 Expect `/tmp`. In C, run `sbx ls`. Find the `ubuntu` row for your project and note its ID. It should show `running` and `1` session.
 
+If `SESSIONS` shows `?` at any step, [check for an uncertain session](../how-tos/recover-a-session.md) before continuing.
+
 ## 2. Join from another terminal
 
 In Mac terminal B, run the same launch command:
@@ -60,4 +62,4 @@ Compare your observations in C with the full sequence:
 
 When you're done, run `exit` in A to stop the VM again.
 
-If the count is `?` instead of a number, [check for an uncertain session](../how-tos/recover-a-session.md). To understand why both shells shared one disk, see [How sessions share a VM](../explanations/session-lifecycle.md).
+To understand why both shells shared one disk, see [How sessions share a VM](../explanations/session-lifecycle.md).
