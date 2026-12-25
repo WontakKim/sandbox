@@ -1,12 +1,18 @@
 # Inspect and build local images
 
-Build a custom image to add tools without changing a packaged recipe. This example adds Java 21 to Codex and keeps Codex as the startup command. If you only need Bash, Claude Code, or Codex, [launch the packaged image](../../README.md#choose-a-command) directly. Missing packaged images can build on first use.
+Build a custom image when you want to add tools without changing a packaged recipe. The walkthrough below adds Java 21 to Codex while keeping Codex as the startup command. If you only need Bash, Claude Code, or Codex, [launch the packaged image](../../README.md#choose-a-command) directly instead—`sbx` can build missing packaged images automatically on first use.
 
-Use the [current CLI and matching helpers](install.md) on your Mac with Apple Container 1.8.0. When running from source, use `uv run --locked sbx` in place of `sbx` from the trusted checkout root.
+Before you start, make sure you are running the [current CLI and matching helpers](install.md) on your Mac with Apple Container 1.8.0. If you run with `uv` from a trusted `sbx` checkout instead of an installed binary, replace `sbx` with `uv run --locked sbx` from the root of the `sbx` checkout.
 
 ## Check the image inventory
 
-Run `sbx images`. It checks definitions and ordinary local tags without starting Container, downloading images, or changing state. For example:
+List your local image definitions and ordinary tags without starting Container, downloading images, or changing state:
+
+```sh
+sbx images
+```
+
+Example output:
 
 ```text
 NAME    SOURCE    STATUS
@@ -15,74 +21,136 @@ claude  packaged  not built
 codex   packaged  not built
 ```
 
-`packaged` identifies a built-in recipe, `user` a local recipe, and `recorded` a build record without a recipe. A wide terminal also shows the Linux ARM64 image size in decimal units and the age from its configuration, not the download date. `-` means no tag and `?` means unavailable or ambiguous metadata.
+The `SOURCE` column shows where each entry comes from:
 
-| `STATUS` | What to do |
+- `packaged`: A built-in recipe shipped with `sbx`.
+- `user`: A local recipe in `~/.sandbox/images/`.
+- `recorded`: A build record that no longer has a matching recipe.
+
+In a wide terminal, `sbx images` also shows the Linux ARM64 image size (in decimal units) and the age recorded in its image configuration rather than its download date. In those columns, `-` means no tag exists, and `?` means the metadata is unavailable or ambiguous.
+
+| `STATUS` | Meaning and next step |
 | --- | --- |
-| `built` | The `sbx/<name>:latest` tag exists. Don't assume that proves ownership, freshness, or launchability. |
-| `not built` | No ordinary tag or record exists. Launch a packaged image or explicitly build a custom one. |
-| `missing` | The recorded tag is gone. Check the local images. `sbx` won't silently rebuild a missing recorded tag. |
-| `pending` | Publication or use as a parent hasn't been confirmed. Don't retag images or delete state to bypass the check. |
-| `unknown` | The lookup failed. Read the warning and check Container availability. |
+| `built` | The `sbx/<name>:latest` tag exists. This does not prove ownership, freshness, or launchability. |
+| `not built` | No ordinary tag or build record exists. Launch a packaged image to build it on first use, or build a custom image explicitly. |
+| `missing` | The recorded tag is gone. Inspect your local images; `sbx` will not silently rebuild a missing recorded tag. |
+| `pending` | Publication or use as a parent has not been confirmed. Do not retag images or delete state to bypass the check. |
+| `unknown` | The lookup failed. Read the warning and check whether Apple Container is available. |
 
-Invalid recipes or records can cause a nonzero exit without hiding other valid entries. Generation tags and host CA variants don't count toward `built`. A missing generation can block a launch even when `:latest` exists. See [why the inventories differ](../explanations/image-generations.md#why-the-inventories-differ).
+If any recipe or record is invalid, `sbx images` prints a diagnostic and exits nonzero, while still showing valid entries. Generation tags and host CA variants do not count toward `built`, so a missing generation can still block a launch even when `:latest` is present. For details, see [why the inventories differ](../explanations/image-generations.md#why-the-inventories-differ).
 
 ## Add Java to Codex
 
-**Use only trusted recipes.** Builds run in a separate VM with a privileged builder, no host mounts, and no SSH forwarding. The private cache can retain copied files and certificates. Keep credentials out of the image directory. [Session network rules](../reference/configuration.md#outbound-network-rules) don't restrict builds.
+**Use only trusted recipes.** Builds run in a separate VM with a privileged builder, no host mounts, and no SSH forwarding. [Session network rules](../reference/configuration.md#outbound-network-rules) do not restrict builds, and the private build cache can retain copied files and certificates, so keep credentials out of the image directory.
 
-1. Create `~/.sandbox/images/codex-java/`. You must own the inputs and each directory from `~/.sandbox` down. Don't allow links, special files, or group or other write access.
-2. Save this recipe as `Containerfile` in that directory:
+1. **Create the image directory.** You must own every input file and each directory from `~/.sandbox` down, with no links, special files, or group or other write access.
+
+   ```sh
+   mkdir -p ~/.sandbox/images/codex-java
+   ```
+
+2. **Save the recipe** as `~/.sandbox/images/codex-java/Containerfile`:
 
    ```dockerfile
    FROM sbx/codex:latest
    USER root
-   RUN apt-get update && apt-get install -y --no-install-recommends openjdk-21-jdk \
+   RUN apt-get update \
+       && apt-get install -y --no-install-recommends openjdk-21-jdk \
        && rm -rf /var/lib/apt/lists/*
    USER sandbox
    RUN javac -version 2>&1 | grep -E '^javac 21([.]|$)'
    ```
 
-3. Run `sbx images`. Expect `codex-java` with source `user`. Run `sbx build codex-java`. The last `RUN` checks the compiler as `sandbox`. It fails unless `javac -version` reports Java 21.
-4. Use a test project without secrets. **A disposable VM can still change the Mac project.** `-e` also keeps the configured [SSH and Codex shares](../reference/configuration.md#ssh-and-tool-sharing). Review them before launching. Replace `~/Projects/example` with the test project's path and run `sbx -e codex-java ~/Projects/example`. Expect Codex, not a Bash prompt: the image inherits the Codex command.
-5. To keep a disk, exit and run `sbx codex-java ~/Projects/example` without `-e`. If you already have a disk for this image and project, it keeps its original build. [Test the new build and back up guest files before replacing that disk](manage-disks.md#replace-a-disk-safely).
+3. **Confirm that `sbx` detects the recipe.** Expect `codex-java` with source `user`.
+
+   ```sh
+   sbx images
+   ```
+
+4. **Build the image.** The final `RUN` instruction checks the compiler as `sandbox` and fails the build unless `javac -version` reports Java 21.
+
+   ```sh
+   sbx build codex-java
+   ```
+
+5. **Test the image in a disposable VM.** Choose a test project without secrets, and replace `~/Projects/example` with its path. **A disposable VM still has write access to the Mac project**, and `-e` keeps your configured [SSH and Codex shares](../reference/configuration.md#ssh-and-tool-sharing)—review those shares before launching.
+
+   ```sh
+   sbx -e codex-java ~/Projects/example
+   ```
+
+   Expect Codex rather than a Bash prompt, because the image inherits the Codex startup command.
+
+6. **Start a persistent session** when you are ready to keep a disk. Exit the disposable VM and run the command without `-e`:
+
+   ```sh
+   sbx codex-java ~/Projects/example
+   ```
+
+   If a disk already exists for this image and project, it keeps its original build. [Test the new build and back up guest files before replacing that disk](manage-disks.md#replace-a-disk-safely).
 
 ## Choose a parent
 
-Run `sbx build --help` for the build options. `sbx build IMAGE` always builds the named image, not `default_image`. Only missing packaged parents build automatically. For a user parent such as `sbx/dev:latest`, run `sbx build dev --no-config` first to build the ordinary parent without host trust. Build the child with the settings you intend to use at launch.
+`sbx build IMAGE` always builds the image you name, not `default_image`. Run `sbx build --help` to see the available build options.
 
-Rebuild parents before children after recipe changes. For example, to refresh older packaged images for OpenSSH or writable tool directories, run `sbx build ubuntu` first, then `sbx build claude` or `sbx build codex` as needed.
+`sbx` builds only missing **packaged** parents automatically. If a custom recipe builds on a **user** parent such as `sbx/dev:latest`, build the ordinary parent without host trust first:
+
+```sh
+sbx build dev --no-config
+```
+
+Then build the child image with the settings you intend to use at launch.
+
+When a parent recipe changes, rebuild the parent before its children. For example, to refresh older packaged images for OpenSSH or writable tool directories, rebuild `ubuntu` first:
+
+```sh
+sbx build ubuntu
+```
+
+Then run `sbx build claude` or `sbx build codex` as needed.
 
 ## Recipe requirements
 
-Use `~/.sandbox/images/NAME/Containerfile`. Choose 1–63 lowercase ASCII letters, digits, and internal hyphens for `NAME`. Built-in names, `images`, `profiles`, `build`, `ls`, `shell`, `stop`, `rm`, and the `sbx-` prefix are reserved.
+Place each custom recipe at `~/.sandbox/images/NAME/Containerfile`. For `NAME`, use 1–63 lowercase ASCII letters, digits, and internal hyphens. Built-in image names, `images`, `profiles`, `build`, `ls`, `shell`, `stop`, `rm`, and any name starting with `sbx-` are reserved.
 
-Use plain ASCII and uppercase instructions. Start with one literal `FROM`, such as `ubuntu:24.04` or `sbx/<name>:latest`. The supported subset is:
+Write the recipe in plain ASCII with uppercase instructions, starting with a single literal `FROM` line such as `ubuntu:24.04` or `sbx/<name>:latest`. Only the following instructions are supported:
 
 | Instruction | Accepted form |
 | --- | --- |
-| `RUN` | Shell command. Continue a line with a trailing `\` and an indented `&&` command as above. |
-| `USER` | `root` or `sandbox`. Finish as `sandbox`. |
+| `RUN` | A shell command. To split a command across lines, end a line with `\` and start the next line with an indented `&&` command, as in the example above. |
+| `USER` | `root` or `sandbox`. The recipe must finish as `sandbox`. |
 | `ENV` | A single simple assignment, such as `ENV MODE=dev`. |
-| `CMD` | An argument list such as `CMD ["/bin/bash"]`. Omit it to inherit the parent's command. |
-| `COPY` | One regular file, as in `COPY tools/config /opt/tools/config`. The installed file has mode `0644`. |
+| `CMD` | A JSON argument list, such as `CMD ["/bin/bash"]`. Omit `CMD` to inherit the parent image's startup command. |
+| `COPY` | One regular file, such as `COPY tools/config /opt/tools/config`. The installed file receives mode `0644`. |
 
-Only the validated recipe and selected files from its directory enter the build context. Hidden paths, globs, external sources, parser directives, extra stages, and build mounts aren't supported.
+Only the validated recipe and the files named by its `COPY` instructions enter the build context. Hidden paths, globs, external sources, parser directives, extra build stages, and build mounts are not supported.
 
-The result must be a Linux ARM64 image with `HOME=/home/sandbox`, writable `/tmp`, an absolute `PATH`, and no `ENTRYPOINT`. Keep the executable and search path outside `/workspace`. Supply Ubuntu-compatible Bash, coreutils (including `/usr/bin/sleep`), and `/usr/bin/setpriv`. Metadata checks don't prove the program works.
+The built image must meet these runtime requirements:
+
+- Linux ARM64 architecture with `HOME=/home/sandbox`, a writable `/tmp`, an absolute `PATH`, and no `ENTRYPOINT`.
+- Startup executable and every `PATH` directory located outside `/workspace`.
+- Ubuntu-compatible Bash, coreutils (including `/usr/bin/sleep`), and `/usr/bin/setpriv`.
+
+Passing metadata verification does not prove that the startup program works.
 
 ## How builds use host CAs
 
-With [host trust](../reference/configuration.md#host-ca-trust) enabled, only the pinned Claude Code and Codex download steps receive eligible roots as a temporary build secret. They still verify TLS and SHA-256. This also applies when building a missing packaged parent. Ubuntu and user recipes don't receive this secret.
+When [host trust](../reference/configuration.md#host-ca-trust) is enabled, only the pinned Claude Code and Codex download steps receive eligible Mac root certificates as a temporary build secret, and those steps still verify TLS and SHA-256. The same applies when `sbx` automatically builds a missing packaged parent. Ubuntu and user recipes never receive this secret.
 
-A separate variant adds certificates to the selected image, not its parents. Installing those certificates doesn't change the ordinary `:latest` tag. Custom images need `update-ca-certificates` and OpenSSL for this step. Clients that ignore the system trust store may need separate configuration.
+When host trust is enabled and eligible Mac root certificates are present, `sbx` builds a separate host CA variant on top of the selected image rather than its parents so those certificates are available at runtime. Installing those certificates leaves the ordinary `:latest` tag unchanged. Custom images must include `update-ca-certificates` and OpenSSL for this step, and clients that ignore the system trust store may still need separate configuration.
 
-If a new VM needs a host CA variant that hasn't been built for your custom image, `sbx images` can still show `built` for the ordinary tag. Rerun `sbx build codex-java` with the intended launch settings, substituting your image name for `codex-java`. This doesn't update an existing disk.
+Because `sbx images` reports only ordinary tags, it can show `built` even when a new VM needs a host CA variant that has not been built for your custom image. Rebuild the image with the settings you plan to use at launch (substituting your image name for `codex-java`):
+
+```sh
+sbx build codex-java
+```
+
+Rebuilding creates the matching variant for new VMs without changing any existing disk.
 
 ## Build progress and interruptions
 
-The builder runs one build at a time and shares a private cache per `~/.sandbox`. It uses Apple's pinned 0.13.3 builder shim, not the shared `container build` VM. Build steps use the gateway. Apple Container may contact registries. Allow DNS, HTTP for Ubuntu packages, and HTTPS for agent downloads. `sbx` doesn't push images.
+`sbx` runs one build at a time with a private cache per `~/.sandbox`, using Apple's pinned 0.13.3 builder shim instead of the shared `container build` VM. Build steps reach the network through the gateway, and Apple Container may contact image registries directly. Allow DNS, HTTP for Ubuntu packages, and HTTPS for agent downloads; `sbx` never pushes images.
 
-Progress goes to stderr. `REUSED` means a verified image or identical output was reused. Redirect stderr from `sbx build` for a numbered log. Automatic builds show progress only in a terminal. If a build or verification fails, the launch stops instead of falling back to stock Bash.
+Build progress is written to stderr, where `REUSED` means `sbx` reused an existing verified image or an identical build output. Redirect stderr from `sbx build` if you want a numbered log. Automatic first-use builds display progress only when attached to a terminal. If a build or verification step fails, `sbx` stops the launch rather than falling back to stock Bash.
 
-A killed build may leave its builder running. Check the exact ID, ownership, and active builds before stopping one. Never remove containers by prefix, edit `~/.sandbox/state/builder.json`, or prune generation tags to clear an error.
+If a build is killed, its builder container can remain running. Before stopping a leftover builder, confirm its exact ID, ownership, and that no build is active. Never remove containers by prefix, edit `~/.sandbox/state/builder.json`, or prune generation tags to clear an error.
