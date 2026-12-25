@@ -145,7 +145,17 @@ The helper uses guest root for network setup. Interactive commands run as `sandb
 
 ### Run from a checkout
 
-[Install the helpers](#install-the-helpers) from this checkout unless matching versions are already first on `PATH`. In the stable v0.1.2 release, `sbx-builder` rejects the `host-cas` command for host CA import and `sbx-network` rejects the `--policy` flag for configured network rules. With [uv](https://docs.astral.sh/uv/) and Python 3.11+, run `uv run sbx .` from the checkout to use the Python source. `uv tool install .` installs only the Python CLI; use `uv tool install --reinstall .` to refresh that copy after edits.
+[Install the helpers](#install-the-helpers) from this checkout unless matching versions are already first on `PATH`. In the stable v0.1.2 release, `sbx-builder` rejects the `host-cas` command for host CA import and `sbx-network` rejects the `--policy` flag for configured network rules. With [uv](https://docs.astral.sh/uv/) and Python 3.11+, you can run the Python source directly.
+
+**Share a separate project directory, not the `sbx` checkout.** Keep the Python launcher, `pyproject.toml`, `.venv` and the helper binaries outside the writable workspace. Otherwise, the guest can change code that runs on your Mac the next time you launch `sbx`.
+
+From the root of the trusted `sbx` checkout, replace `~/Projects/example` with an existing project directory:
+
+```sh
+uv run sbx ~/Projects/example
+```
+
+`uv tool install .` installs only the Python CLI; use `uv tool install --reinstall .` to refresh that copy after edits.
 
 Run the CLI tests without launching VMs: `uv run python -m unittest discover -s tests -v`.
 
