@@ -2220,19 +2220,34 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(self.calls("delete"), [])
 
     def test_failed_preview_does_not_consume_consent_or_remove_the_disk(self):
-        self.assertEqual(self.cli(self.workspace), 0)
+        self.assertEqual(self.cli("ubuntu", self.workspace), 0)
         name = self.calls("start")[0][1]
         for failure in (BrokenPipeError("disconnected"), None):
             answer = io.StringIO(name + "\n")
-            with (
-                self.subTest(failure=failure), patch("sys.argv", ["sbx", "rm", name]),
-                patch("sys.stdin", answer), patch.object(answer, "isatty", return_value=True),
-                redirect_stderr(io.StringIO()) as errors, patch.object(errors, "isatty", return_value=True),
-                patch.object(errors, "write", side_effect=failure, return_value=0), self.assertRaises(SystemExit),
-            ):
-                sbx.main()
-            self.assertEqual(answer.tell(), 0)
-            self.assertEqual(self.calls("delete"), [])
+            errors = io.StringIO()
+            write = errors.write
+            has_preview_failed = False
+
+            def fail_preview(text):
+                nonlocal has_preview_failed
+                if has_preview_failed or "ubuntu" not in text:
+                    return write(text)
+                has_preview_failed = True
+                if failure is not None:
+                    raise failure
+                return 0
+
+            with self.subTest(failure=failure):
+                with (
+                    patch("sys.argv", ["sbx", "rm", name]), patch("sys.stdin", answer),
+                    patch.object(answer, "isatty", return_value=True), redirect_stderr(errors),
+                    patch.object(errors, "isatty", return_value=True), patch.object(errors, "write", fail_preview),
+                    self.assertRaises(SystemExit),
+                ):
+                    sbx.main()
+                self.assertTrue(has_preview_failed)
+                self.assertEqual(answer.tell(), 0)
+                self.assertEqual(self.calls("delete"), [])
 
     def test_incomplete_confirmation_does_not_read_consent(self):
         self.assertEqual(self.cli(self.workspace), 0)
