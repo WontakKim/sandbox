@@ -22,7 +22,7 @@ Your [Git name and email](../../README.md#choose-a-git-identity) identify commit
 
 - [SSH agent forwarding](../../README.md#control-ssh-and-tool-sharing) exposes the entire agent. The guest can request signatures from any key the agent makes available, not just a key for this project.
 - Sharing [Claude settings](../../README.md#control-ssh-and-tool-sharing) mounts the entire `~/.claude/settings.json` file read-only. The guest can read secrets in the file, and hooks can run commands.
-- [Claude project history](../../README.md#share-claude-project-history) is shared read-write. Guest edits and deletions affect the Mac and survive disk removal.
+- Sharing [Claude project history](../../README.md#share-claude-project-history) gives the guest read-write access to the project's entire history directory, not just one conversation. Guest edits and deletions affect the Mac and survive disk removal.
 
 ## Network and trust
 
