@@ -254,17 +254,25 @@ if arguments[0] == os.environ.get("FAIL_ACTION"):
             failure.exception.code, "sbx: install Apple Container: https://github.com/apple/container/releases",
         )
 
-    def test_failed_stderr_flush_does_not_replace_the_launch_failure(self):
+    def test_failed_stderr_flush_preserves_image_inventory_after_a_warning(self):
+        flush_attempts = []
+
+        def fail_flush():
+            flush_attempts.append(errors.getvalue())
+            raise OSError("disconnected")
+
         with (
             patch.dict(os.environ, HOME=str(self.home), PATH=str(self.home), NO_COLOR="1"),
             patch("sys.stderr", io.StringIO()) as errors, patch.object(errors, "isatty", return_value=True),
-            patch.object(errors, "flush", side_effect=OSError("disconnected")),
-            patch("sys.argv", ["sbx", "ls"]), self.assertRaises(SystemExit) as failure,
+            patch.object(errors, "flush", fail_flush), patch("sys.stdout", io.StringIO()) as output,
+            patch("sys.argv", ["sbx", "images"]),
         ):
-            sbx.main()
-        self.assertIn("ERROR: container not found on PATH", failure.exception.code)
+            self.assertEqual(sbx.main(), 0)
+        self.assertIn("WARNING:", "".join(flush_attempts))
+        self.assertRegex(output.getvalue(), r"ubuntu\s+packaged\s+unknown")
 
     def test_missing_tools_report_container_on_stderr_only(self):
+        self.assertIn(b"ERROR: container not found on PATH", self.cli("ls", NO_COLOR="1"))
         legacy = b"sbx: install Apple Container: https://github.com/apple/container/releases\n"
         self.assertEqual(self.cli(".", is_stderr_tty=False, FORCE_COLOR="1"), legacy)
         colored = self.cli(".")
