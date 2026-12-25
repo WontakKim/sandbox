@@ -1,78 +1,146 @@
 # Inspect and manage sandbox disks
 
-Use `sbx ls` on the Mac to find a persistent sandbox before stopping its VM, discarding its guest files, or moving to a new build. A **stop** keeps the disk. **Removal permanently deletes the guest disk**, including installed tools and saved logins. Neither operation rolls back edits to the Mac workspace or other writable host mounts.
+Use `sbx ls` on your Mac to inspect persistent sandboxes before stopping a VM, discarding guest files, or moving to a new image build. Stopping a VM keeps its guest disk intact, whereas **removing a disk permanently deletes its guest filesystem**, including installed tools and saved logins. Neither operation rolls back edits already made to your Mac workspace or other writable host mounts.
 
-Use the [current CLI](install.md). If you're running from source, replace `sbx` with `uv run --locked sbx` from the trusted launcher checkout.
+Use the [current CLI](install.md) on your Mac. If you're running from a source checkout, replace `sbx` with `uv run --locked sbx` and run commands from the trusted `sbx` checkout root.
 
 ## Identify the disk
 
-Run `sbx ls`. Match the image, workspace, and `TRUST` column, not just the project name. Different [launch settings can select different disks](../explanations/session-lifecycle.md#disk-selection) for the same directory.
+On your Mac, list your persistent disks:
+
+```sh
+sbx ls
+```
+
+Match the `IMAGE`, `WORKSPACE`, and `TRUST` columns rather than the project name alone, because different [launch settings select different disks](../explanations/session-lifecycle.md#disk-selection) for the same directory.
 
 | `TRUST` | Meaning |
 | --- | --- |
-| `host` | Host CA import is enabled, even if no roots qualify. |
+| `host` | Host CA import is enabled, even if no Mac roots qualify. |
 | `off` | Configuration is enabled with `trust_host_cas: false`. |
 | `bare` | The disk was created with `--no-config`. |
-| `legacy` or `legacy=NAME` | The disk predates the move from profiles to host trust. You can manage it by ID, but new launches don't resume it. |
+| `legacy` or `legacy=NAME` | The disk predates the move from profiles to host trust. You can still manage it by ID, but new launches won't resume it. |
 
-Use the displayed `ID` in place of `ID` below. In a terminal, `sbx` normally shows the first 12 lowercase hexadecimal digits after `sbx-p-`. If they also identify another disk, even a removed one, use the full ID.
+Substitute the `ID` from `sbx ls` for `ID` in the commands below. In a terminal, `sbx ls` shows a short ID—the first 12 lowercase hexadecimal digits after `sbx-p-`—whenever it is unique. If another disk shares those 12 digits, even a removed disk, `sbx` displays and requires the full ID instead.
 
-For scripts, redirect or pipe `sbx ls`. Each row contains the full ID, image, trust mode, `rw`, state, session count or `unknown`, JSON-quoted workspace, and any notices. A missing VM appears as `unknown` in this output. The CLI checks stdout and stderr separately. `NO_COLOR=1` disables styling without turning off terminal layout or live progress.
+For scripts, redirect or pipe `sbx ls`. Each line prints the full ID, image, trust mode, workspace access (`rw`), state, session count (or `unknown`), JSON-quoted workspace path, and any notices. In redirected output, a missing VM appears as `unknown` rather than `missing`. `sbx` checks stdout and stderr separately, and setting `NO_COLOR=1` disables color styling without turning off terminal table layout or live progress.
 
 ## Decide what to do
 
-Read `STATE` before `SESSIONS`. The count covers recorded sessions, not background jobs. `stop` and `rm` may start Container services or install a missing kernel before checking the disk. They don't need valid launch defaults, the original directory, or an available image tag.
+Read `STATE` before `SESSIONS`. The session count tracks only recorded `sbx` sessions, not background jobs running inside the VM. Note that `sbx stop` and `sbx rm` may start Apple Container services or install a missing kernel before inspecting the disk, though neither command requires valid launch defaults, the original project directory, or an available image tag.
 
 | What you see | Next action |
 | --- | --- |
-| `unknown` or `missing` under `STATE` | Don't attempt recovery. Check Container availability and the diagnostic from `sbx ls`. |
-| `unresolved-create`, `unresolved-start`, `unresolved-stop`, or `unresolved-delete` | Stop here. A request may still take effect. Preserve `~/.sandbox/state` and seek operator assistance. Confirmation can't cancel the request. |
-| `running` with one or more sessions | Exit the shells normally. The last confirmed exit stops the VM, including background jobs. |
-| `running` with `0` sessions | [Stop the VM](#stop-an-idle-vm) if its jobs can end. |
+| `unknown` or `missing` under `STATE` | Don't attempt recovery. Check Apple Container availability and the diagnostic from `sbx ls`. |
+| `unresolved-create`, `unresolved-start`, `unresolved-stop`, or `unresolved-delete` | Stop here. A pending request may still take effect, and confirmation can't cancel it. Preserve `~/.sandbox/state` and seek operator assistance. |
+| `running` with one or more sessions | Exit the open guest shells normally. The last confirmed exit stops the VM, including background jobs. |
+| `running` with `0` sessions | [Stop the VM](#stop-an-idle-vm) if any background jobs can safely end. |
 | `?` under `SESSIONS` (`unknown` in redirected output) | Don't assume the VM is idle. [Check whether session recovery is safe](recover-a-session.md). |
-| `stopped` with `0` sessions | [Check whether you can reopen the disk](#reopen-a-retained-disk), or [remove it](#remove-a-stopped-disk) if you no longer need its contents. |
+| `stopped` with `0` sessions | [Check whether you can reopen the disk](#reopen-a-retained-disk), or [remove it](#remove-a-stopped-disk) if you no longer need its guest files. |
 
-If ownership or request delivery is uncertain, don't edit records, delete locks, or force removal. See [why an exit can be uncertain](../explanations/session-lifecycle.md#why-an-exit-can-be-uncertain).
+If VM ownership or request delivery is uncertain, don't edit state records, delete lock files, or force removal. See [why an exit can be uncertain](../explanations/session-lifecycle.md#why-an-exit-can-be-uncertain).
 
 ## Stop an idle VM
 
-**Stopping ends background jobs.** Wait for any work you need to finish. Run `sbx stop ID`, then `sbx ls`. Expect the same ID with `stopped` and `0` sessions. An active or uncertain session blocks a normal stop. Losing a terminal calls for a [separate recovery check](recover-a-session.md), not disk removal.
+**Stopping a VM ends any background jobs running inside it.** Wait for any work you need to finish before continuing.
+
+A normal stop works only when the VM has no active or uncertain sessions. If an active or uncertain session blocks `sbx stop`, close live shells normally or follow the [session recovery procedure](recover-a-session.md)—don't remove the disk.
+
+1. **On your Mac**, stop the idle VM:
+
+   ```sh
+   sbx stop ID
+   ```
+
+2. **On your Mac**, confirm the VM stopped:
+
+   ```sh
+   sbx ls
+   ```
+
+   Expect the same `ID` with `STATE` `stopped` and `SESSIONS` `0`.
 
 ## Reopen a retained disk
 
-A stopped VM with `0` sessions isn't necessarily reusable. The current CLI can't reopen disks marked `legacy` or `legacy=NAME`. It also can't start or join VMs that use Apple's old default network. For other disks, check for [trust or share changes](#replace-a-disk-safely) before launching.
+A `stopped` VM with `0` sessions isn't guaranteed to be reusable. The current CLI can't reopen disks marked `legacy` or `legacy=NAME`, and it can't start or join VMs created on Apple's old default network. For other disks, check for [trust or share changes](#replace-a-disk-safely) before launching.
 
-Use the image name and workspace from `sbx ls` in place of `IMAGE` and `DIRECTORY`. Naming the image explicitly avoids selecting a different disk if `default_image` has changed.
+Use the `IMAGE` from `sbx ls` and the full original project path in place of `IMAGE` and `DIRECTORY` below, quoting any path that contains spaces (don't copy a truncated or escaped `WORKSPACE` display directly). Naming the image explicitly avoids selecting a different disk if `default_image` has changed, and omitting `-e` avoids creating a separate disposable VM.
 
-- For `host` or `off`, run `sbx IMAGE DIRECTORY` with the original trust and share settings.
-- For `bare`, `--no-config` also skips configured network restrictions. If that's appropriate for this project, run `sbx --no-config IMAGE DIRECTORY`.
+- For a `host` or `off` disk, launch with your original trust and share settings on your Mac:
 
-Don't add `-e`: it creates a disposable VM. Run `sbx ls` in another Mac terminal and check that the original ID is `running`.
+  ```sh
+  sbx IMAGE DIRECTORY
+  ```
+
+- For a `bare` disk, **`--no-config` also skips configured network restrictions**. If that's appropriate for this project, launch on your Mac:
+
+  ```sh
+  sbx --no-config IMAGE DIRECTORY
+  ```
+
+While the guest shell stays open, run `sbx ls` in a **different Mac terminal** and confirm that the original `ID` now shows `STATE` `running`.
 
 ## Remove a stopped disk
 
-**Copy any guest files you need elsewhere while the disk is still accessible.** `sbx` has no disk export command. Removal requires a stopped VM with no active or uncertain sessions. It deletes the guest disk, not the project directory or image. Use a terminal for stdin and keep stderr attached so you can see the preview and prompt.
+**Copy any guest files you need to another location while the disk is still accessible.** `sbx` has no disk export command, and removal permanently deletes the guest disk (your Mac project directory and local images are not deleted).
 
-1. Run `sbx rm ID` on the Mac.
-2. Check the image, workspace, trust mode, and state in the preview. Type the **full ID** only if this is the disk you intend to delete. A short ID can't confirm removal.
-3. Run `sbx ls`. The removed disk should no longer appear.
+Removal requires a `stopped` VM with no active or uncertain sessions. Run the command with stdin attached to a terminal (TTY) and stderr visible in the terminal so you can inspect the preview and confirmation prompt.
+
+1. **On your Mac**, start disk removal:
+
+   ```sh
+   sbx rm ID
+   ```
+
+2. Check the image, workspace, trust mode, and state in the preview. Type the **full ID** only if it matches the disk you intend to delete; a short ID can't confirm removal.
+
+3. **On your Mac**, verify that the disk is gone:
+
+   ```sh
+   sbx ls
+   ```
+
+   The removed disk should no longer appear.
 
 ## Replace a disk safely
 
-Rebuilding an image doesn't upgrade a retained disk. Changes to trust or shares can block new sessions and restarts without revoking a running session's access. Stopping alone doesn't change the disk's certificates or mounts.
+Rebuilding an image doesn't upgrade an existing disk, and stopping a VM alone doesn't update its recorded certificates or host mounts. Changes to trust or share settings can block new sessions and restarts without revoking access for an already running session.
 
 | Notice or launch error | What to check first |
 | --- | --- |
-| `update` | Keep the [recorded build](../explanations/image-generations.md) or test the replacement with `-e`. |
-| `stale-trust` | Check `sbx-builder`, the configuration, and [host CA trust](../reference/configuration.md#host-ca-trust). The trust setting or roots changed, or verification failed. |
-| `stale shares` | Check [selected sources](../reference/configuration.md#ssh-and-tool-sharing), permissions, and the SSH agent socket. Replacing a file at the same path can change its identity. |
-| Network policy changed | Keep the disk. After background jobs finish, exit all sessions and check `sbx ls`. If the VM is still `running` with `0` sessions, [stop the idle VM](#stop-an-idle-vm). Once it shows `stopped` and `0`, [reopen the same disk](#reopen-a-retained-disk) to apply the new policy. |
+| `update` | Keep the [recorded build](../explanations/image-generations.md) or test the newer build in a disposable VM with `-e`. |
+| `stale-trust` | Check `sbx-builder`, your configuration, and [host CA trust](../reference/configuration.md#host-ca-trust). The trust setting or host roots changed, or verification failed. |
+| `stale shares` | Check [selected share sources](../reference/configuration.md#ssh-and-tool-sharing), file permissions, and the SSH agent socket. Replacing a file at the same path can change its identity. |
+| Network policy changed | Keep the disk. After background jobs finish, exit all sessions and check `sbx ls`. If the VM stays `running` with `0` sessions, [stop the idle VM](#stop-an-idle-vm). Once `sbx ls` shows `stopped` and `0`, [reopen the same disk](#reopen-a-retained-disk) to apply the new policy. |
 
-1. Correct any configuration or permission errors. If the original settings and sources are still appropriate, restore them and retry before replacing the disk. Before upgrading, save data from old profile-based disks and disks using Apple's old default network. The latter can't start or accept new sessions with the current CLI.
-2. **A test VM can still change the original project.** Use a separate copy for independent edits. For a `bare` disk, add `--no-config` to both build and launch commands. For a custom image, [build it](build-an-image.md) with the intended settings. Test with `sbx -e IMAGE DIRECTORY`, using the image name and test project's path.
-3. Back up guest files and check that the new VM works. If you can't retrieve important data, keep the old disk. Otherwise, stop the old VM and [remove the stopped disk](#remove-a-stopped-disk) by ID.
-4. Launch the intended image and project without `-e`. Check `sbx ls` for the new disk ID.
+`update` and `stale-trust` appear as notices in `sbx ls` (under `NOTES` on a terminal); `stale shares` and network policy errors appear when you launch.
+
+1. **Resolve configuration or permission issues first.** If your original settings and share sources are still appropriate, restore them and retry before replacing the disk. Before upgrading, back up any guest data you need from `legacy` profile-based disks and old-network disks while they are still accessible. The current CLI can't start or join disks that use profiles or Apple's old default network.
+
+2. **Test the replacement before deleting the old disk.** A disposable test VM (`-e`) still mounts your workspace read-write and can modify your original project files. Use a separate project copy as `TEST_DIRECTORY` if you need independent edits, and quote the path if it contains spaces. If you're replacing a custom image, [build it](build-an-image.md) first; pass `--no-config` to `sbx build` when replacing a `bare` disk.
+
+   - For a configured (`host` or `off`) disk, test on your Mac:
+
+     ```sh
+     sbx -e IMAGE TEST_DIRECTORY
+     ```
+
+   - For a `bare` disk, **`--no-config` also skips configured network restrictions**. If that's appropriate for the test copy, test on your Mac:
+
+     ```sh
+     sbx --no-config -e IMAGE TEST_DIRECTORY
+     ```
+
+3. **Back up guest files and remove the old disk.** Confirm that the replacement VM works and copy any guest files you need while the old disk is still accessible. If you can't retrieve important data, keep the old disk. Otherwise, stop the old VM if it is still running and [remove the stopped disk](#remove-a-stopped-disk) by ID.
+
+4. **Create the new persistent disk.** On your Mac, launch the intended image and full original project path without `-e` (with `--no-config` only if you want a `bare` disk). While that shell stays open, run `sbx ls` in a **different Mac terminal** to confirm the new disk ID.
 
 ## Check a disposable guest
 
-`sbx ls` tracks persistent disks only. If a disposable launch exits without confirmed cleanup, check `container list --all`. Verify ownership and the exact disposable ID before removing anything. Never use this route to delete a persistent `sbx-p-` disk.
+`sbx ls` tracks persistent disks only. If an ephemeral (`-e`) launch exits without confirmed cleanup, list all containers on your Mac:
+
+```sh
+container list --all
+```
+
+Verify ownership and the exact disposable container ID before removing anything. Never use `container` commands directly to delete a persistent `sbx-p-` disk.
