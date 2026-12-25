@@ -49,7 +49,10 @@ class Sbx < Formula
   def install
     ENV["PIP_NO_INDEX"] = "1"
     venv = virtualenv_create(libexec, "python3.14", system_site_packages: false)
-    venv.pip_install resources
+    # Homebrew infers the wheel filename only for universal wheels, not PyYAML's arm64 wheel.
+    resources.each do |wheel|
+      wheel.stage { venv.pip_install Pathname.pwd/wheel.downloader.basename }
+    end
     libexec.install "src/sbx"
     (bin/"sbx").write <<~PYTHON
       #!#{libexec}/bin/python -I
