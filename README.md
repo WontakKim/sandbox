@@ -109,24 +109,25 @@ If you're upgrading from an earlier version, [migrate any TOML defaults](docs/re
 
 ### Choose a command
 
+**The guest can modify your workspace.** Run the examples below from your project, **not the `sbx` checkout**. When launching from the checkout with `uv`, always pass your project's path explicitly, for example `uv run --locked sbx ~/Projects/example`.
+
 ```text
-sbx [IMAGE] [-e | --ephemeral] [--no-config]
-    [--publish PORT] DIRECTORY
+sbx [-e | --ephemeral] [--no-config] [--publish PORT] [[IMAGE] DIRECTORY]
 ```
+
+With no positional arguments, `sbx` uses the current directory (`.`), even with options such as `-e` or `--publish 3000`. A single positional argument names a directory: `sbx codex` looks for a directory named `codex`. To select an image, pass both the image and the directory, as in `sbx codex .`.
 
 Passing an `IMAGE` argument overrides [`default_image`](docs/reference/configuration.md#defaults-and-precedence); if neither is set, `sbx` uses its managed Ubuntu image. If a packaged image isn't built yet, `sbx` can build it on first use. [Custom images](docs/how-tos/build-an-image.md) must be built explicitly.
 
 **`--no-config` skips configured network restrictions**, as well as files shared from your Mac home directory, Git defaults, and host CA trust. [Built-in network exclusions](docs/reference/configuration.md#built-in-exclusions) still apply, and neither `--no-config` nor `-e` makes the workspace read-only.
 
-In the examples below, `.` refers to your project directory, **not the `sbx` checkout**. If you run with `uv`, invoke `uv run --locked sbx` from the `sbx` checkout and pass your project's path instead of `.`.
-
 | Command | Result |
 | --- | --- |
-| `sbx .` | Open a persistent session with your default image. |
+| `sbx` or `sbx .` | Open a persistent session with your default image. |
 | `sbx claude .` or `sbx codex .` | Start the selected coding agent on its own project disk. |
 | `sbx -e ubuntu .` | Start a separate VM with the configured shares and network rules. `sbx` tries to remove it on exit. |
 | `sbx --no-config .` | Use a separate persistent Ubuntu disk, even with an empty config file. |
-| `sbx --no-config -e .` | Start a disposable Ubuntu VM without host defaults. |
+| `sbx --no-config -e` | Start a disposable Ubuntu VM without host defaults. |
 
 Note that coding-agent sign-in and authenticated API calls haven't been verified end to end.
 

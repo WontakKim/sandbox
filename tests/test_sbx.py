@@ -370,7 +370,7 @@ class SandboxTests(unittest.TestCase):
     def test_rejects_non_directories_before_accessing_container(self):
         self.install_container()
         (self.root / "file").touch()
-        for path in ["", "missing", "file"]:
+        for path in ["", "missing", "file", "codex"]:
             with self.subTest(path=path):
                 result = self.launch(path)
                 self.assertNotEqual(result.returncode, 0)
@@ -458,9 +458,12 @@ class SandboxTests(unittest.TestCase):
         directory = self.workspace / "name:other,readonly=1"
         directory.mkdir()
         (self.root / "link").symlink_to(directory)
+        (self.root / "codex").symlink_to(directory)
         (self.root / "--ephemeral").symlink_to(directory)
         (self.root / "-e").symlink_to(directory)
-        for arguments in [("--ephemeral", "link"), ("--ephemeral", "--", "--ephemeral"), ("-e", "--", "-e")]:
+        for arguments in [
+            ("--ephemeral", "link"), ("-e", "codex"), ("--ephemeral", "--", "--ephemeral"), ("-e", "--", "-e"),
+        ]:
             with self.subTest(arguments=arguments):
                 result = self.launch(*arguments, CONTAINER_DEFAULT_PLATFORM="linux/amd64", GUEST_EXIT="37")
                 self.assertEqual(result.returncode, 37, result.stderr)
@@ -630,6 +633,12 @@ class SandboxTests(unittest.TestCase):
         self.assertNotIn("Traceback", result.stderr)
         self.assertFalse((self.home / ".sandbox").exists())
 
+    def test_ephemeral_without_a_directory_mounts_the_current_directory(self):
+        self.install_container()
+        result = self.launch("--ephemeral")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_workspace_mount(result, self.get_actions_after_status()[1:], self.root)
+
     def test_management_verbs_as_directories_require_an_escape(self):
         self.install_container()
         for verb in ("ls", "shell", "stop", "rm", "images", "profiles", "build"):
@@ -672,7 +681,7 @@ class SandboxTests(unittest.TestCase):
     def test_rejects_invalid_launch_arguments_before_accessing_container(self):
         self.install_container()
         for arguments in [
-            (), (".", "."), ("--ephemeral",), ("--ephemeral", ".", "."),
+            (".", "."), ("--ephemeral", ".", "."),
             ("--ephem", "."), (".", "--ephemeral=no"),
         ]:
             with self.subTest(arguments=arguments):

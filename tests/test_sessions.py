@@ -297,6 +297,12 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(self.cli("--ephemeral", self.workspace, "--publish", port), 0)
         self.wait_for_publication(port, False)
 
+    def test_no_arguments_use_the_current_workspace(self):
+        with chdir(self.workspace):
+            self.assertEqual(self.cli(), 0)
+        self.assertEqual(self.cli("ls"), 0)
+        self.assert_inventory_row(self.calls("start")[0][1], "stopped", 0)
+
     def test_default_image_resumes_named_disk(self):
         config = self.home / ".sandbox/config.yaml"
         config.parent.mkdir(mode=0o700)

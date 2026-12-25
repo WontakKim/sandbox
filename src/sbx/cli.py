@@ -138,9 +138,11 @@ def _run() -> int:
             prog="sbx", allow_abbrev=False,
             formatter_class=argparse.RawDescriptionHelpFormatter,
             description=(
-                "sbx DIRECTORY is now persistent by default. With no configuration it means\n"
-                "sbx ubuntu DIRECTORY. The last confirmed exit stops the VM, but its disk\n"
-                "can retain credentials. All modes share your writable checkout.\n\n"
+                "By default, sbx opens a persistent session in the current directory (.).\n"
+                "A single positional argument names a directory. To select an image,\n"
+                "use sbx IMAGE DIRECTORY.\n\n"
+                "The last confirmed exit stops the VM, but its disk can retain credentials.\n"
+                "All modes share your writable checkout.\n\n"
                 "By default, share ~/.ssh/known_hosts read-only. Claude and Codex also get\n"
                 "their instructions and skills, plus rules and agents for Claude, when present.\n"
                 "SSH agent forwarding is opt-in. Use --no-config to skip home directory\n"
@@ -158,7 +160,7 @@ def _run() -> int:
                 "  sbx stop --recover ID  Recover after launcher loss; may kill unseen jobs.\n"
                 "  sbx rm ID              Permanently discard a stopped disk.\n\n"
                 "Examples:\n"
-                "  sbx -e .               Open a disposable VM in the current directory.\n"
+                "  sbx -e                 Open a disposable VM in the current directory.\n"
                 "  sbx codex-java .       Run your own image after sbx build codex-java.\n\n"
                 "First-use builds need DNS and HTTP for Ubuntu, HTTPS for agent downloads."
             ),
@@ -173,8 +175,13 @@ def _run() -> int:
             help="serve a guest TCP port (1024–65535) on 127.0.0.1 until this terminal exits; "
                  "any local client can connect; repeat for more ports",
         )
-        parser.add_argument("image", nargs="?", help="ubuntu, claude, codex or a previously built user image")
-        parser.add_argument("directory")
+        parser.add_argument(
+            "target", nargs="?", default=".",
+            help="workspace directory (default: .) or image name if followed by a directory",
+        )
+        parser.add_argument(
+            "directory", nargs="?", help="workspace for ubuntu, claude, codex or a previously built user image",
+        )
         args = sys.argv[1:]
         # Python 3.11's intermixed parser drops -- before the first positional.
         if "--" in args:
@@ -183,11 +190,14 @@ def _run() -> int:
         options = parser.parse_intermixed_args(args)
         if options.ephemeral > 1:
             parser.error("specify --ephemeral only once")
-        directory = options.directory
-        if options.image is None and directory in MANAGEMENT_VERBS and sys.argv[-2:] != ["--", directory]:
+        if options.directory is None:
+            image, directory = None, options.target
+        else:
+            image, directory = options.target, options.directory
+        if image is None and directory in MANAGEMENT_VERBS and sys.argv[-2:] != ["--", directory]:
             parser.error(f"reserved command: {directory}; use ./{directory} for a directory")
         return launch(
-            directory, options.image, options.publish,
+            directory, image, options.publish,
             is_ephemeral=bool(options.ephemeral), use_config=options.use_config, on_error=parser.error,
         )
 
