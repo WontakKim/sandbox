@@ -2415,8 +2415,8 @@ class SessionTests(unittest.TestCase):
             self.assertTrue(os.path.samefile(competitor.fileno(), lock))
             with self.assertRaises(BlockingIOError):
                 fcntl.flock(competitor, fcntl.LOCK_SH | fcntl.LOCK_NB)
-            joining = self.process("ubuntu", self.workspace, WAIT="system", NAME="arrived")
-            self.wait_for(joining, "arrived").unlink()
+            joining = self.process("ubuntu", self.workspace, OBSERVE_PROJECT_LOCK=str(lock))
+            self.wait_for(joining, "contended")
             stopping.unlink()
             self.finish(leaving, 0)
             self.finish(joining, 0)

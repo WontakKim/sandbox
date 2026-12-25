@@ -1,6 +1,7 @@
 """Apple CLI boundary double shared by the in-process and competing launchers."""
 
 from contextlib import nullcontext
+import fcntl
 import getopt
 import json
 import os
@@ -339,9 +340,24 @@ def run_cli():
             tty.setraw(0)
             os.set_blocking(0, False)
 
+    project_lock = os.environ.get("OBSERVE_PROJECT_LOCK")
+    flock = fcntl.flock
+
+    def observe_contention(fd, operation):
+        # Signal a real conflict without turning a nonblocking request into a wait.
+        if os.path.samefile(fd, project_lock):
+            try:
+                return flock(fd, operation | fcntl.LOCK_NB)
+            except BlockingIOError:
+                (runtime.root / "contended").touch()
+                if operation & fcntl.LOCK_NB:
+                    raise
+        return flock(fd, operation)
+
     runtime.before = before
     missing_tool = os.environ.get("MISSING_TOOL")
     with (
+        patch("fcntl.flock", observe_contention) if project_lock else nullcontext(),
         patch("shutil.which", side_effect=lambda name: None if name == missing_tool else f"/fake/{name}"),
         patch("subprocess.run", side_effect=runtime), patch("subprocess.Popen", runtime.client),
     ):
