@@ -1,6 +1,8 @@
 # sbx
 
-**`sbx .` now keeps a project sandbox by default.** The last confirmed exit stops the VM, but the disk can retain credentials, installed tools and other guest files. With no [configured defaults](#set-local-defaults), `sbx DIRECTORY` means `sbx ubuntu DIRECTORY`. Use `sbx -e .` for a disposable VM with the same image selection. Both modes now default to managed Ubuntu, not a root shell in stock Ubuntu.
+This README describes the CLI, configuration keys and default permissions in **this source checkout**. **Homebrew stable v0.1.2** reads `~/.sandbox/config.toml` and ignores `~/.sandbox/config.yaml`, including [network restrictions](#restrict-outbound-traffic). Without configured defaults, `sbx -e .` on v0.1.2 opens a root shell in the stock Ubuntu guest.
+
+**`sbx .` keeps a project sandbox by default.** The last confirmed exit stops the VM, but the disk can retain credentials, installed tools and other guest files. With no [configured defaults](#set-local-defaults), `sbx DIRECTORY` means `sbx ubuntu DIRECTORY`. Use `sbx -e .` for a disposable VM with the same image selection. In this checkout, both modes default to the non-root `sandbox` user in managed Ubuntu.
 
 Each sandbox runs in a Linux ARM64 VM on an Apple Silicon Mac and starts in the directory shared at `/workspace`.
 
@@ -12,7 +14,7 @@ Each sandbox runs in a Linux ARM64 VM on an Apple Silicon Mac and starts in the 
 
 Use an Apple Silicon Mac with macOS 26 or later and Homebrew 7 on your `PATH`. Homebrew supplies `python@3.14` and `container` to run `sbx`. **Image builds, including first-use builds, require [Apple Container](https://github.com/apple/container/releases) 1.8.0 exactly.** Homebrew's `container` formula isn't pinned. Review dependency changes before installing or upgrading. If Homebrew would install a different version, use Container 1.8.0, [install the helpers manually](#install-the-helpers) and [run from a checkout](#run-from-a-checkout) instead.
 
-**Stable v0.1.2** still uses TOML and starts stock Ubuntu for an unconfigured `sbx -e .`. To use YAML, host CAs and `--no-config`, [run from a checkout](#run-from-a-checkout) and [migrate your defaults](#set-local-defaults) if you have a TOML file.
+**Stable v0.1.2** doesn't support YAML, automatic host CA import or `--no-config`. To use these features, [run from a checkout](#run-from-a-checkout) and [migrate your defaults](#set-local-defaults) if you have a TOML file.
 
 Choose one installation. A local `--HEAD` build and a release share the same `sbx` keg. Remove the previous installation before switching and check that nothing shadows `sbx`, `sbx-network` or `sbx-builder` on `PATH`.
 
@@ -102,6 +104,8 @@ If a run fails, inspect the tag and any draft or published release first. If no 
 If the release succeeded but branch rules or a new commit blocked the formula push, recover from a clean, trusted checkout of the source commit. Use Python 3.11+ and replace `COMMIT` with the full SHA from the run. Download the archive at the URL printed by `python3 -I scripts/bottle.py OWNER/REPO COMMIT source-url`. Run `python3 -I scripts/bottle.py OWNER/REPO COMMIT verify ARCHIVE ASSETS` with that file and a directory containing only the three release assets. Save the output **outside** the checkout, review it against current `main` and submit only the stable section of `Formula/sbx.rb` through the normal review process. Never overwrite a newer release.
 
 ## Run
+
+**These commands and defaults are for [this source checkout](#run-from-a-checkout).** Homebrew stable v0.1.2 reads `config.toml` and ignores YAML, including network restrictions. On that release, an unconfigured `sbx -e .` opens a root shell in the stock Ubuntu guest.
 
 Keep `container` on `PATH` and check that `container --version` reports 1.8.0. The first launch may start Container services, install the recommended Linux kernel if missing, and download images. These downloads need internet access; Container keeps its cache and services after you exit.
 
