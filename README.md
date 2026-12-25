@@ -154,6 +154,8 @@ No host ports open by default. `--publish` exposes a guest TCP service on the sa
 3. In another Mac terminal, run `lsof -nP -iTCP:3000 -sTCP:LISTEN`. For the `127.0.0.1:3000` listener, run `ps -p PID -o tty,command` with the listed PID. Check that it belongs to your `sbx` launch, which may appear as a Python process. If you can't confirm that, wait and check again or choose another port for both the server and `--publish`.
 4. Check the response without browser cookies: `curl -q --noproxy '*' --max-time 5 http://127.0.0.1:3000/`. Only open `http://127.0.0.1:3000/` in your browser if you recognize your application's response.
 
+If forwarding stops or restarts, another process may take the port. Repeat the listener and `curl` checks in steps 3 and 4 before opening or reloading the URL.
+
 Use ports `1024`–`65535`. Repeat the option for more ports, for example `--publish 3000 --publish 5173`. You can add forwarding by joining a running sandbox. Closing the requesting terminal ends its forwarding, even if another session keeps the VM running.
 
 The guest needs `/usr/bin/perl` with `Socket`, `IO::Handle`, and `IO::Select`. A startup failure can prevent launch. If monitoring fails later, the shell continues without forwarding. Blocked writes can time out. A client that closes its sending side has up to 10 seconds to receive the remaining response.
