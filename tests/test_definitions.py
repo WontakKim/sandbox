@@ -1,4 +1,4 @@
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout, suppress
 from functools import partial
 from io import StringIO
 import json
@@ -275,29 +275,28 @@ class DefinitionTests(unittest.TestCase):
 
     def test_copy_cannot_follow_a_link_swapped_in_at_open(self):
         directory = self.write_recipe("custom", b"FROM ubuntu\nCOPY input /dest\n").parent
-        (directory / "input").write_bytes(b"allowed")
-        (self.images.parent / "config.toml").write_bytes(b"private")
-        # Audit hooks are process-wide and cannot be removed.
-        probe = """
-from pathlib import Path
-import sys
-from sbx.image.definitions import load_definition
+        source = directory / "input"
+        source.write_bytes(b"allowed")
+        private = self.images.parent / "config.toml"
+        private.write_bytes(b"private")
+        private_info = private.stat()
+        allowed = load_definition("custom")
+        self.assertEqual(dict(allowed.files), {"input": b"allowed"})
+        original_open = os.open
+        opened = []
 
-source = Path('input')
-def swap(event, args):
-    if event == 'open' and isinstance(args[0], str) and Path(args[0]).name == source.name:
-        source.unlink()
-        source.symlink_to('../../config.toml')
+        def swap_at_open(path, *args, **kwargs):
+            if os.path.basename(path) == source.name:
+                source.unlink()
+                source.symlink_to(private)
+            fd = original_open(path, *args, **kwargs)
+            opened.append(os.fstat(fd))
+            return fd
 
-sys.addaudithook(swap)
-try:
-    captured = load_definition('custom')
-except (ValueError, OSError):
-    sys.exit(0 if source.is_symlink() else 1)
-sys.exit(1 if dict(captured.files)['input'] != b'allowed' else 0)
-"""
-        subprocess.run([sys.executable, "-I", "-c", probe], cwd=directory, check=True, timeout=5)
-        self.assertTrue((directory / "input").is_symlink())
+        with patch("os.open", swap_at_open), suppress(OSError, ValueError):
+            self.assertEqual(load_definition("custom").files, allowed.files)
+        self.assertTrue(source.is_symlink())
+        self.assertFalse(any(os.path.samestat(info, private_info) for info in opened), "COPY opened the private target")
 
     def test_inventory_reports_bad_recipe_and_keeps_good_entries(self):
         self.write_recipe("good")
