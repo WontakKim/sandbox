@@ -10,7 +10,7 @@ from ..image.selection import missing_build
 from ..runtime.container import container_executable, prepare_runtime
 from ..runtime.git import capture_git_user
 from ..runtime.process import install_signal_handlers, validate_environment
-from ..settings import BUILTIN_IMAGES, load_defaults
+from ..settings import BUILTIN_IMAGES, NetworkRequest, load_defaults
 from ..state import state_lock
 from . import ephemeral, persistent
 from .verification import recheck_workspace, resolve_workspace
@@ -38,11 +38,16 @@ def prepare_container(container: Path) -> None:
 
 
 def launch(
-    directory: str, image: str | None, ports: list[int],
+    directory: str, image: str | None, forward: list[int], reverse: list[int],
     *, is_ephemeral: bool, use_config: bool, on_error: Callable[[str], Never],
 ) -> int:
     workspace, identity = resolve_workspace(directory, on_error)
     defaults = get_defaults(use_config, on_error)
+    request = NetworkRequest(defaults.get("network"), forward, reverse)
+    try:
+        policy = request.gateway_policy()
+    except ValueError as error:
+        on_error(str(error))
     if image is None:
         image = defaults.get("default_image", "ubuntu")
     if image not in BUILTIN_IMAGES:
@@ -80,11 +85,13 @@ def launch(
     checked_workspace = partial(recheck_workspace, directory, workspace, identity, on_error)
     if is_ephemeral:
         return ephemeral.launch(
-            container, image, host_cas, checked_workspace, ports, on_error, defaults=defaults, use_config=use_config,
+            container, image, host_cas, checked_workspace, request.snapshot()["effective"], policy, on_error,
+            defaults=defaults, use_config=use_config,
         )
     try:
         return persistent.launch(
-            container, image, host_cas, identity, checked_workspace, ports, defaults=defaults, use_config=use_config,
+            container, image, host_cas, identity, checked_workspace, request, policy,
+            defaults=defaults, use_config=use_config,
         )
     except OSError as error:
         raise SystemExit(f"sbx: cannot launch container: {error}") from None

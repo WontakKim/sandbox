@@ -22,13 +22,16 @@ These settings apply to each new session you start, including when you join a ru
 | --- | --- |
 | [`env`](configuration.md#session-variables) | Overrides matching image `ENV` values for the new command. Existing processes keep their values. |
 | [`git.user`](configuration.md#git-identity) | Supplies Git defaults unless `GIT_CONFIG_SYSTEM` is set in `env` or the image. Guest global and repository settings can override these defaults. |
-| [`--publish PORT`](../../README.md#reach-a-development-server-from-your-mac) | Starts monitoring for the requesting terminal. Forwarding ends when that session exits, not when the last session in the VM exits. |
 
 For example, adding `MODE=debug` to `env` applies to a second shell you open in the same VM without changing the first shell. Pass only values you're willing to share with the guest. Guest processes can read, print, or save them.
 
 ## Running VM
 
-All sessions in a VM share one network gateway. Changing your [`network`](configuration.md#outbound-network-rules) policy blocks new joins without interrupting active sessions. Even reordering rules can block a join because `sbx` compares the encoded policies, not just the destinations they allow. Session network policies don't apply to image builds.
+All sessions share one gateway and the same [forward and reverse ports](configuration.md#tcp-ports). Forward monitoring and reverse access belong to the running VM, not to the terminal that requested them. Network settings don't apply to image builds.
+
+- **Joining:** Omit `-f` or `-r` to inherit the running list for that direction. If you supply ports, the whole list for that direction must match. The launch receipt on a terminal shows the effective ports, including inherited ones.
+- **Changing settings:** A change to configured ports or [outbound rules](configuration.md#outbound-network-rules) blocks new joins without interrupting active sessions. This includes reordering rules or changing a port list that a command-line flag overrides. A VM started by an older launcher without a full network record also needs to stop before you join with the new version.
+- **Starting again:** `sbx` uses current settings and flags, not the previous VM's ports. For example, `sbx -f 3000` followed by `sbx` in a second terminal shares port `3000`. Once the VM stops, a plain `sbx` doesn't forward `3000` unless it's configured.
 
 To start a VM gateway with the updated policy:
 

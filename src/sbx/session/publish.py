@@ -2,12 +2,16 @@ import asyncio
 from collections.abc import Callable
 from concurrent.futures import Future
 from contextlib import asynccontextmanager, contextmanager
+import fcntl
 from functools import partial
+import os
 from pathlib import Path
 import socket
 import struct
 import subprocess
+import sys
 import threading
+import time
 
 from ..diagnostics import write_diagnostic
 
@@ -164,13 +168,23 @@ async def read_report(reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     return reply[:-1].decode()
 
 
-async def serve(container: Path, name: str, ports: list[int]) -> None:
+def warn_conflict(port: int) -> None:
+    write_diagnostic(
+        f"sbx: cannot forward 127.0.0.1:{port}; check what owns the Mac port before connecting. "
+        "Free it for automatic retry or choose another port.", is_warning=True, start_new_line=True,
+    )
+
+
+async def serve(
+    container: Path, name: str, ports: list[int], *, on_report: Callable[[set[int]], None] | None = None,
+) -> None:
     listeners = {}
     warned = set()
     try:
         async with guest_stream(container, name, WATCH, "watch", *map(str, ports)) as (reader, writer):
             while True:
                 reply = await read_report(reader, writer, len(ports))
+                conflicts = set()
                 for port, state in zip(ports, reply):
                     if port in listeners:
                         family, server, clients = listeners[port]
@@ -188,11 +202,14 @@ async def serve(container: Path, name: str, ports: list[int]) -> None:
                                 partial(relay, container, name, state, port, clients), "127.0.0.1", port, reuse_address=False,
                             )
                             listeners[port] = state, server, clients
-                        except OSError as error:
-                            if port not in warned:
-                                write_diagnostic(f"sbx: cannot publish 127.0.0.1:{port}: {error}",
-                                                 is_warning=True, start_new_line=True)
-                                warned.add(port)
+                        except OSError:
+                            conflicts.add(port)
+                if on_report:
+                    on_report(conflicts)
+                else:
+                    for port in conflicts - warned:
+                        warn_conflict(port)
+                    warned = conflicts
                 await asyncio.sleep(0.5)
     finally:
         for _, server, _ in listeners.values():
@@ -200,7 +217,7 @@ async def serve(container: Path, name: str, ports: list[int]) -> None:
 
 
 @contextmanager
-def publish_ports(
+def forward_ports(
     container: Path, name: str, ports: list[int], *, on_monitoring: Callable[[list[int]], None] | None = None,
 ):
     if not ports:
@@ -220,12 +237,14 @@ def publish_ports(
         try:
             asyncio.run(watch())
         except OSError:
-            write_diagnostic(f"sbx: cannot publish ports for {name}", is_warning=True, start_new_line=True)
+            write_diagnostic(f"sbx: cannot forward ports for {name}", is_warning=True, start_new_line=True)
 
     worker = threading.Thread(target=run)
     try:
         try:
             worker.start()
+        except RuntimeError as error:
+            raise SystemExit(f"sbx: cannot start the port monitor for {name}: {error}") from None
         finally:
             if on_monitoring:
                 on_monitoring(ports if worker.is_alive() else [])
@@ -234,3 +253,95 @@ def publish_ports(
         stopped.set_result(None)
         if worker.ident is not None:
             worker.join()
+
+
+async def monitor_gateway(container: Path, name: str, ports: list[int]) -> None:
+    loop = asyncio.get_running_loop()
+    previous = None
+
+    def on_report(conflicts: set[int]) -> None:
+        # One byte per requested port keeps the lease bounded across service changes.
+        nonlocal previous
+        if conflicts != previous:
+            os.pwrite(1, bytes(port in conflicts for port in ports), 0)
+            previous = conflicts
+
+    monitor = asyncio.create_task(serve(container, name, ports, on_report=on_report))
+    # Only this gateway owns the write end of its READY pipe. On EOF,
+    # asyncio.run cancels and drains the monitor and any relay tasks.
+    disconnected = asyncio.Event()
+    loop.add_reader(0, disconnected.set)
+    try:
+        await asyncio.wait((monitor, asyncio.create_task(disconnected.wait())), return_when=asyncio.FIRST_COMPLETED)
+        if monitor.done():
+            monitor.result()
+    finally:
+        loop.remove_reader(0)
+
+
+def run_monitor() -> None:
+    container, name, *ports = sys.argv[1:]
+    asyncio.run(monitor_gateway(Path(container), name, list(map(int, ports))))
+
+
+def start_monitor(container: Path, name: str, ports: list[int], gateway: int, lease: int) -> None:
+    # The Homebrew package lives directly under libexec, outside site-packages.
+    program = (
+        "import sys; sys.path.insert(0, sys.argv.pop(1)); "
+        "from sbx.session.publish import run_monitor; run_monitor()"
+    )
+    worker = subprocess.Popen(
+        [sys.executable, "-I", "-c", program, Path(__file__).resolve().parents[2], container, name, *map(str, ports)],
+        stdin=gateway, stdout=lease, stderr=subprocess.DEVNULL, cwd="/", start_new_session=True,
+        env={"HOME": str(Path.home()), "PATH": "/usr/bin:/bin"},
+    )
+    try:
+        threading.Thread(target=worker.wait, daemon=True).start()
+    except RuntimeError as error:
+        worker.kill()
+        worker.wait()
+        raise SystemExit(f"sbx: cannot supervise the port monitor for {name}: {error}") from None
+    deadline = time.monotonic() + 5
+    while os.fstat(lease).st_size != len(ports):
+        if worker.poll() is not None or time.monotonic() >= deadline:
+            raise SystemExit(f"sbx: cannot start the port monitor for {name}; check guest Perl support")
+        time.sleep(0.02)
+
+
+@contextmanager
+def report_conflicts(lease: int, ports: list[int]):
+    stopped = threading.Event()
+
+    def get_conflicts() -> set[int]:
+        try:
+            fcntl.flock(lease, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            status = os.pread(lease, len(ports), 0)
+            return {port for port, busy in zip(ports, status) if busy}
+        fcntl.flock(lease, fcntl.LOCK_UN)
+        raise OSError("port monitor stopped; check the VM before connecting")
+
+    def report() -> None:
+        warned = set()
+        while not stopped.is_set():
+            try:
+                conflicts = get_conflicts()
+            except OSError as error:
+                write_diagnostic(f"sbx: cannot check forward status: {error}", is_warning=True, start_new_line=True)
+                return
+            for port in conflicts - warned:
+                warn_conflict(port)
+            warned = conflicts
+            stopped.wait(0.5)
+
+    reporter = threading.Thread(target=report)
+    try:
+        try:
+            reporter.start()
+        except RuntimeError as error:
+            raise SystemExit(f"sbx: cannot report port monitor status: {error}") from None
+        yield
+    finally:
+        stopped.set()
+        if reporter.ident is not None:
+            reporter.join()

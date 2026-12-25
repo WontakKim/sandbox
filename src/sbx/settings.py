@@ -1,5 +1,6 @@
 from collections.abc import Iterator
 from contextlib import contextmanager, ExitStack
+from dataclasses import dataclass
 from ipaddress import IPv4Address
 import json
 import os
@@ -68,6 +69,9 @@ class ConfigLoader(yaml.SafeLoader):
         node = super().compose_node(parent, index)
         if node.tag == "tag:yaml.org,2002:bool" and node.value not in ("true", "false"):
             raise yaml.YAMLError("expected true or false")
+        # PyYAML can interpret a port mapping such as 1024:1 as a base-60 integer.
+        if node.tag == "tag:yaml.org,2002:int" and not re.fullmatch(r"0|[1-9][0-9]*", node.value):
+            raise yaml.YAMLError("expected a decimal integer")
         return node
 
     def construct_mapping(self, node, deep=False):
@@ -84,9 +88,9 @@ class ConfigLoader(yaml.SafeLoader):
         return {} if node is None else self.construct_document(node)
 
 
-def encode_network_policy(policy: object) -> bytes:
-    if not isinstance(policy, dict) or policy.keys() - {"default", "rules"}:
-        raise ValueError("expected a network mapping with only default and rules")
+def parse_network(policy: object) -> dict:
+    if not isinstance(policy, dict) or policy.keys() - {"default", "rules", "forward", "reverse"}:
+        raise ValueError("expected a network mapping with only default, rules, forward and reverse")
     default = policy.get("default", "allow")
     if default not in ("allow", "deny"):
         raise ValueError("expected allow or deny for network.default")
@@ -112,10 +116,45 @@ def encode_network_policy(policy: object) -> bytes:
         if target in seen:
             raise ValueError(f"network rule {index}: destination already matched by an earlier rule")
         seen.add(target)
-    data = json.dumps({"default": default, "rules": rules}, separators=(",", ":")).encode()
+    network = {"default": default, "rules": rules}
+    for direction in ("forward", "reverse"):
+        ports = policy.get(direction, [])
+        if not isinstance(ports, list) or any(type(port) is not int or not 1024 <= port <= 65535 for port in ports):
+            raise ValueError(f"network.{direction}: expected a list of integer TCP ports from 1024 to 65535")
+        network[direction] = sorted(set(ports))
+    return network
+
+
+def encode_network_policy(network: dict) -> bytes:
+    policy = {"default": network["default"], "rules": network["rules"]}
+    if network["reverse"]:
+        policy["reverse"] = network["reverse"]
+    data = json.dumps(policy, separators=(",", ":")).encode()
     if len(data) > 64 * 1024:
         raise ValueError("network policy exceeds 64 KiB as JSON")
     return data
+
+
+@dataclass(frozen=True)
+class NetworkRequest:
+    source: dict | None
+    forward: list[int]
+    reverse: list[int]
+
+    def snapshot(self, running: dict | None = None) -> dict:
+        source = self.source or parse_network({})
+        inherited = running["effective"] if running else source
+        effective = {
+            **source,
+            "forward": sorted(set(self.forward)) if self.forward else inherited["forward"],
+            "reverse": sorted(set(self.reverse)) if self.reverse else inherited["reverse"],
+        }
+        return {"source": self.source, "effective": effective}
+
+    def gateway_policy(self) -> bytes | None:
+        if self.source is None and not self.reverse:
+            return None
+        return encode_network_policy(self.snapshot()["effective"])
 
 
 def parse_environment(entries: object) -> dict[str, str | None]:
@@ -147,7 +186,8 @@ def parse_defaults(data: bytes) -> dict:
         raise ValueError(f"expected a mapping with only {', '.join(fields)}")
     validate_share_settings(defaults)
     if "network" in defaults:
-        defaults["network"] = encode_network_policy(defaults["network"])
+        defaults["network"] = parse_network(defaults["network"])
+        encode_network_policy(defaults["network"])
     if "trust_host_cas" in defaults and not isinstance(defaults["trust_host_cas"], bool):
         raise ValueError("expected true or false for trust_host_cas")
     if "default_image" in defaults:

@@ -152,6 +152,10 @@ def _run() -> int:
                 "their instructions and skills, plus rules and agents for Claude, when present.\n"
                 "SSH agent forwarding is opt-in. Use --no-config to skip home directory\n"
                 "shares, Git defaults and host trust, not the writable checkout.\n\n"
+                "Port settings apply to every session until the VM stops. Repeated flags\n"
+                "replace the configured list for that direction. When joining, omitted\n"
+                "directions inherit the running ports. --no-config skips configured ports\n"
+                "and outbound rules, not explicit flags.\n\n"
                 "A command-line image overrides default_image. If neither is set,\n"
                 "both launch modes use managed Ubuntu."
             ),
@@ -177,9 +181,14 @@ def _run() -> int:
             help="use a disposable VM with the same image selection as a persistent launch",
         )
         parser.add_argument(
-            "--publish", action="append", type=parse_port, metavar="PORT", default=[],
-            help="serve a guest TCP port (1024–65535) on 127.0.0.1 until this terminal exits; "
+            "--forward", "-f", action="append", type=parse_port, metavar="PORT", default=[],
+            help="serve a guest TCP port (1024–65535) on Mac 127.0.0.1; "
                  "any local client can connect; repeat for more ports",
+        )
+        parser.add_argument(
+            "--reverse", "-r", action="append", type=parse_port, metavar="PORT", default=[],
+            help="let any guest process reach a Mac 127.0.0.1 TCP port (1024–65535) via host.sbx, "
+                 "even under outbound deny; repeat for more ports",
         )
         parser.add_argument(
             "target", nargs="?", default=".",
@@ -203,7 +212,7 @@ def _run() -> int:
         if image is None and directory in MANAGEMENT_VERBS and sys.argv[-2:] != ["--", directory]:
             parser.error(f"reserved command: {directory}; use ./{directory} for a directory")
         return launch(
-            directory, image, options.publish,
+            directory, image, options.forward, options.reverse,
             is_ephemeral=bool(options.ephemeral), use_config=options.use_config, on_error=parser.error,
         )
 

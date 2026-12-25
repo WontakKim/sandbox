@@ -10,22 +10,23 @@ from ..runtime.container import Instance, cleanup_disposable, run_transition
 from ..runtime.network import network_executable, start_network
 from ..runtime.process import prepare_guest_exec, read_terminal, run_interactive
 from ..state import state_lock
-from .publish import publish_ports
+from .publish import forward_ports
 from .shares import require_shares
 from .verification import verify_created_generation
 
 
 def launch(
     container: Path, image: str, host_cas: HostCAs | None, checked_workspace: Callable[[], Path],
-    ports: list[int], on_error: Callable[[str], Never], *, defaults: dict, use_config: bool,
+    effective: dict, policy: bytes | None, on_error: Callable[[str], Never], *, defaults: dict, use_config: bool,
 ) -> int:
+    ports = effective["forward"]
     instance = None
     helper = None
     try:
         terminal = read_terminal()
         network = network_executable()
         sandbox = f"Sandbox  {image}"
-        with Lifecycle("Running", is_ephemeral=True, has_ports=bool(ports)) as progress:
+        with Lifecycle("Running", is_ephemeral=True, has_ports=bool(ports), reverse=effective["reverse"]) as progress:
             with state_lock("images") as state:
                 selection = resolve_generation(container, state, image, host_cas)
                 if selection is None:
@@ -60,7 +61,7 @@ def launch(
                 check_shares()
                 instance.prepare_ssh_agent(container)
             progress.operation("Network  gateway", "Starting", "Ready")
-            helper = start_network(network, container, instance.name, policy=defaults.get("network"))
+            helper = start_network(network, container, instance.name, policy=policy)
             check_admission("running")
             if helper.poll() is not None:
                 raise SystemExit(f"sbx: network unavailable for {instance.name}")
@@ -68,7 +69,7 @@ def launch(
             container, instance.name, ["/usr/bin/setpriv", "--no-new-privs", "--"],
             generation["identity"]["command"], environment=defaults.get("env"), git_user=defaults["git_user"],
         )
-        with publish_ports(container, instance.name, ports, on_monitoring=progress.monitoring):
+        with forward_ports(container, instance.name, ports, on_monitoring=progress.monitoring):
             status = run_interactive(command, workspace, terminal, client_env=client_env)
     except OSError as error:
         raise SystemExit(f"sbx: cannot launch container: {error}") from None

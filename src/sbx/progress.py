@@ -142,9 +142,12 @@ class Progress:
 
 
 class Lifecycle(Progress):
-    def __init__(self, title: str, *, is_ephemeral: bool = False, has_ports: bool = False):
+    def __init__(
+        self, title: str, *, is_ephemeral: bool = False, has_ports: bool = False, reverse: list[int] | None = None,
+    ):
         super().__init__(title)
         self.has_ports = has_ports
+        self.reverse = reverse or []
         self.is_ephemeral = is_ephemeral
         self.has_failed = False
 
@@ -166,6 +169,10 @@ class Lifecycle(Progress):
         return Text(f"[+] {self.title} {done}/{self.number}{suffix}", style="bold cyan")
 
     def _receipt(self, failure: str) -> None:
+        if not self.has_failed:
+            for port in self.reverse:
+                self.rows.append(Text.assemble((" ✔ ", "green"), f"Reverse  host.sbx:{port}", (" Allowed", "green")))
+            self.number = len(self.rows)
         # Stop the timer at admission, but count ports only once the monitor has started.
         if self.has_failed or not self.has_ports:
             self._print_receipt(self._header(monotonic(), self.number - self.has_failed))

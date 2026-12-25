@@ -95,6 +95,29 @@ while True:
 '''
 
 
+# The detached monitor invokes Container outside the launcher's mocks.
+PORT_CLIENT = r'''
+import os, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+assert args[:2] == ["exec", "-i"]
+assert "private-token" not in os.environ.values()
+assert "PYTHONPATH" not in os.environ
+name, = [arg for arg in args if arg.startswith("sbx-")]
+assert (Path.home() / ("network-" + name)).exists()
+assert args[args.index(name) + 1:][:2] == ["/usr/bin/env", "-i"]
+if "relay" in args:
+    sys.argv = args[args.index("relay"):]
+    exec(RELAY)
+else:
+    sys.argv = args[args.index("watch"):]
+    with (Path.home() / "watchers").open("a") as log:
+        print(os.getppid(), file=log)
+    exec(WATCH)
+'''
+
+
 spawn = subprocess.Popen
 
 
@@ -115,6 +138,13 @@ class Container:
         self.receipt = None
 
     def client(self, command, **options):
+        if command[0] == sys.executable:
+            executable = self.root / "container"
+            executable.write_text(f"#!{sys.executable} -I\nWATCH = {WATCH!r}\nRELAY = {RELAY!r}\n" + PORT_CLIENT)
+            executable.chmod(0o700)
+            args = [executable if str(arg) == "/fake/container" else arg for arg in command]
+            self.port_worker = spawn(args, **options)
+            return self.port_worker
         if str(command[0]) == "/fake/sbx-network":
             return spawn([sys.executable, "-I", "-c", NETWORK, *command[1:]], **options)
         if command[1:3] == ["exec", "-i"]:

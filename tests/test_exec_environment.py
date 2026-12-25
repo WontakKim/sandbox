@@ -100,7 +100,7 @@ class ExecEnvironmentTests(unittest.TestCase):
     def test_invalid_grant_is_not_an_uncertain_session(self):
         instance = {"id": "sandbox", "generation": {"identity": {"command": ["true"]}}}
         with patch("subprocess.Popen") as launch, self.assertRaises(client.ClientNotStarted):
-            client.run_guest(CONTAINER, instance, "a" * 32, (None, True), [], environment={"HOME": "/other"})
+            client.run_guest(CONTAINER, instance, "a" * 32, (None, True), environment={"HOME": "/other"})
         launch.assert_not_called()
 
     def test_persistent_overrides_reach_command_but_not_receipt(self):
@@ -111,7 +111,7 @@ class ExecEnvironmentTests(unittest.TestCase):
               patch("subprocess.run") as receipt, patch.object(client, "restore_terminal", return_value=True)):
             launch.return_value.__enter__.return_value.wait.return_value = 0
             receipt.return_value = subprocess.CompletedProcess([], 0, f"{nonce} 41\n".encode(), b"")
-            status = client.run_guest(CONTAINER, instance, nonce, (None, True), [], environment={"nonce": "literal"})
+            status = client.run_guest(CONTAINER, instance, nonce, (None, True), environment={"nonce": "literal"})
             self.assertEqual(status, 41)
             self.assertFalse(os.environ)
         args, = launch.call_args.args

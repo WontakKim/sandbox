@@ -21,10 +21,11 @@ from ..progress import Lifecycle
 from ..runtime.container import BindMount, Instance, run_transition
 from ..runtime.network import network_executable, start_network
 from ..runtime.process import read_terminal
-from ..settings import load_defaults
+from ..settings import NetworkRequest, load_defaults
 from ..state import check_private_file, read_state, state_lock, write_state
 from ..terminal import print_table
 from .client import ClientNotStarted, remove_receipt, run_guest, verify_started
+from .publish import report_conflicts, start_monitor
 from .shares import Shares, require_shares
 from .verification import verify_created_generation
 
@@ -45,31 +46,52 @@ def is_live(state: int, nonce: str) -> bool:
         os.close(fd)
 
 
-def start_gateway(network: Path, container: Path, state: int, name: str, policy: bytes | None) -> None:
-    fd = os.open(f"network-{name}.lease", os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=state)
+@contextmanager
+def network_lease(state: int, key: str) -> Iterator[int]:
+    fd = os.open(key + ".lease", os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=state)
     try:
         check_private_file(fd)
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        # Only sbx-network keeps this descriptor. Its Container client redirects stderr.
-        start_network(network, container, name, policy=policy, errors=fd)
+        yield fd
     finally:
         os.close(fd)
 
 
+def start_gateway(
+    network: Path, container: Path, state: int, name: str, policy: bytes | None, ports: list[int],
+) -> None:
+    def on_ready(gateway: int) -> None:
+        if ports:
+            with network_lease(state, "forward-" + name) as lease:
+                start_monitor(container, name, ports, gateway, lease)
+
+    with network_lease(state, "network-" + name) as lease:
+        start_network(network, container, name, policy=policy, errors=lease, on_ready=on_ready)
+
+
+def check_gateway(state: int, name: str, ports: list[int]) -> None:
+    if not is_live(state, "network-" + name):
+        raise SystemExit(f"sbx: network unavailable for {name}")
+    if ports and not is_live(state, "forward-" + name):
+        raise SystemExit(f"sbx: port monitor unavailable for {name}; close all sessions and retry")
+
+
 def check_stopped_gateway(state: int, name: str) -> None:
-    with suppress(FileNotFoundError):
-        if is_live(state, "network-" + name):
-            raise SystemExit(f"sbx: network still active for stopped sandbox {name}")
+    for key in ("network-" + name, "forward-" + name):
+        with suppress(FileNotFoundError):
+            if is_live(state, key):
+                raise SystemExit(f"sbx: network still active for stopped sandbox {name}")
 
 
 def release_gateway(state: int, name: str) -> None:
     deadline = time.monotonic() + 5
-    with suppress(FileNotFoundError):
-        while is_live(state, "network-" + name):
-            if time.monotonic() >= deadline:
-                raise SystemExit(f"sbx: network still active after stopping {name}")
-            time.sleep(0.02)
-        os.unlink(f"network-{name}.lease", dir_fd=state)
+    for key in ("forward-" + name, "network-" + name):
+        with suppress(FileNotFoundError):
+            while is_live(state, key):
+                if time.monotonic() >= deadline:
+                    raise SystemExit(f"sbx: network still active after stopping {name}")
+                time.sleep(0.02)
+            os.unlink(key + ".lease", dir_fd=state)
 
 
 def fingerprint(value: dict) -> str:
@@ -431,12 +453,12 @@ def retained_instance(image: str, workspace: Path, use_config: bool) -> dict | N
 
 def launch(
     container: Path, image: str, host_cas: HostCAs | None, identity: os.stat_result,
-    checked_workspace: Callable[[], Path], ports: list[int], *, defaults: dict, use_config: bool,
+    checked_workspace: Callable[[], Path], request: NetworkRequest, policy: bytes | None,
+    *, defaults: dict, use_config: bool,
 ) -> int:
     workspace = checked_workspace()
     network = network_executable()
-    policy = defaults.get("network")
-    policy_digest = hashlib.sha256(policy).hexdigest() if policy is not None else None
+    snapshot = request.snapshot()
     key, project = project_identity(image, workspace, use_config)
     trust = host_cas.fingerprint if host_cas is not None else None
     terminal = read_terminal()
@@ -478,10 +500,10 @@ def launch(
                 raise SystemExit(f"sbx: uncertain session; check sbx stop --recover {instance['id']}")
             is_running = inspect(container, instance, for_launch=True) == "running"
             if is_running:
-                if record.get("network_policy") != policy_digest:
+                snapshot = record.get("network")
+                if not snapshot or request.snapshot(snapshot) != snapshot:
                     raise SystemExit(f"sbx: network policy changed for {instance['id']}; close all sessions and retry")
-                if not is_live(state, "network-" + instance["id"]):
-                    raise SystemExit(f"sbx: network unavailable for {instance['id']}")
+                check_gateway(state, instance["id"], snapshot["effective"]["forward"])
             else:
                 if record["sessions"]:
                     raise SystemExit(f"sbx: sessions on stopped sandbox {instance['id']}")
@@ -512,7 +534,9 @@ def launch(
             check_private_file(fd)
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             sandbox = f"Sandbox  {image}"
-            progress = locks.enter_context(Lifecycle("Running", has_ports=bool(ports)))
+            effective = snapshot["effective"]
+            ports = effective["forward"]
+            progress = locks.enter_context(Lifecycle("Running", has_ports=bool(ports), reverse=effective["reverse"]))
             if is_running:
                 progress.operation(sandbox, "Reusing", "Reused")
             if is_new:
@@ -535,7 +559,8 @@ def launch(
             else:
                 progress.operation(sandbox, "Starting", "Started")
                 # The policy belongs to this gateway, not the retained disk's ownership labels.
-                record["network_policy"] = policy_digest
+                record.pop("network_policy", None)
+                record["network"] = snapshot
                 begin(state, key, record, "start")
                 complete_transition(container, state, key, record, agent_socket=shares.agent_socket)
         except (OSError, SystemExit):
@@ -553,14 +578,20 @@ def launch(
                     check_shares()
                     make_instance(instance).prepare_ssh_agent(container)
                 progress.operation("Network  gateway", "Starting", "Ready")
-                start_gateway(network, container, state, instance["id"], policy)
+                start_gateway(network, container, state, instance["id"], policy, ports)
                 if checked_workspace() != workspace:
                     raise SystemExit("sbx: workspace path changed during setup")
             if not has_current_host_cas(host_cas):
                 raise stale_trust(instance)
             check_shares("running")
-            if not is_live(state, "network-" + instance["id"]):
-                raise SystemExit(f"sbx: network unavailable for {instance['id']}")
+            check_gateway(state, instance["id"], ports)
+            reports = resources.enter_context(ExitStack())
+            if ports:
+                flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+                lease = os.open(f"forward-{instance['id']}.lease", flags, dir_fd=state)
+                reports.callback(os.close, lease)
+                check_private_file(lease)
+                reports.enter_context(report_conflicts(lease, ports))
         except (SystemExit, OSError):
             progress.has_failed = True
             locks.close()
@@ -581,10 +612,13 @@ def launch(
                 yield
 
         try:
-            status = run_guest(
-                container, instance, nonce, terminal, ports, on_monitoring=progress.monitoring,
-                environment=defaults.get("env"), git_user=defaults["git_user"], receipt_lock=receipt_lock(),
-            )
+            with reports:
+                if ports:
+                    progress.monitoring(ports)
+                status = run_guest(
+                    container, instance, nonce, terminal,
+                    environment=defaults.get("env"), git_user=defaults["git_user"], receipt_lock=receipt_lock(),
+                )
         except ClientNotStarted:
             finish(container, key, instance, nonce)
             raise

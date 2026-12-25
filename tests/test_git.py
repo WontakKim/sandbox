@@ -141,7 +141,7 @@ class GitTests(unittest.TestCase):
               patch.object(client, "restore_terminal", return_value=True) as restore):
             launch.return_value.__enter__.return_value.wait.return_value = 0
             receipt.return_value = f"{nonce} 42\n".encode()
-            status = client.run_guest(Path("/container"), instance, nonce, (None, True), [], git_user=USER)
+            status = client.run_guest(Path("/container"), instance, nonce, (None, True), git_user=USER)
         self.assertEqual(status, 42)
         restore.assert_called_once_with(None, True)
         for value in USER.values():
@@ -191,7 +191,7 @@ source /dev/stdin'''
                 self.assertNotIn("private", str(error.exception))
         instance = {"id": "sandbox", "generation": {"identity": {"command": ["true"]}}}
         with patch("subprocess.Popen") as launch, self.assertRaises(client.ClientNotStarted):
-            client.run_guest(Path("/container"), instance, "a" * 32, (None, True), [], git_user={"name": 42})
+            client.run_guest(Path("/container"), instance, "a" * 32, (None, True), git_user={"name": 42})
         launch.assert_not_called()
 
     def test_session_defaults_are_private_and_removed_after_child_exit(self):

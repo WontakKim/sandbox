@@ -15,7 +15,7 @@ from uuid import uuid4
 
 from sbx.runtime.container import Instance, cleanup_disposable
 from sbx.session import client
-from sbx.session.publish import publish_ports
+from sbx.session.publish import forward_ports
 
 
 # Send a greeting before reading and a binary reply only after client EOF.
@@ -96,7 +96,7 @@ class PublishIntegrationTests(unittest.TestCase):
             return spawn(args, **options)
 
         with patch("subprocess.Popen", noninteractive):
-            status = client.run_guest(container, instance, nonce, (None, os.get_blocking(0)), [])
+            status = client.run_guest(container, instance, nonce, (None, os.get_blocking(0)))
         self.assertEqual(status, 37)
         client.verify_started(container, vm.name, [nonce])
         client.remove_receipt(container, vm.name, nonce)
@@ -114,7 +114,7 @@ class PublishIntegrationTests(unittest.TestCase):
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", 0))
             address = probe.getsockname()
-        with publish_ports(container, vm.name, [address[1]]):
+        with forward_ports(container, vm.name, [address[1]]):
             for bind in ("127.0.0.1", "0.0.0.0"):
                 nonce = uuid4().hex
                 command = [container, "exec", "--workdir", "/", "--user", "65534:65534", vm.name,

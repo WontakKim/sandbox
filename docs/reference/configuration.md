@@ -12,7 +12,7 @@ Create `~/.sandbox/config.yaml` on your Mac to set defaults for **all projects**
 | [`codex`](#ssh-and-tool-sharing) | Share available instructions and skills. |
 | [`env`](#session-variables) | Pass no additional session variables. |
 | [`git.user`](#git-identity) | Read your Mac's global Git name and email when available. |
-| [`network`](#outbound-network-rules) | Allow outbound IPv4 TCP and UDP subject to [built-in exclusions](#built-in-exclusions). |
+| [`network`](#outbound-network-rules) | Allow outbound IPv4 TCP and UDP subject to [built-in exclusions](#built-in-exclusions). No [forward or reverse ports](#tcp-ports). |
 | [`trust_host_cas`](#host-ca-trust) | `true`: import eligible macOS root certificates. |
 
 ## Configuration file
@@ -143,16 +143,33 @@ The guest reads these defaults after `/etc/gitconfig`, so guest global settings,
 
 When `sbx` injects Git defaults, it writes them to a temporary file in the guest's writable `/tmp` directory rather than the guest home directory. Other processes running as the guest user can read that file. A normal exit removes it, whereas a forced shutdown can leave it on disk. Passing `--no-config` skips these defaults without clearing existing Git settings in the guest.
 
+## TCP ports
+
+**These defaults apply to every project that uses your config, including disposable VMs.** Prefer launch flags for one-off access. Each direction is independent of [outbound rules](#outbound-network-rules), even with `network.default: deny`.
+
+- [`network.forward`](../../README.md#reach-a-development-server-from-your-mac) lets any local Mac client reach a listening guest service on the same port through Mac `127.0.0.1`. Any process in the VM can serve it.
+- [`network.reverse`](../../README.md#reach-a-mac-service-from-the-guest) lets any guest process reach the same port on Mac `127.0.0.1` through `host.sbx`. Don't expose services that trust all local clients unless you intend to extend that trust to the guest.
+
+Both lists default to `[]`. Use unquoted decimal integers from `1024` to `65535` without leading zeros. Duplicates count once. Address bindings, port remapping, and UDP aren't supported.
+
+```yaml
+network:
+  forward: [3000, 5173]
+  reverse: [8080]
+```
+
+With these settings, starting a VM with `sbx -f 4000 -f 4001` forwards only `4000` and `4001` and retains reverse access to `8080`. `--forward` (`-f`) and `--reverse` (`-r`) each replace the entire list for their direction. `--no-config` skips both configured lists and configured outbound restrictions, not explicit flags. When joining a running VM, [omitted directions inherit its settings](setting-lifetimes.md#running-vm).
+
 ## Outbound network rules
 
-**These rules apply to sessions, not image builds or [published ports](../../README.md#reach-a-development-server-from-your-mac).** Automatic first-use builds also bypass them, and `--no-config` skips configured rules. If the gateway fails to start, `sbx` stops the launch rather than falling back to Apple Container's default network.
+**These rules apply to sessions, not image builds or [forward or reverse ports](#tcp-ports).** Automatic first-use builds also bypass them, and `--no-config` skips configured rules. If the gateway fails to start, `sbx` stops the launch rather than falling back to Apple Container's default network.
 
 Configure outbound filtering with these fields and constraints:
 
 - **`network.default`:** Action for unmatched destinations (`allow` or `deny`). Defaults to `allow`.
 - **`network.rules`:** List of per-address rules. Defaults to `[]`.
 - **Rule format:** Each entry must specify `allow` or `deny` for one exact IPv4 address, and each address can appear only once.
-- **Unsupported selectors and size limit:** Domains, wildcards, ranges, ports, HTTP methods, and paths aren't supported, and the JSON-encoded policy must fit within 64 KiB.
+- **Unsupported selectors and size limit:** Domains, wildcards, ranges, ports, HTTP methods, and paths aren't supported, and the JSON-encoded policy (including reverse ports) must fit within 64 KiB.
 
 To allow only gateway DNS and one server, replace `10.20.30.40` with the server's address:
 
@@ -180,7 +197,7 @@ Changing the policy blocks new joins without interrupting active sessions. [Rest
 
 The gateway forwards IPv4 TCP and UDP only; it doesn't forward IPv6 or fragmented packets. Configured rules can't override the exclusions below, even with `default: allow`:
 
-- The gateway blocks loopback, link-local, multicast, `0.0.0.0/8`, `255.255.255.255`, and its private `192.168.127.0/24` link except gateway DNS (`192.168.127.1:53`).
+- The gateway blocks loopback, link-local, multicast, `0.0.0.0/8`, `255.255.255.255`, and its private `192.168.127.0/24` link except gateway DNS (`192.168.127.1:53`) and explicitly granted [reverse TCP ports](#tcp-ports) at `192.168.127.1`.
 - Before forwarding a TCP packet with the SYN flag or a UDP datagram, the gateway checks the destination against your Mac's interface addresses. For directly connected IPv4 subnets with a prefix length below 31, it also blocks the network and broadcast addresses. That extra check doesn't apply to `/31` or `/32` subnets.
 
 The gateway performs these checks before forwarding rather than when opening a socket, and it doesn't repeat the interface check for TCP packets without SYN. These exclusions don't guarantee that your Mac is unreachable, and other private networks can still be reachable.
