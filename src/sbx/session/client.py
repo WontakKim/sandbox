@@ -1,4 +1,5 @@
 from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
 import re
 import subprocess
@@ -61,7 +62,7 @@ class ClientNotStarted(OSError):
 def run_guest(
     container: Path, instance: dict, nonce: str, terminal: tuple, ports: list[int], *,
     on_monitoring: Callable[[list[int]], None] | None = None, environment: dict[str, str] | None = None,
-    git_user: dict[str, str] | None = None,
+    git_user: dict[str, str] | None = None, receipt_lock: AbstractContextManager = nullcontext(),
 ) -> int:
     name = instance["id"]
     command = instance["generation"]["identity"]["command"]
@@ -88,7 +89,8 @@ def run_guest(
     check_status(status)
     # One byte more than the longest valid status detects oversized files.
     receipt = r'''[[ -f $1 && ! -L $1 && -O $1 ]] && /usr/bin/head -c 38 -- "$1"'''
-    data = observe(container, name, receipt, "receipt", f"/tmp/result-{nonce}/result")
+    with receipt_lock:
+        data = observe(container, name, receipt, "receipt", f"/tmp/result-{nonce}/result")
     match = re.fullmatch(nonce.encode() + rb" (0|[1-9][0-9]{0,2})\n", data)
     if not match or int(match[1]) > 255:
         raise SystemExit(f"sbx: uncertain guest status for {name}")

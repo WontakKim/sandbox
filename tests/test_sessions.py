@@ -23,6 +23,7 @@ from rich.console import Console
 from rich.text import Text
 
 import sbx
+from sbx.session import persistent
 from fixtures import CA, OTHER_CA
 from session_runtime import Container, spawn
 from test_build import image
@@ -738,7 +739,8 @@ class SessionTests(unittest.TestCase):
         for phrase in (
             "persistent", "default", "ubuntu", "credentials", "writable",
             "known_hosts", "skills", "read-only", "--no-config", "SSH agent",
-            "--ephemeral", "disposable", "same image", "managed Ubuntu", "sbx ls", "short IDs", "sbx stop", "--recover", "sbx rm",
+            "--ephemeral", "disposable", "same image", "managed Ubuntu", "sbx ls", "short IDs", "sbx stop ID --force",
+            "--recover", "sbx rm",
             "--publish PORT", "127.0.0.1", "until this terminal exits", "any local client can connect",
         ):
             self.assertIn(phrase, help_text)
@@ -779,7 +781,8 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(self.output.getvalue().splitlines(), [])
         name = "sbx-p-" + "a" * 32
         for args in (("ls", "."), ("stop",), ("stop", "prefix"), ("rm", "../id"),
-                     ("rm", "--recover", name), ("stop", "--rec", name), ("ubuntu", ".", ".")):
+                     ("rm", "--recover", name), ("stop", "--rec", name), ("ubuntu", ".", "."),
+                     ("stop", "--recover", name, "--force"), ("rm", "--force", name), ("stop", name, "--for")):
             with self.subTest(args=args), self.assertRaises(SystemExit) as error:
                 self.cli(*args)
             self.assertEqual(error.exception.code, 2)
@@ -1693,7 +1696,8 @@ class SessionTests(unittest.TestCase):
         row["token"] = "different"
         index.write_text(json.dumps(row))
         short = name.removeprefix("sbx-p-")[:12]
-        for args in (("ubuntu", self.workspace), ("stop", name), ("rm", name), ("stop", short), ("rm", short)):
+        for args in (("ubuntu", self.workspace), ("stop", name), ("rm", name), ("stop", short), ("rm", short),
+                     ("stop", name, "--force")):
             with self.subTest(args=args), self.assertRaises(SystemExit):
                 self.cli(*args)
         self.assertEqual(len(self.calls("start", "delete")), 1)
@@ -1739,6 +1743,20 @@ class SessionTests(unittest.TestCase):
         warning = f"WARNING: uncertain session; check sbx stop --recover {name}"
         self.assertEqual(self.errors.getvalue().splitlines().count(warning), 1)
         self.assertEqual(self.calls("stop", "delete"), [])
+
+    def test_lost_transport_reports_corrupt_state_without_masking_the_signal(self):
+        def corrupt_record():
+            project, = (self.home / ".sandbox/state").glob("project-*.json")
+            project.write_text("{}")
+
+        self.container.after_guest = corrupt_record
+        self.container.transport = -9
+        with self.assertRaises(SystemExit) as failure:
+            self.cli(self.workspace)
+        self.assertEqual(failure.exception.code, 137)
+        self.assertIn("corrupt", self.errors.getvalue())
+        self.assertNotIn("--recover", self.errors.getvalue())
+        self.assertFalse(self.calls("stop", "delete"))
 
     def test_lost_transport_restores_pty_and_quarantines_even_with_receipt(self):
         master, terminal = os.openpty()
@@ -2025,6 +2043,8 @@ class SessionTests(unittest.TestCase):
             fcntl.flock(gateway, fcntl.LOCK_EX | fcntl.LOCK_NB)
             with self.assertRaisesRegex(SystemExit, "network"):
                 self.cli(self.workspace)
+            with self.assertRaisesRegex(SystemExit, "network"):
+                self.cli("stop", name, "--force")
             self.assertEqual(self.calls("start"), [["start", name]])
         lease.unlink()
         self.assertEqual(self.cli(self.workspace), 0)
@@ -2116,6 +2136,238 @@ class SessionTests(unittest.TestCase):
         self.disk().write_text(json.dumps(row))
         return row["id"]
 
+    def hold_guest(self, marker="guest", **env):
+        child = self.process(self.workspace, WAIT="guest", NAME=marker, **env)
+        return child, self.wait_for(child, marker)
+
+    def test_stop_active_suggests_force_only_for_known_live_sessions(self):
+        first, _ = self.hold_guest()
+        name = self.calls("start")[0][1]
+        with self.assertRaisesRegex(SystemExit, f"sbx stop {name} --force"):
+            self.cli("stop", name)
+        first.kill()
+        self.finish(first, -9)
+        with self.assertRaisesRegex(SystemExit, "uncertain") as error:
+            self.cli("stop", name)
+        self.assertNotIn("--force", str(error.exception))
+        self.assertFalse(self.calls("stop", "delete"))
+
+    def test_force_stop_on_stopped_disk_is_a_no_op_in_either_flag_position(self):
+        self.assertEqual(self.cli(self.workspace), 0)
+        name = self.calls("start")[0][1]
+        self.assertEqual(self.cli("stop", "--force", name), 0)
+        self.assertEqual(self.cli("stop", name[6:18], "--force"), 0)
+        self.assertEqual(self.calls("stop", "delete"), [["stop", name]])
+
+    def force_stop(self, target, answer, *, input_tty=True, error_tty=True):
+        terminal = io.StringIO()
+        terminal.isatty = lambda: input_tty
+        terminal.readline = answer if callable(answer) else lambda: answer
+        with patch("sys.stdin", terminal):
+            return self.cli("stop", target, "--force", is_terminal=error_tty)
+
+    def test_force_stop_confirmation_requires_visible_warning_and_exact_full_id(self):
+        name = self.create_idle_vm()
+        short = name[6:18]
+        for stream in ("input_tty", "error_tty"):
+            with self.subTest(stream=stream), self.assertRaisesRegex(SystemExit, "terminal"):
+                self.force_stop(name, name + "\n", **{stream: False})
+        for answer in ("", "yes\n", short + "\n", name + " \n", name):
+            with self.subTest(answer=answer), self.assertRaisesRegex(SystemExit, "cancelled"):
+                self.force_stop(short, answer)
+        preview = Text.from_ansi(self.errors.getvalue()).plain
+        for detail in (name, "ubuntu", self.workspace.name, "active sessions: 0", "end all sessions",
+                       "background", "lose unsaved", "keep the guest disk"):
+            self.assertIn(detail.lower(), preview.lower())
+        self.assertEqual(self.calls("stop", "delete"), [["stop", name]])
+        self.assertEqual(self.force_stop(short, name + "\n"), 0)
+        self.assertEqual(self.calls("stop", "delete"), [["stop", name]] * 2)
+
+    def test_force_stop_sessions_requires_delivery_of_every_exec_before_stopping(self):
+        self.hold_guest("first")
+        second = self.process(self.workspace, WAIT="exec", NAME="second")
+        self.wait_for(second, "second")
+        name = self.calls("start")[0][1]
+        pending = self.home / self.calls("exec")[-1][-2]
+        with self.assertRaisesRegex(SystemExit, "unresolved exec"):
+            self.force_stop(name, name + "\n")
+        self.assertIn("active sessions: 2", self.errors.getvalue().lower())
+        self.assertFalse(self.calls("stop", "delete"))
+        self.assertEqual(self.cli("ls"), 0)
+        self.assert_inventory_row(name, "running", 2)
+        pending.touch()
+        lock, = (self.home / ".sandbox/state").glob("project-*.lock")
+
+        def contend(args):
+            if args[0] == "stop":
+                with lock.open() as competitor, self.assertRaises(BlockingIOError):
+                    fcntl.flock(competitor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        self.container.before = contend
+        self.assertEqual(self.force_stop(name, name + "\n"), 0)
+        self.assertEqual(self.calls("stop", "delete"), [["stop", name]])
+        self.assert_no_leases()
+        self.assertEqual(self.cli("ls"), 0)
+        self.assert_inventory_row(name, "stopped", 0)
+        self.assertEqual(self.cli(self.workspace), 0)
+        self.assertEqual(self.calls("start"), [["start", name]] * 2)
+
+    def test_force_stop_rejects_sessions_on_a_stopped_vm(self):
+        self.hold_guest()
+        row = json.loads(self.disk().read_text())
+        row["status"]["state"] = "stopped"
+        self.disk().write_text(json.dumps(row))
+        name = row["id"]
+        with self.assertRaisesRegex(SystemExit, "sessions"):
+            self.force_stop(name, name + "\n")
+        self.assertFalse(self.calls("stop", "delete"))
+
+    def test_force_stop_failure_keeps_unresolved_intent_and_peer_lease(self):
+        self.hold_guest()
+        name = self.calls("start")[0][1]
+        nonce = self.calls("exec")[0][-2]
+        self.container.failed_stop_state = "stopped"
+        with self.assertRaises(SystemExit) as error:
+            self.force_stop(name, name + "\n")
+        self.assertEqual(error.exception.code, 9)
+        self.assertEqual(self.cli("ls"), 0)
+        self.assert_inventory_row(name, "unresolved-stop", "unknown")
+        with self.assertRaisesRegex(SystemExit, "unresolved stop"):
+            self.cli(self.workspace)
+        state = self.home / ".sandbox/state"
+        record, = state.glob("project-*.json")
+        self.assertTrue((state / f"{nonce}.lease").is_file())
+        self.assertIn(nonce, json.loads(record.read_text())["sessions"])
+
+    def test_force_stop_requires_gateway_release_before_confirming_success(self):
+        name = self.create_idle_vm()
+        lease = self.home / ".sandbox/state" / f"network-{name}.lease"
+        with lease.open("x") as gateway, patch("sbx.session.persistent.time") as clock:
+            lease.chmod(0o600)
+            fcntl.flock(gateway, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            clock.monotonic.side_effect = (0, float("inf"))
+            with self.assertRaisesRegex(SystemExit, "network"):
+                self.force_stop(name, name + "\n")
+            self.assertTrue(lease.exists())
+        self.assertEqual(self.cli("ls"), 0)
+        self.assert_inventory_row(name, "unresolved-stop", "unknown")
+
+    def test_force_stop_rechecks_same_disk_after_another_run_during_confirmation(self):
+        name = self.create_idle_vm()
+        lock, = (self.home / ".sandbox/state").glob("project-*.lock")
+
+        def restart():
+            with lock.open() as competitor:
+                fcntl.flock(competitor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertEqual(self.cli("stop", name), 0)
+            self.assertEqual(self.create_idle_vm(), name)
+            return name + "\n"
+
+        with self.assertRaisesRegex(SystemExit, "changed"):
+            self.force_stop(name, restart)
+        self.assertEqual(self.cli("ls"), 0)
+        self.assert_inventory_row(name, "running", 0)
+
+    def test_force_stop_rechecks_leases_after_waiting_for_exec_delivery(self):
+        first, _ = self.hold_guest()
+        name = self.calls("start")[0][1]
+
+        def lose_launcher(args):
+            if args[0] == "exec" and args[-2] == "start":
+                first.kill()
+                self.finish(first, -9)
+
+        self.container.before = lose_launcher
+        with self.assertRaisesRegex(SystemExit, "uncertain"):
+            self.force_stop(name, name + "\n")
+        self.assertFalse(self.calls("stop", "delete"))
+        self.assertEqual(self.cli("ls"), 0)
+        self.assert_inventory_row(name, "running", "unknown")
+
+    def test_force_stop_rechecks_ownership_after_waiting_for_exec_delivery(self):
+        self.hold_guest()
+        name = self.calls("start")[0][1]
+
+        def replace(args):
+            if args[0] == "exec" and args[-2] == "start":
+                row = json.loads(self.disk().read_text())
+                row["configuration"]["labels"] = {}
+                self.disk().write_text(json.dumps(row))
+
+        self.container.before = replace
+        with self.assertRaisesRegex(SystemExit, "verify"):
+            self.force_stop(name, name + "\n")
+        self.assertFalse(self.calls("stop", "delete"))
+
+    def test_force_stop_rechecks_ownership_index_after_waiting_for_exec_delivery(self):
+        self.hold_guest()
+        name = self.calls("start")[0][1]
+        index = self.home / ".sandbox/state" / f"{name}.json"
+
+        def replace_index(args):
+            if args[0] == "exec" and args[-2] == "start":
+                index.write_text("{}")
+
+        self.container.before = replace_index
+        with self.assertRaisesRegex(SystemExit, "ownership"):
+            self.force_stop(name, name + "\n")
+        self.assertFalse(self.calls("stop", "delete"))
+
+    def test_force_stop_rejects_replaced_peer_even_with_same_count(self):
+        first, release = self.hold_guest("first")
+        self.hold_guest("remaining")
+        name = self.calls("start")[0][1]
+
+        def replace_peer():
+            release.unlink()
+            self.finish(first, 0)
+            with patch("subprocess.Popen", spawn):
+                self.hold_guest("replacement")
+            return name + "\n"
+
+        with self.assertRaisesRegex(SystemExit, "changed"):
+            self.force_stop(name, replace_peer)
+        self.assertFalse(self.calls("stop", "delete"))
+        self.assertEqual(self.cli("ls"), 0)
+        self.assert_inventory_row(name, "running", 2)
+
+    def test_force_stop_late_transport_failure_cannot_quarantine_a_new_run(self):
+        self.assert_retired_guest(transport="-9", status=137)
+
+    def test_force_stop_late_return_cannot_read_a_receipt_on_a_new_run(self):
+        self.assert_retired_guest(transport="0", status=1)
+
+    def assert_retired_guest(self, *, transport, status):
+        first, release = self.hold_guest("first", TRANSPORT=transport)
+        name = self.calls("start")[0][1]
+        self.assertEqual(self.force_stop(name, name + "\n"), 0)
+        replacement, end = self.hold_guest("replacement")
+        before = self.calls("stop", "delete", "exec")
+        release.unlink()
+        _, errors = first.communicate(timeout=4)
+        self.assertEqual(self.calls("stop", "delete", "exec"), before)
+        self.assertEqual(first.returncode, status, errors)
+        self.assertNotRegex(errors, "recover|uncertain|cleanup failed|Traceback")
+        self.assertEqual(self.cli("ls"), 0)
+        self.assert_inventory_row(name, "running", 1)
+        end.unlink()
+        self.finish(replacement, 0)
+        self.assert_no_leases()
+
+    def test_force_stop_late_finish_after_receipt_cannot_clean_up_the_next_run(self):
+        self.hold_guest("old")
+        project, = (self.home / ".sandbox/state").glob("project-*.json")
+        original = json.loads(project.read_text())
+        name = original["instance"]["id"]
+        nonce, = original["sessions"]
+        self.assertEqual(self.force_stop(name, name + "\n"), 0)
+        self.hold_guest("new")
+        before = self.calls("exec", "stop", "delete")
+        persistent.finish(Path("/fake/container"), project.stem, original["instance"], nonce, has_receipt=True)
+        self.assertEqual(self.calls("exec", "stop", "delete"), before)
+        self.assertEqual(self.cli("ls"), 0)
+        self.assert_inventory_row(name, "running", 1)
+
     def test_stop_idle_owned_disk_without_workspace_or_image(self):
         name = self.create_idle_vm()
         self.workspace.rename(self.home / "moved")
@@ -2130,7 +2382,7 @@ class SessionTests(unittest.TestCase):
 
     def test_management_id_syntax_is_exact_before_runtime_setup(self):
         short = "012345abcdef"
-        for args in (("stop",), ("stop", "--recover"), ("rm",)):
+        for args in (("stop",), ("stop", "--recover"), ("stop", "--force"), ("rm",)):
             for value in (short[:-1], short + "0", short.upper(), short[:-1] + "g", "０" + short[1:],
                           "sbx-p-" + short, "a" * 32, "sbx-p-" + "A" * 32, "sbx-p-" + "a" * 31):
                 with self.subTest(args=args, value=value), self.assertRaises(SystemExit) as error:
@@ -2139,7 +2391,7 @@ class SessionTests(unittest.TestCase):
         self.run_container.assert_not_called()
 
     def test_unknown_management_ids_never_target_a_vm(self):
-        for args in (("stop",), ("stop", "--recover"), ("rm",)):
+        for args in (("stop",), ("stop", "--recover"), ("stop", "--force"), ("rm",)):
             for value in ("a" * 12, "sbx-p-" + "a" * 32):
                 with self.subTest(args=args, value=value), self.assertRaisesRegex(SystemExit, "unknown"):
                     self.cli(*args, value)
@@ -2309,7 +2561,7 @@ class SessionTests(unittest.TestCase):
                 for label in ("ID", "IMAGE", "TRUST", "STATE", "SESSIONS", "WORKSPACE", "stopped"):
                     self.assertIn(label, table)
         before = self.calls("inspect", "stop", "delete")
-        for args in (("stop",), ("stop", "--recover"), ("rm",)):
+        for args in (("stop",), ("stop", "--recover"), ("stop", "--force"), ("rm",)):
             with self.subTest(args=args), self.assertRaisesRegex(SystemExit, "ambiguous"):
                 self.cli(*args, short)
         with self.assertRaisesRegex(SystemExit, "stale"):
@@ -2381,12 +2633,14 @@ class SessionTests(unittest.TestCase):
         self.wait_for(first, "pending")
         self.finish(self.process("ubuntu", self.workspace, TRANSPORT="1"), 1)
         name = self.calls("start")[0][1]
-        for args in (("stop",), ("stop", "--recover"), ("rm",)):
+        for args in (("stop",), ("stop", "--recover"), ("stop", "--force"), ("rm",)):
             for target in (name, name.removeprefix("sbx-p-")[:12]):
                 with self.subTest(args=args, target=target), self.assertRaisesRegex(SystemExit, "active"):
                     self.cli(*args, target)
         first.kill()
         self.finish(first, -9)
+        with self.assertRaisesRegex(SystemExit, "uncertain"):
+            self.force_stop(name, name + "\n")
         nonces = [args[-2] for args in self.calls("exec") if args[1] == "-it"]
         self.assertTrue(all(nonce.isalnum() for nonce in nonces))
         first_marker, second_marker = [self.home / nonce for nonce in nonces]
@@ -2456,7 +2710,8 @@ class SessionTests(unittest.TestCase):
                     before = self.calls("create", "start", "exec", "stop", "delete")
                     self.assertEqual(self.cli("ls"), 0)
                     self.assert_inventory_row(name, f"unresolved-{action}", "unknown", workspace=directory)
-                    for args in (("ubuntu", directory), ("stop", name), ("stop", "--recover", name), ("rm", name)):
+                    for args in (("ubuntu", directory), ("stop", name), ("stop", "--recover", name), ("rm", name),
+                                 ("stop", name, "--force")):
                         with self.assertRaisesRegex(SystemExit, action):
                             self.cli(*args)
                     self.assertEqual(self.calls("create", "start", "exec", "stop", "delete"), before)

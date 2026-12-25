@@ -144,7 +144,9 @@ Depending on what happens when a session starts or exits, your terminal may show
 - `Stopped`: The last confirmed exit stopped the VM **and its background jobs**; guest files remain on disk.
 - `Removed`: The disposable VM was removed, though Container services and caches can remain on the Mac.
 
-Run `sbx ls` on the Mac to [inspect or manage a disk](docs/how-tos/manage-disks.md). If `SESSIONS` shows `?`, don't assume the VM is idle—[check whether recovery is safe](docs/how-tos/recover-a-session.md) first.
+Run `sbx ls` on the Mac to [inspect or manage a disk](docs/how-tos/manage-disks.md). Use `sbx stop ID` for an idle VM. To [end all active sessions and background jobs](docs/how-tos/manage-disks.md#stop-an-active-vm), save your work first, then use `sbx stop ID --force` and confirm the full ID in a terminal. Both commands keep the guest disk.
+
+If `SESSIONS` shows `?`, don't assume the VM is idle or try to force a stop. [Check whether recovery is safe](docs/how-tos/recover-a-session.md) first.
 
 ### Reach a development server from your Mac
 

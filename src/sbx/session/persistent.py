@@ -1,5 +1,5 @@
-from collections.abc import Callable
-from contextlib import ExitStack, suppress
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import asdict
 import fcntl
 from functools import cache
@@ -12,7 +12,7 @@ import sys
 import time
 from uuid import uuid4
 
-from ..diagnostics import DiagnosticError, format_diagnostic, write_diagnostic
+from ..diagnostics import DiagnosticError, format_diagnostic, is_terminal as is_terminal_stream, write_diagnostic
 from ..host_cas import HostCAs, get_host_cas, has_current_host_cas
 from ..image.generations import has_image_update, verify_generation
 from ..image.selection import missing_build, resolve_generation
@@ -54,6 +54,12 @@ def start_gateway(network: Path, container: Path, state: int, name: str, policy:
         start_network(network, container, name, policy=policy, errors=fd)
     finally:
         os.close(fd)
+
+
+def check_stopped_gateway(state: int, name: str) -> None:
+    with suppress(FileNotFoundError):
+        if is_live(state, "network-" + name):
+            raise SystemExit(f"sbx: network still active for stopped sandbox {name}")
 
 
 def release_gateway(state: int, name: str) -> None:
@@ -146,9 +152,10 @@ def trust_mode(instance: dict) -> str:
     return "host" if instance["trust"] is not None else "off"
 
 
-def confirm(instance: dict, status: str, action: str) -> None:
+def confirm(record: dict, status: str, action: str) -> None:
+    instance = record["instance"]
     name = instance["id"]
-    if not sys.stdin.isatty():
+    if not is_terminal_stream(sys.stdin):
         raise SystemExit(f"sbx: confirmation for {name} requires a terminal")
     if sys.stderr is None or sys.stderr.closed:
         raise SystemExit(f"sbx: cannot display confirmation for {name}")
@@ -158,11 +165,18 @@ def confirm(instance: dict, status: str, action: str) -> None:
         # Allow 24 columns for the workspace alongside a full ID and the standard labels.
         print_table(("ID", "IMAGE", "TRUST", "STATE", "WORKSPACE"), [row],
                     status_colors=PROJECT_COLORS, stack_below=90, stderr=True)
-        warning = (
-            "Stopping may kill unseen jobs." if action == "recover"
-            else "This permanently deletes the guest disk, not the host workspace."
-        )
+        if action == "force":
+            warning = (
+                f"Active sessions: {len(record['sessions'])}. Stopping will end all sessions and background processes. "
+                "You may lose unsaved work. sbx will keep the guest disk."
+            )
+        elif action == "recover":
+            warning = "Stopping may kill unseen jobs."
+        else:
+            warning = "This permanently deletes the guest disk, not the host workspace."
         warning = format_diagnostic(warning, is_warning=True) + "\n"
+    elif action == "force":
+        raise SystemExit(f"sbx: confirmation for {name} requires stderr on a terminal")
     else:
         warning = "Stopping may kill unobserved jobs. " if action == "recover" else "Permanently discard the guest disk. "
     prompt = f"{warning}Type {name} to confirm: "
@@ -195,7 +209,10 @@ def manage(container: Path, action: str, requested: str) -> int:
             if not sessions or status != "running":
                 raise SystemExit(f"sbx: no recoverable sessions on {name}")
         elif sessions:
-            raise SystemExit(f"sbx: active or uncertain sessions on {name}")
+            if action == "rm" or status != "running" or not all(is_live(state, peer) for peer in sessions):
+                raise SystemExit(f"sbx: active or uncertain sessions on {name}")
+            if action == "stop":
+                raise SystemExit(f"sbx: active sessions on {name}; exit them normally or use sbx stop {name} --force")
         if action == "rm" and status != "stopped":
             raise SystemExit(f"sbx: stop {name} before removing it")
         # Another project can reserve this prefix while we wait for the lock or confirmation.
@@ -205,24 +222,36 @@ def manage(container: Path, action: str, requested: str) -> int:
 
     with state_lock(key) as state:
         record, status = target(state)
+        if action == "force" and status == "stopped":
+            check_stopped_gateway(state, name)
+            return 0
         if action == "stop":
             if status == "running":
                 transition(container, state, key, record, "stop")
             return 0
-    confirm(record["instance"], status, action)
+    confirm(record, status, action)
     with state_lock(key) as state:
         if target(state) != (record, status):
             raise SystemExit(f"sbx: sandbox changed during confirmation: {name}")
-        if action == "recover":
-            sessions = record["sessions"]
-            verify_started(container, name, sessions)
-            record["sessions"] = []
-            transition(container, state, key, record, "stop")
-            for nonce in sessions:
-                os.unlink(nonce + ".lease", dir_fd=state)
-        else:
+        if action == "rm":
             transition(container, state, key, record, "delete")
+        else:
+            stop_running(container, state, key, record, recover=action == "recover")
     return 0
+
+
+def stop_running(container: Path, state: int, key: str, record: dict, *, recover: bool = False) -> None:
+    """Caller holds the project lock and has revalidated the confirmed running snapshot."""
+    name = record["instance"]["id"]
+    sessions = record["sessions"]
+    if sessions:
+        # A launcher can exit while we wait for the guest to prove delivery of every exec.
+        verify_started(container, name, sessions)
+        if read_project(state, key) != record or inspect(container, record["instance"]) != "running":
+            raise SystemExit(f"sbx: sandbox changed while checking sessions: {name}")
+    if not recover and not all(is_live(state, peer) for peer in sessions):
+        raise SystemExit(f"sbx: uncertain session on {name}")
+    transition(container, state, key, record, "stop")
 
 
 def begin(state: int, key: str, record: dict, operation: str) -> None:
@@ -276,8 +305,14 @@ def complete_transition(
     expected = "running" if action == "start" else "stopped"
     if inspect(container, instance) != expected:
         raise SystemExit(f"sbx: cannot confirm {action} for {instance['id']}")
+    if action == "start":
+        # Consent belongs to one execution, even if the same disk returns to zero sessions.
+        record["run_id"] = record["intent"]["id"]
     if action == "stop":
         release_gateway(state, instance["id"])
+        for nonce in record["sessions"]:
+            os.unlink(nonce + ".lease", dir_fd=state)
+        record["sessions"] = []
     record["intent"] = None
     save_project(state, key, record)
 
@@ -450,9 +485,7 @@ def launch(
             else:
                 if record["sessions"]:
                     raise SystemExit(f"sbx: sessions on stopped sandbox {instance['id']}")
-                with suppress(FileNotFoundError):
-                    if is_live(state, "network-" + instance["id"]):
-                        raise SystemExit(f"sbx: network still active for stopped sandbox {instance['id']}")
+                check_stopped_gateway(state, instance["id"])
         else:
             instance = {
                 "id": "sbx-p-" + uuid4().hex, "token": uuid4().hex, "project": project,
@@ -534,16 +567,35 @@ def launch(
             finish(container, key, instance, nonce)
             raise
         locks.close()
+
+        def is_session_active(state: int) -> bool:
+            current = read_project(state, key)
+            return current is not None and not current["intent"] and nonce in current["sessions"]
+
+        @contextmanager
+        def receipt_lock() -> Iterator[None]:
+            # The receipt probe is another exec by disk ID. Keep it on the original run.
+            with state_lock(key) as state:
+                if not is_session_active(state):
+                    raise SystemExit(f"sbx: session ended before reading the exit status for {instance['id']}")
+                yield
+
         try:
             status = run_guest(
                 container, instance, nonce, terminal, ports, on_monitoring=progress.monitoring,
-                environment=defaults.get("env"), git_user=defaults["git_user"],
+                environment=defaults.get("env"), git_user=defaults["git_user"], receipt_lock=receipt_lock(),
             )
         except ClientNotStarted:
             finish(container, key, instance, nonce)
             raise
         except (SystemExit, OSError):
-            write_diagnostic(f"sbx: uncertain session; check sbx stop --recover {instance['id']}", is_warning=True)
+            try:
+                with state_lock(key) as state:
+                    if is_session_active(state):
+                        warning = f"sbx: uncertain session; check sbx stop --recover {instance['id']}"
+                        write_diagnostic(warning, is_warning=True)
+            except (SystemExit, OSError) as error:
+                write_diagnostic(f"sbx: cannot check session for {instance['id']}: {error}", is_warning=True)
             raise
         try:
             finish(container, key, instance, nonce, has_receipt=True)
@@ -556,7 +608,14 @@ def launch(
 def finish(container: Path, key: str, instance: dict, nonce: str, *, has_receipt: bool = False) -> None:
     with state_lock(key) as state:
         record = read_project(state, key)
-        if not record or record["instance"] != instance or record["intent"] or nonce not in record["sessions"]:
+        if not record or nonce not in record["sessions"]:
+            # A confirmed stop can retire both the session and its lease after the receipt read.
+            try:
+                os.stat(nonce + ".lease", dir_fd=state, follow_symlinks=False)
+            except FileNotFoundError:
+                return
+            raise SystemExit(f"sbx: session record changed for {instance['id']}")
+        if record["instance"] != instance or record["intent"]:
             raise SystemExit(f"sbx: session record changed for {instance['id']}")
         record["sessions"].remove(nonce)
         try:

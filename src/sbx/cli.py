@@ -109,8 +109,13 @@ def _run() -> int:
         )
         if verb == "ls":
             parser.description = "List persistent sandboxes. On a terminal, ? means the session count is uncertain."
+        parser.set_defaults(action=verb)
         if verb == "stop":
-            parser.add_argument("--recover", action="store_true", help="confirm stopping uncertain sessions")
+            mode = parser.add_mutually_exclusive_group()
+            mode.add_argument("--recover", action="store_const", dest="action", const="recover",
+                              help="confirm stopping uncertain sessions")
+            mode.add_argument("--force", action="store_const", dest="action", const="force",
+                              help="confirm stopping all active sessions and background jobs; keep the guest disk")
         if verb != "ls":
             parse_id = parse_id_for_terminal if is_terminal_stream(sys.stderr) else persistent.parse_id
             parser.add_argument("id", type=parse_id, metavar="ID")
@@ -157,6 +162,7 @@ def _run() -> int:
                 "  sbx ls                 Show IDs and session counts. Terminals show short IDs\n"
                 "                         when unique; redirected output always uses full IDs.\n"
                 "  sbx stop ID            Stop an idle VM and keep its disk.\n"
+                "  sbx stop ID --force    Confirm ending all active sessions and background jobs.\n"
                 "  sbx stop --recover ID  Recover after launcher loss; may kill unseen jobs.\n"
                 "  sbx rm ID              Permanently discard a stopped disk.\n\n"
                 "Examples:\n"
@@ -207,8 +213,7 @@ def _run() -> int:
             return persistent.list_projects(container)
         prepare_container(container)
         if verb in ("stop", "rm"):
-            action = "recover" if verb == "stop" and args.recover else verb
-            return persistent.manage(container, action, args.id)
+            return persistent.manage(container, args.action, args.id)
         with state_lock("images") as state:
             build_selected_image(container, state, image, definition, host_cas)
         return 0

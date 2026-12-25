@@ -104,6 +104,7 @@ class Container:
         (self.root / "kernels").mkdir(exist_ok=True)
         (self.root / "kernels/default.kernel-arm64").touch()
         self.before = lambda args: None
+        self.after_guest = lambda: None
         self.studio_command = ["/bin/bash", "--noprofile"]
         self.guest_commands = []
         self.on_guest = None
@@ -301,6 +302,7 @@ class Container:
             if not is_persistent:
                 return subprocess.CompletedProcess(command, status)
             (self.root / nonce).write_text(f"{nonce} {status}\n")
+            self.after_guest()
             return subprocess.CompletedProcess(command, self.transport)
         if args[0] == "exec" and args[-2] == "receipt":
             nonce = Path(args[-1]).parent.name.removeprefix("result-")
@@ -355,6 +357,7 @@ def run_cli():
         return flock(fd, operation)
 
     runtime.before = before
+    runtime.after_guest = lambda: before(["guest"])
     missing_tool = os.environ.get("MISSING_TOOL")
     with (
         patch("fcntl.flock", observe_contention) if project_lock else nullcontext(),
