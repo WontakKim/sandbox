@@ -74,13 +74,20 @@ For `claude.skills` and `codex.skills`, choose one of these forms:
 
 Each skill must be a direct child of the skills directory and resolve to a directory containing `SKILL.md`. The skills directory and individual skills can be links. Select a skill by its name in the skills directory, not its target's name. For example, if `~/.agents/skills/review` links to `~/dotfiles/checks`, `codex: {skills: [review]}` shares `checks` at `/home/sandbox/.agents/skills/review`, not the rest of `dotfiles` or the skills directory.
 
-Skill names must be unique ignoring case, start with an ASCII letter, digit, or `_`, and use only those characters plus `.` or `-`. When discovering skills, `sbx` warns and skips a broken or looping link to an individual skill. Naming that skill explicitly blocks launch. Unsafe permissions or workspace overlap still block discovery.
+Skill names must be unique ignoring case, start with an ASCII letter, digit, or `_`, and use only those characters plus `.` or `-`.
+
+Before sharing a skill, `sbx` checks that `SKILL.md` resolves to a readable regular file. If `SKILL.md` is a symbolic link, every link in the chain must be relative. Leaving the skill directory at any step blocks launch, even if the path leads back in.
+
+During discovery, `sbx` warns and skips a skill if the link to the skill or its `SKILL.md` is broken or loops. Naming that skill explicitly blocks launch. Unsafe permissions or workspace overlap still block discovery.
 
 For all read-only sources, including optional Claude settings:
 
-- `HOME` and its ancestors must be real directories. Below `HOME`, links can be relative, absolute, or chained. Targets can be outside your home directory. You must own the links and the readable files and directories you share. Keep the shared contents and user-owned parent directories free of group and other write access.
-- Keep sources separate from the writable workspace and any [shared project history](#claude-project-history). Even passing through one of those directories on the way to a different target blocks launch. `sbx` checks intermediate directories, including those before `..`.
-- Hard-linked files, special files, and symbolic links **inside** a shared directory can block launch. In-place edits on your Mac can reach running sessions. Changing a link's resolved target or replacing a mounted file or directory can [block reuse of a disk](../how-tos/manage-disks.md#replace-a-disk-safely).
+- `HOME` and its ancestors must be real directories. Below `HOME`, links in the selected Mac source path can be relative, absolute, or chained. Targets can be outside your home directory.
+- You must own the links, files, and directories you share. Files and directories must be readable. Neither they nor their user-owned parent directories may grant write access to the group or others. Hard-linked files and special files block launch.
+- Keep sources separate from the writable workspace and any [shared project history](#claude-project-history). Even passing through one of those directories while resolving a source path blocks launch. `sbx` checks intermediate directories, including those before `..`.
+- In-place edits on your Mac can reach running sessions. Changing the resolved source path or replacing a mounted file or directory can [block reuse of a disk](../how-tos/manage-disks.md#replace-a-disk-safely).
+
+**Symbolic links inside a read-only directory stay links.** When scanning the directory, `sbx` doesn't follow or rewrite links, copy their targets, or mount additional Mac paths. Apart from the `SKILL.md` check above, broken and looping links inside the directory don't block launch. Linux resolves links in the guest, where a target such as `/workspace` remains writable.
 
 To disable the default mounts while keeping Git and host trust defaults:
 
@@ -99,7 +106,7 @@ The following permissions are **off by default**:
 
 **Off by default.** Project history sharing gives the guest read-write access to the project's entire history directory, not just one conversation. That directory can include tool results and memory, and guest edits or deletions affect your Mac immediately and survive both `-e` and `sbx rm`. Back up the directory and avoid concurrent writers before enabling `claude: {sessions: true}`.
 
-Unlike read-only shares, the writable history directory and its parents (including `~/.claude`) can't be symbolic links. To use project history sharing, the resolved workspace path must be printable ASCII and at most 200 characters long. `sbx` replaces each non-alphanumeric character in that path with `-` to form the directory name under `~/.claude/projects/`, creates the directory if needed, and mounts it at `/home/sandbox/.claude/projects/-workspace`.
+For writable project history, `sbx` blocks launch if it finds symbolic links in the directory path (including `~/.claude`) or anywhere inside the shared directory. To use project history sharing, the resolved workspace path must be printable ASCII and at most 200 characters long. `sbx` replaces each non-alphanumeric character in that path with `-` to form the directory name under `~/.claude/projects/`, creates the directory if needed, and mounts it at `/home/sandbox/.claude/projects/-workspace`.
 
 Because different paths can map to the same directory name, `sbx` blocks sharing if it finds conflicting workspace bindings or conflicting `cwd` values within the first 64 KiB of top-level `.jsonl` files. Missing metadata or a `cwd` of `/workspace` can't establish ownership, so don't rely on this check for isolation.
 

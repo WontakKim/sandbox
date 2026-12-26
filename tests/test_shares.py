@@ -5,7 +5,7 @@ from pathlib import Path
 import socket
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from sbx.runtime.container import BindMount, Instance
 from sbx.session.shares import capture_shares, validate_share_settings
@@ -265,7 +265,60 @@ class ShareTests(unittest.TestCase):
         self.assertNotIn("invalid\nname", errors.getvalue())
         self.assertNotIn("private-marker", errors.getvalue())
 
-    def test_skill_marker_and_home_still_require_real_paths(self):
+    def test_relative_skill_marker_links_can_reach_a_regular_file_in_the_same_skill(self):
+        guide = self.create_file(".agents/skills/demo/guide.md")
+        skill = guide.parent
+        (skill / "docs").mkdir()
+        (skill / "docs/main").symlink_to("../guide.md")
+        (skill / "current").symlink_to("docs")
+        marker = skill / "SKILL.md"
+        marker.symlink_to("current/main")
+        for options in ({}, {"skills": ["*"]}, {"skills": ["demo"]}):
+            with self.subTest(options=options):
+                grants = self.capture("codex", codex=options)
+                self.assertEqual(grants.mounts, (self.mount(".agents/skills/demo", "directory"),))
+                self.assertEqual(os.readlink(marker), "current/main")
+        guide.chmod(0o666)
+        with self.assertRaises(ValueError):
+            self.capture("codex")
+
+    def test_skill_marker_checks_every_hop_not_just_the_final_target(self):
+        guide = self.create_file(".claude/skills/demo/guide.md")
+        skill = guide.parent
+        (skill / "parent").symlink_to("..")
+        (skill / "absolute").symlink_to(guide)
+        (skill / "folder").mkdir()
+        (skill.parent / "other.md").touch()
+        marker = skill / "SKILL.md"
+        for target in ("../other.md", "../demo/guide.md", "parent/demo/guide.md", "absolute", "folder"):
+            marker.symlink_to(target)
+            with self.subTest(target=target), self.assertRaisesRegex(ValueError, "SKILL.md"):
+                self.capture("claude", claude={"skills": ["demo"]})
+            marker.unlink()
+
+    def test_discovery_warns_and_skips_broken_skill_markers_but_named_skills_still_require_them(self):
+        root = self.create_file(".agents/skills/ok/SKILL.md").parents[1]
+        skill = self.create_file("private-skill/guide.md").parent
+        (root / "demo").symlink_to(skill)
+        marker = skill / "SKILL.md"
+        expected = (self.mount(".agents/skills/ok", "directory"),)
+        for target in ("missing-private-file", "SKILL.md", "guide.md/child"):
+            marker.symlink_to(target)
+            for options in ({}, {"skills": ["*"]}):
+                with self.subTest(target=target, options=options), redirect_stderr(io.StringIO()) as errors:
+                    self.assertEqual(self.capture("codex", codex=options).mounts, expected)
+                    self.assertIn("demo", errors.getvalue())
+                    self.assertIn("SKILL.md", errors.getvalue())
+                    self.assertNotIn("private", errors.getvalue())
+            with self.subTest(target=target), self.assertRaisesRegex(ValueError, "SKILL.md"):
+                self.capture("codex", codex={"skills": ["demo"]})
+            marker.unlink()
+        (root / "ok/SKILL.md").unlink()
+        marker.symlink_to("absent")
+        with redirect_stderr(io.StringIO()), self.assertRaisesRegex(ValueError, "requires user skills"):
+            self.capture("codex", codex={"skills": ["*"]})
+
+    def test_absolute_skill_marker_links_and_aliased_home_are_rejected(self):
         leaf = self.create_file(".agents/skills/demo/SKILL.md")
         self.assertEqual(self.capture("codex").mounts, (self.mount(".agents/skills/demo", "directory"),))
         for path in (leaf, self.home):
@@ -417,6 +470,32 @@ class ShareTests(unittest.TestCase):
                     path.chmod(mode)
         self.assertEqual(len(self.capture("codex").mounts), 2)
 
+    def test_links_inside_read_only_directories_do_not_change_the_grants(self):
+        rules = self.create_file(".claude/rules/group/rule.md").parent
+        agents = self.create_file(".claude/agents/agent.md").parent
+        skill = self.create_file(".agents/skills/demo/SKILL.md").parent
+        links = {
+            rules / "local": "rule.md",
+            rules / "loop": "loop",
+            agents / "missing": "../absent",
+            agents / "project": "/workspace",
+            skill / "outside": str(self.workspace),
+        }
+        # Symlink mode bits do not grant write access to the link target.
+        os.umask(0)
+        for link, target in links.items():
+            link.symlink_to(target)
+        for tool, roots in (("claude", (".claude/rules", ".claude/agents")), ("codex", (".agents/skills/demo",))):
+            with self.subTest(tool=tool):
+                grants = self.capture(tool)
+                self.assertCountEqual(grants.mounts, [self.mount(root, "directory") for root in roots])
+        for link, target in links.items():
+            self.assertEqual(os.readlink(link), target)
+        before = self.capture("claude")
+        (rules / "local").unlink()
+        (rules / "local").symlink_to("elsewhere")
+        self.assertEqual(self.capture("claude"), before)
+
     def test_directory_grants_check_only_the_selected_subtrees_and_never_follow_links(self):
         secret = self.create_file(".ssh/private")
         secret.write_text("do not expose")
@@ -425,13 +504,28 @@ class ShareTests(unittest.TestCase):
         target = self.create_file(".claude/skills/review/lib/private-marker")
         target.unlink()
         target.symlink_to(secret.parent)
-        self.assertEqual(self.capture("claude", claude={"skills": ["ok"]}).mounts,
-                         (self.mount(".claude/skills/ok", "directory"),))
-        with self.subTest("symlink"):
+        list_directory = os.listdir
+
+        def list_selected(directory):
+            info = os.fstat(directory) if isinstance(directory, int) else os.stat(directory)
+            self.assertFalse(os.path.samestat(info, secret.parent.stat()), "listed an unshared directory")
+            return list_directory(directory)
+
+        with patch("os.listdir", list_selected):
+            self.assertCountEqual(self.capture("claude").mounts, [
+                self.mount(".claude/skills/ok", "directory"), self.mount(".claude/skills/review", "directory"),
+            ])
+        with self.subTest("foreign link"), simulate_owner(Mock(stat=target.lstat), os.getuid() + 1):
+            self.assertEqual(self.capture("claude", claude={"skills": ["ok"]}).mounts,
+                             (self.mount(".claude/skills/ok", "directory"),))
             with self.assertRaises(ValueError) as error:
                 self.capture("claude")
             self.assertNotIn("private-marker", str(error.exception))
             self.assertNotIn("do not expose", str(error.exception))
+        target.unlink()
+        os.mkfifo(target)
+        with self.subTest("special file"), self.assertRaises(ValueError):
+            self.capture("claude")
         target.unlink()
         target.hardlink_to(secret)
         with self.subTest("hardlink"), self.assertRaises(ValueError):

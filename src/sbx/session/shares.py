@@ -102,14 +102,24 @@ def _check_transcript(directory: int, name: str, info: os.stat_result, cwd: str)
                 raise ValueError("conflicting transcript cwd")
 
 
-def _check_directory(path: str, expected: os.stat_result, parent: int | None = None, *, cwd: str | None = None) -> None:
+def _check_link(name: str, info: os.stat_result) -> None:
+    if info.st_uid != os.getuid() or info.st_nlink != 1:
+        raise ValueError(f"{name} requires links owned by you without hard links")
+
+
+def _check_directory(
+    path: str, expected: os.stat_result, parent: int | None = None, *,
+    allow_links: bool = False, cwd: str | None = None,
+) -> None:
     with open_private_directory(path, parent) as directory:
         if not os.path.samestat(expected, os.fstat(directory)):
             raise ValueError("directory changed during capture; retry")
         for name in os.listdir(directory):
             info = os.stat(name, dir_fd=directory, follow_symlinks=False)
             if stat.S_ISDIR(info.st_mode):
-                _check_directory(name, info, directory)
+                _check_directory(name, info, directory, allow_links=allow_links)
+            elif allow_links and stat.S_ISLNK(info.st_mode):
+                _check_link(name, info)
             else:
                 validate_private_permissions(name, info)
                 if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not info.st_mode & stat.S_IRUSR:
@@ -124,18 +134,25 @@ class _BrokenLink(ValueError):
 
 def _get_source(
     path: Path, kind: str, workspace: os.stat_result, *,
-    follow_links: bool = False, history: os.stat_result | None = None,
+    follow_links: bool = False, history: os.stat_result | None = None, marker_for: str | None = None,
 ) -> tuple[Path, os.stat_result] | None:
     if path.anchor != "/" or ".." in path.parts:
         raise ValueError("HOME must be an absolute directory without traversal")
     home = Path.home()
     name = escape_controls(path.name)
+    link_root = None
+    if marker_for is not None:
+        # SKILL.md must resolve within the skill even when mounted under a different guest name.
+        name = f"{escape_controls(marker_for)}/{name}"
+        link_root = path.parent
     parent = Path("/")
     links = 0
     # Don't normalize away directories before '..': a writable hop can redirect the rest of the path.
     pending = [(part, False) for part in reversed(path.parts)]
     while pending:
         part, in_target = pending.pop()
+        if part == ".." and parent == link_root:
+            raise ValueError(f"{name} must stay inside the skill directory")
         source = parent.parent if part == ".." else parent / part
         try:
             info = os.stat(source, follow_symlinks=False)
@@ -146,8 +163,7 @@ def _get_source(
         except OSError as error:
             raise ValueError(f"cannot check {name}: {error.strerror}") from None
         if follow_links and stat.S_ISLNK(info.st_mode) and not home.is_relative_to(source):
-            if info.st_uid != os.getuid() or info.st_nlink != 1:
-                raise ValueError(f"{name} requires links owned by you without hard links")
+            _check_link(name, info)
             links += 1
             if links > MAX_SOURCE_LINKS:
                 raise _BrokenLink(f"{name} has a symbolic link loop or too many links")
@@ -155,6 +171,8 @@ def _get_source(
                 target = os.readlink(source)
             except OSError as error:
                 raise ValueError(f"cannot read link for {name}: {error.strerror}") from None
+            if link_root is not None and (target.startswith("/") or not parent.is_relative_to(link_root)):
+                raise ValueError(f"{name} requires relative links inside the skill directory")
             if target.startswith("/"):
                 parent = Path("/")
             pending.extend((piece, True) for piece in reversed(target.split("/")))
@@ -167,6 +185,8 @@ def _get_source(
             break
         parent = source
         if not stat.S_ISDIR(info.st_mode):
+            if link_root is not None and in_target:
+                raise _BrokenLink(f"{name} has a broken symbolic link")
             raise ValueError(f"{name} requires real directories without links")
         if info.st_uid == 0 and not parent.is_relative_to(home):
             if info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX:
@@ -232,15 +252,18 @@ def _skill_mounts(
             raise ValueError(f"{tool}.skills requires ~/{root}/{name}/SKILL.md")
         try:
             skill = _get_source(directory / name, "directory", workspace, follow_links=True, history=history)
+            if not skill:
+                raise ValueError(f"~/{root} changed during capture; retry")
+            source, info = skill
+            marker = _get_source(
+                source / "SKILL.md", "file", workspace, follow_links=True, history=history, marker_for=name,
+            )
         except _BrokenLink as error:
             if not should_discover:
                 raise
             write_diagnostic(f"sbx: skipping {tool} skill: {error}", is_warning=True)
             continue
-        if not skill:
-            raise ValueError(f"~/{root} changed during capture; retry")
-        source, info = skill
-        if not _get_source(source / "SKILL.md", "file", workspace):
+        if not marker:
             if not should_discover:
                 raise ValueError(f"{tool}.skills requires ~/{root}/{name}/SKILL.md")
             continue
@@ -345,9 +368,11 @@ def capture_shares(defaults: dict, command: list[str], workspace: Path, *, use_c
         if history_parent and contains_directory(info, history_parent):
             raise ValueError(f"{mount.destination} overlaps writable project history (claude.sessions)")
         try:
-            _check_directory(mount.source, info)
+            _check_directory(mount.source, info, allow_links=True)
         except (OSError, ValueError, RecursionError):
-            raise ValueError(f"{mount.destination} requires readable, privately owned files without links") from None
+            raise ValueError(
+                f"cannot verify {mount.destination}; check ownership, permissions, hard links, and special files"
+            ) from None
     if transcripts:
         mount, history = _capture_transcripts(workspace, identity, transcripts)
         mounts[mount] = history

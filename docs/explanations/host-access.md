@@ -18,7 +18,9 @@ By default, `sbx` mounts your Mac's `~/.ssh/known_hosts` and [selected tool file
 
 **Review link targets, not just filenames.** `sbx` follows symbolic links in read-only source paths, including parent directories. The guest sees the target under the selected name. A linked `known_hosts` can expose an unrelated file, and a linked skill exposes the whole target directory, even outside your Mac home directory. Disable any share whose target you don't want the guest to read.
 
-Read-only mounts prevent writes through the mount, not copying or disclosure. In-place edits on your Mac can reach a running guest. Retargeting a link doesn't redirect a running mount and can [block the next launch](../reference/setting-lifetimes.md#retained-disk).
+Read-only mounts prevent writes through the mount, not copying or disclosure. In-place edits on your Mac can reach a running guest. Retargeting a link in the selected Mac source path doesn't redirect a running mount and can [block the next launch](../reference/setting-lifetimes.md#retained-disk).
+
+**Links inside a read-only directory stay links.** The guest can read the link text, but the link doesn't share an additional Mac file or directory. Linux resolves relative paths from the link's directory in the guest and absolute paths from the guest root. A link that works on your Mac can point elsewhere or be broken in Linux. A link to `/workspace/notes.txt` reaches the writable workspace, so editing that file through the link still changes your Mac project.
 
 By default, the guest can also receive your Mac's global Git name and email. `sbx` reads those fields without following includes; they identify the commit author but don't authenticate you. Set [`git.user`](../reference/configuration.md#git-identity) to supply a different name and email without reading your Mac's Git configuration.
 
