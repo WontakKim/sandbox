@@ -22,7 +22,7 @@ from ..progress import Lifecycle
 from ..runtime.container import BindMount, Instance, run_transition
 from ..runtime.network import network_executable, start_network
 from ..runtime.process import read_terminal
-from ..settings import NetworkRequest, is_network_snapshot, load_defaults
+from ..settings import NetworkRequest, is_network_snapshot, load_defaults, load_project_defaults, merge_launch_defaults
 from ..state import check_private_file, get_private_root, read_state, state_lock, write_state
 from ..terminal import print_table
 from .client import ClientNotStarted, remove_receipt, run_guest, verify_started
@@ -438,9 +438,13 @@ def stale_trust(instance: dict) -> SystemExit:
 
 def list_projects(container: Path) -> int:
     @cache
-    def current_trust() -> str | None:
+    def current_trust(workspace: Path, device: int, inode: int) -> str | None:
         try:
-            roots = get_host_cas(load_defaults(), use_config=True)
+            identity = workspace.lstat()
+            if (identity.st_dev, identity.st_ino) != (device, inode):
+                return "unverified"
+            defaults = merge_launch_defaults(load_defaults(), load_project_defaults(workspace, identity))
+            roots = get_host_cas(defaults, use_config=True)
         except (OSError, ValueError):
             return "unverified"
         return roots.fingerprint if roots is not None else None
@@ -463,7 +467,9 @@ def list_projects(container: Path) -> int:
             status = "unresolved-" + intent["operation"] if intent else "unknown"
             count = "?" if is_terminal else "unknown"
             notices = []
-            if project.get("use_config") and instance["trust"] != current_trust():
+            if project.get("use_config") and instance["trust"] != current_trust(
+                Path(project["workspace"]), instance["device"], instance["inode"],
+            ):
                 notices.append("stale-trust")
             try:
                 if not intent:
@@ -543,7 +549,7 @@ def retained_instance(image: str, workspace: Path, use_config: bool) -> dict | N
 def launch(
     container: Path, image: str, host_cas: HostCAs | None, identity: os.stat_result,
     checked_workspace: Callable[[], Path], request: NetworkRequest, policy: bytes | None,
-    *, guest_args: tuple[str, ...], defaults: dict, use_config: bool, recheck_settings: Callable[[], None],
+    *, guest_args: tuple[str, ...], defaults: dict, use_config: bool,
 ) -> int:
     workspace = checked_workspace()
     network = network_executable()
@@ -562,7 +568,7 @@ def launch(
             locks.close()
             if grants:
                 confirm_project_start(workspace, grants)
-                recheck_settings()
+                checked_workspace()
             images = locks.enter_context(state_lock("images"))
             # A competing creator may have won while we waited. Keep its lock
             # for admission, but never hold a project lock through a build.
@@ -639,7 +645,6 @@ def launch(
                 raise stale_trust(instance)
             if checked_workspace() != workspace:
                 raise SystemExit("sbx: workspace path changed during confirmation")
-            recheck_settings()
             if read_project(state, key) != record:
                 raise SystemExit(f"sbx: sandbox changed during confirmation: {instance['id']}")
             if is_running:
@@ -651,7 +656,7 @@ def launch(
         if grants and not is_new and not is_running:
             locks.close()
             confirm_project_start(workspace, grants)
-            recheck_settings()
+            checked_workspace()
             state = locks.enter_context(state_lock(key))
             if read_project(state, key) != record:
                 raise SystemExit(f"sbx: sandbox changed during confirmation: {instance['id']}")

@@ -50,7 +50,7 @@ def parse_port(value: str) -> int:
 
 def add_selection_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--no-config", dest="use_config", action="store_false",
-                        help="ignore ~/.sbx/config.yaml and legacy config.toml; disable trust_host_cas "
+                        help="skip configuration files, including legacy config.toml; disable trust_host_cas "
                              "(default: use eligible host roots for the guest and pinned agent downloads, "
                              "never as a secret for user recipes)")
 
@@ -108,7 +108,10 @@ def _run() -> int:
             ),
         )
         if verb == "ls":
-            parser.description = "List persistent sandboxes. On a terminal, ? means the session count is uncertain."
+            parser.description = (
+                "List persistent sandboxes. On a terminal, ? means the session count is uncertain. "
+                "stale-trust means host trust changed or couldn't be verified for that workspace."
+            )
         parser.set_defaults(action=verb)
         if verb == "stop":
             mode = parser.add_mutually_exclusive_group()
@@ -123,7 +126,9 @@ def _run() -> int:
     elif verb == "build":
         parser = ArgumentParser(
             prog="sbx build", allow_abbrev=False,
-            description="Build the named image, not default_image.",
+            description=(
+                "Build the named image, not default_image. Read ~/.sbx/config.yaml and ignore workspace settings."
+            ),
         )
         parser.add_argument("image", help="packaged or trusted local image name")
         add_selection_options(parser)
@@ -150,16 +155,19 @@ def _run() -> int:
                 "session only. Don't pass secrets: process listings can show arguments.\n\n"
                 "The last confirmed exit stops the VM, but its disk can retain credentials.\n"
                 "All modes share your writable checkout. sbx creates its top-level .sbx\n"
-                "directory if missing and mounts /workspace/.sbx read-only.\n\n"
+                "directory if missing. Only /workspace/.sbx is read-only, not nested copies.\n\n"
+                "Launch only workspaces you trust. Review the selected workspace's\n"
+                ".sbx/config.yaml first. It accepts the same settings as ~/.sbx/config.yaml\n"
+                "and can override Mac defaults, choose the image, import Mac environment\n"
+                "variables, forward your SSH agent, share Claude settings and writable\n"
+                "history, and loosen outbound restrictions without separate approval.\n\n"
                 "By default, share ~/.ssh/known_hosts read-only. Claude and Codex also get\n"
                 "their instructions and skills, plus rules and agents for Claude, when present.\n"
-                "SSH agent forwarding is opt-in. Use --no-config to skip home directory\n"
-                "shares, Git defaults and host trust, not the writable checkout.\n\n"
-                "Review .sbx/config.yaml in the selected workspace before launch. It can\n"
-                "loosen outbound restrictions without separate approval. Omitted network\n"
-                "fields inherit Mac defaults. Use [] to clear a list.\n\n"
-                "Network settings apply to every session until the VM stops. At startup,\n"
-                "-f and -r replace the port list for their direction. Extra project ports\n"
+                "Use --no-config to skip both files, home directory shares, Git defaults\n"
+                "and host trust, not the writable checkout.\n\n"
+                "Network settings apply to every session until the VM stops. Omitted fields\n"
+                "inherit Mac defaults. Use [] to clear a list. At startup, -f and -r\n"
+                "replace the port list for their direction. Extra project ports\n"
                 "require approval in a Mac terminal at each VM start.\n"
                 "When joining, omitted directions inherit the running ports. --no-config\n"
                 "skips project and Mac defaults, including outbound rules, not flags.\n\n"
@@ -167,8 +175,8 @@ def _run() -> int:
                 "the running settings, or restart on the same disk. Confirming [y/N]\n"
                 "will end all sessions and background jobs. You can lose unsaved work.\n"
                 "To keep command-line ports, repeat their flags on restart.\n\n"
-                "A command-line image overrides default_image. If neither is set,\n"
-                "both launch modes use managed Ubuntu."
+                "Both launch modes use the command-line image first, then default_image\n"
+                "from the workspace, then ~/.sbx/config.yaml, then managed Ubuntu."
             ),
             epilog=(
                 "Commands:\n"

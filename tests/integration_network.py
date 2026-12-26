@@ -452,6 +452,31 @@ read -r && exit 37'''
         terminal.finish(37)
         self.assertFalse(self.workspace_ids())
 
+    def test_project_session_settings(self):
+        self.config.write_text(DEFAULTS + "env: [MODE=global, KEEP=host]\n"
+                               "git: {user: {name: Global, email: global@example.invalid}}\n")
+        project = self.workspace / ".sbx/config.yaml"
+        project.parent.mkdir()
+        project.write_text("env: [MODE=first]\ngit: {}\n")
+        run("git", "init", "--template=", "-q", cwd=self.workspace)
+        run("git", "add", "--", ".sbx/config.yaml", cwd=self.workspace)
+        first = Terminal(self).shell()
+        original = self.verify(1)
+        first.command('[[ $MODE == first && $KEEP == host && $(git config user.name) == Global ]]')
+        first.command("git -c safe.directory=/workspace diff --exit-code -- .sbx/config.yaml")
+        project.write_text("env: [MODE=second]\ngit: {user: {name: Project, email: project@example.invalid}}\n")
+        run("git", "add", "--", ".sbx/config.yaml", cwd=self.workspace)
+        peer = Terminal(self).shell()
+        self.assertEqual(self.verify(2), original)
+        peer.command('[[ $MODE == second && $KEEP == host && $(git config user.name) == Project ]]')
+        peer.command('test "$(git config user.email)" = project@example.invalid')
+        first.command('[[ $MODE == first && $(git config user.name) == Global ]]')
+        peer.exit()
+        first.exit()
+        self.verify(0)
+        status = run("git", "status", "--porcelain", "--", ".sbx/config.yaml", cwd=self.workspace)
+        self.assertEqual(status.stdout, "A  .sbx/config.yaml\n")
+
     def test_join_with_different_guest_arguments(self):
         first = Terminal(self, "-w", self.workspace, "ubuntu", "--", "-s", "--", "first").shell()
         original = self.verify(1)

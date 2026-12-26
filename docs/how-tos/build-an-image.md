@@ -73,7 +73,7 @@ If any recipe or record is invalid, `sbx images` prints a diagnostic and exits n
    sbx build codex-java
    ```
 
-5. **Test the image in a disposable VM.** Choose a test project without secrets, and replace `~/Projects/example` with its path. **A disposable VM still has write access to the Mac project**, and `-e` keeps your configured [SSH and Codex shares](../reference/configuration.md#ssh-and-tool-sharing)—review those shares before launching.
+5. **Test the image in a disposable VM.** Choose a trusted test project without secrets, and replace `~/Projects/example` with its path. **A disposable VM still has write access to the Mac project.** Review its `.sbx/config.yaml` before launching: `-e` applies [workspace overrides](../reference/configuration.md#defaults-and-precedence), including SSH and Codex shares.
 
    ```sh
    sbx -e codex-java -w ~/Projects/example
@@ -91,7 +91,7 @@ If any recipe or record is invalid, `sbx images` prints a diagnostic and exits n
 
 ## Choose a parent
 
-`sbx build IMAGE` always builds the image you name, not `default_image`. Run `sbx build --help` to see the available build options.
+`sbx build IMAGE` always builds the image you name, not `default_image`. It reads only `~/.sbx/config.yaml`, not the workspace file. Automatic builds during launch use the [effective host CA setting](../reference/configuration.md#host-ca-trust) from both files. Run `sbx build --help` to see the available build options.
 
 `sbx` builds only missing **packaged** parents automatically. If a custom recipe builds on a **user** parent such as `sbx/dev:latest`, build the ordinary parent without host trust first:
 
@@ -139,7 +139,7 @@ When [host trust](../reference/configuration.md#host-ca-trust) is enabled, only 
 
 When host trust is enabled and eligible Mac root certificates are present, `sbx` builds a separate host CA variant on top of the selected image rather than its parents so those certificates are available at runtime. Installing those certificates leaves the ordinary `:latest` tag unchanged. Custom images must include `update-ca-certificates` and OpenSSL for this step, and clients that ignore the system trust store may still need separate configuration.
 
-Because `sbx images` reports only ordinary tags, it can show `built` even when a new VM needs a host CA variant that has not been built for your custom image. Rebuild the image with the settings you plan to use at launch (substituting your image name for `codex-java`):
+Because `sbx images` reports only ordinary tags, it can show `built` even when a new VM needs a host CA variant that has not been built for your custom image. **Enable host CA import in the Mac defaults before rebuilding that variant.** Enabling it only in the workspace doesn't affect `sbx build`. Substitute your image name for `codex-java`:
 
 ```sh
 sbx build codex-java

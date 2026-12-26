@@ -2,7 +2,9 @@
 
 The VM separates guest Linux processes from macOS, but it doesn't isolate the project directory you share with it. Inside `/workspace`, the guest works directly on your original Mac files—including `.git`, project settings, and any credentials stored in that directory.
 
-**Choose a project directory without secrets.** Keep the `sbx` checkout, its `.venv`, and helper binaries outside the writable workspace; otherwise, a guest could modify code that your Mac runs later.
+**Choose a trusted project directory without secrets.** Keep the `sbx` checkout, its `.venv`, and helper binaries outside the writable workspace; otherwise, a guest could modify code that your Mac runs later.
+
+**Review the selected workspace's `.sbx/config.yaml` before launching or joining.** It can [override your Mac defaults](../reference/configuration.md#defaults-and-precedence) without separate approval. Contributors can choose the image, import exported variables, enable SSH agent forwarding, share Claude settings and writable project history, change host CA trust, and loosen outbound rules. The project port prompt covers only additional ports.
 
 ## Files and credentials
 
@@ -11,7 +13,7 @@ Where a file lives determines which guest changes reach your Mac and what surviv
 | Location | Effect of a guest change |
 | --- | --- |
 | `/workspace/notes.txt` | Edits and deletions affect your Mac immediately, even with `-e`. |
-| `/workspace/.sbx/` | The guest can read [workspace settings](../reference/configuration.md#project-port-requests), not edit or replace them through this mount. This applies even with `--no-config`. |
+| `/workspace/.sbx/` | The guest can read [workspace settings](../reference/configuration.md#configuration-file), not edit or replace them through this mount. This applies even with `--no-config`. |
 | `/home/sandbox/notes.txt` | Ordinary guest files survive a persistent VM stop, and removing the guest disk deletes that copy. |
 | A shared home file or directory | Live host mount, not a copy. Discarding a guest doesn't roll back changes made through writable mounts. |
 
@@ -38,8 +40,6 @@ The following permissions are off by default:
 ## Network and trust
 
 Each VM starts without Apple Container's default network. A guest helper sends traffic over a private `container exec` stream to a gateway on your Mac. If the gateway fails to start, `sbx` stops the launch instead of falling back to Apple Container's default network.
-
-**Review `.sbx/config.yaml` in the selected workspace before launch.** Its [outbound policy](../reference/configuration.md#outbound-network-rules) can loosen your Mac's restrictions without separate approval. The guest sees a read-only file, but other contributors can change it in the repository.
 
 Three separate decisions affect an outbound HTTPS request:
 

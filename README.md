@@ -88,7 +88,9 @@ Choose an existing project without secrets, and replace `~/Projects/example` bel
 
 Before launching, review [what the guest can access](docs/explanations/host-access.md). Even without a configuration file, the guest can read selected host files, **including the targets of symbolic links** in `~/.ssh/known_hosts` and [tool share paths](docs/reference/configuration.md#ssh-and-tool-sharing). The guest may also see your Git name and email and can trust eligible Mac root certificates for TLS connections.
 
-**Review the project's `.sbx/config.yaml` before launching.** Other contributors can loosen your Mac's [outbound restrictions](docs/reference/configuration.md#outbound-network-rules) without separate approval. [Additional project ports](docs/reference/configuration.md#project-port-requests) still require approval in a Mac terminal each time the VM starts. Press Enter at `[y/N]` to cancel.
+**Launch only projects you trust. Review `.sbx/config.yaml` in the selected workspace before each launch, including joins and `-e`.** It accepts the [same settings](docs/reference/configuration.md#defaults-and-precedence) as `~/.sbx/config.yaml` and can override them without separate approval. Contributors can choose the image, import exported Mac variables, forward your SSH agent, share Claude settings and writable history, change host CA trust, or loosen [outbound restrictions](docs/reference/configuration.md#outbound-network-rules).
+
+Only the selected workspace's top-level `.sbx` gets read-only protection. Nested copies and `.git` remain writable. [Additional project ports](docs/reference/configuration.md#project-port-requests) still require approval in a Mac terminal each time the VM starts. Press Enter at `[y/N]` to cancel.
 
 If you're upgrading from an earlier version, [migrate your state and configuration](docs/reference/configuration.md#migrate-the-old-paths) and [check your retained disks](docs/how-tos/manage-disks.md#replace-a-disk-safely) before starting a session.
 
@@ -121,9 +123,9 @@ sbx [OPTIONS] [IMAGE] [-- ARGS...]
 
 **Directories are no longer positional arguments.** Use `-w DIRECTORY` or `--workspace DIRECTORY` before or after the image name. For example, `sbx claude` runs Claude in the current directory even if a subdirectory named `claude` exists. Use `sbx -w claude` to open that subdirectory with your default image.
 
-Passing an `IMAGE` argument overrides [`default_image`](docs/reference/configuration.md#defaults-and-precedence); if neither is set, `sbx` uses its managed Ubuntu image. If a packaged image isn't built yet, `sbx` can build it on first use. [Custom images](docs/how-tos/build-an-image.md) must be built explicitly.
+Both launch modes use `IMAGE` first, then [`default_image`](docs/reference/configuration.md#defaults-and-precedence) in the selected workspace, then your Mac default, then managed Ubuntu. `sbx` doesn't search parent directories or the Git root. If a packaged image isn't built yet, `sbx` can build it on first use. [Custom images](docs/how-tos/build-an-image.md) must be built explicitly. `sbx build IMAGE` ignores workspace settings.
 
-**`--no-config` skips configured network restrictions and port lists**, as well as files shared from your Mac home directory, Git defaults, and host CA trust. Explicit `-f` and `-r` flags and [built-in network exclusions](docs/reference/configuration.md#built-in-exclusions) still apply, and neither `--no-config` nor `-e` makes the workspace read-only.
+**`--no-config` skips both files, including configured network restrictions and port lists**, as well as files shared from your Mac home directory, Git defaults, and host CA trust. Explicit `-f` and `-r` flags and [built-in network exclusions](docs/reference/configuration.md#built-in-exclusions) still apply, and neither `--no-config` nor `-e` makes the workspace read-only.
 
 | Command | Result |
 | --- | --- |

@@ -83,7 +83,7 @@ A `stopped` VM with `0` sessions isn't guaranteed to be reusable. The current CL
 
 Use the `IMAGE` from `sbx ls` and the full original project path in place of `IMAGE` and `DIRECTORY` below, quoting any path that contains spaces (don't copy a truncated or escaped `WORKSPACE` display directly). Naming the image explicitly avoids selecting a different disk if `default_image` has changed, and omitting `-e` avoids creating a separate disposable VM.
 
-- For a `host` or `off` disk, launch with your original trust and share settings on your Mac:
+- For a `host` or `off` disk, review [both configuration files](../reference/configuration.md#defaults-and-precedence) before launching on your Mac. The workspace can override host access without separate approval. Use the disk's original trust and share settings:
 
   ```sh
   sbx IMAGE -w DIRECTORY
@@ -126,7 +126,7 @@ Rebuilding an image doesn't upgrade an existing disk, and stopping a VM alone do
 | Notice or launch error | What to check first |
 | --- | --- |
 | `update` | Keep the [recorded build](../explanations/image-generations.md) or test the newer build in a disposable VM with `-e`. |
-| `stale-trust` | Check `sbx-builder`, your configuration, and [host CA trust](../reference/configuration.md#host-ca-trust). The trust setting or host roots changed, or verification failed. |
+| `stale-trust` | Check that the recorded workspace still exists and hasn't been replaced. Review both config files, `sbx-builder`, and [host CA trust](../reference/configuration.md#host-ca-trust). The effective trust setting or host roots changed, or `sbx ls` couldn't verify them. |
 | `stale shares` | Check [selected share sources](../reference/configuration.md#ssh-and-tool-sharing), symbolic link targets, permissions, and the SSH agent socket. A different resolved path or a replacement file or directory at the original path can block reuse. |
 | `incompatible read-only paths` | Check the disk ID against your pre-upgrade inventory. Moving ownership records doesn't add the missing protection. `sbx ls`, `sbx stop` (including [recovery](recover-a-session.md)), and `sbx rm` still work for verified disks. `sbx` never replaces or deletes the incompatible disk automatically. |
 | Network policy changed | Keep the disk. [Review the change in a terminal](../reference/setting-lifetimes.md#review-a-network-change) or wait for all sessions and background jobs to finish before reopening it. Restarting ends all sessions and background jobs. |

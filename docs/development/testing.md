@@ -90,7 +90,7 @@ With no network settings in the Mac file, the suite checks that `default: deny` 
 
 The suite also checks [read-only shares](../reference/configuration.md#ssh-and-tool-sharing) with synthetic files. Opening a shared file for writing must fail with a read-only filesystem error (`EROFS`), not just a permissions error.
 
-- **Workspace settings:** A disposable `--no-config` launch starts with no `.sbx` directory. A persistent launch reads Git-tracked settings through a join, restart, and reopen. The guest must be able to write source files but not create, edit, delete, rename, or replace settings. The port approval test changes the file on the Mac.
+- **Workspace settings:** A disposable `--no-config` launch starts with no `.sbx` directory. A persistent launch reads Git-tracked settings through a join, restart, and reopen. The guest must be able to write source files but not create, edit, delete, rename, or replace settings. After a Mac edit, a second shell in the same VM must receive the new merged environment and Git identity without changing the first shell's defaults or dirtying the tracked file.
 - **Linked `known_hosts` file:** The CLI can reopen a retained disk after switching from a relative link to an absolute link to the same file at the same path. A different target triggers `stale shares` even with identical contents.
 - **Linked skill:** A separate disposable Ubuntu VM mounts a skill selected by `sbx` without running Claude. Links inside the skill resolve in the guest: they can reach the writable workspace but not an unshared Mac file.
 

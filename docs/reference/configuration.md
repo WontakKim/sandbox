@@ -1,8 +1,8 @@
 # Local configuration
 
-Use `~/.sbx/config.yaml` on your Mac to set defaults for **all projects**. The file is optional, but omitting it still enables some [host access](../explanations/host-access.md). The selected workspace can override `network` settings in its own `.sbx/config.yaml`.
+Set Mac defaults in `~/.sbx/config.yaml` and override them in the selected workspace's `.sbx/config.yaml`. Both files are optional and accept the **same keys and values**. The built-in defaults below allow some [host access](../explanations/host-access.md) even without either file.
 
-**Review the workspace file before launching.** Other contributors can loosen your Mac's [outbound restrictions](#outbound-network-rules) without separate approval. The [project port prompt](#project-port-requests) covers only additional TCP ports. Check [when changes take effect](setting-lifetimes.md) for a running VM.
+**Trust the workspace and review its file before each launch, including joins and `-e`.** Without separate approval, contributors can select an image, import exported Mac variables, forward your SSH agent, share Claude settings and writable project history, change host CA trust, or loosen [outbound restrictions](#outbound-network-rules). Mac defaults aren't limits. The [project port prompt](#project-port-requests) covers only additional TCP ports. Check [when changes take effect](setting-lifetimes.md) for a running VM.
 
 **Upgrading?** [Migrate the old paths](#migrate-the-old-paths) before creating `~/.sbx` or running the current [checkout or local Homebrew build](../how-tos/install.md). Older versions ignore the new paths, including network restrictions.
 
@@ -19,15 +19,19 @@ Use `~/.sbx/config.yaml` on your Mac to set defaults for **all projects**. The f
 
 ## Configuration file
 
-Keep credentials out of `config.yaml`. Use an absolute `HOME` path without `..`. You must own `~/.sbx` and its configuration file. `~/.sbx` must be a real directory with no group or other write access. `sbx` creates it with mode `0700` when it first needs to write state. Save `config.yaml` as a private regular file with no symbolic or hard links, and restrict its permissions:
+Keep credentials out of both files. Use regular files without symbolic or hard links. Write each as UTF-8, at most 64 KiB, containing a single YAML mapping with unique string keys. Use `true` and `false` for booleans, and quote ambiguous strings. `sbx` rejects unknown keys, tags, anchors, aliases, and explicit `null`. An empty file supplies no overrides. Combine examples into one mapping without repeating top-level keys.
+
+**Mac defaults.** Use an absolute `HOME` path without `..`. You must own `~/.sbx` and its configuration file. `~/.sbx` must be a real directory with no group or other write access. `sbx` creates it with mode `0700` when it first needs to write state. Restrict the Mac file's permissions:
 
 ```sh
 chmod 600 ~/.sbx/config.yaml
 ```
 
-Write the file as UTF-8, at most 64 KiB, containing a single YAML mapping with unique string keys. Use `true` and `false` for booleans, and quote ambiguous strings. `sbx` rejects unknown keys, tags, anchors, and aliases. An empty file uses the defaults. When combining examples from this page, merge them into one mapping without repeating any top-level key.
-
 `sbx` stores internal state in `~/.sbx/state`. Keep that directory private (`0700`) and leave its files (`0600`), including `startup.lock`, in place between runs. Don't edit state files directly to change a setting.
+
+**Workspace settings.** `sbx` looks only in the directory selected with `-w` or, by default, the current directory. It doesn't search parent directories or locate the Git root. At launch it creates the top-level `.sbx` directory if missing, not the file. The directory must be a real directory, not a symbolic link.
+
+Edit the file on your Mac. The guest can read `/workspace/.sbx` but can't write through this mount, even with `-e` or `--no-config`. If `sbx` can't verify the read-only mount, it refuses the session. Keep the directory in place while the VM runs. Only this path is protected: `.git` and nested directories such as `/workspace/child/.sbx` remain writable. [Review the limits of read-only mounts](../explanations/host-access.md#files-and-credentials).
 
 ### Migrate the old paths
 
@@ -51,17 +55,34 @@ Review [host CA trust](#host-ca-trust) before launching, because `sbx` now impor
 
 ## Defaults and precedence
 
+For both persistent and disposable launches, the first applicable value wins: **command-line image or port flags → workspace file → Mac file → built-in default**. Launches validate both files before applying overrides. Invalid settings block launch even when another file or a flag would replace them. If settings change during setup or confirmation, review both files and retry.
+
+- The image name selects the persistent disk. For a [custom image](../how-tos/build-an-image.md), specify its local name and build it before first use.
+- `ssh`, `claude`, `codex`, `git`, and `network` inherit each omitted field. An empty mapping (`{}`) inherits everything. Explicit `false` overrides `true`, including for `trust_host_cas`. Keep [Git name and email](#git-identity) together.
+- Each list of skills, outbound rules, or ports replaces its inherited list. Use `[]` to clear it. At VM start, [port flags](#tcp-ports) override only their direction. [Session variables](#session-variables) merge by name instead.
+
+For example, suppose `~/.sbx/config.yaml` specifies these defaults, including a [required skill](#ssh-and-tool-sharing) named `review`:
+
 ```yaml
 default_image: codex
-trust_host_cas: true
+ssh: {known_hosts: false}
+codex: {instructions: false, skills: [review]}
+env: [MODE=debug, REGION=local]
 ```
 
-With these settings, `sbx` opens Codex on a persistent disk and `sbx -e` opens Codex in a fresh VM. Both share the current directory unless you pass `-w DIRECTORY`. Passing an image name on the command line overrides `default_image`: for example, `sbx ubuntu` opens Bash. For a [custom image](../how-tos/build-an-image.md), specify its local name and build it before first use.
+In one workspace's `.sbx/config.yaml`, override just these settings:
 
-- At VM start, `sbx` resolves `network.default`, `network.rules`, `network.forward`, and `network.reverse` independently. The [port flags](#tcp-ports) take precedence for their direction, then the workspace file, then Mac defaults, then the built-in defaults above. `network: {}` inherits all fields. Each list replaces the whole inherited list; `[]` clears it.
-- Launches validate both files before applying overrides. Invalid settings block launch even when another file or a flag would replace them. `sbx build IMAGE` validates only the Mac file. It always builds the image you name and doesn't import session variables, Git identity, or shared Mac home files.
+```yaml
+default_image: ubuntu
+codex: {skills: []}
+env: [MODE=test]
+```
+
+From this workspace, `sbx` and `sbx -e` open Bash with `MODE=test` and `REGION=local`, without sharing `known_hosts`. `sbx codex` selects Codex without sharing instructions or skills.
+
+- `sbx build IMAGE` validates only the Mac file. It always builds the image you name and doesn't import session variables, Git identity, or shared Mac home files.
 - **`--no-config` skips configured network restrictions too.** It bypasses Mac and project configuration, shared Mac home files, Git defaults, and host CA import. A persistent launch with `--no-config` selects a separate disk, while `/workspace` remains writable and [built-in network exclusions](#built-in-exclusions) still apply.
-- Help, inventory, and disk-management commands don't require valid launch defaults, though `sbx ls` can report `stale-trust` if it can't verify current trust settings.
+- Help, inventory, and disk management don't require valid launch defaults. `sbx ls` checks trust for each configured disk against its recorded workspace without importing session variables or creating a workspace `.sbx` directory. If verification fails, it marks that disk [`stale-trust`](../how-tos/manage-disks.md#replace-a-disk-safely).
 
 ## SSH and tool sharing
 
@@ -78,7 +99,7 @@ SSH settings apply to all images. Tool settings follow the executable name in th
 | `codex.instructions` | `~/.codex/AGENTS.md` |
 | `codex.skills` | Individual skills in `~/.agents/skills/` |
 
-For file and directory switches, omitting a key skips a missing default source, setting `true` requires the source to exist, and setting `false` disables sharing. A broken or looping link in an enabled source path blocks launch, even for a default.
+For file and directory switches, omitting a key **in both files** skips a missing default source. Setting `true` requires the source to exist, and `false` disables sharing. A broken or looping link in an enabled source path blocks launch, even for a default.
 
 For `claude.skills` and `codex.skills`, choose one of these forms:
 
@@ -131,6 +152,8 @@ Opening a session doesn't resume a conversation automatically. An offline check 
 
 Pass only values that the guest may read and use. There is no separate `secrets` key, and the guest doesn't inherit your entire Mac shell environment. Check [variable names and reserved words](#variable-names-and-reserved-words) before adding entries.
 
+List each name only once per file. A workspace entry replaces the Mac entry for that name and leaves other names alone. `env: []` clears **all** inherited configured variables, not image defaults. `sbx` imports bare names only after merging both files. For example, if the Mac file lists `LANG` but the workspace sets `LANG=`, launch doesn't require `LANG` on your Mac.
+
 ```yaml
 env:
   - 'MODE=debug=verbose'
@@ -158,7 +181,7 @@ Reserved shell names: `_`, `BASH`, `BASHOPTS`, `BASHPID`, `DIRSTACK`, `ENV`, `EP
 
 By default, `sbx` reads only `user.name` and `user.email` from your Mac's global Git configuration, without following includes. These fields supply commit defaults rather than credentials, and missing fields remain unspecified. If Git is unavailable or the lookup fails, launch continues with a warning and no Git defaults.
 
-To skip the Mac lookup, supply both nonblank values:
+To skip the Mac lookup, supply both nonblank values in the same file. A workspace `git.user` replaces the entire pair. `git: {}` inherits the Mac pair or, if neither file supplies one, uses the global Git lookup.
 
 ```yaml
 git:
@@ -194,9 +217,7 @@ At VM start, `sbx` chooses **one complete list per direction**: `--forward` (`-f
 
 Answer `y` at `[y/N]` to grant the displayed access until the VM stops. Pressing Enter cancels. If approval is required, both standard input and standard error must be terminals. `sbx` doesn't remember approvals for future starts. For a running VM, [review the change](setting-lifetimes.md#review-a-network-change) instead.
 
-**Edit `.sbx/config.yaml` on your Mac.** At launch, `sbx` creates the workspace's top-level `.sbx` directory if missing, not the file. The directory must be a real directory, not a symbolic link. The guest can read `/workspace/.sbx` but can't write through this mount, even with `-e` or `--no-config`. If `sbx` can't verify the read-only mount, it refuses the session. Keep the directory in place while the VM runs.
-
-`sbx` reads `.sbx/config.yaml` only in the workspace you select with `-w` or, by default, the current directory. It doesn't search parent directories. Use a regular file without symbolic or hard links. The same UTF-8, 64 KiB, and [YAML syntax requirements](#configuration-file) apply. The workspace file accepts only [`network`](#defaults-and-precedence) at the top level.
+For example, set these ports in the [workspace file](#configuration-file) on your Mac:
 
 ```yaml
 network:

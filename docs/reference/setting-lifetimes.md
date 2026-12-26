@@ -4,7 +4,7 @@ Use this reference to see whether a change takes effect on your next session, re
 
 ## Disk selection
 
-These options control which disk or VM your next launch uses. All three leave `/workspace` writable except for the [read-only `/workspace/.sbx` directory](configuration.md#project-port-requests).
+Before starting or joining a VM, review the selected workspace's `.sbx/config.yaml`. It can [override Mac defaults](configuration.md#defaults-and-precedence), including host access, without separate approval. The lifetimes below apply to the resulting settings from both files. All launch modes leave `/workspace` writable except for the [read-only `/workspace/.sbx` directory](configuration.md#configuration-file).
 
 | Input | Effect on the next launch |
 | --- | --- |

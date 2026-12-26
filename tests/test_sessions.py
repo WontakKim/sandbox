@@ -698,6 +698,52 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(self.calls("build", "create", "start", "exec", "stop", "delete"), before)
         self.assertEqual(list((self.home / ".sbx/state").glob("*.lease")), [])
 
+    def test_inventory_uses_each_recorded_workspace_trust_without_importing_session_values(self):
+        self.share_settings("trust_host_cas: false")
+        project = self.write_project_config("trust_host_cas: true")
+        other = self.home / "other"
+        other.mkdir()
+        for workspace in (self.workspace, other):
+            self.assertEqual(self.cli("-w", workspace), 0)
+        enabled, disabled = (call[1] for call in self.calls("start"))
+        (other / ".sbx").rmdir()
+        os.environ.pop("MISSING_IMPORT", None)
+        project.write_text("trust_host_cas: true\nenv: [MISSING_IMPORT]")
+        with chdir(other):
+            self.assertEqual(self.cli("ls"), 0)
+        self.assert_inventory_row(enabled, "stopped", 0)
+        self.assert_inventory_row(disabled, "stopped", 0, trust="off", workspace=other)
+        self.assertFalse((other / ".sbx").exists())
+        project.write_text("trust_host_cas: false")
+        self.assert_stale_trust(enabled)
+        self.assertEqual(self.cli("ls"), 0)
+        self.assert_inventory_row(enabled, "stopped", 0, "stale-trust")
+        self.assert_inventory_row(disabled, "stopped", 0, trust="off", workspace=other)
+
+    def test_inventory_marks_unverifiable_workspace_trust_without_blocking_management(self):
+        self.assertEqual(self.cli("-w", self.workspace), 0)
+        self.assertEqual(self.cli("--no-config", "-w", self.workspace), 0)
+        configured, bare = (call[1] for call in self.calls("start"))
+
+        def check_inventory():
+            self.assertEqual(self.cli("ls"), 0)
+            self.assert_inventory_row(configured, "stopped", 0, "stale-trust")
+            self.assert_inventory_row(bare, "stopped", 0, trust="bare")
+            self.assertNotIn("private-marker", self.output.getvalue() + self.errors.getvalue())
+
+        config = self.write_project_config("env: [private-marker]")
+        check_inventory()
+        self.assertEqual(self.cli("stop", configured), 0)
+        config.unlink()
+        config.symlink_to(self.share_settings("trust_host_cas: true"))
+        check_inventory()
+        self.workspace.rename(self.home / "moved")
+        check_inventory()
+        self.workspace.mkdir()
+        self.write_project_config("trust_host_cas: true")
+        check_inventory()
+        self.confirm("rm", configured)
+
     def test_trust_inventory_compares_against_ordinary_base_independently_of_trust(self):
         anchor = self.enable_roots()
         self.assertEqual(self.cli("-w", self.workspace), 0)
@@ -931,6 +977,9 @@ class SessionTests(unittest.TestCase):
         self.assertRegex(help_text, r"(?i)loosen outbound .*without separate approval")
         self.assertIn("/workspace/.sbx", help_text)
         self.assertNotIn("guest can edit this file", help_text)
+        self.assertRegex(help_text, r"(?i)workspace.*override.*Mac defaults")
+        for access in ("environment variables", "SSH agent", "Claude settings", "history"):
+            self.assertIn(access, help_text)
 
     def test_management_help_explains_short_ids_and_retired_collisions(self):
         for verb in ("ls", "stop", "rm"):
@@ -1107,10 +1156,14 @@ class SessionTests(unittest.TestCase):
                 config.write_text("{}")
 
         self.container.before = replace_settings
-        self.assertEqual(self.cli("studio", "-w", self.workspace), 0)
-        self.assert_share_flags(self.calls("create")[0], files=[".claude/settings.json"], directories=[".claude/skills/write"])
+        with self.assertRaisesRegex(SystemExit, "settings changed"):
+            self.cli("studio", "-w", self.workspace)
+        self.assertFalse(self.calls("create", "start", "exec"))
         self.container.before = lambda args: None
         config.write_text(settings)
+        self.assertEqual(self.cli("studio", "-w", self.workspace), 0)
+        self.assert_share_flags(self.calls("create")[0], files=[".claude/settings.json"],
+                                directories=[".claude/skills/write"])
         self.build_studio(["codex"])
         self.assertEqual(self.cli("studio", "-w", self.workspace), 0)
         self.assertEqual(self.calls("start")[0], self.calls("start")[1])
@@ -1538,12 +1591,11 @@ class SessionTests(unittest.TestCase):
         config.write_text("env: [MODE, HOST_EMPTY, EMPTY=, '_key2= literal-marker=$HOME $(false) = ']")
         config.chmod(0o600)
 
-        def replace_after_capture(args):
+        def remove_import_after_capture(args):
             if args[0] == "system":
-                config.write_text("env: [MODE=late-value]")
                 os.environ.pop("MODE", None)
 
-        self.container.before = replace_after_capture
+        self.container.before = remove_import_after_capture
         entries = self.studio_session(*flags).splitlines()
         self.assertNotIn("MODE", os.environ)
         self.assertEqual([item for item in entries if item.startswith("MODE=")], ["MODE=host-marker"])
@@ -2525,6 +2577,143 @@ class SessionTests(unittest.TestCase):
                 self.assertNotIn("\x1b", self.errors.getvalue())
         self.run_container.assert_not_called()
 
+    def test_project_image_selects_the_disk_and_yields_to_cli_in_both_modes(self):
+        self.share_settings("default_image: codex\nnetwork: {default: deny, reverse: [8000]}")
+        self.write_project_config("default_image: claude\nnetwork: {reverse: [9000]}")
+        for mode in ((), ("-e",)):
+            with self.subTest(mode=mode):
+                with self.assertRaisesRegex(SystemExit, "project.*terminal"):
+                    self.cli(*mode, "-w", self.workspace)
+                for args, command in (((), "claude"), (("ubuntu",), "/bin/bash"), (("claude",), "claude")):
+                    self.assertEqual(self.cli(*mode, *args, "-w", self.workspace, "-r", 8100), 0)
+                    self.assertEqual(self.calls("network")[-1][-1],
+                                     {"default": "deny", "rules": [], "reverse": [8100]})
+                    guest = [call for call in self.calls("exec") if call[1] == "-it"][-1]
+                    self.assertEqual(guest[-1], command)
+                if not mode:
+                    first, other, resumed = self.calls("start")
+                    self.assertEqual(first, resumed)
+                    self.assertNotEqual(first, other)
+
+    def test_project_share_fields_replace_only_supplied_keys_and_lists(self):
+        os.environ.pop("SSH_AUTH_SOCK", None)
+        for path in (".ssh/known_hosts", ".claude/CLAUDE.md", ".claude/settings.json", ".codex/AGENTS.md",
+                     ".claude/skills/write/SKILL.md", ".claude/skills/skip/SKILL.md", ".agents/skills/skip/SKILL.md"):
+            self.share_file(path)
+        self.share_settings("ssh: {known_hosts: false, forward_agent: true}\n"
+                            "claude: {instructions: false, skills: [skip]}\n"
+                            "codex: {instructions: false, skills: [skip]}")
+        project = self.write_project_config("ssh: {forward_agent: false}\nclaude: {settings: true, skills: [write]}\n"
+                                            "codex: {skills: []}")
+        self.assertEqual(self.cli("claude", "-w", self.workspace), 0)
+        self.assert_share_flags(self.calls("create")[-1], files=[".claude/settings.json"],
+                                directories=[".claude/skills/write"])
+        self.assertEqual(self.cli("-e", "codex", "-w", self.workspace), 0)
+        self.assert_share_flags(self.calls("create")[-1])
+        project.write_text("ssh: {forward_agent: false}\nclaude: {}")
+        with self.assertRaisesRegex(SystemExit, "stale shares"):
+            self.cli("claude", "-w", self.workspace)
+        self.assertEqual(self.cli("-e", "claude", "-w", self.workspace), 0)
+        self.assert_share_flags(self.calls("create")[-1], directories=[".claude/skills/skip"])
+        project.write_text("ssh: {forward_agent: false}\nclaude: {rules: true}")
+        with self.assertRaisesRegex(SystemExit, "claude.rules"):
+            self.cli("-e", "claude", "-w", self.workspace)
+
+    def test_project_agent_forwarding_is_bound_to_the_disk(self):
+        path = self.listen_agent()
+        self.share_settings("ssh: {known_hosts: false}")
+        self.share_file(".ssh/known_hosts")
+        project = self.write_project_config("ssh: {forward_agent: true}")
+        sockets = self.observe_start_sockets()
+        self.assertEqual(self.cli("-w", self.workspace), 0)
+        self.assertEqual(sockets, [path])
+        create, = self.calls("create")
+        self.assertIn("--ssh", create)
+        self.assertNotIn("--volume", create)
+        project.write_text("ssh: {}")
+        with self.assertRaisesRegex(SystemExit, "stale shares"):
+            self.cli("-w", self.workspace)
+
+    def test_project_session_values_merge_before_import_and_refresh_on_join(self):
+        self.build_session_probe('printf "%s:%s:%s:%s:" "$MODE" "$KEEP" "${EMPTY-unset}" "${IMPORT-unset}"\n'
+                                 '/usr/bin/git config --get user.name\n/usr/bin/git config --get user.email')
+        first = self.process("studio", "-w", self.workspace, WAIT="exec")
+        marker = self.wait_for(first, "exec")
+        try:
+            os.environ.pop("MODE", None)
+            os.environ["IMPORT"] = "imported-marker"
+            self.share_settings("env: [MODE, KEEP=global-marker, EMPTY=old, IMPORT=ignored]\n"
+                                "git: {user: {name: Global, email: global@example.invalid}}")
+            project = self.write_project_config("env: [MODE=project-marker, EMPTY=, IMPORT]\ngit: {}")
+            for flags in ((), ("-e",)):
+                with self.subTest(flags=flags):
+                    self.assertEqual(self.studio_session(*flags),
+                                     "project-marker:global-marker::imported-marker:Global\nglobal@example.invalid\n")
+            project.write_text("env: []\ngit: {user: {name: Project, email: project@example.invalid}}")
+            os.environ["MODE"] = "unused-marker"
+            self.assertEqual(self.studio_session(), "image:original:unset:unset:Project\nproject@example.invalid\n")
+            self.assert_session_values_private("project-marker", "global-marker", "imported-marker",
+                                               "global@example.invalid", "project@example.invalid")
+            self.assertEqual(len(self.calls("start")), 2)
+        finally:
+            marker.unlink()
+            self.finish(first, 0)
+
+    def test_project_missing_import_names_the_effective_source_before_setup(self):
+        self.container.on_guest = Mock(return_value=0)
+        os.environ.pop("MISSING_IMPORT", None)
+        for host, project, source in (("[MISSING_IMPORT]", "[MODE=private-marker]", "~/.sbx/config.yaml"),
+                                      ("[MISSING_IMPORT=private-marker]", "[MISSING_IMPORT]", ".sbx/config.yaml")):
+            self.share_settings(f"env: {host}")
+            self.write_project_config(f"env: {project}")
+            for mode in ((), ("-e",)):
+                with self.subTest(source=source, mode=mode):
+                    with self.assertRaises(SystemExit) as error:
+                        self.cli(*mode, "-w", self.workspace)
+                    self.assertEqual(error.exception.code, 2)
+                    self.assertIn("MISSING_IMPORT", self.errors.getvalue())
+                    self.assertIn(f"from {source}", self.errors.getvalue())
+                    self.assertNotIn("private-marker", self.errors.getvalue())
+                    self.run_container.assert_not_called()
+
+    def test_project_config_accepts_the_full_schema_without_saving_it_as_network_state(self):
+        self.container.on_guest = Mock(return_value=0)
+        self.write_project_config(
+            "default_image: ubuntu\ntrust_host_cas: true\nenv: [MODE=private-marker]\n"
+            "git: {user: {name: Example, email: a@example.invalid}}\nssh: {forward_agent: false}\n"
+            "claude: {settings: true, sessions: true, skills: [review]}\ncodex: {instructions: true}\n"
+            "network: {rules: []}"
+        )
+        self.assertEqual(self.cli("-w", self.workspace), 0)
+        record, = (self.home / ".sbx/state").glob("project-*.json")
+        network = json.loads(record.read_text())["network"]
+        self.assertEqual(network["project"], {"rules": []})
+        self.assertIsNone(network["source"])
+        self.assert_session_values_private("private-marker", "a@example.invalid")
+
+    def test_project_config_validates_each_file_before_overrides(self):
+        for invalid, override in (
+            ("default_image: ls", "default_image: ubuntu"),
+            ("trust_host_cas: 1", "trust_host_cas: false"),
+            ("env: [MODE, MODE=private-marker]", "env: []"),
+            ("git: {user: {name: private-marker}}", "git: {user: {name: X, email: y}}"),
+            ("git: {user: {name: ' ', email: y}}", "git: {}"),
+            ("ssh: {forward_agent: null}", "ssh: {forward_agent: false}"),
+            ("claude: {skills: [foo, FOO]}", "claude: {skills: []}"),
+            ("codex: {instructions: 0}", "codex: {instructions: true}"),
+        ):
+            for host, project, source in ((invalid, override, "~/.sbx/config.yaml"),
+                                          (override, invalid, ".sbx/config.yaml")):
+                with self.subTest(invalid=invalid, source=source):
+                    self.share_settings(host)
+                    self.write_project_config(project)
+                    with self.assertRaises(SystemExit) as error:
+                        self.cli("ubuntu", "-w", self.workspace)
+                    self.assertEqual(error.exception.code, 2)
+                    self.assertIn(f"cannot load {source}", self.errors.getvalue())
+                    self.assertNotIn("private-marker", self.errors.getvalue())
+        self.run_container.assert_not_called()
+
     def test_project_config_launch_validates_both_networks_before_overrides(self):
         for host, project, source in (
             ("{default: invalid}", "{default: deny}", "~/.sbx/config.yaml"),
@@ -2572,7 +2761,7 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(self.calls("network")[-1][-1]["reverse"], [8080])
 
     def test_project_config_launch_does_not_echo_untrusted_paths_on_io_errors(self):
-        with patch("sbx.session.launch.load_project_network", side_effect=OSError("\x1bprivate-marker")):
+        with patch("sbx.session.launch.load_project_defaults", side_effect=OSError("\x1bprivate-marker")):
             with self.assertRaises(SystemExit):
                 self.cli("-w", self.workspace)
         self.assertIn(".sbx/config.yaml", self.errors.getvalue())
@@ -2800,6 +2989,39 @@ class SessionTests(unittest.TestCase):
                 with self.assertRaisesRegex(SystemExit, "changed"):
                     self.launch_with_answers([approve], *mode, is_first_start=True)
                 self.assertFalse(self.calls("create", "start", "network", "exec"))
+
+    def test_settings_change_without_network_blocks_setup_even_if_masked(self):
+        (self.home / "calls").touch()
+        for mode in (("-e",), ()):
+            for source in ("project", "host", "masked host"):
+                host = self.share_settings("env: [MODE=original]" if source == "masked host" else "")
+                project = self.write_project_config("env: []" if source == "masked host" else "")
+
+                def change(args):
+                    if args[0] == "system":
+                        if source == "project":
+                            project.write_text("default_image: codex")
+                        else:
+                            host.write_text("env: [MODE=late-value]")
+
+                with self.subTest(mode=mode, source=source):
+                    self.container.before = change
+                    before = self.calls("build", "create", "start", "exec")
+                    with self.assertRaisesRegex(SystemExit, "settings changed"):
+                        self.cli(*mode, "ubuntu", "-w", self.workspace)
+                    self.assertEqual(self.calls("build", "create", "start", "exec"), before)
+
+    def test_project_race_non_network_change_invalidates_port_approval(self):
+        for mode in ((), ("-e",)):
+            project = self.write_project_config("network: {reverse: [9000]}")
+
+            def approve():
+                project.write_text("network: {reverse: [9000]}\nssh: {forward_agent: true}")
+                return "yes\n"
+
+            with self.assertRaisesRegex(SystemExit, "settings changed"):
+                self.launch_with_answers([approve], *mode, is_first_start=True)
+            self.assertFalse(self.calls("create", "start", "network", "exec"))
 
     def test_project_race_change_during_creation_blocks_start(self):
         for mode in (("-e",), ()):
@@ -3566,7 +3788,13 @@ class SessionTests(unittest.TestCase):
             if args[0] == "system":
                 config.write_text("network: {default: allow}")
 
+        original = config.read_text()
         self.container.before = replace_config
+        with self.assertRaisesRegex(SystemExit, "settings changed"):
+            self.cli("-e", "-w", self.workspace)
+        self.assertFalse(self.calls("create", "start", "network", "exec"))
+        self.container.before = lambda args: None
+        config.write_text(original)
         self.assertEqual(self.cli("-e", "-w", self.workspace), 0)
         name = self.calls("start")[0][1]
         expected = {"default": "deny", "rules": [

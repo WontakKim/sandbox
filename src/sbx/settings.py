@@ -219,14 +219,7 @@ def parse_yaml(data: bytes) -> object:
         raise ValueError("expected valid UTF-8 YAML with unique string keys and no tags or aliases") from None
 
 
-def parse_project_network(data: bytes) -> dict:
-    config = parse_yaml(data)
-    if not isinstance(config, dict) or config.keys() - {"network"}:
-        raise ValueError("expected a mapping with only network")
-    return parse_network(config.get("network", {}), preserve_omissions=True)
-
-
-def load_project_network(workspace: Path, identity: os.stat_result) -> dict:
+def load_project_defaults(workspace: Path, identity: os.stat_result) -> dict:
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     with ExitStack() as stack:
         root = os.open(workspace, flags)
@@ -260,15 +253,15 @@ def load_project_network(workspace: Path, identity: os.stat_result) -> dict:
                 raise ValueError("file exceeds 64 KiB")
             if len(data) != info.st_size:
                 raise ValueError("incomplete file; retry")
-            network = parse_project_network(data)
+            defaults = parse_defaults(data, preserve_network_omissions=True)
         current = os.stat("config.yaml", dir_fd=directory, follow_symlinks=False)
         parent = os.stat(".sbx", dir_fd=root, follow_symlinks=False)
         if get_file_version(current) != get_file_version(info) or not os.path.samestat(parent, os.fstat(directory)):
             raise ValueError("file changed during capture; retry")
-        return network
+        return defaults
 
 
-def parse_defaults(data: bytes) -> dict:
+def parse_defaults(data: bytes, *, preserve_network_omissions: bool = False) -> dict:
     # Share capture uses the private file and directory checks in this module.
     from .session.shares import validate_share_settings
 
@@ -278,7 +271,7 @@ def parse_defaults(data: bytes) -> dict:
         raise ValueError(f"expected a mapping with only {', '.join(fields)}")
     validate_share_settings(defaults)
     if "network" in defaults:
-        defaults["network"] = parse_network(defaults["network"])
+        defaults["network"] = parse_network(defaults["network"], preserve_omissions=preserve_network_omissions)
     if "trust_host_cas" in defaults and not isinstance(defaults["trust_host_cas"], bool):
         raise ValueError("expected true or false for trust_host_cas")
     if "default_image" in defaults:
@@ -298,6 +291,18 @@ def parse_defaults(data: bytes) -> dict:
             raise ValueError("expected a git mapping with only user")
         if "user" in git:
             validate_git_user(git["user"])
+    return defaults
+
+
+def merge_launch_defaults(host: dict, project: dict) -> dict:
+    defaults = host | project
+    # NetworkRequest needs the two sources separately to authorize project ports.
+    defaults.pop("network", None)
+    for section in ("ssh", "claude", "codex", "git"):
+        defaults[section] = host.get(section, {}) | project.get(section, {})
+    # An explicit empty list clears configured variables, unlike an omitted env.
+    inherited = {} if project.get("env") == {} else host.get("env", {})
+    defaults["env"] = inherited | project.get("env", {})
     return defaults
 
 
