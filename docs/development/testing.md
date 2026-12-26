@@ -82,6 +82,37 @@ Run each suite separately and stop if a prerequisite check fails:
 
 If a prerequisite check fails, fix the reported prerequisite before retrying. A failure before VM startup doesn't test guest behavior.
 
+## Test CLI networking with real VMs
+
+Use this opt-in suite to check `-f`, `-r`, [project port approvals](../reference/configuration.md#project-port-requests), and [network changes across sessions](../reference/setting-lifetimes.md#review-a-network-change). It drives the checkout's `sbx` in terminals, including confirmed restarts, forced stops, and permanent removal of test disks.
+
+**Use a trusted Mac and image.** Other local clients can reach the test listeners on Mac loopback. Guest processes can reach the granted Mac ports. Each test uses a private home, a new writable workspace, and outbound deny. It doesn't mount the checkout or use your Mac `sbx` defaults.
+
+Before running the suite:
+
+- Run the standard Python and Go checks above. Use a regular user account with Apple Container 1.8.0 running, its default kernel installed, and `ghcr.io/apple/containerization/vminit:0.60.1` selected and cached.
+- Have a trusted [managed Ubuntu build](../how-tos/build-an-image.md#check-the-image-inventory) available. The suite reads only `~/.sandbox/state/image-ubuntu.json` from your `sbx` state, then verifies `sbx/ubuntu:latest` and its recorded generation in isolation. A `built` status alone isn't enough. Don't rebuild, retag, prune images, or change Container services during the run.
+- Build both network helpers from the same trusted checkout you're testing. Don't reuse older binaries from `PATH`. Run each command separately from the checkout root and stop on error. These commands put the two helpers in a fresh directory instead of replacing installed binaries:
+
+```sh
+helpers=$(mktemp -d)
+go -C src/network build -mod=readonly -o "$helpers/sbx-network" .
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 \
+  go -C src/network build -mod=readonly -o "$helpers/sbx-network-guest" ./guest
+```
+
+Run the suite in the same shell:
+
+```sh
+PATH="$helpers:$PATH" uv run --offline --frozen \
+  python -I -B -m unittest discover -s tests -p integration_network.py -v
+```
+
+Expect `OK` after the test VMs and their disks are gone. If cleanup can't be confirmed, keep the reported temporary directory. Never remove a VM by guessing from its name or creation time.
+
+- **Persistent disk:** Set `HOME` to `<reported-directory>/home` for `sbx ls` and any [disk management commands](../how-tos/manage-disks.md#identify-the-disk). Your usual home doesn't contain the test disk's ownership record.
+- **Disposable VM (`-e`):** It won't appear in `sbx ls`. [Check the disposable guest](../how-tos/manage-disks.md#check-a-disposable-guest) in Apple Container. Confirm the exact ID, ownership, and mount from `<reported-directory>/workspace` before taking action.
+
 ## Test the standalone network helper
 
 Ordinary `sbx` launches start the network gateway automatically. Use this diagnostic only with a separate, trusted Linux ARM64 test VM—never with a managed project disk. The two-argument invocation below **doesn't apply `config.yaml` rules**, though [built-in exclusions](../reference/configuration.md#built-in-exclusions) still apply.
