@@ -86,7 +86,12 @@ If a prerequisite check fails, fix the reported prerequisite before retrying. A 
 
 Use this opt-in suite to check `-f`, `-r`, [project port approvals](../reference/configuration.md#project-port-requests), and [network changes across sessions](../reference/setting-lifetimes.md#review-a-network-change). It also checks that Bash receives separate arguments after `--` in disposable and shared VMs. The suite drives the checkout's `sbx` in terminals, including confirmed restarts, forced stops, and permanent removal of test disks.
 
-**Use a trusted Mac and image.** Other local clients can reach the test listeners on Mac loopback. Guest processes can reach the granted Mac ports. Each test uses a private home, a new writable workspace, and outbound deny. It doesn't mount the checkout or use your Mac `sbx` defaults.
+The suite also checks [read-only shares](../reference/configuration.md#ssh-and-tool-sharing) with synthetic files. Opening a shared file for writing must fail with a read-only filesystem error (`EROFS`), not just a permissions error.
+
+- **Linked `known_hosts` file:** The CLI can reopen a retained disk after switching from a relative link to an absolute link to the same file at the same path. A different target triggers `stale shares` even with identical contents.
+- **Linked skill:** A separate disposable Ubuntu VM mounts a skill selected by `sbx` without running Claude. Links inside the skill resolve in the guest: they can reach the writable workspace but not an unshared Mac file.
+
+**Use a trusted Mac and image.** Other local clients can reach the test listeners on Mac loopback. Guest processes can reach the granted Mac ports. Each test uses a private home and a new writable workspace. CLI launches deny outbound traffic by default. The skill test runs without a network gateway. The suite doesn't mount the checkout or use your Mac `sbx` defaults.
 
 Before running the suite:
 
@@ -111,7 +116,7 @@ PATH="$helpers:$PATH" uv run --offline --frozen \
 Expect `OK` after the test VMs and their disks are gone. If cleanup can't be confirmed, keep the reported temporary directory. Never remove a VM by guessing from its name or creation time.
 
 - **Persistent disk:** Set `HOME` to `<reported-directory>/home` for `sbx ls` and any [disk management commands](../how-tos/manage-disks.md#identify-the-disk). Your usual home doesn't contain the test disk's ownership record.
-- **Disposable VM (`-e`):** It won't appear in `sbx ls`. [Check the disposable guest](../how-tos/manage-disks.md#check-a-disposable-guest) in Apple Container. Confirm the exact ID, ownership, and mount from `<reported-directory>/workspace` before taking action.
+- **Disposable VM (`-e` or the skill test):** It won't appear in `sbx ls`. [Check the disposable guest](../how-tos/manage-disks.md#check-a-disposable-guest) in Apple Container. Confirm the exact ID, ownership, and mount from `<reported-directory>/workspace` before taking action.
 
 ## Test the standalone network helper
 
