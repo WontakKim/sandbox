@@ -84,7 +84,7 @@ Run each step separately. If a command fails, stop and resolve the error before 
 
 Choose an existing project without secrets, and replace `~/Projects/example` below with its path. Never share `~/.sandbox`, anything inside it, or any parent directory containing it (including your home directory). Keep the `sbx` checkout, its `.venv`, and helper binaries outside the workspace; placing them inside would let the guest modify launcher or helper code that your Mac runs later.
 
-Before launching, review [what the guest can access](docs/explanations/host-access.md). Even without a configuration file, the guest can read selected host files, may see your Git name and email, and can trust eligible Mac root certificates for TLS connections.
+Before launching, review [what the guest can access](docs/explanations/host-access.md). Even without a configuration file, the guest can read selected host files, **including the targets of symbolic links** in `~/.ssh/known_hosts` and [tool share paths](docs/reference/configuration.md#ssh-and-tool-sharing). The guest may also see your Git name and email and can trust eligible Mac root certificates for TLS connections.
 
 **Check [project port requests](docs/reference/configuration.md#project-port-requests) before approving them.** The guest can edit `.sbx/config.yml`. Extra ports require approval in a Mac terminal each time the VM starts. Press Enter at `[y/N]` to cancel.
 

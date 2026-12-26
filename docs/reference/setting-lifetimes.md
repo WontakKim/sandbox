@@ -65,6 +65,6 @@ Some settings are bound to a persistent disk when it is created, so changing the
 | [`ssh.known_hosts`, `claude.*`, `codex.*`](configuration.md#ssh-and-tool-sharing) | Changing the set of mounts, replacing a shared source, or having a source fail safety checks. |
 | [`ssh.forward_agent`](configuration.md#ssh-and-tool-sharing) | Changing the forwarding setting, or having a replaced, missing, or inaccessible agent socket. |
 
-Running sessions may see in-place edits to a shared file on your Mac, whereas replacing a file at the same path can change its identity and block the next launch.
+For read-only shares, `sbx` records the resolved Mac path and the identity of the mounted file or directory. Rewriting a symbolic link to reach the same path and the same file or directory doesn't change the grant. A different path or a replacement at the same path blocks reuse. Running sessions may see in-place edits to a shared file.
 
 Stopping the VM doesn't rewrite a disk's grants or remove old certificates, and a failed check doesn't revoke access from sessions already running. Review [the original settings and sources](../how-tos/manage-disks.md#replace-a-disk-safely) before deciding to replace a disk. A [rebuilt image](../explanations/image-generations.md) also leaves a retained disk on its original generation.

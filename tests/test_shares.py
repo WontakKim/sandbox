@@ -1,3 +1,5 @@
+from contextlib import redirect_stderr
+import io
 import os
 from pathlib import Path
 import socket
@@ -194,10 +196,79 @@ class ShareTests(unittest.TestCase):
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, "skills"):
                 self.capture("codex", codex={"skills": [name]})
 
-    def test_refuses_symlinks_at_every_level_of_a_skill_path(self):
+    def test_linked_skill_roots_and_parents_keep_logical_names_and_selection(self):
+        for tool, root in (("codex", ".agents/skills"), ("claude", ".claude/skills")):
+            skill = self.create_file(f"{root}/demo/SKILL.md").parent
+            self.create_file(f"{root}/other/SKILL.md")
+            for path in (skill.parent, skill.parents[1]):
+                with self.subTest(tool=tool, path=path):
+                    original = path.rename(self.home.parent / "original")
+                    path.symlink_to(original)
+                    try:
+                        expected = BindMount(str(original / skill.relative_to(path)),
+                                             f"/home/sandbox/{root}/demo", "directory")
+                        grants = self.capture(tool, **{tool: {"skills": ["demo"]}})
+                        self.assertEqual(grants.mounts, (expected,))
+                        self.assertEqual(self.capture(tool, **{tool: {"skills": []}}).mounts, ())
+                    finally:
+                        path.unlink()
+                        original.rename(path)
+
+    def test_linked_skills_mount_only_the_selected_directories_under_their_logical_names(self):
+        physical = self.home.parent / "original"
+        physical.mkdir()
+        (physical / "SKILL.md").touch()
+        (self.home / "alias").symlink_to(physical)
+        for tool, root in (("codex", ".agents/skills"), ("claude", ".claude/skills")):
+            directory = self.home / root
+            directory.mkdir(parents=True)
+            (directory / "demo").symlink_to("../../alias")
+            expected = BindMount(str(physical), f"/home/sandbox/{root}/demo", "directory")
+            for options in ({}, {"skills": ["*"]}, {"skills": ["demo"]}, {"skills": []}):
+                with self.subTest(tool=tool, options=options):
+                    grants = self.capture(tool, **{tool: options})
+                    self.assertEqual(grants.mounts, () if options.get("skills") == [] else (expected,))
+            with self.assertRaisesRegex(ValueError, "skills"):
+                self.capture(tool, **{tool: {"skills": [physical.name]}})
+
+    def test_auto_discovery_warns_for_broken_skills_but_still_checks_permissions(self):
+        skill = self.create_file(".agents/skills/ok/SKILL.md").parent
+        link = skill.parent / "demo"
+        for target in ("private-missing", "demo"):
+            link.symlink_to(target)
+            with self.subTest(target=target), redirect_stderr(io.StringIO()) as errors:
+                self.assertEqual(self.capture("codex").mounts, (self.mount(".agents/skills/ok", "directory"),))
+                self.assertIn("demo", errors.getvalue())
+                self.assertNotIn("private-missing", errors.getvalue())
+                with self.assertRaisesRegex(ValueError, "demo"):
+                    self.capture("codex", codex={"skills": ["demo"]})
+                self.assertEqual(self.capture("codex", codex={"skills": ["*"]}).mounts,
+                                 (self.mount(".agents/skills/ok", "directory"),))
+            link.unlink()
+        skill.rename(self.home / "private-skill")
+        link.symlink_to("../../private-skill")
+        (self.home / "private-skill").chmod(0o777)
+        with self.assertRaisesRegex(ValueError, "demo.*writable"):
+            self.capture("codex")
+        link.unlink()
+        link.symlink_to("absent")
+        with redirect_stderr(io.StringIO()), self.assertRaisesRegex(ValueError, "requires user skills"):
+            self.capture("codex", codex={"skills": ["*"]})
+
+    def test_broken_skill_warnings_do_not_echo_control_characters_or_link_targets(self):
+        root = self.home / ".agents/skills"
+        root.mkdir(parents=True)
+        (root / "invalid\nname").symlink_to("private-marker")
+        with redirect_stderr(io.StringIO()) as errors:
+            self.assertEqual(self.capture("codex").mounts, ())
+        self.assertIn("codex", errors.getvalue())
+        self.assertNotIn("invalid\nname", errors.getvalue())
+        self.assertNotIn("private-marker", errors.getvalue())
+
+    def test_skill_marker_and_home_still_require_real_paths(self):
         leaf = self.create_file(".agents/skills/demo/SKILL.md")
         self.assertEqual(self.capture("codex").mounts, (self.mount(".agents/skills/demo", "directory"),))
-        for path in (leaf, leaf.parent, leaf.parents[1], leaf.parents[2], self.home):
+        for path in (leaf, self.home):
             with self.subTest(path=path):
                 original = path.rename(self.home.parent / "original")
                 path.symlink_to(original)
@@ -215,11 +286,90 @@ class ShareTests(unittest.TestCase):
             with self.subTest(home=home), patch.dict(os.environ, HOME=str(home)), self.assertRaises(ValueError):
                 self.capture("codex")
 
+    def test_known_hosts_shares_only_the_link_target_at_the_original_destination(self):
+        target = self.create_file(".ssh/private")
+        (target.parent / "known_hosts").symlink_to(target)
+        self.create_file(".ssh/id_ed25519")
+        expected = BindMount(str(target), "/home/sandbox/.ssh/known_hosts", "file")
+        for command in ("bash", "claude", "codex"):
+            with self.subTest(command=command):
+                self.assertEqual(self.capture(command).mounts, (expected,))
+                self.assertEqual(self.capture(command, ssh={"known_hosts": False}).mounts, ())
+
+    def test_read_only_sources_follow_chains_from_linked_parents_without_mounting_siblings(self):
+        hosts = self.create_file("files/hosts")
+        settings = self.home.parent / "settings"
+        settings.touch()
+        instructions = self.create_file("files/guide")
+        rules = self.create_file("files/policies/style.md").parent
+        self.create_file("files/unselected")
+        for name in (".ssh", ".codex", ".claude"):
+            (self.home / name).symlink_to("aliases")
+        aliases = self.home / "aliases"
+        aliases.mkdir()
+        (aliases / "known_hosts").symlink_to("../files/hosts")
+        (aliases / "settings.json").symlink_to(settings)
+        (aliases / "AGENTS.md").symlink_to("CLAUDE.md")
+        (aliases / "CLAUDE.md").symlink_to("../files/guide")
+        (aliases / "rules").symlink_to(self.home / "policies")
+        (self.home / "policies").symlink_to("files/policies")
+        known = BindMount(str(hosts), "/home/sandbox/.ssh/known_hosts", "file")
+        self.assertCountEqual(self.capture("claude", claude={"settings": True}).mounts, [
+            known, BindMount(str(instructions), "/home/sandbox/.claude/CLAUDE.md", "file"),
+            BindMount(str(settings), "/home/sandbox/.claude/settings.json", "file"),
+            BindMount(str(rules), "/home/sandbox/.claude/rules", "directory"),
+        ])
+        self.assertCountEqual(self.capture("codex").mounts, [
+            known, BindMount(str(instructions), "/home/sandbox/.codex/AGENTS.md", "file"),
+        ])
+        with self.assertRaisesRegex(ValueError, "claude.agents"):
+            self.capture("claude", claude={"agents": True})
+
+    def test_broken_or_looping_source_links_are_not_missing_defaults(self):
+        link = self.home / ".ssh"
+        other = self.home / "private-marker"
+        for target, reason in (("missing", "broken"), (link, "loop")):
+            with self.subTest(reason=reason):
+                link.symlink_to(other)
+                other.symlink_to(target)
+                with self.assertRaisesRegex(ValueError, f"known_hosts.*{reason}") as error:
+                    self.capture()
+                self.assertNotIn(other.name, str(error.exception))
+                self.assertEqual(self.capture(ssh={"known_hosts": False}).mounts, ())
+            link.unlink()
+            other.unlink()
+
+    def test_source_links_check_each_hop_before_traversing_back_out(self):
+        target = self.create_file("files/private-target")
+        link = self.home / ".ssh/known_hosts"
+        link.parent.mkdir()
+        intermediate = self.home / "private-marker"
+        intermediate.mkdir()
+        link.symlink_to("../private-marker/../files/private-target")
+        with self.subTest("workspace"), self.assertRaisesRegex(ValueError, "known_hosts.*workspace"):
+            capture_shares({}, ["bash"], intermediate, use_config=True)
+        for path in (intermediate, target.parent, target):
+            with self.subTest(owner=path), simulate_owner(path, os.getuid() + 1):
+                with self.assertRaisesRegex(ValueError, "known_hosts.*owned") as error:
+                    self.capture()
+                self.assertNotIn(path.name, str(error.exception))
+            mode = path.stat().st_mode
+            path.chmod(0o777)
+            try:
+                with self.subTest(writable=path), self.assertRaisesRegex(ValueError, "known_hosts.*writable"):
+                    self.capture()
+            finally:
+                path.chmod(mode)
+        self.assertEqual(self.capture().mounts[0].source, str(target))
+        link.unlink()
+        link.symlink_to("../../home/files/private-target")
+        self.assertEqual(self.capture().mounts[0].source, str(target))
+
     def test_unavailable_or_wrong_kind_sources_are_not_optional(self):
         source = self.create_file(".ssh/known_hosts")
         source.unlink()
         secret = self.create_file(".ssh/private")
-        for create in (lambda: source.symlink_to(secret), lambda: source.symlink_to("absent"),
+        for create in (lambda: source.symlink_to("absent"),
                        lambda: source.hardlink_to(secret), lambda: os.mkfifo(source), source.mkdir):
             create()
             try:
@@ -234,6 +384,22 @@ class ShareTests(unittest.TestCase):
         self.create_file(".claude/rules")
         with self.assertRaisesRegex(ValueError, "rules"):
             self.capture("claude")
+
+    def test_link_targets_cannot_bypass_file_and_mount_path_checks(self):
+        link = self.home / ".ssh/known_hosts"
+        link.parent.mkdir()
+        private = self.create_file("files/private-marker")
+        (private.parent / "copy").hardlink_to(private)
+        fifo = private.parent / "pipe"
+        os.mkfifo(fifo)
+        invalid = self.create_file("files/private-marker:rw")
+        for target in (private, fifo, private.parent, invalid):
+            link.symlink_to(target)
+            with self.subTest(target=target):
+                with self.assertRaisesRegex(ValueError, "known_hosts") as error:
+                    self.capture()
+                self.assertNotIn("private-marker", str(error.exception))
+            link.unlink()
 
     def test_trusted_owner_and_modes_required_from_home_through_selected_sources(self):
         source = self.create_file(".agents/skills/cli/SKILL.md")
@@ -295,6 +461,46 @@ class ShareTests(unittest.TestCase):
         sibling.mkdir()
         self.assertEqual(len(capture_shares({}, ["claude"], sibling, use_config=True).mounts), 3)
 
+    def test_linked_sources_cannot_cross_or_contain_enabled_project_history(self):
+        key = "".join(c if c.isalnum() else "-" for c in str(self.workspace))
+        bucket = self.create_file(f".claude/projects/{key}/history").parent
+        self.create_file(".claude/projects/hosts")
+        known = self.home / ".ssh/known_hosts"
+        known.parent.mkdir()
+        for link, target in ((known, bucket / "history"), (known, bucket / "../hosts"),
+                             (self.home / ".claude/skills", bucket), (self.home / ".claude/rules", bucket.parent)):
+            link.symlink_to(target)
+            with self.subTest(link=link, target=target):
+                self.capture("claude", claude={"sessions": False})
+                with self.assertRaisesRegex(ValueError, "claude.sessions|project history"):
+                    self.capture("claude", claude={"sessions": True})
+            link.unlink()
+        self.assertEqual([mount.kind for mount in self.capture("claude", claude={"sessions": True}).mounts],
+                         ["transcripts"])
+
+    def test_unsafe_share_cannot_create_writable_history_inside_its_target(self):
+        projects = self.home / ".claude/projects"
+        projects.mkdir(parents=True)
+        (projects.parent / "rules").symlink_to(projects)
+        with self.assertRaisesRegex(ValueError, "project history"):
+            self.capture("claude", claude={"sessions": True})
+        self.assertEqual(list(projects.iterdir()), [])
+
+    def test_linked_directory_cannot_surround_the_workspace_or_use_it_for_skill_discovery(self):
+        root = self.create_file("store/workspace/file").parents[1]
+        link = self.home / ".claude/rules"
+        link.parent.mkdir()
+        link.symlink_to(root)
+        with self.assertRaisesRegex(ValueError, "workspace"):
+            capture_shares({}, ["claude"], root / "workspace", use_config=True)
+        link.unlink()
+        (link.parent / "skills").symlink_to(root / "workspace")
+        with (
+            patch("os.listdir", side_effect=AssertionError("read workspace")),
+            self.assertRaisesRegex(ValueError, "workspace"),
+        ):
+            capture_shares({}, ["claude"], root / "workspace", use_config=True)
+
     def test_writable_workspace_is_not_an_input_to_skill_discovery(self):
         directory = self.create_file(".agents/skills/demo/SKILL.md").parents[1]
         with (
@@ -319,6 +525,47 @@ class ShareTests(unittest.TestCase):
             self.capture("claude")
         self.assertTrue(source.is_symlink())
 
+    def test_link_and_physical_target_are_rechecked_after_directory_inspection(self):
+        link = self.home / ".ssh/known_hosts"
+        link.parent.mkdir()
+        self.create_file(".claude/rules/rule.md")
+        target = self.create_file("files/private-marker")
+        other = self.create_file("files/other")
+        list_directory = os.listdir
+        for change in ("redirect", "replace", "permissions"):
+            link.symlink_to(target)
+
+            def substitute(directory):
+                if change == "redirect":
+                    link.unlink()
+                    link.symlink_to(other)
+                elif change == "replace":
+                    target.rename(self.home / "old")
+                    target.touch()
+                else:
+                    target.chmod(0o666)
+                return list_directory(directory)
+
+            with self.subTest(change=change), patch("os.listdir", substitute):
+                with self.assertRaisesRegex(ValueError, "known_hosts") as error:
+                    self.capture("claude")
+                self.assertNotIn(target.name, str(error.exception))
+            link.unlink()
+            target.chmod(0o600)
+
+    def test_link_lost_during_resolution_is_not_an_absent_default(self):
+        link = self.home / ".ssh/known_hosts"
+        link.parent.mkdir()
+        link.symlink_to(self.create_file("files/private-marker"))
+        read_link = os.readlink
+
+        def remove(path):
+            link.unlink()
+            return read_link(path)
+
+        with patch("os.readlink", remove), self.assertRaisesRegex(ValueError, "known_hosts"):
+            self.capture()
+
     def test_symlink_cannot_redirect_skill_discovery_after_lookup(self):
         directory = self.create_file(".agents/skills/demo/SKILL.md").parents[1]
         target = self.home / ".ssh"
@@ -336,6 +583,29 @@ class ShareTests(unittest.TestCase):
         with patch("os.stat", substitute), self.assertRaises((OSError, ValueError)):
             self.capture("codex")
         self.assertTrue(directory.is_symlink())
+
+    def test_a_replaced_parent_cannot_redirect_tree_inspection_into_the_workspace(self):
+        parent = self.create_file("files/rules/rule").parents[1]
+        (self.workspace / "rules").mkdir()
+        link = self.home / ".claude/rules"
+        link.parent.mkdir()
+        link.symlink_to(parent / "rules")
+        original = (parent / "rules").stat()
+        read_stat = os.stat
+
+        def redirect(*args, **kwargs):
+            info = read_stat(*args, **kwargs)
+            if os.path.samestat(original, info):
+                parent.rename(self.home / "old")
+                parent.symlink_to(self.workspace)
+            return info
+
+        with (
+            patch("os.stat", redirect), patch("os.listdir", side_effect=AssertionError("read workspace")),
+            self.assertRaisesRegex(ValueError, "rules"),
+        ):
+            self.capture("claude")
+        self.assertTrue(parent.is_symlink())
 
     def test_a_checked_directory_cannot_be_replaced_by_an_unchecked_tree(self):
         roots = [self.create_file(f".claude/{name}/file").parent for name in ("rules", "agents")]
