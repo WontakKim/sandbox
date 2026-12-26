@@ -96,7 +96,7 @@ The suite also checks [read-only shares](../reference/configuration.md#ssh-and-t
 Before running the suite:
 
 - Run the standard Python and Go checks above. Use a regular user account with Apple Container 1.8.0 running, its default kernel installed, and `ghcr.io/apple/containerization/vminit:0.60.1` selected and cached.
-- Have a trusted [managed Ubuntu build](../how-tos/build-an-image.md#check-the-image-inventory) available. The suite reads only `~/.sandbox/state/image-ubuntu.json` from your `sbx` state, then verifies `sbx/ubuntu:latest` and its recorded generation in isolation. A `built` status alone isn't enough. Don't rebuild, retag, prune images, or change Container services during the run.
+- Have a trusted [managed Ubuntu build](../how-tos/build-an-image.md#check-the-image-inventory) available. The suite reads only `~/.sbx/state/image-ubuntu.json` from your `sbx` state, then verifies `sbx/ubuntu:latest` and its recorded generation in isolation. A `built` status alone isn't enough. Don't rebuild, retag, prune images, or change Container services during the run.
 - Build both network helpers from the same trusted checkout you're testing. Don't reuse older binaries from `PATH`. Run each command separately from the checkout root and stop on error. These commands put the two helpers in a fresh directory instead of replacing installed binaries:
 
 ```sh

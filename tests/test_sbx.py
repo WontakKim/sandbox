@@ -55,7 +55,7 @@ if arguments == ["system", "kernel", "set", "--recommended"]:
         workspace.rename(root / "original")
         workspace.mkdir()
     if "LINK_PRIVATE_ROOT" in os.environ:
-        private = Path.home() / ".sandbox"
+        private = Path.home() / ".sbx"
         if private.exists():
             private.rename(root / "original-private")
         private.symlink_to(os.environ["LINK_PRIVATE_ROOT"])
@@ -293,13 +293,13 @@ class SandboxTests(unittest.TestCase):
         self.assertEqual(install, INSTALL_KERNEL)
         self.assert_session_cleanup(calls)
 
-    def test_default_ubuntu_ignores_project_and_environment_settings(self):
+    def test_default_ubuntu_ignores_parent_and_environment_settings(self):
         self.install_container()
-        config = self.root / ".sandbox/config.yaml"
+        config = self.root / ".sbx/config.yaml"
         config.parent.mkdir(mode=0o700)
         config.write_text("default_image: codex")
         config.chmod(0o600)
-        result = self.launch("--ephemeral", "-w", ".", SBX_DEFAULT_IMAGE="claude")
+        result = self.launch("--ephemeral", "-w", self.workspace, SBX_DEFAULT_IMAGE="claude")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assert_session_cleanup(self.get_actions_after_status()[1:])
 
@@ -333,19 +333,19 @@ class SandboxTests(unittest.TestCase):
 
     def test_unsafe_private_root_is_not_reported_as_bad_yaml(self):
         self.install_container()
-        private = self.home / ".sandbox"
+        private = self.home / ".sbx"
         private.mkdir()
         private.chmod(0o770)
         result = self.launch("--ephemeral", "-w", ".")
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn(".sandbox", result.stderr)
+        self.assertIn(".sbx", result.stderr)
         self.assertIn("writable", result.stderr)
         self.assertNotIn("syntax", result.stderr)
         self.assertEqual(self.calls(), [])
 
     def test_fifo_in_place_of_config_does_not_block_or_start_container(self):
         self.install_container()
-        private = self.home / ".sandbox"
+        private = self.home / ".sbx"
         private.mkdir(mode=0o700)
         os.mkfifo(private / "config.yaml", mode=0o600)
         result = self.launch("--ephemeral", "-w", ".")
@@ -379,12 +379,12 @@ class SandboxTests(unittest.TestCase):
                 self.assertIn("directory", result.stderr)
                 self.assertNotIn("Traceback", result.stderr)
                 self.assertEqual(self.calls(), [])
-                self.assertFalse((self.home / ".sandbox").exists())
+                self.assertFalse((self.home / ".sbx").exists())
 
     def assert_private_rejection(self, directory):
         result = self.launch("-w", directory)
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn(".sandbox", result.stderr)
+        self.assertIn(".sbx", result.stderr)
         self.assertNotIn("Traceback", result.stderr)
         self.assertEqual(self.calls(), [])
 
@@ -395,11 +395,11 @@ class SandboxTests(unittest.TestCase):
         for directory in (self.home, self.home.parent, alias):
             with self.subTest(directory=directory):
                 self.assert_private_rejection(directory)
-                self.assertFalse((self.home / ".sandbox").exists())
+                self.assertFalse((self.home / ".sbx").exists())
 
     def test_rejects_private_tree_and_aliases(self):
         self.install_container()
-        private = self.home / ".sandbox"
+        private = self.home / ".sbx"
         nested = private / "images" / "local"
         nested.mkdir(parents=True)
         alias = self.root / "private-link"
@@ -410,9 +410,9 @@ class SandboxTests(unittest.TestCase):
 
     def test_private_tree_distinguishes_siblings_from_filesystem_aliases(self):
         self.install_container()
-        private = self.home / ".sandbox"
+        private = self.home / ".sbx"
         private.mkdir(mode=0o755)
-        for name in (".sandbox-examples", ".SANDBOX"):
+        for name in (".sbx-examples", ".SBX"):
             with self.subTest(name=name):
                 sibling = self.home / name
                 sibling.mkdir(exist_ok=True)
@@ -426,7 +426,7 @@ class SandboxTests(unittest.TestCase):
     def test_rejects_dangling_and_live_private_root_links(self):
         self.install_container()
         target = self.root / "other"
-        (self.home / ".sandbox").symlink_to(target)
+        (self.home / ".sbx").symlink_to(target)
         with self.subTest("dangling"):
             self.assert_private_rejection(self.workspace)
         target.mkdir()
@@ -445,9 +445,9 @@ class SandboxTests(unittest.TestCase):
     def test_rechecks_private_root_after_setup(self):
         self.install_container()
         result = self.launch("-w", self.workspace, LINK_PRIVATE_ROOT=str(self.workspace))
-        self.assertTrue((self.home / ".sandbox").samefile(self.workspace))
+        self.assertTrue((self.home / ".sbx").samefile(self.workspace))
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn(".sandbox", result.stderr)
+        self.assertIn(".sbx", result.stderr)
         self.assertNotIn("Traceback", result.stderr)
         self.assertEqual(self.get_actions_after_status(), [INSTALL_KERNEL])
 
@@ -634,7 +634,7 @@ class SandboxTests(unittest.TestCase):
         self.assertIn("container", result.stderr)
         self.assertIn("install", result.stderr.lower())
         self.assertNotIn("Traceback", result.stderr)
-        self.assertFalse((self.home / ".sandbox").exists())
+        self.assertFalse((self.home / ".sbx").exists())
 
     def test_ephemeral_without_a_directory_mounts_the_current_directory(self):
         self.install_container()

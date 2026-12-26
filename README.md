@@ -17,7 +17,9 @@ Run Bash, Claude Code, or Codex inside a Linux ARM64 VM while you edit the same 
 
 ## Installation
 
-**This guide describes the current Git checkout, not the published Homebrew release.** Homebrew stable v0.1.2 uses an older TOML configuration format and ignores `config.yaml`, **including network restrictions**. It also lacks `--no-config` and automatic host CA import. Without configured defaults, `sbx -e .` on that release opens a **root shell** in stock Ubuntu.
+**This guide describes the current Git checkout.** Homebrew v0.3.0 uses `~/.sandbox/config.yaml` and accepts only port requests in the workspace's `.sbx/config.yml`. It ignores the new paths, **including network restrictions**. If you're upgrading, [migrate the old paths](docs/reference/configuration.md#migrate-the-old-paths) before using this checkout.
+
+The older v0.1.2 release reads TOML instead of YAML. It lacks `--no-config` and automatic host CA import. Without configured defaults, `sbx -e .` on that release opens a **root shell** in stock Ubuntu.
 
 | Goal | Installation |
 | --- | --- |
@@ -82,13 +84,13 @@ Run each step separately. If a command fails, stop and resolve the error before 
 
 ## Quick start
 
-Choose an existing project without secrets, and replace `~/Projects/example` below with its path. Never share `~/.sandbox`, anything inside it, or any parent directory containing it (including your home directory). Keep the `sbx` checkout, its `.venv`, and helper binaries outside the workspace; placing them inside would let the guest modify launcher or helper code that your Mac runs later.
+Choose an existing project without secrets, and replace `~/Projects/example` below with its path. Never share `~/.sbx`, anything inside it, or any parent directory containing it (including your home directory). Keep the `sbx` checkout, its `.venv`, and helper binaries outside the workspace; placing them inside would let the guest modify launcher or helper code that your Mac runs later.
 
 Before launching, review [what the guest can access](docs/explanations/host-access.md). Even without a configuration file, the guest can read selected host files, **including the targets of symbolic links** in `~/.ssh/known_hosts` and [tool share paths](docs/reference/configuration.md#ssh-and-tool-sharing). The guest may also see your Git name and email and can trust eligible Mac root certificates for TLS connections.
 
-**Check [project port requests](docs/reference/configuration.md#project-port-requests) before approving them.** The guest can edit `.sbx/config.yml`. Extra ports require approval in a Mac terminal each time the VM starts. Press Enter at `[y/N]` to cancel.
+**Check [project port requests](docs/reference/configuration.md#project-port-requests) before approving them.** The guest can edit `.sbx/config.yaml`. Extra ports require approval in a Mac terminal each time the VM starts. Press Enter at `[y/N]` to cancel.
 
-If you're upgrading from an earlier version, [migrate any TOML defaults](docs/reference/configuration.md#migrate-from-toml) and [check your retained disks](docs/how-tos/manage-disks.md#replace-a-disk-safely) before starting a session.
+If you're upgrading from an earlier version, [migrate your state and configuration](docs/reference/configuration.md#migrate-the-old-paths) and [check your retained disks](docs/how-tos/manage-disks.md#replace-a-disk-safely) before starting a session.
 
 1. **On the Mac**, open an Ubuntu shell. The first launch may start Container services, install a kernel, and build images; [session network rules](docs/reference/configuration.md#outbound-network-rules) don't restrict image builds.
 
@@ -227,7 +229,7 @@ Expect your test server's response. `Allowed` means the gateway permits the conn
 
 ### Choose ports for a VM
 
-Use TCP ports `1024`–`65535`. You can combine and repeat the flags, for example `sbx -e -f 3000 -f 5173 -r 8080`. At VM start, flags for one direction replace its entire [configured list](docs/reference/configuration.md#tcp-ports) without changing the other direction. A list in `.sbx/config.yml` takes precedence over the Mac default for that direction, even if the list is empty.
+Use TCP ports `1024`–`65535`. You can combine and repeat the flags, for example `sbx -e -f 3000 -f 5173 -r 8080`. At VM start, flags for one direction replace its entire [configured list](docs/reference/configuration.md#tcp-ports) without changing the other direction. A list in `.sbx/config.yaml` takes precedence over the Mac default for that direction, even if the list is empty.
 
 A new terminal inherits running ports for directions it omits.
 

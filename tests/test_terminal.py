@@ -86,7 +86,7 @@ class DiagnosticTests(unittest.TestCase):
         self.addCleanup(os.close, writer)
         os.close(reader)
         close_stderr = [sys.executable, "-I", "-c", "import os, sys; os.close(2); os.execv(sys.argv[1], sys.argv[1:])"]
-        root = self.home / ".sandbox"
+        root = self.home / ".sbx"
         root.mkdir()
         root.chmod(0o777)
         for args in (("ls", "--bad"), ("stop", "wrong"), ("profiles",)):

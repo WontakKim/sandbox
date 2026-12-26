@@ -2,7 +2,7 @@
 
 Use `sbx ls` on your Mac to inspect persistent sandboxes before stopping a VM, discarding guest files, or moving to a new image build. Stopping a VM keeps its guest disk intact, whereas **removing a disk permanently deletes its guest filesystem**, including installed tools and saved logins. Neither operation rolls back edits already made to your Mac workspace or other writable host mounts.
 
-Use the [current CLI](install.md) on your Mac. If you're running from a source checkout, replace `sbx` with `uv run --locked sbx` and run commands from the trusted `sbx` checkout root.
+Use the [current CLI](install.md) on your Mac. If you're upgrading, [migrate the old paths](../reference/configuration.md#migrate-the-old-paths) before listing or managing disks with this version. If you're running from a source checkout, replace `sbx` with `uv run --locked sbx` and run commands from the trusted `sbx` checkout root.
 
 ## Identify the disk
 
@@ -32,7 +32,7 @@ Read `STATE` before `SESSIONS`. The session count tracks only recorded `sbx` ses
 | What you see | Next action |
 | --- | --- |
 | `unknown` or `missing` under `STATE` | Don't attempt recovery. Check Apple Container availability and the diagnostic from `sbx ls`. |
-| `unresolved-create`, `unresolved-start`, `unresolved-stop`, or `unresolved-delete` | Stop here. A pending request may still take effect, and confirmation can't cancel it. Preserve `~/.sandbox/state` and seek operator assistance. |
+| `unresolved-create`, `unresolved-start`, `unresolved-stop`, or `unresolved-delete` | Stop here. A pending request may still take effect, and confirmation can't cancel it. Preserve `~/.sbx/state` and seek operator assistance. |
 | `running` with one or more sessions | Exit the guest shells normally. The last confirmed exit stops the VM, including background jobs. If you need to end all sessions at once, [stop the active VM](#stop-an-active-vm). |
 | `running` with `0` sessions | [Stop the VM](#stop-an-idle-vm) if any background jobs can safely end. |
 | `?` under `SESSIONS` (`unknown` in redirected output) | Don't assume the VM is idle. [Check whether session recovery is safe](recover-a-session.md). |

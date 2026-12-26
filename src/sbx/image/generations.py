@@ -8,7 +8,7 @@ from uuid import uuid4
 from ..diagnostics import DiagnosticError
 from ..runtime.process import check_status
 from ..settings import BUILTIN_IMAGES, is_image_path, validate_user_name
-from ..state import read_state, write_state
+from ..state import get_private_root, read_state, write_state
 from .definitions import FILE_NAME, Definition
 
 
@@ -121,7 +121,7 @@ def verify_generation(container: Path, name: str, generation: dict) -> dict:
 
 def has_user_image_record(name: str) -> bool:
     validate_user_name(name)
-    return (Path.home() / ".sandbox/state" / f"image-{name}.json").is_file()
+    return (get_private_root() / "state" / f"image-{name}.json").is_file()
 
 
 def read_image_status(state: int, name: str) -> str:

@@ -29,7 +29,7 @@ from sbx.runtime.container import BindMount, Instance, cleanup_disposable
 from sbx.session import persistent
 from sbx.session.shares import Shares, capture_shares
 from sbx.settings import open_private_directory
-from sbx.state import read_state, state_lock, write_state
+from sbx.state import get_private_root, read_state, state_lock, write_state
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -47,7 +47,7 @@ def run(*command, cwd=None, check=True):
 
 def read_ubuntu_record():
     # state_lock creates directories and lock files. Only open existing state in the caller's home.
-    with (open_private_directory(Path.home() / ".sandbox", check_entries=False) as root,
+    with (open_private_directory(get_private_root(), check_entries=False) as root,
           open_private_directory("state", root, check_entries=False) as state):
         if stat.S_IMODE(os.fstat(state).st_mode) != 0o700:
             raise PermissionError("expected private state with mode 0700")
@@ -230,10 +230,10 @@ class NetworkIntegrationTests(unittest.TestCase):
             write_state(state, "image-ubuntu", record)
             self.generation = current_image(self.container, state, "ubuntu")
             self.assertIsNotNone(self.generation)
-        self.config = self.home / ".sandbox/config.yaml"
+        self.config = self.home / ".sbx/config.yaml"
         self.config.touch(mode=0o600)
         self.config.write_text(DEFAULTS)
-        self.state = self.home / ".sandbox/state"
+        self.state = self.home / ".sbx/state"
         self.before = {row["id"] for row in self.inventory()}
         self.first, self.second = self.endpoint(), self.endpoint()
         self.token = secrets.token_hex(16)
@@ -413,7 +413,7 @@ exec {shlex.quote(str(self.container))} "$@"
             prompt = self.warning(terminal, 1, "Restart sandbox and grant this access until the VM stops? [y/N]")
         else:
             prompt = terminal.expect(rb"Allow this access until the VM stops\? \[y/N\]")
-        self.assertIn(".sbx/config.yml", prompt)
+        self.assertIn(".sbx/config.yaml", prompt)
         if forward:
             self.assertIn(f"Forward TCP {forward}:", prompt)
         else:
@@ -648,7 +648,7 @@ cp SKILL.md workspace/probe
         ports = [self.first.server_port, self.second.server_port]
         host = DEFAULTS + f"  reverse: [{default.server_port}]\n"
         self.config.write_text(host)
-        project = self.workspace / ".sbx/config.yml"
+        project = self.workspace / ".sbx/config.yaml"
         project.parent.mkdir()
         initial = f"network:\n  forward: [{port}]\n  reverse: {ports[:1]}\n"
         expanded = f"network:\n  forward: [{port}]\n  reverse: {ports}\n"
@@ -675,7 +675,7 @@ cp SKILL.md workspace/probe
         peer.exit()
 
         def edit(text):
-            start.command(f"printf %s {shlex.quote(text)} > .sbx/config.yml")
+            start.command(f"printf %s {shlex.quote(text)} > .sbx/config.yaml")
             self.assertEqual(project.read_text(), text)
 
         edit(expanded)

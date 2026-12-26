@@ -12,7 +12,7 @@ from .image.selection import build_selected_image, load_build_definition
 from .session import persistent
 from .session.launch import get_container, get_defaults, launch, prepare_container
 from .settings import BUILTIN_IMAGES, validate_user_name
-from .state import state_lock
+from .state import get_private_root, state_lock
 from .terminal import print_table
 
 
@@ -50,7 +50,7 @@ def parse_port(value: str) -> int:
 
 def add_selection_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--no-config", dest="use_config", action="store_false",
-                        help="ignore ~/.sandbox/config.yaml and legacy config.toml; disable trust_host_cas "
+                        help="ignore ~/.sbx/config.yaml and legacy config.toml; disable trust_host_cas "
                              "(default: use eligible host roots for the guest and pinned agent downloads, "
                              "never as a secret for user recipes)")
 
@@ -155,7 +155,7 @@ def _run() -> int:
                 "SSH agent forwarding is opt-in. Use --no-config to skip home directory\n"
                 "shares, Git defaults and host trust, not the writable checkout.\n\n"
                 "Port settings apply to every session until the VM stops. At startup,\n"
-                "flags replace the list for that direction in .sbx/config.yml (workspace),\n"
+                "flags replace the list for that direction in .sbx/config.yaml (workspace),\n"
                 "which overrides the Mac default. The guest can edit this file. Extra\n"
                 "project ports require approval in a Mac terminal at each VM start.\n"
                 "When joining, omitted directions inherit the running ports. --no-config\n"
@@ -230,6 +230,7 @@ def _run() -> int:
             is_ephemeral=bool(options.ephemeral), use_config=options.use_config, on_error=parser.error,
         )
 
+    get_private_root()
     container = get_container()
     try:
         if verb == "ls":

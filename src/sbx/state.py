@@ -8,6 +8,33 @@ import stat
 from uuid import uuid4
 
 
+def get_entry_info(path: Path | str, *, dir_fd: int | None = None) -> os.stat_result | None:
+    try:
+        return os.stat(path, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+
+
+def get_private_root() -> Path:
+    home = Path.home()
+    if os.environ.get("HOME") == "" or not home.is_absolute() or ".." in home.parts:
+        raise SystemExit("sbx: set HOME to an absolute directory without '..'")
+    root = home / ".sbx"
+    try:
+        legacy = get_entry_info(home / ".sandbox")
+        if legacy is None:
+            return root
+        if get_entry_info(root) is not None:
+            raise SystemExit("sbx: both ~/.sandbox and ~/.sbx exist; close all sessions and review both manually. "
+                             "Do not merge or overwrite them.")
+    except OSError as error:
+        raise SystemExit(f"sbx: cannot check ~/.sandbox and ~/.sbx: {error}") from None
+    if not stat.S_ISDIR(legacy.st_mode):
+        raise SystemExit("sbx: ~/.sandbox is a link or not a directory; inspect it manually before using ~/.sbx")
+    raise SystemExit("sbx: close all sessions and manually rename the entire ~/.sandbox directory to ~/.sbx; "
+                     "do not overwrite an existing directory")
+
+
 def check_private_file(fd: int) -> None:
     info = os.fstat(fd)
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
@@ -23,7 +50,7 @@ def state_lock(name: str) -> Iterator[int]:
     with ExitStack() as handles:
         try:
             directory = None
-            for path in (Path.home() / ".sandbox", "state"):
+            for path in (get_private_root(), "state"):
                 with suppress(FileExistsError):
                     os.mkdir(path, 0o700, dir_fd=directory)
                 directory = os.open(path, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
@@ -44,7 +71,7 @@ def state_lock(name: str) -> Iterator[int]:
             check_private_file(lock)
             fcntl.flock(lock, fcntl.LOCK_EX)
         except OSError as error:
-            raise SystemExit(f"sbx: cannot lock ~/.sandbox/state/{name}.lock: {error}") from None
+            raise SystemExit(f"sbx: cannot lock ~/.sbx/state/{name}.lock: {error}") from None
         yield directory
 
 

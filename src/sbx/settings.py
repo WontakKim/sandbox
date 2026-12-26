@@ -12,6 +12,7 @@ import yaml
 
 from .runtime.git import validate_git_user
 from .runtime.process import validate_environment, validate_environment_name
+from .state import get_entry_info, get_private_root
 
 
 MAX_CONFIG_BYTES = 64 * 1024
@@ -234,13 +235,23 @@ def load_project_ports(workspace: Path, identity: os.stat_result) -> dict:
             raise ValueError("workspace changed during capture; retry")
         try:
             directory = os.open(".sbx", flags, dir_fd=root)
-            stack.callback(os.close, directory)
-            info = os.stat("config.yml", dir_fd=directory, follow_symlinks=False)
         except FileNotFoundError:
+            return {}
+        stack.callback(os.close, directory)
+        legacy = get_entry_info("config.yml", dir_fd=directory)
+        info = get_entry_info("config.yaml", dir_fd=directory)
+        if legacy is not None:
+            if info is not None:
+                raise ValueError("both .sbx/config.yml and .sbx/config.yaml exist; "
+                                 "review them manually without overwriting either")
+            if not stat.S_ISREG(legacy.st_mode) or legacy.st_nlink != 1:
+                raise ValueError("inspect .sbx/config.yml manually; expected a regular file without links")
+            raise ValueError("manually rename .sbx/config.yml to .sbx/config.yaml without overwriting any file")
+        if info is None:
             return {}
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise ValueError("expected a regular file without links")
-        fd = os.open("config.yml", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        fd = os.open("config.yaml", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
         with os.fdopen(fd, "rb") as file:
             if get_file_version(os.fstat(fd)) != get_file_version(info):
                 raise ValueError("file changed during capture; retry")
@@ -250,7 +261,7 @@ def load_project_ports(workspace: Path, identity: os.stat_result) -> dict:
             if len(data) != info.st_size:
                 raise ValueError("incomplete file; retry")
             ports = parse_project_ports(data)
-        current = os.stat("config.yml", dir_fd=directory, follow_symlinks=False)
+        current = os.stat("config.yaml", dir_fd=directory, follow_symlinks=False)
         parent = os.stat(".sbx", dir_fd=root, follow_symlinks=False)
         if get_file_version(current) != get_file_version(info) or not os.path.samestat(parent, os.fstat(directory)):
             raise ValueError("file changed during capture; retry")
@@ -298,19 +309,17 @@ def load_defaults() -> dict:
     with ExitStack() as stack:
         try:
             # Another first launch can create state/ while we read the defaults.
-            root = stack.enter_context(open_private_directory(Path.home() / ".sandbox", check_entries=False))
-            try:
-                os.stat("config.toml", dir_fd=root, follow_symlinks=False)
-            except FileNotFoundError:
-                info = os.stat("config.yaml", dir_fd=root, follow_symlinks=False)
-            else:
-                raise ValueError("migrate ~/.sandbox/config.toml manually to config.yaml and move the old file aside")
+            root = stack.enter_context(open_private_directory(get_private_root(), check_entries=False))
+            if get_entry_info("config.toml", dir_fd=root) is not None:
+                raise ValueError("migrate ~/.sbx/config.toml manually without overwriting config.yaml, "
+                                 "then move the old file aside")
+            info = os.stat("config.yaml", dir_fd=root, follow_symlinks=False)
         except FileNotFoundError:
             return {}
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise ValueError("config.yaml must be a regular file without links")
         if info.st_uid != os.getuid() or info.st_mode & 0o077:
-            raise ValueError("config.yaml must be owned by you and private; use chmod 600 ~/.sandbox/config.yaml")
+            raise ValueError("config.yaml must be owned by you and private; use chmod 600 ~/.sbx/config.yaml")
         version = get_file_version(info)
         with open("config.yaml", "rb", opener=open_file) as file:
             if get_file_version(os.fstat(file.fileno())) != version:

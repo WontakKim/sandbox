@@ -32,8 +32,8 @@ class ProjectConfigTests(unittest.TestCase):
         workspace = root / "work"
         workspace.mkdir()
         identity = workspace.stat()
-        config = workspace / ".sbx/config.yml"
-        external = root / "elsewhere/config.yml"
+        config = workspace / ".sbx/config.yaml"
+        external = root / "elsewhere/config.yaml"
         external.parent.mkdir()
         external.write_text("network: {reverse: [9000]}")
 
@@ -66,7 +66,7 @@ class ProjectConfigTests(unittest.TestCase):
 
     def test_project_config_capture_short_read_cannot_hide_a_trailing_field(self):
         workspace = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        config = workspace / ".sbx/config.yml"
+        config = workspace / ".sbx/config.yaml"
         config.parent.mkdir()
         config.write_text("network: {reverse: [9000]}\nenv: []\n")
         fdopen = os.fdopen
@@ -81,7 +81,7 @@ class ProjectConfigTests(unittest.TestCase):
 
     def test_project_config_capture_rejects_replacement_while_parsing(self):
         workspace = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        config = workspace / ".sbx/config.yml"
+        config = workspace / ".sbx/config.yaml"
         config.parent.mkdir()
         parse = settings.parse_project_ports
 

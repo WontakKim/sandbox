@@ -1,5 +1,4 @@
 from collections.abc import Callable
-from contextlib import suppress
 import os
 from pathlib import Path
 import stat
@@ -9,6 +8,7 @@ from ..host_cas import HostCAs
 from ..image.generations import verify_generation
 from ..image.trust import current_variant
 from ..runtime.container import canonical_path
+from ..state import get_entry_info, get_private_root
 
 
 def contains_directory(root: os.stat_result, directory: Path) -> bool:
@@ -25,16 +25,15 @@ def resolve_workspace(directory: str, on_error: Callable[[str], Never]) -> tuple
             on_error(f"cannot enter directory: {directory!r}")
 
         workspace = canonical_path(workspace)
-        home = Path.home().resolve(strict=True)
-        private_root = None
-        with suppress(FileNotFoundError):
-            private_root = (home / ".sandbox").lstat()
+        private = get_private_root()
+        home = private.parent.resolve(strict=True)
+        private_root = get_entry_info(private)
         if private_root and stat.S_ISLNK(private_root.st_mode):
-            on_error("~/.sandbox must not be a symbolic link")
+            on_error("~/.sbx must not be a symbolic link")
         if contains_directory(identity, home) or (
             private_root and contains_directory(private_root, workspace)
         ):
-            on_error("choose a directory that does not overlap ~/.sandbox")
+            on_error("choose a directory that does not overlap ~/.sbx")
     except (OSError, RuntimeError) as error:
         on_error(f"cannot resolve directory: {error}")
     return workspace, identity

@@ -43,7 +43,7 @@ class DefinitionTests(unittest.TestCase):
         root = Path(temporary.name).resolve()
         self.home = root / "home"
         self.home.mkdir()
-        self.images = self.home / ".sandbox/images"
+        self.images = self.home / ".sbx/images"
         self.project = root / "project"
         self.project.mkdir()
         self.write_container("print('[]')")
@@ -333,7 +333,7 @@ class DefinitionTests(unittest.TestCase):
             load_definition("redirected")
 
     def test_relative_home_cannot_turn_the_project_into_a_catalog(self):
-        directory = self.project / ".sandbox/images/project"
+        directory = self.project / ".sbx/images/project"
         directory.mkdir(parents=True)
         (directory / "Containerfile").write_text("FROM ubuntu\n")
         for home in (".", ""):

@@ -19,7 +19,7 @@ def get_defaults(use_config: bool, on_error: Callable[[str], Never]) -> dict:
     try:
         return load_defaults() if use_config else {}
     except (OSError, ValueError) as error:
-        on_error(f"cannot load ~/.sandbox/config.yaml: {error}")
+        on_error(f"cannot load ~/.sbx/config.yaml: {error}")
 
 
 def get_container() -> Path:
@@ -46,9 +46,9 @@ def launch(
         try:
             return load_project_ports(workspace, identity) if use_config else {}
         except OSError:
-            on_error("cannot read .sbx/config.yml; check permissions and remove symbolic links")
+            on_error("cannot read .sbx/config.yaml; check permissions and remove symbolic links")
         except ValueError as error:
-            on_error(f"cannot load .sbx/config.yml: {error}")
+            on_error(f"cannot load .sbx/config.yaml: {error}")
 
     def recheck_settings(*, check_host: bool = True) -> None:
         if get_project_ports() != request.project or (check_host and get_defaults(use_config, on_error) != original):
@@ -77,7 +77,7 @@ def launch(
             continue
         imported = os.environ.get(name)
         if imported is None:
-            on_error(f"env: set {name} on the host or remove its import from ~/.sandbox/config.yaml")
+            on_error(f"env: set {name} on the host or remove its import from ~/.sbx/config.yaml")
         environment[name] = imported
     try:
         validate_environment(environment)

@@ -2,7 +2,7 @@
 
 Build a custom image when you want to add tools without changing a packaged recipe. The walkthrough below adds Java 21 to Codex while keeping Codex as the startup command. If you only need Bash, Claude Code, or Codex, [launch the packaged image](../../README.md#choose-a-command) directly instead—`sbx` can build missing packaged images automatically on first use.
 
-Before you start, make sure you are running the [current CLI and matching helpers](install.md) on your Mac with Apple Container 1.8.0. If you run with `uv` from a trusted `sbx` checkout instead of an installed binary, replace `sbx` with `uv run --locked sbx` from the root of the `sbx` checkout.
+Before you start, [migrate any old `sbx` paths](../reference/configuration.md#migrate-the-old-paths) and make sure you are running the [current CLI and matching helpers](install.md) on your Mac with Apple Container 1.8.0. If you run with `uv` from a trusted `sbx` checkout instead of an installed binary, replace `sbx` with `uv run --locked sbx` from the root of the `sbx` checkout.
 
 ## Check the image inventory
 
@@ -24,7 +24,7 @@ codex   packaged  not built
 The `SOURCE` column shows where each entry comes from:
 
 - `packaged`: A built-in recipe shipped with `sbx`.
-- `user`: A local recipe in `~/.sandbox/images/`.
+- `user`: A local recipe in `~/.sbx/images/`.
 - `recorded`: A build record that no longer has a matching recipe.
 
 In a wide terminal, `sbx images` also shows the Linux ARM64 image size (in decimal units) and the age recorded in its image configuration rather than its download date. In those columns, `-` means no tag exists, and `?` means the metadata is unavailable or ambiguous.
@@ -43,13 +43,13 @@ If any recipe or record is invalid, `sbx images` prints a diagnostic and exits n
 
 **Use only trusted recipes.** Builds run in a separate VM with a privileged builder, no host mounts, and no SSH forwarding. [Session network rules](../reference/configuration.md#outbound-network-rules) do not restrict builds, and the private build cache can retain copied files and certificates, so keep credentials out of the image directory.
 
-1. **Create the image directory.** You must own every input file and each directory from `~/.sandbox` down, with no links, special files, or group or other write access.
+1. **Create the image directory.** You must own every input file and each directory from `~/.sbx` down, with no links, special files, or group or other write access.
 
    ```sh
-   mkdir -p ~/.sandbox/images/codex-java
+   mkdir -p ~/.sbx/images/codex-java
    ```
 
-2. **Save the recipe** as `~/.sandbox/images/codex-java/Containerfile`:
+2. **Save the recipe** as `~/.sbx/images/codex-java/Containerfile`:
 
    ```dockerfile
    FROM sbx/codex:latest
@@ -111,7 +111,7 @@ Then run `sbx build claude` or `sbx build codex` as needed.
 
 ## Recipe requirements
 
-Place each custom recipe at `~/.sandbox/images/NAME/Containerfile`. For `NAME`, use 1–63 lowercase ASCII letters, digits, and internal hyphens. Built-in image names, `images`, `profiles`, `build`, `ls`, `shell`, `stop`, `rm`, and any name starting with `sbx-` are reserved.
+Place each custom recipe at `~/.sbx/images/NAME/Containerfile`. For `NAME`, use 1–63 lowercase ASCII letters, digits, and internal hyphens. Built-in image names, `images`, `profiles`, `build`, `ls`, `shell`, `stop`, `rm`, and any name starting with `sbx-` are reserved.
 
 Write the recipe in plain ASCII with uppercase instructions, starting with a single literal `FROM` line such as `ubuntu:24.04` or `sbx/<name>:latest`. Only the following instructions are supported:
 
@@ -149,8 +149,8 @@ Rebuilding creates the matching variant for new VMs without changing any existin
 
 ## Build progress and interruptions
 
-`sbx` runs one build at a time with a private cache per `~/.sandbox`, using Apple's pinned 0.13.3 builder shim instead of the shared `container build` VM. Build steps reach the network through the gateway, and Apple Container may contact image registries directly. Allow DNS, HTTP for Ubuntu packages, and HTTPS for agent downloads; `sbx` never pushes images.
+`sbx` runs one build at a time with a private cache per `~/.sbx`, using Apple's pinned 0.13.3 builder shim instead of the shared `container build` VM. Build steps reach the network through the gateway, and Apple Container may contact image registries directly. Allow DNS, HTTP for Ubuntu packages, and HTTPS for agent downloads; `sbx` never pushes images.
 
 Build progress is written to stderr, where `REUSED` means `sbx` reused an existing verified image or an identical build output. Redirect stderr from `sbx build` if you want a numbered log. Automatic first-use builds display progress only when attached to a terminal. If a build or verification step fails, `sbx` stops the launch rather than falling back to stock Bash.
 
-If a build is killed, its builder container can remain running. Before stopping a leftover builder, confirm its exact ID, ownership, and that no build is active. Never remove containers by prefix, edit `~/.sandbox/state/builder.json`, or prune generation tags to clear an error.
+If a build is killed, its builder container can remain running. Before stopping a leftover builder, confirm its exact ID, ownership, and that no build is active. Never remove containers by prefix, edit `~/.sbx/state/builder.json`, or prune generation tags to clear an error.

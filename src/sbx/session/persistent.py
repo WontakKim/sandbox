@@ -23,7 +23,7 @@ from ..runtime.container import BindMount, Instance, run_transition
 from ..runtime.network import network_executable, start_network
 from ..runtime.process import read_terminal
 from ..settings import NetworkRequest, is_network_snapshot, load_defaults
-from ..state import check_private_file, read_state, state_lock, write_state
+from ..state import check_private_file, get_private_root, read_state, state_lock, write_state
 from ..terminal import print_table
 from .client import ClientNotStarted, remove_receipt, run_guest, verify_started
 from .publish import report_conflicts, start_monitor
@@ -178,7 +178,7 @@ def trust_mode(instance: dict) -> str:
 def project_access(workspace: Path, grants: dict[str, list[int]]) -> str:
     if not grants:
         return ""
-    prompt = f"Project port requests from .sbx/config.yml in {json.dumps(str(workspace))}:\n"
+    prompt = f"Project port requests from .sbx/config.yaml in {json.dumps(str(workspace))}:\n"
     if ports := grants.get("forward"):
         prompt += (f"Forward TCP {', '.join(map(str, ports))}: any local Mac client can reach guest services "
                    "on these ports.\n")
@@ -270,7 +270,7 @@ def network_diff(running: dict, fresh: dict) -> str:
         diff.extend(unified_diff(lines(running["source"]), lines(fresh["source"]),
                                  "configured at start", "configured now"))
     diff.extend(unified_diff(project_lines(running), project_lines(fresh),
-                             ".sbx/config.yml at start", ".sbx/config.yml now"))
+                             ".sbx/config.yaml at start", ".sbx/config.yaml now"))
     return "".join(diff)
 
 
@@ -532,7 +532,7 @@ def project_identity(image: str, workspace: Path, use_config: bool) -> tuple[str
 def retained_instance(image: str, workspace: Path, use_config: bool) -> dict | None:
     key, _ = project_identity(image, workspace, use_config)
     try:
-        if not (Path.home() / ".sandbox/state" / f"{key}.json").is_file():
+        if not (get_private_root() / "state" / f"{key}.json").is_file():
             return None
         with state_lock(key) as state:
             record = read_project(state, key)
