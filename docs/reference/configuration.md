@@ -191,7 +191,7 @@ network:
     - deny: '10.20.30.40'
 ```
 
-Changing the policy blocks new joins without interrupting active sessions. [Restart the VM](setting-lifetimes.md#running-vm) to apply the new policy.
+Changing the policy doesn't restrict a running VM. On your next persistent launch, [review the change in a terminal](setting-lifetimes.md#review-a-network-change). Only a restart applies the new policy. Continuing keeps the old rules for every session.
 
 ### Built-in exclusions
 

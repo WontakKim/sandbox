@@ -157,6 +157,20 @@ class NetworkRequest:
         return encode_network_policy(self.snapshot()["effective"])
 
 
+def is_network_snapshot(snapshot: object) -> bool:
+    if not isinstance(snapshot, dict) or snapshot.keys() != {"source", "effective"}:
+        return False
+    source, effective = snapshot["source"], snapshot["effective"]
+    try:
+        if source is not None and parse_network(source) != source:
+            return False
+        if parse_network(effective) != effective:
+            return False
+    except ValueError:
+        return False
+    return NetworkRequest(source, effective["forward"], effective["reverse"]).snapshot() == snapshot
+
+
 def parse_environment(entries: object) -> dict[str, str | None]:
     if not isinstance(entries, list) or not all(isinstance(entry, str) for entry in entries):
         raise ValueError("expected a list of KEY or KEY=value strings for env")

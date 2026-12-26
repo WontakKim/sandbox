@@ -141,7 +141,7 @@ Depending on what happens when a session starts or exits, your terminal may show
 
 - `Reused`: You joined an already running VM.
 - `Detached`: Your session exited, while another session is still using the VM.
-- `Stopped`: The last confirmed exit stopped the VM **and its background jobs**; guest files remain on disk.
+- `Stopped`: The VM **and its background jobs** stopped, for example after the last confirmed exit. Guest files remain on disk.
 - `Removed`: The disposable VM was removed, though Container services and caches can remain on the Mac.
 
 Run `sbx ls` on the Mac to [inspect or manage a disk](docs/how-tos/manage-disks.md). Use `sbx stop ID` for an idle VM. To [end all active sessions and background jobs](docs/how-tos/manage-disks.md#stop-an-active-vm), save your work first, then use `sbx stop ID --force` and confirm the full ID in a terminal. Both commands keep the guest disk.
@@ -154,7 +154,7 @@ If `SESSIONS` shows `?`, don't assume the VM is idle or try to force a stop. [Ch
 
 Seeing `Monitoring` next to a forwarded port only means `sbx` is watching for a service—not that forwarding is active. If the Mac port is already in use, `sbx` warns and retries without replacing the existing service. **Don't open `http://127.0.0.1:<PORT>` yet**, because your browser could send cookies to the wrong local service.
 
-1. **On the Mac**, start a VM with forwarding. If the VM is already running with different settings, [stop it safely first](docs/reference/setting-lifetimes.md#running-vm):
+1. **On the Mac**, start a VM with forwarding. If the VM is running with different settings, [review the change](docs/reference/setting-lifetimes.md#review-a-network-change). Save your work before confirming a restart: it ends all sessions and background jobs.
 
    ```sh
    sbx ubuntu --forward 3000 ~/Projects/example
@@ -213,7 +213,9 @@ Expect your test server's response. `Allowed` means the gateway permits the conn
 
 Use TCP ports `1024`–`65535`. You can combine and repeat the flags, for example `sbx -e -f 3000 -f 5173 -r 8080`. Specifying ports in one direction replaces its entire [configured list](docs/reference/configuration.md#tcp-ports) without changing the other direction.
 
-**All sessions share these settings until the VM stops.** A new terminal inherits running ports for directions it omits. Exiting the terminal that requested the ports doesn't revoke access while the VM keeps running. To change the ports, [restart the VM](docs/reference/setting-lifetimes.md#running-vm). Pass any command-line ports you still need when you start it again.
+**All sessions share these settings until the VM stops.** A new terminal inherits running ports for directions it omits. Exiting the terminal that requested the ports doesn't revoke access while the VM keeps running.
+
+If you request different ports or change outbound rules, [review the changes in a terminal](docs/reference/setting-lifetimes.md#review-a-network-change). You can cancel (the default), continue with the running settings, or confirm a restart on the same disk. **Restarting ends all sessions and background jobs.** Save your work first and repeat any port flags you still need.
 
 ## Documentation
 

@@ -1,6 +1,7 @@
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import asdict
+from difflib import unified_diff
 import fcntl
 from functools import cache
 import hashlib
@@ -21,7 +22,7 @@ from ..progress import Lifecycle
 from ..runtime.container import BindMount, Instance, run_transition
 from ..runtime.network import network_executable, start_network
 from ..runtime.process import read_terminal
-from ..settings import NetworkRequest, load_defaults
+from ..settings import NetworkRequest, is_network_snapshot, load_defaults
 from ..state import check_private_file, read_state, state_lock, write_state
 from ..terminal import print_table
 from .client import ClientNotStarted, remove_receipt, run_guest, verify_started
@@ -187,7 +188,7 @@ def confirm(record: dict, status: str, action: str) -> None:
         # Allow 24 columns for the workspace alongside a full ID and the standard labels.
         print_table(("ID", "IMAGE", "TRUST", "STATE", "WORKSPACE"), [row],
                     status_colors=PROJECT_COLORS, stack_below=90, stderr=True)
-        if action == "force":
+        if action in ("force", "restart"):
             warning = (
                 f"Active sessions: {len(record['sessions'])}. Stopping will end all sessions and background processes. "
                 "You may lose unsaved work. sbx will keep the guest disk."
@@ -197,16 +198,63 @@ def confirm(record: dict, status: str, action: str) -> None:
         else:
             warning = "This permanently deletes the guest disk, not the host workspace."
         warning = format_diagnostic(warning, is_warning=True) + "\n"
-    elif action == "force":
+    elif action in ("force", "restart"):
         raise SystemExit(f"sbx: confirmation for {name} requires stderr on a terminal")
     else:
         warning = "Stopping may kill unobserved jobs. " if action == "recover" else "Permanently discard the guest disk. "
-    prompt = f"{warning}Type {name} to confirm: "
+    question = "Restart sandbox and apply changes? [y/N] " if action == "restart" else f"Type {name} to confirm: "
+    prompt = warning + question
     if sys.stderr.write(prompt) != len(prompt):
         raise SystemExit(f"sbx: cannot display confirmation for {name}")
     sys.stderr.flush()
-    if sys.stdin.readline() != name + "\n":
+    answer = sys.stdin.readline()
+    is_confirmed = answer.lower() in ("y\n", "yes\n") if action == "restart" else answer == name + "\n"
+    if not is_confirmed:
         raise SystemExit("sbx: cancelled")
+
+
+def network_diff(running: dict, fresh: dict) -> str:
+    def lines(settings: dict | None) -> list[str]:
+        if settings is None:
+            return ["No configured network settings\n"]
+        result = [f"Forward TCP {port}\n" for port in settings["forward"]]
+        result.extend(f"Reverse TCP {port}\n" for port in settings["reverse"])
+        result.append(f"Outbound default: {settings['default']}\n")
+        for rule in settings["rules"]:
+            (action, address), = rule.items()
+            result.append(f"Outbound: {action} {address}\n")
+        return result
+
+    diff = list(unified_diff(lines(running["effective"]), lines(fresh["effective"]), "running", "after restart"))
+    if not diff:
+        diff.append("Effective settings are unchanged.\n")
+    if any(snapshot["source"] != snapshot["effective"] for snapshot in (running, fresh)):
+        diff.extend(unified_diff(lines(running["source"]), lines(fresh["source"]),
+                                 "configured at start", "configured now"))
+    return "".join(diff)
+
+
+def should_restart(record: dict, fresh: dict) -> bool:
+    name = record["instance"]["id"]
+    if not is_terminal_stream(sys.stdin) or not is_terminal_stream(sys.stderr):
+        raise SystemExit(f"sbx: network policy changed for {name}; "
+                         "retry in a terminal or close all sessions and retry")
+    prompt = (
+        f"Network settings changed for {name}. Active sessions: {len(record['sessions'])}.\n"
+        "Current access remains in effect until the VM stops.\n"
+        f"{network_diff(record['network'], fresh)}"
+        "1. Restart sandbox and apply changes\n2. Continue with current settings\n3. Cancel\nChoice [3]: "
+    )
+    if sys.stderr.write(prompt) != len(prompt):
+        raise SystemExit(f"sbx: cannot display network changes for {name}")
+    sys.stderr.flush()
+    choice = sys.stdin.readline()
+    if choice == "2\n":
+        return False
+    if choice != "1\n":
+        raise SystemExit("sbx: cancelled")
+    confirm(record, "running", "restart")
+    return True
 
 
 def manage(container: Path, action: str, requested: str) -> int:
@@ -262,7 +310,10 @@ def manage(container: Path, action: str, requested: str) -> int:
     return 0
 
 
-def stop_running(container: Path, state: int, key: str, record: dict, *, recover: bool = False) -> None:
+def stop_running(
+    container: Path, state: int, key: str, record: dict, *, recover: bool = False,
+    before_stop: Callable[[], object] | None = None,
+) -> None:
     """Caller holds the project lock and has revalidated the confirmed running snapshot."""
     name = record["instance"]["id"]
     sessions = record["sessions"]
@@ -271,6 +322,8 @@ def stop_running(container: Path, state: int, key: str, record: dict, *, recover
         verify_started(container, name, sessions)
         if read_project(state, key) != record or inspect(container, record["instance"]) != "running":
             raise SystemExit(f"sbx: sandbox changed while checking sessions: {name}")
+    if before_stop:
+        before_stop()
     if not recover and not all(is_live(state, peer) for peer in sessions):
         raise SystemExit(f"sbx: uncertain session on {name}")
     transition(container, state, key, record, "stop")
@@ -454,11 +507,12 @@ def retained_instance(image: str, workspace: Path, use_config: bool) -> dict | N
 def launch(
     container: Path, image: str, host_cas: HostCAs | None, identity: os.stat_result,
     checked_workspace: Callable[[], Path], request: NetworkRequest, policy: bytes | None,
-    *, defaults: dict, use_config: bool,
+    *, defaults: dict, use_config: bool, recheck_settings: Callable[[], None],
 ) -> int:
     workspace = checked_workspace()
     network = network_executable()
-    snapshot = request.snapshot()
+    fresh = request.snapshot()
+    snapshot = fresh
     key, project = project_identity(image, workspace, use_config)
     trust = host_cas.fingerprint if host_cas is not None else None
     terminal = read_terminal()
@@ -501,8 +555,9 @@ def launch(
             is_running = inspect(container, instance, for_launch=True) == "running"
             if is_running:
                 snapshot = record.get("network")
-                if not snapshot or request.snapshot(snapshot) != snapshot:
-                    raise SystemExit(f"sbx: network policy changed for {instance['id']}; close all sessions and retry")
+                if not record.get("run_id") or not is_network_snapshot(snapshot):
+                    raise SystemExit(f"sbx: cannot verify network settings for {instance['id']}; "
+                                     "close all sessions and retry")
                 check_gateway(state, instance["id"], snapshot["effective"]["forward"])
             else:
                 if record["sessions"]:
@@ -528,6 +583,42 @@ def launch(
                 raise SystemExit(f"sbx: stale shares on {instance['id']}; review host shares and recreate the sandbox")
             return current
 
+        has_network_change = is_running and request.snapshot(snapshot) != snapshot
+
+        def check_retained() -> Shares:
+            if "base" not in instance:
+                verify_generation(container, image, instance["generation"])
+            else:
+                verify_variant(container, image, instance["base"], instance["generation"])
+            current = check_shares("running" if is_running else "stopped")
+            if not has_network_change:
+                return current
+            if not has_current_host_cas(host_cas):
+                raise stale_trust(instance)
+            if checked_workspace() != workspace:
+                raise SystemExit("sbx: workspace path changed during confirmation")
+            recheck_settings()
+            if read_project(state, key) != record:
+                raise SystemExit(f"sbx: sandbox changed during confirmation: {instance['id']}")
+            if is_running:
+                check_gateway(state, instance["id"], snapshot["effective"]["forward"])
+                if not all(is_live(state, peer) for peer in record["sessions"]):
+                    raise SystemExit(f"sbx: uncertain session; check sbx stop --recover {instance['id']}")
+            return current
+
+        is_restart = False
+        if has_network_change:
+            check_retained()
+            locks.close()
+            is_restart = should_restart(record, fresh)
+            # Keep the lock from approval validation through admission on the retained disk.
+            state = locks.enter_context(state_lock(key))
+            shares = check_retained()
+            if is_restart:
+                stop_running(container, state, key, record, before_stop=check_retained)
+                is_running = False
+                snapshot = fresh
+
         fd = os.open(nonce + ".lease", os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=state)
         resources.callback(os.close, fd)
         try:
@@ -548,11 +639,9 @@ def launch(
                 # A confirmed creation is an idle disk even if admission subsequently fails.
                 record["intent"] = None
                 save_project(state, key, record)
-            elif "base" not in instance:
-                verify_generation(container, image, instance["generation"])
-            else:
-                verify_variant(container, image, instance["base"], instance["generation"])
-            shares = check_shares("running" if is_running else "stopped")
+                shares = check_shares("stopped")
+            elif is_restart or not has_network_change:
+                shares = check_retained()
             record["sessions"].append(nonce)
             if is_running:
                 save_project(state, key, record)
@@ -564,6 +653,9 @@ def launch(
                 begin(state, key, record, "start")
                 complete_transition(container, state, key, record, agent_socket=shares.agent_socket)
         except (OSError, SystemExit):
+            if is_restart:
+                write_diagnostic(f"sbx: previous sessions ended, but restart of {instance['id']} was not confirmed; "
+                                 "check sbx ls before retrying", is_warning=True)
             committed = read_project(state, key)
             if committed is None or nonce not in committed["sessions"]:
                 os.unlink(nonce + ".lease", dir_fd=state)

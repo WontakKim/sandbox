@@ -156,6 +156,10 @@ def _run() -> int:
                 "replace the configured list for that direction. When joining, omitted\n"
                 "directions inherit the running ports. --no-config skips configured ports\n"
                 "and outbound rules, not explicit flags.\n\n"
+                "Review network changes in a terminal: cancel (default), continue with\n"
+                "the running settings, or restart on the same disk. Confirming [y/N]\n"
+                "will end all sessions and background jobs. You can lose unsaved work.\n"
+                "To keep command-line ports, repeat their flags on restart.\n\n"
                 "A command-line image overrides default_image. If neither is set,\n"
                 "both launch modes use managed Ubuntu."
             ),

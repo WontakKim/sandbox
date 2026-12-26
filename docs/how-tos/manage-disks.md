@@ -128,7 +128,7 @@ Rebuilding an image doesn't upgrade an existing disk, and stopping a VM alone do
 | `update` | Keep the [recorded build](../explanations/image-generations.md) or test the newer build in a disposable VM with `-e`. |
 | `stale-trust` | Check `sbx-builder`, your configuration, and [host CA trust](../reference/configuration.md#host-ca-trust). The trust setting or host roots changed, or verification failed. |
 | `stale shares` | Check [selected share sources](../reference/configuration.md#ssh-and-tool-sharing), file permissions, and the SSH agent socket. Replacing a file at the same path can change its identity. |
-| Network policy changed | Keep the disk. After background jobs finish, exit all sessions and check `sbx ls`. If the VM stays `running` with `0` sessions, [stop the idle VM](#stop-an-idle-vm). Once `sbx ls` shows `stopped` and `0`, [reopen the same disk](#reopen-a-retained-disk) to apply the new policy. |
+| Network policy changed | Keep the disk. [Review the change in a terminal](../reference/setting-lifetimes.md#review-a-network-change) or wait for all sessions and background jobs to finish before reopening it. Restarting ends all sessions and background jobs. |
 
 `update` and `stale-trust` appear as notices in `sbx ls` (under `NOTES` on a terminal); `stale shares` and network policy errors appear when you launch.
 

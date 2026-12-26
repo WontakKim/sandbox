@@ -42,8 +42,18 @@ def launch(
     *, is_ephemeral: bool, use_config: bool, on_error: Callable[[str], Never],
 ) -> int:
     workspace, identity = resolve_workspace(directory, on_error)
-    defaults = get_defaults(use_config, on_error)
-    request = NetworkRequest(defaults.get("network"), forward, reverse)
+
+    def capture_settings() -> tuple[dict, NetworkRequest]:
+        config = get_defaults(use_config, on_error)
+        return config, NetworkRequest(config.get("network"), forward, reverse)
+
+    def recheck_settings() -> None:
+        current, network = capture_settings()
+        if current != original or network.snapshot() != request.snapshot():
+            raise SystemExit("sbx: settings changed during confirmation; review the changes and retry")
+
+    original, request = capture_settings()
+    defaults = {**original, "env": dict(original.get("env", {}))}
     try:
         policy = request.gateway_policy()
     except ValueError as error:
@@ -58,7 +68,7 @@ def launch(
         except (OSError, ValueError) as error:
             on_error(f"cannot select user image {image!r}: {error}")
 
-    environment = defaults.get("env", {})
+    environment = defaults["env"]
     for name, value in environment.items():
         if value is not None:
             continue
@@ -91,7 +101,7 @@ def launch(
     try:
         return persistent.launch(
             container, image, host_cas, identity, checked_workspace, request, policy,
-            defaults=defaults, use_config=use_config,
+            defaults=defaults, use_config=use_config, recheck_settings=recheck_settings,
         )
     except OSError as error:
         raise SystemExit(f"sbx: cannot launch container: {error}") from None
