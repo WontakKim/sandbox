@@ -152,7 +152,9 @@ If `SESSIONS` shows `?`, don't assume the VM is idle or try to force a stop. [Ch
 
 ### Reach a development server from your Mac
 
-`sbx` doesn't open any host ports by default. `--forward PORT` (`-f`) forwards a guest TCP port to the same port on `127.0.0.1` on your Mac. **Any local client on the Mac can connect, and any process in that VM can serve the port.**
+`sbx` doesn't open any host ports by default. `--forward PORT` (`-f`) forwards a guest TCP port to the same port on `127.0.0.1` on your Mac. `--forward` replaces `--publish`, which `sbx` no longer accepts.
+
+**Any local client on the Mac can connect, and any process in that VM can serve the port.** All sessions in the VM share the forwarding setting. Closing the terminal that requested it doesn't revoke access while the VM runs.
 
 Seeing `Monitoring` next to a forwarded port only means `sbx` is watching for a service—not that forwarding is active. If the Mac port is already in use, `sbx` warns and retries without replacing the existing service. **Don't open `http://127.0.0.1:<PORT>` yet**, because your browser could send cookies to the wrong local service.
 
@@ -197,6 +199,8 @@ Port forwarding requires `/usr/bin/perl` in the guest with the `Socket`, `IO::Ha
 
 **Only grant access to a service you trust every process in the VM to use.** `--reverse PORT` (`-r`) lets the guest connect through `host.sbx:PORT` to `127.0.0.1:PORT` on your Mac, even with outbound traffic denied. The grant applies to any service that takes over that port. Local services may trust loopback clients without authentication.
 
+All sessions in the VM share this grant. Closing the terminal that requested it doesn't revoke access while the VM runs.
+
 For example, if your Mac serves a test HTTP endpoint on `127.0.0.1:8080`, start a VM on the Mac:
 
 ```sh
@@ -215,7 +219,7 @@ Expect your test server's response. `Allowed` means the gateway permits the conn
 
 Use TCP ports `1024`–`65535`. You can combine and repeat the flags, for example `sbx -e -f 3000 -f 5173 -r 8080`. At VM start, flags for one direction replace its entire [configured list](docs/reference/configuration.md#tcp-ports) without changing the other direction. A list in `.sbx/config.yml` takes precedence over the Mac default for that direction, even if the list is empty.
 
-**All sessions share these settings until the VM stops.** A new terminal inherits running ports for directions it omits. Exiting the terminal that requested the ports doesn't revoke access while the VM keeps running.
+A new terminal inherits running ports for directions it omits.
 
 If you request different ports or change outbound rules, [review the changes in a terminal](docs/reference/setting-lifetimes.md#review-a-network-change). You can cancel (the default), continue with the running settings, or confirm a restart on the same disk. **Restarting ends all sessions and background jobs.** Save your work first and repeat any port flags you still need.
 
