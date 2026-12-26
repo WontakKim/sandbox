@@ -1,6 +1,8 @@
 # Local configuration
 
-Use `~/.sbx/config.yaml` on your Mac to set defaults for **all projects**. The file is optional, but omitting it still enables some default host access. A workspace can also [request TCP ports](#project-port-requests) in its own `.sbx/config.yaml`, not change your other defaults. Before changing settings for a running project, check [what the guest can access](../explanations/host-access.md) and [when changes take effect](setting-lifetimes.md).
+Use `~/.sbx/config.yaml` on your Mac to set defaults for **all projects**. The file is optional, but omitting it still enables some [host access](../explanations/host-access.md). The selected workspace can override `network` settings in its own `.sbx/config.yaml`.
+
+**Review the workspace file before launching.** Other contributors can loosen your Mac's [outbound restrictions](#outbound-network-rules) without separate approval. The [project port prompt](#project-port-requests) covers only additional TCP ports. Check [when changes take effect](setting-lifetimes.md) for a running VM.
 
 **Upgrading?** [Migrate the old paths](#migrate-the-old-paths) before creating `~/.sbx` or running the current [checkout or local Homebrew build](../how-tos/install.md). Older versions ignore the new paths, including network restrictions.
 
@@ -56,7 +58,8 @@ trust_host_cas: true
 
 With these settings, `sbx` opens Codex on a persistent disk and `sbx -e` opens Codex in a fresh VM. Both share the current directory unless you pass `-w DIRECTORY`. Passing an image name on the command line overrides `default_image`: for example, `sbx ubuntu` opens Bash. For a [custom image](../how-tos/build-an-image.md), specify its local name and build it before first use.
 
-- Both launch and build commands validate `config.yaml` even when you pass an explicit image name. `sbx build IMAGE` always builds the image you name, and it doesn't import session variables, Git identity, or shared Mac home files.
+- At VM start, `sbx` resolves `network.default`, `network.rules`, `network.forward`, and `network.reverse` independently. The [port flags](#tcp-ports) take precedence for their direction, then the workspace file, then Mac defaults, then the built-in defaults above. `network: {}` inherits all fields. Each list replaces the whole inherited list; `[]` clears it.
+- Launches validate both files before applying overrides. Invalid settings block launch even when another file or a flag would replace them. `sbx build IMAGE` validates only the Mac file. It always builds the image you name and doesn't import session variables, Git identity, or shared Mac home files.
 - **`--no-config` skips configured network restrictions too.** It bypasses Mac and project configuration, shared Mac home files, Git defaults, and host CA import. A persistent launch with `--no-config` selects a separate disk, while `/workspace` remains writable and [built-in network exclusions](#built-in-exclusions) still apply.
 - Help, inventory, and disk-management commands don't require valid launch defaults, though `sbx ls` can report `stale-trust` if it can't verify current trust settings.
 
@@ -193,7 +196,7 @@ Answer `y` at `[y/N]` to grant the displayed access until the VM stops. Pressing
 
 **Edit `.sbx/config.yaml` on your Mac.** At launch, `sbx` creates the workspace's top-level `.sbx` directory if missing, not the file. The directory must be a real directory, not a symbolic link. The guest can read `/workspace/.sbx` but can't write through this mount, even with `-e` or `--no-config`. If `sbx` can't verify the read-only mount, it refuses the session. Keep the directory in place while the VM runs.
 
-`sbx` doesn't search parent directories or read this file for `sbx build`. Use a regular file without symbolic or hard links. The same UTF-8, 64 KiB, and [YAML syntax requirements](#configuration-file) apply. Only `network.forward` and `network.reverse` are allowed. Invalid settings block launch even when flags override them.
+`sbx` reads `.sbx/config.yaml` only in the workspace you select with `-w` or, by default, the current directory. It doesn't search parent directories. Use a regular file without symbolic or hard links. The same UTF-8, 64 KiB, and [YAML syntax requirements](#configuration-file) apply. The workspace file accepts only [`network`](#defaults-and-precedence) at the top level.
 
 ```yaml
 network:
@@ -201,18 +204,19 @@ network:
   reverse: []
 ```
 
-With the Mac defaults above, this project forwards only `5173` and disables reverse access without asking for additional access. Omitting `reverse` would keep `8080`. **`--no-config` ignores both files, including the Mac's outbound restrictions**, but still applies explicit flags.
+With the Mac defaults above, this project forwards only `5173` and disables reverse access without asking for additional access. Omitting `reverse` would keep `8080`. **`--no-config` ignores both files, including their outbound restrictions**, but still applies explicit flags.
 
 ## Outbound network rules
 
 **These rules apply to sessions, not image builds or [forward or reverse ports](#tcp-ports).** Automatic first-use builds also bypass them, and `--no-config` skips configured rules. If the gateway fails to start, `sbx` stops the launch rather than falling back to Apple Container's default network.
 
-Configure outbound filtering with these fields and constraints:
+Set the following fields in either file. **The Mac policy isn't a hard limit.** For example, if your Mac sets `default: deny` and allows a server, a workspace that sets only `rules: []` removes that exception but keeps `deny`. A workspace that sets only `default: allow` keeps the Mac rules but allows unmatched destinations without a separate prompt.
 
 - **`network.default`:** Action for unmatched destinations (`allow` or `deny`). Defaults to `allow`.
 - **`network.rules`:** List of per-address rules. Defaults to `[]`.
 - **Rule format:** Each entry must specify `allow` or `deny` for one exact IPv4 address, and each address can appear only once.
-- **Unsupported selectors and size limit:** Domains, wildcards, ranges, ports, HTTP methods, and paths aren't supported, and the JSON-encoded policy (including reverse ports) must fit within 64 KiB.
+- **Unsupported selectors:** Domains, wildcards, ranges, ports, HTTP methods, and paths aren't supported.
+- **Size limit:** The JSON-encoded policy, including reverse ports, must fit within 64 KiB in each file and after applying overrides.
 
 To allow only gateway DNS and one server, replace `10.20.30.40` with the server's address:
 
@@ -230,6 +234,7 @@ To block one server instead, use this alternative `network` mapping:
 
 ```yaml
 network:
+  default: allow
   rules:
     - deny: '10.20.30.40'
 ```

@@ -36,7 +36,7 @@ For example, with no configured ports, `sbx -f 3000` followed by `sbx` in a seco
 
 ### Review a network change
 
-When you request different ports or change configured ports or [outbound rules](configuration.md#outbound-network-rules), `sbx` shows the active session count and compares the running settings (`-`) with a fresh start (`+`). It also reports changes to Mac and project lists that flags override, even when effective access would stay the same. Reordering rules counts as a change.
+When you request different ports or change configured ports or [outbound rules](configuration.md#outbound-network-rules), `sbx` shows the active session count and compares the running settings (`-`) with a fresh start (`+`). It also reports changes to Mac settings overridden by the workspace or flags, and to workspace settings overridden by flags. For example, clearing the workspace rules with `rules: []` instead of inheriting an empty list triggers review even though access stays the same. Reordering rules also counts as a change.
 
 **Current access remains in effect until the VM stops**, even if the new settings would restrict it. **Restarting ends all sessions and background processes.** Save your work first; you can lose unsaved changes.
 

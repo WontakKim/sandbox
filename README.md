@@ -88,7 +88,7 @@ Choose an existing project without secrets, and replace `~/Projects/example` bel
 
 Before launching, review [what the guest can access](docs/explanations/host-access.md). Even without a configuration file, the guest can read selected host files, **including the targets of symbolic links** in `~/.ssh/known_hosts` and [tool share paths](docs/reference/configuration.md#ssh-and-tool-sharing). The guest may also see your Git name and email and can trust eligible Mac root certificates for TLS connections.
 
-**Check [project port requests](docs/reference/configuration.md#project-port-requests) before approving them.** Other contributors can change `.sbx/config.yaml`. Extra ports require approval in a Mac terminal each time the VM starts. Press Enter at `[y/N]` to cancel.
+**Review the project's `.sbx/config.yaml` before launching.** Other contributors can loosen your Mac's [outbound restrictions](docs/reference/configuration.md#outbound-network-rules) without separate approval. [Additional project ports](docs/reference/configuration.md#project-port-requests) still require approval in a Mac terminal each time the VM starts. Press Enter at `[y/N]` to cancel.
 
 If you're upgrading from an earlier version, [migrate your state and configuration](docs/reference/configuration.md#migrate-the-old-paths) and [check your retained disks](docs/how-tos/manage-disks.md#replace-a-disk-safely) before starting a session.
 

@@ -39,6 +39,8 @@ The following permissions are off by default:
 
 Each VM starts without Apple Container's default network. A guest helper sends traffic over a private `container exec` stream to a gateway on your Mac. If the gateway fails to start, `sbx` stops the launch instead of falling back to Apple Container's default network.
 
+**Review `.sbx/config.yaml` in the selected workspace before launch.** Its [outbound policy](../reference/configuration.md#outbound-network-rules) can loosen your Mac's restrictions without separate approval. The guest sees a read-only file, but other contributors can change it in the repository.
+
 Three separate decisions affect an outbound HTTPS request:
 
 1. **Name lookup.** With `network.default: deny`, allow `192.168.127.1` to use gateway DNS. A successful lookup doesn't grant access to the IP addresses it returns.

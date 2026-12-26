@@ -928,6 +928,7 @@ class SessionTests(unittest.TestCase):
         ):
             self.assertIn(phrase, help_text)
         self.assertRegex(help_text, r"(?<!~/)\.sbx/config\.yaml")
+        self.assertRegex(help_text, r"(?i)loosen outbound .*without separate approval")
         self.assertIn("/workspace/.sbx", help_text)
         self.assertNotIn("guest can edit this file", help_text)
 
@@ -2524,8 +2525,54 @@ class SessionTests(unittest.TestCase):
                 self.assertNotIn("\x1b", self.errors.getvalue())
         self.run_container.assert_not_called()
 
+    def test_project_config_launch_validates_both_networks_before_overrides(self):
+        for host, project, source in (
+            ("{default: invalid}", "{default: deny}", "~/.sbx/config.yaml"),
+            ("{rules: [{allow: private-marker}]}", "{rules: []}", "~/.sbx/config.yaml"),
+            ("{reverse: [80]}", "{reverse: []}", "~/.sbx/config.yaml"),
+            ("{default: deny}", "{reverse: [80]}", ".sbx/config.yaml"),
+            ("{}", "{rules: [{deny: private-marker}]}", ".sbx/config.yaml"),
+        ):
+            with self.subTest(host=host, project=project):
+                self.write_network_policy(host)
+                self.write_project_config(f"network: {project}")
+                with self.assertRaises(SystemExit) as error:
+                    self.cli("-w", self.workspace, "-r", 8080)
+                self.assertEqual(error.exception.code, 2)
+                self.assertIn(f"cannot load {source}", self.errors.getvalue())
+                self.assertNotIn("private-marker", self.errors.getvalue())
+        self.run_container.assert_not_called()
+
+    def test_project_egress_reaches_gateway_without_mac_network_or_reverse_ports(self):
+        for mode, host in (((), None), (("-e",), "env: []")):
+            if host is not None:
+                config = self.home / ".sbx/config.yaml"
+                config.parent.mkdir(exist_ok=True)
+                config.write_text(host)
+                config.chmod(0o600)
+            for project, expected in (
+                ("{default: deny}", {"default": "deny", "rules": []}),
+                ("{rules: [{deny: 10.0.0.2}]}", {"default": "allow", "rules": [{"deny": "10.0.0.2"}]}),
+            ):
+                with self.subTest(mode=mode, project=project):
+                    self.write_project_config(f"network: {project}")
+                    self.assertEqual(self.cli(*mode, "-w", self.workspace), 0)
+                    self.assertEqual(self.calls("network")[-1][3:], ["--policy", expected])
+
+    def test_project_egress_combined_with_mac_reverse_ports_must_fit_gateway_limit(self):
+        self.write_network_policy(f"{{reverse: {list(range(10000, 14500))}}}")
+        rules = "".join(f" - deny: 10.0.{i // 256}.{i % 256}\n" for i in range(2000))
+        self.write_project_config(f"network:\n rules:\n{rules}")
+        with self.assertRaises(SystemExit) as error:
+            self.cli("-w", self.workspace)
+        self.assertEqual(error.exception.code, 2)
+        self.assertIn("64 KiB", self.errors.getvalue())
+        self.run_container.assert_not_called()
+        self.assertEqual(self.cli("-w", self.workspace, "-r", 8080), 0)
+        self.assertEqual(self.calls("network")[-1][-1]["reverse"], [8080])
+
     def test_project_config_launch_does_not_echo_untrusted_paths_on_io_errors(self):
-        with patch("sbx.session.launch.load_project_ports", side_effect=OSError("\x1bprivate-marker")):
+        with patch("sbx.session.launch.load_project_network", side_effect=OSError("\x1bprivate-marker")):
             with self.assertRaises(SystemExit):
                 self.cli("-w", self.workspace)
         self.assertIn(".sbx/config.yaml", self.errors.getvalue())
@@ -2538,9 +2585,14 @@ class SessionTests(unittest.TestCase):
             self.assertEqual(self.cli("build", "ubuntu"), 0)
             for mode in ((), ("-e",)):
                 self.assertEqual(self.cli("--no-config", *mode, "-r", 8080), 0)
-                self.assertEqual(self.calls("network")[-1][-1]["reverse"], [8080])
+                self.assertEqual(self.calls("network")[-1][-1], {"default": "allow", "rules": [], "reverse": [8080]})
             child = self.workspace / "child"
             child.mkdir()
+            self.assertEqual(self.cli("-w", child), 0)
+            self.assertNotIn("--policy", self.calls("network")[-1])
+            self.write_project_config("network: {default: invalid}")
+            self.assertEqual(self.cli("build", "ubuntu"), 0)
+            self.assertEqual(self.cli("--no-config", "-e"), 0)
             self.assertEqual(self.cli("-w", child), 0)
 
     def test_project_approval_requires_terminal_input_and_visible_stderr(self):
@@ -2799,6 +2851,45 @@ class SessionTests(unittest.TestCase):
         self.assertNotIn("9000", self.errors.getvalue())
         self.assertEqual(len(self.calls("network")), 1)
 
+    def test_project_egress_masks_mac_changes_but_still_requires_review(self):
+        host = self.write_network_policy("{default: allow, rules: [{deny: 10.1.2.3}]}")
+        self.write_project_config("network: {default: deny, rules: []}")
+        self.hold_guest()
+        host.write_text("network: {default: deny, rules: [{allow: 10.1.2.4}]}")
+        with self.assertRaisesRegex(SystemExit, "network.*terminal"):
+            self.cli("-w", self.workspace)
+        with self.assertRaisesRegex(SystemExit, "cancelled"):
+            self.launch_with_answers(["\n"])
+        preview = self.errors.getvalue()
+        self.assertRegex(preview, "(?i)effective.*unchanged")
+        self.assertIn("-Outbound default: allow", preview)
+        self.assertIn("+Outbound default: deny", preview)
+        self.assertIn("-Outbound: deny 10.1.2.3", preview)
+        self.assertIn("+Outbound: allow 10.1.2.4", preview)
+        self.assert_no_network_action()
+
+    def test_project_egress_preview_distinguishes_omissions_from_explicit_settings(self):
+        self.write_network_policy("{default: deny}")
+        project = self.write_project_config("network: {default: deny, rules: []}")
+        self.hold_guest()
+        project.write_text("network: {}")
+        with self.assertRaisesRegex(SystemExit, "cancelled"):
+            self.launch_with_answers(["3\n"])
+        preview = self.errors.getvalue()
+        self.assertRegex(preview, "(?i)effective.*unchanged")
+        self.assertIn(".sbx/config.yaml", preview)
+        self.assertIn("-Outbound default: deny", preview)
+        self.assertRegex(preview, r"(?im)^-.*rules.*(empty|none|\[\])")
+        project.write_text("network: {rules: [{allow: 10.1.2.4}]}")
+        with self.assertRaisesRegex(SystemExit, "cancelled"):
+            self.launch_with_answers(["\n"])
+        effective, _, configured = self.errors.getvalue().partition(".sbx/config.yaml at start")
+        self.assertIn("+Outbound: allow 10.1.2.4", effective)
+        self.assertIn("+Outbound: allow 10.1.2.4", configured)
+        self.assertNotIn("-Outbound default: deny", effective)
+        self.assertIn("-Outbound default: deny", configured)
+        self.assert_no_network_action()
+
     def test_project_join_exposes_masked_changes_and_distinguishes_clears_from_omissions(self):
         config = self.write_project_config("network: {forward: [], reverse: [9000]}")
         peer = self.process("-w", self.workspace, "-r", "8080", WAIT="guest")
@@ -2863,6 +2954,40 @@ class SessionTests(unittest.TestCase):
         grant.assert_called_once()
         self.assertEqual(self.calls("network")[-1][-1], {"default": "deny", "rules": [], "reverse": [9000]})
         self.assertEqual(self.calls("start", "stop"), [["start", name], ["stop", name]] * 2)
+
+    def test_project_egress_changes_apply_only_on_confirmed_restart_with_fresh_grants(self):
+        self.write_network_policy("{default: deny, reverse: [8000]}")
+        project = self.write_project_config("network: {default: allow, rules: [{deny: 10.1.2.3}], reverse: [9000]}")
+        peer = self.process("-w", self.workspace, "-r", "8080", WAIT="guest")
+        self.wait_for(peer, "guest")
+        self.assertEqual(self.cli("-w", self.workspace, is_terminal=True), 0)
+        self.assertIn("host.sbx:8080", self.errors.getvalue())
+        self.assertEqual(self.calls("network")[-1][-1], {
+            "default": "allow", "rules": [{"deny": "10.1.2.3"}], "reverse": [8080],
+        })
+        project.write_text("network: {default: deny, rules: [{allow: 10.1.2.4}], reverse: [8000, 9000]}")
+        record, = (self.home / ".sbx/state").glob("project-*.json")
+        original = record.read_bytes()
+        self.assertEqual(self.launch_with_answers(["2\n"]), 0)
+        self.assertIn("host.sbx:8080", self.errors.getvalue())
+        self.assertNotIn("[y/N]", self.errors.getvalue())
+        with self.assertRaisesRegex(SystemExit, "cancelled"):
+            self.launch_with_answers(["1\n", "\n"])
+        self.assertEqual(record.read_bytes(), original)
+        self.assertFalse(self.calls("stop"))
+        self.assertEqual(len(self.calls("network")), 1)
+
+        def check_grant(prompt):
+            self.assertRegex(prompt, r"(?i)reverse.*\b9000\b")
+            self.assertNotRegex(prompt, r"(?i)reverse.*\b8000\b")
+            self.assertIn("unsaved", prompt)
+
+        self.assertEqual(self.launch_with_answers(self.restart_answers("yes\n", check_grant)), 0)
+        self.assertEqual(self.calls("network")[-1][-1], {
+            "default": "deny", "rules": [{"allow": "10.1.2.4"}], "reverse": [8000, 9000],
+        })
+        self.assertEqual(len(self.calls("create")), 1)
+        self.assertEqual(len(self.calls("network")), 2)
 
     def test_project_restart_broken_grant_display_cannot_authorize_a_stop(self):
         self.hold_guest()
@@ -3162,10 +3287,12 @@ class SessionTests(unittest.TestCase):
         self.hold_guest()
         project, = (self.home / ".sbx/state").glob("project-*.json")
         original = project.read_text()
-        for field in ("run_id", "network", "source", "effective", "forward", "reverse"):
+        for field in ("run_id", "network", "source", "effective", "forward", "reverse", "project"):
             record = json.loads(original)
             del record["checksum"]
-            if field == "forward":
+            if field == "project":
+                record["network"]["project"] = {"default": "deny"}
+            elif field == "forward":
                 del record["network"]["effective"][field]
             elif field == "reverse":
                 record["network"]["effective"][field] = [80]

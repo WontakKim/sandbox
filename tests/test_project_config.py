@@ -9,14 +9,24 @@ from sbx import settings
 
 
 class ProjectConfigTests(unittest.TestCase):
-    def test_project_config_schema_accepts_only_port_requests(self):
-        self.assertEqual(settings.parse_project_ports(b""), {})
-        self.assertEqual(settings.parse_project_ports(b"network: {reverse: [65535, 1024, 1024]}"),
+    def test_project_config_schema_preserves_explicit_network_fields(self):
+        self.assertEqual(settings.parse_project_network(b""), {})
+        self.assertEqual(settings.parse_project_network(b"network: {}"), {})
+        self.assertEqual(settings.parse_project_network(b"network: {rules: []}"), {"rules": []})
+        self.assertEqual(settings.parse_project_network(b"network: {default: allow}"), {"default": "allow"})
+        self.assertEqual(settings.parse_project_network(
+            b"network: {default: deny, rules: [{deny: 10.0.0.2}, {allow: 192.168.127.1}], forward: [], reverse: [8080]}"
+        ), {"default": "deny", "rules": [{"deny": "10.0.0.2"}, {"allow": "192.168.127.1"}],
+            "forward": [], "reverse": [8080]})
+        self.assertEqual(settings.parse_project_network(b"network: {reverse: [65535, 1024, 1024]}"),
                          {"reverse": [1024, 65535]})
-        self.assertEqual(settings.parse_project_ports(b"network:\n  forward: []"), {"forward": []})
+        self.assertEqual(settings.parse_project_network(b"network:\n  forward: []"), {"forward": []})
         for data in (
             b"null", b"network: null", b"network: []", b"network: {forward: [], reverse: [80]}",
-            b"network: {rules: []}", b"network: {default: allow}", b"network: {unknown: []}",
+            b"network: {unknown: []}", b"network: {rules: null}", b"network: {default: null}",
+            b"network: {default: DENY}", b"network: {rules: [{allow: 127.0.0.1}]}",
+            b"network: {rules: [{allow: 10.0.0.1, port: 80}]}", b"network: {rules: [{deny: example.org}]}",
+            b"network: {rules: [{allow: 10.1.2.3}, {deny: 10.1.2.3}]}",
             b"env: []", b"git: {}", b"ssh: {}", b"claude: {}", b"codex: {}", b"trust_host_cas: false",
             b"default_image: ubuntu", b"network: {forward: [], forward: []}", b"network: {}\nnetwork: {}",
             b"network: {}\n---\n{}", b"network: {forward: &ports [3000], reverse: *ports}",
@@ -25,7 +35,14 @@ class ProjectConfigTests(unittest.TestCase):
             b"network: {forward: 3000}", b"network: {forward: [true]}", b"network: {forward: ['3000']}",
         ):
             with self.subTest(data=data), self.assertRaises(ValueError):
-                settings.parse_project_ports(data)
+                settings.parse_project_network(data)
+
+    def test_project_config_schema_limits_encoded_policy_before_overrides(self):
+        rules = "".join(f" - deny: 10.0.{i // 256}.{i % 256}\n" for i in range(3072))
+        data = f"network:\n rules:\n{rules}".encode()
+        self.assertLess(len(data), 64 * 1024)
+        with self.assertRaisesRegex(ValueError, "64 KiB"):
+            settings.parse_project_network(data)
 
     def test_project_config_capture_is_bounded_and_does_not_follow_links(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -38,7 +55,7 @@ class ProjectConfigTests(unittest.TestCase):
         external.write_text("network: {reverse: [9000]}")
 
         def capture():
-            return settings.load_project_ports(workspace, identity)
+            return settings.load_project_network(workspace, identity)
 
         self.assertEqual(capture(), {})
         config.parent.symlink_to(external.parent)
@@ -77,13 +94,13 @@ class ProjectConfigTests(unittest.TestCase):
             return file
 
         with patch("os.fdopen", short_read), self.assertRaises((OSError, ValueError)):
-            settings.load_project_ports(workspace, workspace.stat())
+            settings.load_project_network(workspace, workspace.stat())
 
     def test_project_config_capture_rejects_replacement_while_parsing(self):
         workspace = Path(self.enterContext(tempfile.TemporaryDirectory()))
         config = workspace / ".sbx/config.yaml"
         config.parent.mkdir()
-        parse = settings.parse_project_ports
+        parse = settings.parse_project_network
 
         def replace(data):
             target.rename(workspace / backup)
@@ -93,9 +110,9 @@ class ProjectConfigTests(unittest.TestCase):
 
         for target, backup in ((config, "old-file"), (config.parent, "old-directory")):
             config.write_text("network: {reverse: [8000]}")
-            with self.subTest(target=target), patch.object(settings, "parse_project_ports", replace):
+            with self.subTest(target=target), patch.object(settings, "parse_project_network", replace):
                 with self.assertRaises((OSError, ValueError)):
-                    settings.load_project_ports(workspace, workspace.stat())
+                    settings.load_project_network(workspace, workspace.stat())
 
     def test_project_port_priority_replaces_one_direction_at_a_time(self):
         policy = {"default": "deny", "rules": [{"allow": "10.1.2.3"}]}
@@ -114,6 +131,31 @@ class ProjectConfigTests(unittest.TestCase):
         request = settings.NetworkRequest(None, [], [], {"reverse": [8001]})
         self.assertEqual(json.loads(request.gateway_policy()), {"default": "allow", "rules": [], "reverse": [8001]})
 
+    def test_project_egress_fields_replace_independently_of_ports_and_running_overrides(self):
+        rules = [{"allow": "10.1.2.3"}]
+        replacement = [{"deny": "10.0.0.2"}, {"allow": "192.168.127.1"}]
+        host = {"default": "deny", "rules": rules, "forward": [3000], "reverse": [8000]}
+        for project, default, expected_rules in (
+            ({}, "deny", rules),
+            ({"default": "allow"}, "allow", rules),
+            ({"rules": []}, "deny", []),
+            ({"rules": replacement}, "deny", replacement),
+            ({"default": "allow", "rules": []}, "allow", []),
+        ):
+            with self.subTest(project=project):
+                request = settings.NetworkRequest(host, [3001], [], project)
+                running = request.snapshot()
+                self.assertEqual(running["source"], host)
+                self.assertEqual(running.get("project", {}), project)
+                self.assertEqual(running["effective"], {
+                    "default": default, "rules": expected_rules, "forward": [3001], "reverse": [8000],
+                })
+                self.assertTrue(settings.is_network_snapshot(running))
+                self.assertEqual(settings.NetworkRequest(host, [], [], project).snapshot(running), running)
+                self.assertEqual(json.loads(request.gateway_policy()), {
+                    "default": default, "rules": expected_rules, "reverse": [8000],
+                })
+
     def test_project_port_grants_exclude_overrides_and_same_direction_host_ports(self):
         host = settings.parse_network({"forward": [3000], "reverse": [8000, 8001]})
         project = {"forward": [3000, 8000], "reverse": [3000, 8001]}
@@ -123,6 +165,38 @@ class ProjectConfigTests(unittest.TestCase):
         self.assertEqual(settings.NetworkRequest(None, [], [8000], project).project_grants(),
                          {"forward": [3000, 8000]})
         self.assertEqual(settings.NetworkRequest(host, [], [], {"reverse": [8001]}).project_grants(), {})
+
+    def test_network_snapshot_checks_project_egress_and_accepts_historic_port_records(self):
+        host = {"default": "deny", "rules": [{"allow": "10.1.2.3"}], "forward": [3000], "reverse": []}
+        legacy = {"source": host, "project": {"forward": []}, "effective": {**host, "forward": [], "reverse": [8080]}}
+        self.assertTrue(settings.is_network_snapshot(legacy))
+        self.assertEqual(settings.NetworkRequest(host, [], [], {"forward": []}).snapshot(legacy), legacy)
+        project = {"default": "allow", "rules": []}
+        current = {"source": host, "project": project, "effective": {**host, **project}}
+        self.assertTrue(settings.is_network_snapshot(current))
+        for field, value in (
+            ("source", {**host, "rules": None}), ("source", {"default": "deny"}),
+            ("project", {**project, "extra": []}), ("project", {"rules": [{"allow": "127.0.0.1"}]}),
+            ("project", {"rules": []}), ("effective", {**host, "rules": []}),
+            ("effective", {**host, "default": "allow"}), ("effective", {**host, **project, "reverse": [8080, 8080]}),
+        ):
+            with self.subTest(field=field, value=value):
+                self.assertFalse(settings.is_network_snapshot({**current, field: value}))
+
+    def test_network_snapshot_accepts_historic_ports_that_fit_only_after_cli_override(self):
+        # A 65,529-byte ports-only file could start with -r 8080 despite its 65,550-byte unmasked policy.
+        ports = list(range(10000, 20918))
+        effective = {"default": "allow", "rules": [], "forward": [], "reverse": [8080]}
+        legacy = {"source": None, "project": {"reverse": ports}, "effective": effective}
+        self.assertTrue(settings.is_network_snapshot(legacy))
+        self.assertFalse(settings.is_network_snapshot({**legacy, "project": {"reverse": ports, "rules": []}}))
+        data = "network: {reverse: [" + ",".join(map(str, ports)) + "]}"
+        with self.assertRaisesRegex(ValueError, "64 KiB"):
+            settings.parse_project_network(data.encode())
+
+    def test_network_snapshot_rejects_oversized_gateway_policy(self):
+        effective = {"default": "allow", "rules": [], "forward": [], "reverse": list(range(10000, 21000))}
+        self.assertFalse(settings.is_network_snapshot({"source": None, "effective": effective}))
 
     def test_project_port_snapshot_compares_sources_even_when_masked(self):
         host = settings.parse_network({"forward": [3000]})

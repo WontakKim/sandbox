@@ -545,6 +545,30 @@ cp SKILL.md workspace/probe
         self.assertEqual(probe.returncode, 0, probe.stderr)
         self.assertEqual((self.workspace / "probe").read_text(), self.token)
 
+    def test_project_egress_controls_gateway_dns_without_mac_network_settings(self):
+        self.config.write_text("trust_host_cas: false\n")
+        project = self.workspace / ".sbx/config.yaml"
+        project.parent.mkdir()
+        project.write_text("network: {default: deny}\n")
+        # Open the gateway's TCP listener without sending a DNS query off the Mac.
+        connect = "timeout 3 bash -c ': </dev/tcp/192.168.127.1/53'"
+        first = Terminal(self).shell()
+        original = self.verify(1)
+        first.command(f"{connect}; test $? = 124")
+
+        project.write_text("network: {default: deny, rules: [{allow: 192.168.127.1}]}\n")
+        restart = self.changed(1, changes=("+Outbound: allow 192.168.127.1",))
+        restart.send("1")
+        self.warning(restart, 1, "Restart sandbox and apply changes? [y/N]")
+        first.command(f"{connect}; test $? = 124")
+        restart.send("y")
+        restart.shell()
+        first.finish()
+        self.assertNotEqual(self.verify(1), original)
+        restart.command(connect)
+        restart.exit()
+        self.verify(0)
+
     def test_ephemeral_reverse_under_default_deny(self):
         shell = Terminal(self, "-e", "-r", self.first.server_port).shell()
         name, = self.workspace_ids()

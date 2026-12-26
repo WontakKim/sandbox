@@ -243,24 +243,22 @@ def confirm(record: dict, status: str, action: str, *, access: str = "") -> None
 
 
 def network_diff(running: dict, fresh: dict) -> str:
-    def lines(settings: dict | None) -> list[str]:
+    def lines(settings: dict | None, *, show_empty: bool = False) -> list[str]:
         if settings is None:
             return ["No configured network settings\n"]
-        result = [f"Forward TCP {port}\n" for port in settings["forward"]]
-        result.extend(f"Reverse TCP {port}\n" for port in settings["reverse"])
-        result.append(f"Outbound default: {settings['default']}\n")
-        for rule in settings["rules"]:
-            (action, address), = rule.items()
-            result.append(f"Outbound: {action} {address}\n")
-        return result
-
-    def project_lines(snapshot: dict) -> list[str]:
-        project = snapshot.get("project", {})
         result = []
         for direction in ("forward", "reverse"):
-            if direction in project:
-                for port in project[direction] or ["(empty)"]:
-                    result.append(f"{direction.capitalize()} TCP {port}\n")
+            if show_empty and settings.get(direction) == []:
+                result.append(f"{direction.capitalize()} TCP (empty)\n")
+            for port in settings.get(direction, []):
+                result.append(f"{direction.capitalize()} TCP {port}\n")
+        if "default" in settings:
+            result.append(f"Outbound default: {settings['default']}\n")
+        if show_empty and settings.get("rules") == []:
+            result.append("Outbound rules: (empty)\n")
+        for rule in settings.get("rules", []):
+            (action, address), = rule.items()
+            result.append(f"Outbound: {action} {address}\n")
         return result
 
     diff = list(unified_diff(lines(running["effective"]), lines(fresh["effective"]), "running", "after restart"))
@@ -269,7 +267,8 @@ def network_diff(running: dict, fresh: dict) -> str:
     if any(snapshot["source"] != snapshot["effective"] for snapshot in (running, fresh)):
         diff.extend(unified_diff(lines(running["source"]), lines(fresh["source"]),
                                  "configured at start", "configured now"))
-    diff.extend(unified_diff(project_lines(running), project_lines(fresh),
+    diff.extend(unified_diff(lines(running.get("project", {}), show_empty=True),
+                             lines(fresh.get("project", {}), show_empty=True),
                              ".sbx/config.yaml at start", ".sbx/config.yaml now"))
     return "".join(diff)
 

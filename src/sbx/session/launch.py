@@ -9,7 +9,7 @@ from ..image.selection import missing_build
 from ..runtime.container import container_executable, prepare_runtime
 from ..runtime.git import capture_git_user
 from ..runtime.process import install_signal_handlers, validate_environment
-from ..settings import BUILTIN_IMAGES, NetworkRequest, load_defaults, load_project_ports
+from ..settings import BUILTIN_IMAGES, NetworkRequest, load_defaults, load_project_network
 from ..state import state_lock
 from . import ephemeral, persistent
 from .verification import ensure_workspace_settings_directory, recheck_workspace, resolve_workspace
@@ -42,20 +42,20 @@ def launch(
 ) -> int:
     workspace, identity = resolve_workspace(directory, on_error)
 
-    def get_project_ports() -> dict:
+    def get_project_network() -> dict:
         try:
-            return load_project_ports(workspace, identity) if use_config else {}
+            return load_project_network(workspace, identity) if use_config else {}
         except OSError:
             on_error("cannot read .sbx/config.yaml; check permissions and remove symbolic links")
         except ValueError as error:
             on_error(f"cannot load .sbx/config.yaml: {error}")
 
     def recheck_settings(*, check_host: bool = True) -> None:
-        if get_project_ports() != request.project or (check_host and get_defaults(use_config, on_error) != original):
+        if get_project_network() != request.project or (check_host and get_defaults(use_config, on_error) != original):
             raise SystemExit("sbx: settings changed during launch; review the changes and retry")
 
     original = get_defaults(use_config, on_error)
-    request = NetworkRequest(original.get("network"), forward, reverse, get_project_ports())
+    request = NetworkRequest(original.get("network"), forward, reverse, get_project_network())
     defaults = {**original, "env": dict(original.get("env", {}))}
     try:
         policy = request.gateway_policy()
