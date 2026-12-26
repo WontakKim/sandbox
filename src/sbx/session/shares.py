@@ -185,7 +185,7 @@ def _get_source(
             break
         parent = source
         if not stat.S_ISDIR(info.st_mode):
-            if link_root is not None and in_target:
+            if in_target:
                 raise _BrokenLink(f"{name} has a broken symbolic link")
             raise ValueError(f"{name} requires real directories without links")
         if info.st_uid == 0 and not parent.is_relative_to(home):

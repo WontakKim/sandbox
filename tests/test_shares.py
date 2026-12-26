@@ -233,17 +233,18 @@ class ShareTests(unittest.TestCase):
 
     def test_auto_discovery_warns_for_broken_skills_but_still_checks_permissions(self):
         skill = self.create_file(".agents/skills/ok/SKILL.md").parent
+        self.create_file(".agents/skills/private-readme")
         link = skill.parent / "demo"
-        for target in ("private-missing", "demo"):
+        expected = (self.mount(".agents/skills/ok", "directory"),)
+        for target in ("private-missing", "demo", "private-readme/child"):
             link.symlink_to(target)
-            with self.subTest(target=target), redirect_stderr(io.StringIO()) as errors:
-                self.assertEqual(self.capture("codex").mounts, (self.mount(".agents/skills/ok", "directory"),))
-                self.assertIn("demo", errors.getvalue())
-                self.assertNotIn("private-missing", errors.getvalue())
-                with self.assertRaisesRegex(ValueError, "demo"):
-                    self.capture("codex", codex={"skills": ["demo"]})
-                self.assertEqual(self.capture("codex", codex={"skills": ["*"]}).mounts,
-                                 (self.mount(".agents/skills/ok", "directory"),))
+            for options in ({}, {"skills": ["*"]}):
+                with self.subTest(target=target, options=options), redirect_stderr(io.StringIO()) as errors:
+                    self.assertEqual(self.capture("codex", codex=options).mounts, expected)
+                    self.assertIn("demo", errors.getvalue())
+                    self.assertNotIn("private-", errors.getvalue())
+            with self.subTest(target=target), self.assertRaisesRegex(ValueError, "demo"):
+                self.capture("codex", codex={"skills": ["demo"]})
             link.unlink()
         skill.rename(self.home / "private-skill")
         link.symlink_to("../../private-skill")
