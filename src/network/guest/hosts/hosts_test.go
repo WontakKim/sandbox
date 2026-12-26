@@ -3,9 +3,12 @@ package hosts
 import (
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
+
+var singleHostMapping = regexp.MustCompile(`^[ \t\r\n]*192\.168\.127\.1[ \t]+host\.sbx[ \t\r\n]*$`)
 
 func guestEtc(t *testing.T) string {
 	t.Helper()
@@ -39,8 +42,8 @@ func TestGuestSetup(t *testing.T) {
 	if err := Setup([]string{"--reverse"}, etc, &output); err != nil || output.String() != "host.sbx ready!\n" {
 		t.Fatalf("expected reverse setup confirmation: %q, %v", output.String(), err)
 	}
-	if data, err := os.ReadFile(path); err != nil || !strings.Contains(string(data), "host.sbx") {
-		t.Fatalf("missing hosts mapping after setup: %q, %v", data, err)
+	if data, err := os.ReadFile(path); err != nil || !singleHostMapping.Match(data) {
+		t.Fatalf("expected only the internal mapping after setup, got %q, %v", data, err)
 	}
 	output.Reset()
 	if err := os.WriteFile(path, []byte("127.0.0.1 host.sbx\n"), 0644); err != nil {
@@ -66,7 +69,7 @@ func TestGuestHosts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.HasPrefix(string(data), initial+"\n") || strings.Join(strings.Fields(string(data[len(initial):])), " ") != "192.168.127.1 host.sbx" {
+	if !strings.HasPrefix(string(data), initial+"\n") || !singleHostMapping.Match(data[len(initial):]) {
 		t.Fatalf("expected only the internal mapping after existing hosts; got %q", data)
 	}
 }
@@ -81,8 +84,8 @@ func TestGuestHostsMissing(t *testing.T) {
 	if err != nil || info.Mode()&0004 == 0 || info.Mode()&0022 != 0 {
 		t.Fatalf("expected sandbox-readable hosts without shared write access: %v, %v", info, err)
 	}
-	if data, err := os.ReadFile(path); err != nil || strings.Join(strings.Fields(string(data)), " ") != "192.168.127.1 host.sbx" {
-		t.Fatalf("expected a new hosts entry, got %q, %v", data, err)
+	if data, err := os.ReadFile(path); err != nil || !singleHostMapping.Match(data) {
+		t.Fatalf("expected only the internal mapping in the new hosts file, got %q, %v", data, err)
 	}
 }
 
