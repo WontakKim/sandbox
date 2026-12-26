@@ -1,4 +1,4 @@
-"""Opt-in network and consent checks through the checkout's interactive CLI and Apple Container."""
+"""Opt-in network, consent and mount checks with the checkout's sbx and Apple Container."""
 
 import errno
 import http.server
@@ -25,7 +25,9 @@ from unittest.mock import patch
 
 import sbx
 from sbx.image.generations import current_image
+from sbx.runtime.container import BindMount, Instance, cleanup_disposable
 from sbx.session import persistent
+from sbx.session.shares import Shares, capture_shares
 from sbx.settings import open_private_directory
 from sbx.state import read_state, state_lock, write_state
 
@@ -35,6 +37,7 @@ CLI = [sys.executable, "-I", "-B", Path(sys.executable).with_name("sbx")]
 INIT = "ghcr.io/apple/containerization/vminit:0.60.1"
 DEFAULTS = "trust_host_cas: false\nnetwork:\n  default: deny\n"
 LOOPBACK = "127.0.0.1"
+CHECK_READ_ONLY = """perl -e 'open(my $file, ">>", shift) and die "writable"; die "not EROFS: $!" unless $!{EROFS}'"""
 
 
 def run(*command, cwd=None, check=True):
@@ -235,6 +238,8 @@ class NetworkIntegrationTests(unittest.TestCase):
         self.first, self.second = self.endpoint(), self.endpoint()
         self.token = secrets.token_hex(16)
         self.disk = None
+        self.disposable = None
+        self.expected_shares = {}
         self.addCleanup(self.remove_disk)
 
     def prepare_tools(self, tools, helper):
@@ -273,7 +278,7 @@ exec {shlex.quote(str(self.container))} "$@"
             self.assertFalse(name in self.before, "refusing a pre-existing ID")
             self.assertEqual(instance["project"], project)
             self.assertEqual(instance["generation"], self.generation)
-            self.assertFalse(instance.get("shares"))
+            self.assertEqual(instance.get("shares", {}), self.expected_shares)
             self.assertIsNone(instance["trust"])
             self.assertIsNone(record["intent"])
             identity = self.workspace.lstat()
@@ -301,6 +306,10 @@ exec {shlex.quote(str(self.container))} "$@"
 
     def remove_disk(self):
         self.keep = True
+        vm = self.disposable
+        if vm is not None and vm.inspect(self.container, for_launch=True) is not None:
+            self.assertTrue(cleanup_disposable(self.container, vm))
+            self.assertIsNone(vm.inspect(self.container))
         target = self.target()
         if target:
             if target[:2] == ("running", 0):
@@ -442,6 +451,87 @@ read -r && exit 37'''
         first.command('[[ $# == 1 && $1 == first ]]')
         first.exit()
         self.verify(0)
+
+    def test_linked_known_hosts_on_retained_disk(self):
+        source = self.home / "hosts"
+        source.touch(mode=0o644)
+        source.write_text(self.token)
+        link = self.home / ".ssh/known_hosts"
+        link.parent.mkdir(mode=0o700)
+        link.symlink_to("../hosts")
+        destination = "/home/sandbox/.ssh/known_hosts"
+        identity = source.stat()
+        self.expected_shares = persistent.share_record(Shares(
+            (BindMount(str(source), destination, "file"),), ((identity.st_dev, identity.st_ino),),
+        ))
+
+        first = Terminal(self).shell()
+        self.verify(1)
+        first.command(f'cp {destination} ~/saved && test "$(< ~/saved)" = {self.token}')
+        first.command(f"{CHECK_READ_ONLY} {destination}")
+        first.exit()
+        original = self.verify(0)
+
+        other = self.home / "other"
+        shutil.copy(source, other)
+        link.unlink()
+        link.symlink_to(other)
+        refused = run(*CLI, cwd=self.workspace, check=False)
+        self.assertGreater(refused.returncode, 0)
+        self.assertIn(f"stale shares on {self.disk}", refused.stderr)
+        self.assertEqual(self.verify(0), original)
+
+        link.unlink()
+        link.symlink_to(source)
+        resumed = Terminal(self).shell()
+        self.verify(1)
+        resumed.command(f'cmp ~/saved {destination} && test "$(< ~/saved)" = {self.token}')
+        resumed.exit()
+        self.verify(0)
+
+    def test_linked_skill_preserves_guest_links(self):
+        source = self.home / "content"
+        source.mkdir(mode=0o755)
+        guide = source / "guide"
+        guide.touch(mode=0o644)
+        guide.write_text(self.token)
+        (source / "SKILL.md").symlink_to("guide")
+        (self.home / "outside").write_text("unshared")
+        (source / "external").symlink_to("../outside")
+        self.assertEqual((source / "external").read_text(), "unshared")
+        (source / "workspace").symlink_to("/workspace")
+        skill = self.home / ".claude/skills/example"
+        skill.parent.parent.mkdir(mode=0o700)
+        skill.parent.mkdir(mode=0o700)
+        skill.symlink_to(source)
+
+        # Ubuntu launches Bash. Select the synthetic skill without changing the image or running Claude.
+        shares = capture_shares({}, ["claude"], self.workspace, use_config=True)
+        destination = "/home/sandbox/.claude/skills/example"
+        self.assertEqual(shares.mounts, (BindMount(str(source), destination, "directory"),))
+        self.assertFalse(shares.forward_agent)
+        vm = Instance(f"sbx-{secrets.token_hex(16)}", secrets.token_hex(16), self.workspace,
+                      self.generation, mounts=shares.mounts)
+        self.assertNotIn(vm.name, self.before)
+        self.assertIsNone(vm.inspect(self.container))
+        self.disposable = vm
+        vm.create(self.container)
+        run(self.container, "start", vm.name)
+        self.assertEqual(vm.inspect(self.container, for_launch=True), "running")
+
+        script = f'''
+test "$(id -u)" -ne 0
+cd {destination}
+test "$(readlink SKILL.md)" = guide
+test "$(readlink external)" = ../outside
+test ! -e external
+cp SKILL.md workspace/probe
+{CHECK_READ_ONLY} SKILL.md
+'''
+        probe = run(self.container, "exec", "--user", "sandbox", vm.name,
+                    "/bin/bash", "-eux", "-c", script, check=False)
+        self.assertEqual(probe.returncode, 0, probe.stderr)
+        self.assertEqual((self.workspace / "probe").read_text(), self.token)
 
     def test_ephemeral_reverse_under_default_deny(self):
         shell = Terminal(self, "-e", "-r", self.first.server_port).shell()

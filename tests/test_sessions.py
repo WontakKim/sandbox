@@ -1027,6 +1027,50 @@ class SessionTests(unittest.TestCase):
         self.assert_share_flags(self.calls("create")[1])
         self.assert_session_values_private("private-marker")
 
+    def test_share_linked_skill_records_only_the_resolved_directory_and_rejects_retargeting(self):
+        target = self.share_file("dotfiles/first/SKILL.md").parent
+        other = self.share_file("dotfiles/second/SKILL.md").parent
+        link = self.home / ".agents/skills/review"
+        link.parent.mkdir(parents=True)
+        link.symlink_to(target)
+        self.assertEqual(self.cli("codex", "-w", self.workspace), 0)
+        create, = self.calls("create")
+        self.assertCountEqual([create[i + 1] for i, flag in enumerate(create) if flag == "--mount"], [
+            "type=bind,source=.,target=/workspace",
+            f"type=bind,source={target},target=/home/sandbox/.agents/skills/review,readonly",
+        ])
+        link.unlink()
+        link.symlink_to(other)
+        with self.assertRaisesRegex(SystemExit, "stale shares"):
+            self.cli("codex", "-w", self.workspace)
+        self.assertEqual(len(self.calls("start")), 1)
+        self.assertFalse(self.calls("delete"))
+
+    def test_share_link_reuse_requires_the_same_resolved_path_and_file_identity(self):
+        target = self.share_file("dotfiles/hosts")
+        link = self.home / ".ssh/known_hosts"
+        link.parent.mkdir()
+        link.symlink_to(target)
+        self.assertEqual(self.cli("-w", self.workspace), 0)
+        create, = self.calls("create")
+        self.assertEqual(create[create.index("--volume") + 1], f"{target}:/home/sandbox/.ssh/known_hosts:ro")
+        link.unlink()
+        link.symlink_to("../dotfiles/hosts")
+        self.assertEqual(self.cli("-w", self.workspace), 0)
+        self.assertEqual(self.calls("start")[0], self.calls("start")[1])
+        before = self.calls("create", "start", "exec", "stop", "delete")
+        moved = target.rename(target.with_name("other"))
+        link.unlink()
+        link.symlink_to(moved)
+        with self.subTest("same inode, different path"), self.assertRaisesRegex(SystemExit, "stale shares"):
+            self.cli("-w", self.workspace)
+        target.write_bytes(moved.read_bytes())
+        link.unlink()
+        link.symlink_to(target)
+        with self.subTest("same path, different inode"), self.assertRaisesRegex(SystemExit, "stale shares"):
+            self.cli("-w", self.workspace)
+        self.assertEqual(self.calls("create", "start", "exec", "stop", "delete"), before)
+
     def test_share_changes_block_restart_without_losing_management(self):
         known = self.share_file(".ssh/known_hosts")
         self.assertEqual(self.cli("claude", "-w", self.workspace), 0)
