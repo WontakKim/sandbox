@@ -86,17 +86,20 @@ If a prerequisite check fails, fix the reported prerequisite before retrying. A 
 
 Use this opt-in suite to check `-f`, `-r`, [project port approvals](../reference/configuration.md#project-port-requests), and [network changes across sessions](../reference/setting-lifetimes.md#review-a-network-change). It also checks that Bash receives separate arguments after `--` in disposable and shared VMs. The suite drives the checkout's `sbx` in terminals, including confirmed restarts, forced stops, and permanent removal of test disks.
 
+With no network settings in the Mac file, the suite checks that `default: deny` in the workspace blocks TCP connections to gateway DNS. Adding a rule to allow the gateway takes effect only after a confirmed restart. The test sends no DNS query.
+
 The suite also checks [read-only shares](../reference/configuration.md#ssh-and-tool-sharing) with synthetic files. Opening a shared file for writing must fail with a read-only filesystem error (`EROFS`), not just a permissions error.
 
+- **Workspace settings:** A disposable `--no-config` launch starts with no `.sbx` directory. A persistent launch reads Git-tracked settings through a join, restart, and reopen. The guest must be able to write source files but not create, edit, delete, rename, or replace settings. After a Mac edit, a second shell in the same VM must receive the new merged environment and Git identity without changing the first shell's defaults or dirtying the tracked file.
 - **Linked `known_hosts` file:** The CLI can reopen a retained disk after switching from a relative link to an absolute link to the same file at the same path. A different target triggers `stale shares` even with identical contents.
 - **Linked skill:** A separate disposable Ubuntu VM mounts a skill selected by `sbx` without running Claude. Links inside the skill resolve in the guest: they can reach the writable workspace but not an unshared Mac file.
 
-**Use a trusted Mac and image.** Other local clients can reach the test listeners on Mac loopback. Guest processes can reach the granted Mac ports. Each test uses a private home and a new writable workspace. CLI launches deny outbound traffic by default. The skill test runs without a network gateway. The suite doesn't mount the checkout or use your Mac `sbx` defaults.
+**Use a trusted Mac and image.** Other local clients can reach the test listeners on Mac loopback. Guest processes can reach the granted Mac ports. Each test uses a private home and a new writable workspace. Configured CLI launches deny outbound traffic by default. The `--no-config` test skips that policy and only checks local files. The skill test runs without a network gateway. The suite doesn't mount the checkout or use your Mac `sbx` defaults.
 
 Before running the suite:
 
 - Run the standard Python and Go checks above. Use a regular user account with Apple Container 1.8.0 running, its default kernel installed, and `ghcr.io/apple/containerization/vminit:0.60.1` selected and cached.
-- Have a trusted [managed Ubuntu build](../how-tos/build-an-image.md#check-the-image-inventory) available. The suite reads only `~/.sandbox/state/image-ubuntu.json` from your `sbx` state, then verifies `sbx/ubuntu:latest` and its recorded generation in isolation. A `built` status alone isn't enough. Don't rebuild, retag, prune images, or change Container services during the run.
+- Have a trusted [managed Ubuntu build](../how-tos/build-an-image.md#check-the-image-inventory) available. The suite reads only `~/.sbx/state/image-ubuntu.json` from your `sbx` state, then verifies `sbx/ubuntu:latest` and its recorded generation in isolation. A `built` status alone isn't enough. Don't rebuild, retag, prune images, or change Container services during the run.
 - Build both network helpers from the same trusted checkout you're testing. Don't reuse older binaries from `PATH`. Run each command separately from the checkout root and stop on error. These commands put the two helpers in a fresh directory instead of replacing installed binaries:
 
 ```sh

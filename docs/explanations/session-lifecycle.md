@@ -24,7 +24,7 @@ Starting from `sbx ubuntu -w ~/Projects/example`, here's how each change affects
 | Add `--no-config` | `sbx` selects a separate disk even when the config file is empty, and skips configured network restrictions. |
 | Add `-e` or `--ephemeral` | Each launch starts a fresh VM that `sbx` tries to remove on exit, leaving the persistent disk untouched. |
 
-Matching a disk record isn't enough to reuse it. Before joining or restarting a VM, `sbx` verifies the workspace directory's device and inode, VM ownership labels, [image generation](image-generations.md), host mounts, and network compatibility against its records. [Changed settings](../reference/setting-lifetimes.md) can block a join or restart. New launches also never resume legacy profile-based disks or VMs created on Apple's old default network, though you can still [manage those disks by ID](../how-tos/manage-disks.md).
+Matching a disk record isn't enough to reuse it. Before joining or restarting a VM, `sbx` verifies the workspace directory's device and inode, VM ownership labels, [image generation](image-generations.md), host mounts, and network compatibility against its records. [Changed settings](../reference/setting-lifetimes.md) can block a join or restart. Before opening each session, `sbx` also checks that `/workspace/.sbx` is mounted read-only in the guest. You can still [manage incompatible disks by ID](../how-tos/manage-disks.md#reopen-a-retained-disk), including disks created without this protection.
 
 ## Concurrent launches and exits
 

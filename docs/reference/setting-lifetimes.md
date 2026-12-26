@@ -4,7 +4,7 @@ Use this reference to see whether a change takes effect on your next session, re
 
 ## Disk selection
 
-These options control which disk or VM your next launch uses. All three choices leave `/workspace` writable.
+Before starting or joining a VM, review the selected workspace's `.sbx/config.yaml`. It can [override Mac defaults](configuration.md#defaults-and-precedence), including host access, without separate approval. The lifetimes below apply to the resulting settings from both files. All launch modes leave `/workspace` writable except for the [read-only `/workspace/.sbx` directory](configuration.md#configuration-file).
 
 | Input | Effect on the next launch |
 | --- | --- |
@@ -36,7 +36,7 @@ For example, with no configured ports, `sbx -f 3000` followed by `sbx` in a seco
 
 ### Review a network change
 
-When you request different ports or change configured ports or [outbound rules](configuration.md#outbound-network-rules), `sbx` shows the active session count and compares the running settings (`-`) with a fresh start (`+`). It also reports changes to Mac and project lists that flags override, even when effective access would stay the same. Reordering rules counts as a change.
+When you request different ports or change configured ports or [outbound rules](configuration.md#outbound-network-rules), `sbx` shows the active session count and compares the running settings (`-`) with a fresh start (`+`). It also reports changes to Mac settings overridden by the workspace or flags, and to workspace settings overridden by flags. For example, clearing the workspace rules with `rules: []` instead of inheriting an empty list triggers review even though access stays the same. Reordering rules also counts as a change.
 
 **Current access remains in effect until the VM stops**, even if the new settings would restrict it. **Restarting ends all sessions and background processes.** Save your work first; you can lose unsaved changes.
 
@@ -65,6 +65,6 @@ Some settings are bound to a persistent disk when it is created, so changing the
 | [`ssh.known_hosts`, `claude.*`, `codex.*`](configuration.md#ssh-and-tool-sharing) | Changing the set of mounts, replacing a shared source, or having a source fail safety checks. |
 | [`ssh.forward_agent`](configuration.md#ssh-and-tool-sharing) | Changing the forwarding setting, or having a replaced, missing, or inaccessible agent socket. |
 
-For read-only shares, `sbx` records the resolved Mac path and the identity of the mounted file or directory. Rewriting a symbolic link to reach the same path and the same file or directory doesn't change the grant. A different path or a replacement at the same path blocks reuse. Running sessions may see in-place edits to a shared file.
+For read-only Mac home shares, `sbx` records the resolved Mac path and the identity of the mounted file or directory. Rewriting a symbolic link to reach the same path and the same file or directory doesn't change the grant. A different path or a replacement at the same path blocks reuse. Running sessions may see in-place edits to a shared file.
 
 Stopping the VM doesn't rewrite a disk's grants or remove old certificates, and a failed check doesn't revoke access from sessions already running. Review [the original settings and sources](../how-tos/manage-disks.md#replace-a-disk-safely) before deciding to replace a disk. A [rebuilt image](../explanations/image-generations.md) also leaves a retained disk on its original generation.

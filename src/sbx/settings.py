@@ -12,6 +12,7 @@ import yaml
 
 from .runtime.git import validate_git_user
 from .runtime.process import validate_environment, validate_environment_name
+from .state import get_entry_info, get_private_root
 
 
 MAX_CONFIG_BYTES = 64 * 1024
@@ -88,7 +89,7 @@ class ConfigLoader(yaml.SafeLoader):
         return {} if node is None else self.construct_document(node)
 
 
-def parse_network(policy: object) -> dict:
+def parse_network(policy: object, *, preserve_omissions: bool = False, is_saved_project: bool = False) -> dict:
     if not isinstance(policy, dict) or policy.keys() - {"default", "rules", "forward", "reverse"}:
         raise ValueError("expected a network mapping with only default, rules, forward and reverse")
     default = policy.get("default", "allow")
@@ -122,6 +123,12 @@ def parse_network(policy: object) -> dict:
         if not isinstance(ports, list) or any(type(port) is not int or not 1024 <= port <= 65535 for port in ports):
             raise ValueError(f"network.{direction}: expected a list of integer TCP ports from 1024 to 65535")
         network[direction] = sorted(set(ports))
+    # Older ports-only records could rely on -r to fit the wire limit. Always check the effective policy.
+    if not is_saved_project or policy.keys() - {"forward", "reverse"}:
+        encode_network_policy(network)
+    # Saved Mac settings are complete; a project overrides only the fields it supplies.
+    if preserve_omissions:
+        return {key: network[key] for key in policy}
     return network
 
 
@@ -143,10 +150,10 @@ class NetworkRequest:
     project: dict = field(default_factory=dict)
 
     def snapshot(self, running: dict | None = None) -> dict:
-        source = self.source or parse_network({})
-        inherited = running["effective"] if running else {**source, **self.project}
+        configured = {**(self.source or parse_network({})), **self.project}
+        inherited = running["effective"] if running else configured
         effective = {
-            **source,
+            **configured,
             "forward": sorted(set(self.forward)) if self.forward else inherited["forward"],
             "reverse": sorted(set(self.reverse)) if self.reverse else inherited["reverse"],
         }
@@ -168,7 +175,8 @@ class NetworkRequest:
 
     def gateway_policy(self) -> bytes | None:
         effective = self.snapshot()["effective"]
-        if self.source is None and not effective["reverse"]:
+        has_egress_policy = self.source is not None or "default" in self.project or "rules" in self.project
+        if not has_egress_policy and not effective["reverse"]:
             return None
         return encode_network_policy(effective)
 
@@ -178,7 +186,7 @@ def is_network_snapshot(snapshot: object) -> bool:
         return False
     source, effective = snapshot["source"], snapshot["effective"]
     try:
-        project = validate_project_ports(snapshot.get("project", {}))
+        project = parse_network(snapshot.get("project", {}), preserve_omissions=True, is_saved_project=True)
         if source is not None and parse_network(source) != source:
             return False
         if parse_network(effective) != effective:
@@ -211,21 +219,7 @@ def parse_yaml(data: bytes) -> object:
         raise ValueError("expected valid UTF-8 YAML with unique string keys and no tags or aliases") from None
 
 
-def parse_project_ports(data: bytes) -> dict:
-    config = parse_yaml(data)
-    if not isinstance(config, dict) or config.keys() - {"network"}:
-        raise ValueError("expected a mapping with only network")
-    return validate_project_ports(config.get("network", {}))
-
-
-def validate_project_ports(ports: object) -> dict:
-    if not isinstance(ports, dict) or ports.keys() - {"forward", "reverse"}:
-        raise ValueError("expected a network mapping with only forward and reverse")
-    network = parse_network(ports)
-    return {direction: network[direction] for direction in ports}
-
-
-def load_project_ports(workspace: Path, identity: os.stat_result) -> dict:
+def load_project_defaults(workspace: Path, identity: os.stat_result) -> dict:
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     with ExitStack() as stack:
         root = os.open(workspace, flags)
@@ -234,13 +228,23 @@ def load_project_ports(workspace: Path, identity: os.stat_result) -> dict:
             raise ValueError("workspace changed during capture; retry")
         try:
             directory = os.open(".sbx", flags, dir_fd=root)
-            stack.callback(os.close, directory)
-            info = os.stat("config.yml", dir_fd=directory, follow_symlinks=False)
         except FileNotFoundError:
+            return {}
+        stack.callback(os.close, directory)
+        legacy = get_entry_info("config.yml", dir_fd=directory)
+        info = get_entry_info("config.yaml", dir_fd=directory)
+        if legacy is not None:
+            if info is not None:
+                raise ValueError("both .sbx/config.yml and .sbx/config.yaml exist; "
+                                 "review them manually without overwriting either")
+            if not stat.S_ISREG(legacy.st_mode) or legacy.st_nlink != 1:
+                raise ValueError("inspect .sbx/config.yml manually; expected a regular file without links")
+            raise ValueError("manually rename .sbx/config.yml to .sbx/config.yaml without overwriting any file")
+        if info is None:
             return {}
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise ValueError("expected a regular file without links")
-        fd = os.open("config.yml", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        fd = os.open("config.yaml", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
         with os.fdopen(fd, "rb") as file:
             if get_file_version(os.fstat(fd)) != get_file_version(info):
                 raise ValueError("file changed during capture; retry")
@@ -249,15 +253,15 @@ def load_project_ports(workspace: Path, identity: os.stat_result) -> dict:
                 raise ValueError("file exceeds 64 KiB")
             if len(data) != info.st_size:
                 raise ValueError("incomplete file; retry")
-            ports = parse_project_ports(data)
-        current = os.stat("config.yml", dir_fd=directory, follow_symlinks=False)
+            defaults = parse_defaults(data, preserve_network_omissions=True)
+        current = os.stat("config.yaml", dir_fd=directory, follow_symlinks=False)
         parent = os.stat(".sbx", dir_fd=root, follow_symlinks=False)
         if get_file_version(current) != get_file_version(info) or not os.path.samestat(parent, os.fstat(directory)):
             raise ValueError("file changed during capture; retry")
-        return ports
+        return defaults
 
 
-def parse_defaults(data: bytes) -> dict:
+def parse_defaults(data: bytes, *, preserve_network_omissions: bool = False) -> dict:
     # Share capture uses the private file and directory checks in this module.
     from .session.shares import validate_share_settings
 
@@ -267,8 +271,7 @@ def parse_defaults(data: bytes) -> dict:
         raise ValueError(f"expected a mapping with only {', '.join(fields)}")
     validate_share_settings(defaults)
     if "network" in defaults:
-        defaults["network"] = parse_network(defaults["network"])
-        encode_network_policy(defaults["network"])
+        defaults["network"] = parse_network(defaults["network"], preserve_omissions=preserve_network_omissions)
     if "trust_host_cas" in defaults and not isinstance(defaults["trust_host_cas"], bool):
         raise ValueError("expected true or false for trust_host_cas")
     if "default_image" in defaults:
@@ -291,6 +294,18 @@ def parse_defaults(data: bytes) -> dict:
     return defaults
 
 
+def merge_launch_defaults(host: dict, project: dict) -> dict:
+    defaults = host | project
+    # NetworkRequest needs the two sources separately to authorize project ports.
+    defaults.pop("network", None)
+    for section in ("ssh", "claude", "codex", "git"):
+        defaults[section] = host.get(section, {}) | project.get(section, {})
+    # An explicit empty list clears configured variables, unlike an omitted env.
+    inherited = {} if project.get("env") == {} else host.get("env", {})
+    defaults["env"] = inherited | project.get("env", {})
+    return defaults
+
+
 def load_defaults() -> dict:
     def open_file(path: str, flags: int) -> int:
         return os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=root)
@@ -298,19 +313,17 @@ def load_defaults() -> dict:
     with ExitStack() as stack:
         try:
             # Another first launch can create state/ while we read the defaults.
-            root = stack.enter_context(open_private_directory(Path.home() / ".sandbox", check_entries=False))
-            try:
-                os.stat("config.toml", dir_fd=root, follow_symlinks=False)
-            except FileNotFoundError:
-                info = os.stat("config.yaml", dir_fd=root, follow_symlinks=False)
-            else:
-                raise ValueError("migrate ~/.sandbox/config.toml manually to config.yaml and move the old file aside")
+            root = stack.enter_context(open_private_directory(get_private_root(), check_entries=False))
+            if get_entry_info("config.toml", dir_fd=root) is not None:
+                raise ValueError("migrate ~/.sbx/config.toml manually without overwriting config.yaml, "
+                                 "then move the old file aside")
+            info = os.stat("config.yaml", dir_fd=root, follow_symlinks=False)
         except FileNotFoundError:
             return {}
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise ValueError("config.yaml must be a regular file without links")
         if info.st_uid != os.getuid() or info.st_mode & 0o077:
-            raise ValueError("config.yaml must be owned by you and private; use chmod 600 ~/.sandbox/config.yaml")
+            raise ValueError("config.yaml must be owned by you and private; use chmod 600 ~/.sbx/config.yaml")
         version = get_file_version(info)
         with open("config.yaml", "rb", opener=open_file) as file:
             if get_file_version(os.fstat(file.fileno())) != version:

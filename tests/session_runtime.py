@@ -115,6 +115,13 @@ else:
 '''
 
 
+# Container 1.8 remounts .sbx read-only on the same writable virtiofs superblock.
+MOUNTINFO = (
+    b"51 47 0:29 /share /workspace rw,relatime - virtiofs virtiofs rw\n"
+    b"42 51 0:29 /share/.sbx /workspace/.sbx ro,relatime - virtiofs virtiofs rw\n"
+)
+
+
 spawn = subprocess.Popen
 
 
@@ -133,6 +140,7 @@ class Container:
         self.failed_stop_state = None
         self.transport = 0
         self.receipt = None
+        self.mountinfo = MOUNTINFO
 
     def client(self, command, **options):
         if command[0] == sys.executable:
@@ -224,7 +232,7 @@ class Container:
         if args[0] == "create":
             flags, target = getopt.getopt(args[1:], "", [
                 "name=", "label=", "platform=", "init", "entrypoint=", "mount=", "workdir=",
-                "network=", "dns=", "cap-add=", "user=", "volume=", "ssh",
+                "network=", "dns=", "cap-add=", "user=", "volume=", "ssh", "read-only-path=",
             ])
             stage, idle = target
             labels = dict(value.split("=", 1) for flag, value in flags if flag == "--label")
@@ -268,6 +276,7 @@ class Container:
                 "dns": {"nameservers": ["192.168.127.1"], "options": [], "searchDomains": []},
                 "image": {"reference": source["name"], "descriptor": source["descriptor"]},
                 "mounts": mounts,
+                "readonlyPaths": [value for flag, value in flags if flag == "--read-only-path"],
             }
             with (self.root / ("vm-" + name)).open("x") as file:
                 json.dump({"id": name, "configuration": config, "status": {"state": "stopped", "networks": []}}, file)
@@ -331,6 +340,12 @@ class Container:
             (self.root / nonce).write_text(f"{nonce} {status}\n")
             self.after_guest()
             return subprocess.CompletedProcess(command, self.transport)
+        if args[0] == "exec" and args[-1] == "/proc/self/mountinfo":
+            row = json.loads((self.root / ("vm-" + args[1])).read_text())
+            assert row["status"]["state"] == "running"
+            if self.mountinfo is None:
+                return subprocess.CompletedProcess(command, 1, b"", b"failed")
+            return subprocess.CompletedProcess(command, 0, self.mountinfo, b"")
         if args[0] == "exec" and args[-2] == "receipt":
             nonce = Path(args[-1]).parent.name.removeprefix("result-")
             data = (self.root / nonce).read_bytes() if self.receipt is None else self.receipt

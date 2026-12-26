@@ -29,7 +29,7 @@ from sbx.runtime.container import BindMount, Instance, cleanup_disposable
 from sbx.session import persistent
 from sbx.session.shares import Shares, capture_shares
 from sbx.settings import open_private_directory
-from sbx.state import read_state, state_lock, write_state
+from sbx.state import get_private_root, read_state, state_lock, write_state
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -47,7 +47,7 @@ def run(*command, cwd=None, check=True):
 
 def read_ubuntu_record():
     # state_lock creates directories and lock files. Only open existing state in the caller's home.
-    with (open_private_directory(Path.home() / ".sandbox", check_entries=False) as root,
+    with (open_private_directory(get_private_root(), check_entries=False) as root,
           open_private_directory("state", root, check_entries=False) as state):
         if stat.S_IMODE(os.fstat(state).st_mode) != 0o700:
             raise PermissionError("expected private state with mode 0700")
@@ -230,10 +230,10 @@ class NetworkIntegrationTests(unittest.TestCase):
             write_state(state, "image-ubuntu", record)
             self.generation = current_image(self.container, state, "ubuntu")
             self.assertIsNotNone(self.generation)
-        self.config = self.home / ".sandbox/config.yaml"
+        self.config = self.home / ".sbx/config.yaml"
         self.config.touch(mode=0o600)
         self.config.write_text(DEFAULTS)
-        self.state = self.home / ".sandbox/state"
+        self.state = self.home / ".sbx/state"
         self.before = {row["id"] for row in self.inventory()}
         self.first, self.second = self.endpoint(), self.endpoint()
         self.token = secrets.token_hex(16)
@@ -413,7 +413,7 @@ exec {shlex.quote(str(self.container))} "$@"
             prompt = self.warning(terminal, 1, "Restart sandbox and grant this access until the VM stops? [y/N]")
         else:
             prompt = terminal.expect(rb"Allow this access until the VM stops\? \[y/N\]")
-        self.assertIn(".sbx/config.yml", prompt)
+        self.assertIn(".sbx/config.yaml", prompt)
         if forward:
             self.assertIn(f"Forward TCP {forward}:", prompt)
         else:
@@ -434,11 +434,48 @@ read -r && exit 37'''
         terminal.expect(re.escape(expected.encode()), timeout=60)
         return terminal
 
+    def test_missing_workspace_settings_are_protected_even_without_config(self):
+        settings = self.workspace / ".sbx"
+        self.assertFalse(settings.exists())
+        shell = Terminal(self, "-e", "--no-config").shell()
+        shell.command("test -d .sbx")
+        shell.command(f"{CHECK_READ_ONLY} .sbx/config.yaml")
+        shell.command("mkdir -p nested/.sbx && touch nested/.sbx/source")
+        shell.exit()
+        self.assertFalse(self.workspace_ids())
+        self.assertEqual(list(settings.iterdir()), [])
+        self.assertTrue((self.workspace / "nested/.sbx/source").is_file())
+
     def test_ephemeral_guest_arguments(self):
         terminal = self.open_argument_probe("-e")
         terminal.send("")
         terminal.finish(37)
         self.assertFalse(self.workspace_ids())
+
+    def test_project_session_settings(self):
+        self.config.write_text(DEFAULTS + "env: [MODE=global, KEEP=host]\n"
+                               "git: {user: {name: Global, email: global@example.invalid}}\n")
+        project = self.workspace / ".sbx/config.yaml"
+        project.parent.mkdir()
+        project.write_text("env: [MODE=first]\ngit: {}\n")
+        run("git", "init", "--template=", "-q", cwd=self.workspace)
+        run("git", "add", "--", ".sbx/config.yaml", cwd=self.workspace)
+        first = Terminal(self).shell()
+        original = self.verify(1)
+        first.command('[[ $MODE == first && $KEEP == host && $(git config user.name) == Global ]]')
+        first.command("git -c safe.directory=/workspace diff --exit-code -- .sbx/config.yaml")
+        project.write_text("env: [MODE=second]\ngit: {user: {name: Project, email: project@example.invalid}}\n")
+        run("git", "add", "--", ".sbx/config.yaml", cwd=self.workspace)
+        peer = Terminal(self).shell()
+        self.assertEqual(self.verify(2), original)
+        peer.command('[[ $MODE == second && $KEEP == host && $(git config user.name) == Project ]]')
+        peer.command('test "$(git config user.email)" = project@example.invalid')
+        first.command('[[ $MODE == first && $(git config user.name) == Global ]]')
+        peer.exit()
+        first.exit()
+        self.verify(0)
+        status = run("git", "status", "--porcelain", "--", ".sbx/config.yaml", cwd=self.workspace)
+        self.assertEqual(status.stdout, "A  .sbx/config.yaml\n")
 
     def test_join_with_different_guest_arguments(self):
         first = Terminal(self, "-w", self.workspace, "ubuntu", "--", "-s", "--", "first").shell()
@@ -532,6 +569,30 @@ cp SKILL.md workspace/probe
                     "/bin/bash", "-eux", "-c", script, check=False)
         self.assertEqual(probe.returncode, 0, probe.stderr)
         self.assertEqual((self.workspace / "probe").read_text(), self.token)
+
+    def test_project_egress_controls_gateway_dns_without_mac_network_settings(self):
+        self.config.write_text("trust_host_cas: false\n")
+        project = self.workspace / ".sbx/config.yaml"
+        project.parent.mkdir()
+        project.write_text("network: {default: deny}\n")
+        # Open the gateway's TCP listener without sending a DNS query off the Mac.
+        connect = "timeout 3 bash -c ': </dev/tcp/192.168.127.1/53'"
+        first = Terminal(self).shell()
+        original = self.verify(1)
+        first.command(f"{connect}; test $? = 124")
+
+        project.write_text("network: {default: deny, rules: [{allow: 192.168.127.1}]}\n")
+        restart = self.changed(1, changes=("+Outbound: allow 192.168.127.1",))
+        restart.send("1")
+        self.warning(restart, 1, "Restart sandbox and apply changes? [y/N]")
+        first.command(f"{connect}; test $? = 124")
+        restart.send("y")
+        restart.shell()
+        first.finish()
+        self.assertNotEqual(self.verify(1), original)
+        restart.command(connect)
+        restart.exit()
+        self.verify(0)
 
     def test_ephemeral_reverse_under_default_deny(self):
         shell = Terminal(self, "-e", "-r", self.first.server_port).shell()
@@ -648,11 +709,27 @@ cp SKILL.md workspace/probe
         ports = [self.first.server_port, self.second.server_port]
         host = DEFAULTS + f"  reverse: [{default.server_port}]\n"
         self.config.write_text(host)
-        project = self.workspace / ".sbx/config.yml"
+        project = self.workspace / ".sbx/config.yaml"
         project.parent.mkdir()
         initial = f"network:\n  forward: [{port}]\n  reverse: {ports[:1]}\n"
         expanded = f"network:\n  forward: [{port}]\n  reverse: {ports}\n"
         project.write_text(initial)
+        run("git", "init", "--template=", "-q", cwd=self.workspace)
+        run("git", "add", "--", ".sbx/config.yaml", cwd=self.workspace)
+
+        def check_settings(shell, expected):
+            shell.command("git -c safe.directory=/workspace ls-files --error-unmatch -- .sbx/config.yaml")
+            shell.command(f'test "$(< .sbx/config.yaml)" = {shlex.quote(expected.rstrip())}')
+            shell.command(f"{CHECK_READ_ONLY} .sbx/config.yaml")
+            shell.command(f"{CHECK_READ_ONLY} .sbx/new")
+            shell.command(f"printf %s {self.token} > source")
+            shell.command('''perl -e 'unlink ".sbx/config.yaml" and die "deleted";
+                rename "source", ".sbx/config.yaml" and die "replaced";
+                rename ".sbx", "moved" and die "renamed"' ''')
+            self.assertEqual((self.workspace / "source").read_text(), self.token)
+            self.assertEqual(project.read_text(), expected)
+            self.assertFalse((project.parent / "new").exists())
+
         refused = run(*CLI, cwd=self.workspace, check=False)
         self.assertGreater(refused.returncode, 0)
         self.assertIn("require approval in a terminal", refused.stderr)
@@ -663,6 +740,7 @@ cp SKILL.md workspace/probe
         start = self.approval(Terminal(self), port, ports[:1])
         start.send("y")
         start.shell()
+        check_settings(start, initial)
         original = self.verify(1)
         self.listen(start, port)
         self.forwarded(port)
@@ -672,13 +750,10 @@ cp SKILL.md workspace/probe
         peer = Terminal(self).shell()
         self.assertEqual(self.verify(2), original)
         self.reverse(peer, self.first, True)
+        check_settings(peer, initial)
         peer.exit()
 
-        def edit(text):
-            start.command(f"printf %s {shlex.quote(text)} > .sbx/config.yml")
-            self.assertEqual(project.read_text(), text)
-
-        edit(expanded)
+        project.write_text(expanded)
         self.reverse(start, self.second, False)
         refused = run(*CLI, cwd=self.workspace, check=False)
         self.assertGreater(refused.returncode, 0)
@@ -692,19 +767,20 @@ cp SKILL.md workspace/probe
         self.reverse(start, self.second, False)
         ongoing.exit()
         stale = self.approval(self.changed(1), port, ports, restart=True)
-        edit(initial)
+        project.write_text(initial)
         stale.reject("y", "settings changed during launch")
         self.assertEqual(self.verify(1), original)
         self.reverse(start, self.first, True)
         self.reverse(start, self.second, False)
         self.forwarded(port)
 
-        edit(expanded)
+        project.write_text(expanded)
         restart = self.approval(self.changed(1), port, ports, restart=True)
         self.assertEqual(self.verify(1), original)
         restart.send("y")
         restart.shell()
         start.finish()
+        check_settings(restart, expanded)
         current = self.verify(1)
         self.assertNotEqual(current, original)
         self.reverse(restart, self.first, True)
@@ -724,6 +800,7 @@ cp SKILL.md workspace/probe
         self.verify(0)
 
         shell = Terminal(self, "-r", self.second.server_port, "-f", override).shell()
+        check_settings(shell, expanded)
         self.verify(1)
         self.reverse(shell, self.first, False)
         self.reverse(shell, self.second, True)

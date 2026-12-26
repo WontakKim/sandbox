@@ -15,7 +15,7 @@ from test_trust import TrustCase
 class SelectionTests(LaunchCase, TrustCase):
     def setUp(self):
         super().setUp()
-        self.config = self.home / ".sandbox/config.yaml"
+        self.config = self.home / ".sbx/config.yaml"
 
     def write_config(self, text):
         self.config.write_text(text)
@@ -23,18 +23,24 @@ class SelectionTests(LaunchCase, TrustCase):
 
     def test_help_explains_defaults_even_if_config_is_broken(self):
         self.write_config("private-marker: [")
+        project = self.workspace / ".sbx/config.yaml"
+        project.parent.mkdir()
+        project.write_text("private-marker: [")
+        self.enterContext(chdir(self.workspace))
         for args in [("--help",), ("build", "--help")]:
             with self.subTest(args=args), redirect_stdout(io.StringIO()) as output:
                 with self.assertRaises(SystemExit) as help_exit:
                     self.launch(*args)
                 self.assertEqual(help_exit.exception.code, 0)
-                for term in ("--no-config", "config.yaml", "default_image", "trust_host_cas", "pinned", "recipes"):
+                for term in ("--no-config", "~/.sbx/config.yaml", "default_image", "trust_host_cas", "pinned", "recipes"):
                     self.assertIn(term, output.getvalue())
+                if args[0] == "build":
+                    self.assertRegex(" ".join(output.getvalue().split()), r"(?i)(skip|ignore|not).*workspace")
                 self.assertNotIn("private-marker", output.getvalue())
         self.assertEqual(self.calls, [])
 
     def test_legacy_config_requires_manual_migration_even_with_yaml_or_cli_overrides(self):
-        legacy = self.home / ".sandbox/config.toml"
+        legacy = self.home / ".sbx/config.toml"
         legacy.write_text('default_image = "private-marker"')
         for has_yaml in (False, True):
             if has_yaml:
@@ -87,7 +93,7 @@ class SelectionTests(LaunchCase, TrustCase):
     def test_no_config_skips_yaml_and_legacy_defaults_for_build(self):
         self.write_config("private-marker: [")
         self.assertEqual(self.build("ubuntu", "--no-config"), 0)
-        (self.home / ".sandbox/config.toml").write_text('default_profile = "company"')
+        (self.home / ".sbx/config.toml").write_text('default_profile = "company"')
         self.assertEqual(self.build("--no-config", "codex"), 0)
         self.assertEqual([ref for _, ref in self.tags], [UBUNTU, "sbx/codex:latest"])
         self.assertEqual(len(self.builds), 2)
@@ -123,6 +129,17 @@ class SelectionTests(LaunchCase, TrustCase):
         self.assertEqual(self.build("--no-config", "claude"), 0)
         self.assertEqual(len(self.builds), 4)
         self.assertEqual(self.tags[-1], (self.builds[-1][0], "sbx/claude:latest"))
+
+    def test_project_can_disable_host_trust_for_launch_but_not_explicit_build(self):
+        self.write_config("trust_host_cas: true")
+        project = self.workspace / ".sbx/config.yaml"
+        project.parent.mkdir()
+        project.write_text("trust_host_cas: false")
+        with chdir(self.workspace):
+            self.assertEqual(self.build("ubuntu"), 0)
+        self.assertEqual(list(self.contexts[-1][1].values()), [CA])
+        self.assertEqual(self.launch("-e", "-w", self.workspace), 37)
+        self.assertEqual(self.created[0][2], self.builds[0][0])
 
     def test_launch_host_trust_with_and_without_default_image(self):
         self.assertEqual(self.launch("--ephemeral", "-w", self.workspace), 37)

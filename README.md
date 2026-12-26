@@ -2,7 +2,7 @@
 
 Run Bash, Claude Code, or Codex inside a Linux ARM64 VM while you edit the same project on your Mac. You can open a second terminal in the same VM to run tests alongside a dev server. When the last session exits normally, the VM stops.
 
-**The guest can change your original files.** `sbx` mounts your project read-write at `/workspace`, including `.git`, `.env`, and project settings. Even a disposable VM can edit or delete those files, and removing the VM doesn't undo those changes.
+**The guest can change your original files.** `sbx` mounts your project read-write at `/workspace`, including `.git` and `.env`. Even a disposable VM can edit or delete those files, and removing the VM doesn't undo those changes. The exception is `/workspace/.sbx`: `sbx` creates this directory on your Mac if missing and mounts it read-only in every mode.
 
 - [Installation](#installation)
 - [Quick start](#quick-start)
@@ -17,7 +17,9 @@ Run Bash, Claude Code, or Codex inside a Linux ARM64 VM while you edit the same 
 
 ## Installation
 
-**This guide describes the current Git checkout, not the published Homebrew release.** Homebrew stable v0.1.2 uses an older TOML configuration format and ignores `config.yaml`, **including network restrictions**. It also lacks `--no-config` and automatic host CA import. Without configured defaults, `sbx -e .` on that release opens a **root shell** in stock Ubuntu.
+**This guide describes the current Git checkout.** Homebrew v0.3.0 uses `~/.sandbox/config.yaml` and accepts only port requests in the workspace's `.sbx/config.yml`. It ignores the new paths, **including network restrictions**. If you're upgrading, [migrate the old paths](docs/reference/configuration.md#migrate-the-old-paths) before using this checkout.
+
+The older v0.1.2 release reads TOML instead of YAML. It lacks `--no-config` and automatic host CA import. Without configured defaults, `sbx -e .` on that release opens a **root shell** in stock Ubuntu.
 
 | Goal | Installation |
 | --- | --- |
@@ -82,13 +84,15 @@ Run each step separately. If a command fails, stop and resolve the error before 
 
 ## Quick start
 
-Choose an existing project without secrets, and replace `~/Projects/example` below with its path. Never share `~/.sandbox`, anything inside it, or any parent directory containing it (including your home directory). Keep the `sbx` checkout, its `.venv`, and helper binaries outside the workspace; placing them inside would let the guest modify launcher or helper code that your Mac runs later.
+Choose an existing project without secrets, and replace `~/Projects/example` below with its path. Never share `~/.sbx`, anything inside it, or any parent directory containing it (including your home directory). Keep the `sbx` checkout, its `.venv`, and helper binaries outside the workspace; placing them inside would let the guest modify launcher or helper code that your Mac runs later.
 
 Before launching, review [what the guest can access](docs/explanations/host-access.md). Even without a configuration file, the guest can read selected host files, **including the targets of symbolic links** in `~/.ssh/known_hosts` and [tool share paths](docs/reference/configuration.md#ssh-and-tool-sharing). The guest may also see your Git name and email and can trust eligible Mac root certificates for TLS connections.
 
-**Check [project port requests](docs/reference/configuration.md#project-port-requests) before approving them.** The guest can edit `.sbx/config.yml`. Extra ports require approval in a Mac terminal each time the VM starts. Press Enter at `[y/N]` to cancel.
+**Launch only projects you trust. Review `.sbx/config.yaml` in the selected workspace before each launch, including joins and `-e`.** It accepts the [same settings](docs/reference/configuration.md#defaults-and-precedence) as `~/.sbx/config.yaml` and can override them without separate approval. Contributors can choose the image, import exported Mac variables, forward your SSH agent, share Claude settings and writable history, change host CA trust, or loosen [outbound restrictions](docs/reference/configuration.md#outbound-network-rules).
 
-If you're upgrading from an earlier version, [migrate any TOML defaults](docs/reference/configuration.md#migrate-from-toml) and [check your retained disks](docs/how-tos/manage-disks.md#replace-a-disk-safely) before starting a session.
+Only the selected workspace's top-level `.sbx` gets read-only protection. Nested copies and `.git` remain writable. [Additional project ports](docs/reference/configuration.md#project-port-requests) still require approval in a Mac terminal each time the VM starts. Press Enter at `[y/N]` to cancel.
+
+If you're upgrading from an earlier version, [migrate your state and configuration](docs/reference/configuration.md#migrate-the-old-paths) and [check your retained disks](docs/how-tos/manage-disks.md#replace-a-disk-safely) before starting a session.
 
 1. **On the Mac**, open an Ubuntu shell. The first launch may start Container services, install a kernel, and build images; [session network rules](docs/reference/configuration.md#outbound-network-rules) don't restrict image builds.
 
@@ -119,9 +123,9 @@ sbx [OPTIONS] [IMAGE] [-- ARGS...]
 
 **Directories are no longer positional arguments.** Use `-w DIRECTORY` or `--workspace DIRECTORY` before or after the image name. For example, `sbx claude` runs Claude in the current directory even if a subdirectory named `claude` exists. Use `sbx -w claude` to open that subdirectory with your default image.
 
-Passing an `IMAGE` argument overrides [`default_image`](docs/reference/configuration.md#defaults-and-precedence); if neither is set, `sbx` uses its managed Ubuntu image. If a packaged image isn't built yet, `sbx` can build it on first use. [Custom images](docs/how-tos/build-an-image.md) must be built explicitly.
+Both launch modes use `IMAGE` first, then [`default_image`](docs/reference/configuration.md#defaults-and-precedence) in the selected workspace, then your Mac default, then managed Ubuntu. `sbx` doesn't search parent directories or the Git root. If a packaged image isn't built yet, `sbx` can build it on first use. [Custom images](docs/how-tos/build-an-image.md) must be built explicitly. `sbx build IMAGE` ignores workspace settings.
 
-**`--no-config` skips configured network restrictions and port lists**, as well as files shared from your Mac home directory, Git defaults, and host CA trust. Explicit `-f` and `-r` flags and [built-in network exclusions](docs/reference/configuration.md#built-in-exclusions) still apply, and neither `--no-config` nor `-e` makes the workspace read-only.
+**`--no-config` skips both files, including configured network restrictions and port lists**, as well as files shared from your Mac home directory, Git defaults, and host CA trust. Explicit `-f` and `-r` flags and [built-in network exclusions](docs/reference/configuration.md#built-in-exclusions) still apply, and neither `--no-config` nor `-e` makes the workspace read-only.
 
 | Command | Result |
 | --- | --- |
@@ -227,7 +231,7 @@ Expect your test server's response. `Allowed` means the gateway permits the conn
 
 ### Choose ports for a VM
 
-Use TCP ports `1024`–`65535`. You can combine and repeat the flags, for example `sbx -e -f 3000 -f 5173 -r 8080`. At VM start, flags for one direction replace its entire [configured list](docs/reference/configuration.md#tcp-ports) without changing the other direction. A list in `.sbx/config.yml` takes precedence over the Mac default for that direction, even if the list is empty.
+Use TCP ports `1024`–`65535`. You can combine and repeat the flags, for example `sbx -e -f 3000 -f 5173 -r 8080`. At VM start, flags for one direction replace its entire [configured list](docs/reference/configuration.md#tcp-ports) without changing the other direction. A list in `.sbx/config.yaml` takes precedence over the Mac default for that direction, even if the list is empty.
 
 A new terminal inherits running ports for directions it omits.
 

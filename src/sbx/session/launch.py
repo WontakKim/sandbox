@@ -9,17 +9,17 @@ from ..image.selection import missing_build
 from ..runtime.container import container_executable, prepare_runtime
 from ..runtime.git import capture_git_user
 from ..runtime.process import install_signal_handlers, validate_environment
-from ..settings import BUILTIN_IMAGES, NetworkRequest, load_defaults, load_project_ports
+from ..settings import BUILTIN_IMAGES, NetworkRequest, load_defaults, load_project_defaults, merge_launch_defaults
 from ..state import state_lock
 from . import ephemeral, persistent
-from .verification import recheck_workspace, resolve_workspace
+from .verification import ensure_workspace_settings_directory, recheck_workspace, resolve_workspace
 
 
 def get_defaults(use_config: bool, on_error: Callable[[str], Never]) -> dict:
     try:
         return load_defaults() if use_config else {}
     except (OSError, ValueError) as error:
-        on_error(f"cannot load ~/.sandbox/config.yaml: {error}")
+        on_error(f"cannot load ~/.sbx/config.yaml: {error}")
 
 
 def get_container() -> Path:
@@ -42,21 +42,18 @@ def launch(
 ) -> int:
     workspace, identity = resolve_workspace(directory, on_error)
 
-    def get_project_ports() -> dict:
+    def get_project_defaults() -> dict:
         try:
-            return load_project_ports(workspace, identity) if use_config else {}
+            return load_project_defaults(workspace, identity) if use_config else {}
         except OSError:
-            on_error("cannot read .sbx/config.yml; check permissions and remove symbolic links")
+            on_error("cannot read .sbx/config.yaml; check permissions and remove symbolic links")
         except ValueError as error:
-            on_error(f"cannot load .sbx/config.yml: {error}")
+            on_error(f"cannot load .sbx/config.yaml: {error}")
 
-    def recheck_settings(*, check_host: bool = True) -> None:
-        if get_project_ports() != request.project or (check_host and get_defaults(use_config, on_error) != original):
-            raise SystemExit("sbx: settings changed during launch; review the changes and retry")
-
-    original = get_defaults(use_config, on_error)
-    request = NetworkRequest(original.get("network"), forward, reverse, get_project_ports())
-    defaults = {**original, "env": dict(original.get("env", {}))}
+    host = get_defaults(use_config, on_error)
+    project = get_project_defaults()
+    request = NetworkRequest(host.get("network"), forward, reverse, project.get("network", {}))
+    defaults = merge_launch_defaults(host, project)
     try:
         policy = request.gateway_policy()
     except ValueError as error:
@@ -77,7 +74,8 @@ def launch(
             continue
         imported = os.environ.get(name)
         if imported is None:
-            on_error(f"env: set {name} on the host or remove its import from ~/.sandbox/config.yaml")
+            source = ".sbx/config.yaml" if name in project.get("env", {}) else "~/.sbx/config.yaml"
+            on_error(f"env: set {name} on the host or remove its import from {source}")
         environment[name] = imported
     try:
         validate_environment(environment)
@@ -85,6 +83,7 @@ def launch(
         on_error(f"env: {error}")
 
     container = get_container()
+    settings_directory = ensure_workspace_settings_directory(workspace, identity)
     try:
         host_cas = get_host_cas(defaults, use_config)
     except (OSError, ValueError) as error:
@@ -98,13 +97,16 @@ def launch(
 
     def checked_workspace() -> Path:
         current = recheck_workspace(directory, workspace, identity, on_error)
-        recheck_settings(check_host=bool(request.project))
+        ensure_workspace_settings_directory(current, identity, settings_directory)
+        if get_project_defaults() != project or get_defaults(use_config, on_error) != host:
+            raise SystemExit("sbx: settings changed during launch; review the changes and retry")
         return current
 
     if is_ephemeral:
+        checked_workspace()
         if grants := request.project_grants():
             persistent.confirm_project_start(workspace, grants)
-            recheck_settings()
+            checked_workspace()
         return ephemeral.launch(
             container, image, host_cas, checked_workspace, request.snapshot()["effective"], policy, on_error,
             guest_args=guest_args, defaults=defaults, use_config=use_config,
@@ -112,7 +114,7 @@ def launch(
     try:
         return persistent.launch(
             container, image, host_cas, identity, checked_workspace, request, policy,
-            guest_args=guest_args, defaults=defaults, use_config=use_config, recheck_settings=recheck_settings,
+            guest_args=guest_args, defaults=defaults, use_config=use_config,
         )
     except OSError as error:
         raise SystemExit(f"sbx: cannot launch container: {error}") from None
