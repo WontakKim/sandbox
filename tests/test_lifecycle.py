@@ -121,7 +121,7 @@ class LifecycleTests(unittest.TestCase):
     def test_redirected_or_broken_stderr_never_changes_admission_or_cleanup(self):
         (self.home / "listening").write_text("")
         with patch.dict(os.environ, FORCE_COLOR="1"), patch.object(self.errors, "isatty", return_value=False):
-            self.assertEqual(self.launch("--publish", "3000"), 37)
+            self.assertEqual(self.launch("--forward", "3000"), 37)
             self.assertEqual(self.launch("-e"), 37)
             self.assertEqual(self.errors.getvalue(), "")
         with patch.object(self.errors, "write", side_effect=BrokenPipeError):
@@ -190,7 +190,7 @@ class LifecycleTests(unittest.TestCase):
             self.errors.seek(0)
             self.errors.truncate()
             with self.subTest(mode=mode):
-                self.assertEqual(self.launch(*mode, "--publish", "3000", "--publish", "5173", "--publish", "3000"), 37)
+                self.assertEqual(self.launch(*mode, "--forward", "3000", "--forward", "5173", "--forward", "3000"), 37)
                 receipt = at_guest.pop()
                 self.assertIn("[+] Running 5/5", receipt)
                 self.assertEqual(receipt.count("Monitoring"), 2)
@@ -198,8 +198,42 @@ class LifecycleTests(unittest.TestCase):
                     self.assertRegex(receipt, rf"(?m)✔ Port +127\.0\.0\.1:{port} +Monitoring *$")
                 self.assertNotRegex(receipt, "Published|Bound")
 
+    def test_unavailable_worker_blocks_persistent_start_before_reporting_monitoring(self):
+        (self.home / "invalid").write_bytes(b"4\nprivate-marker")
+        with self.assertRaisesRegex(SystemExit, "monitor"):
+            self.launch("-f", "3000")
+        receipt = self.errors.getvalue()
+        self.assertIn("Failed", receipt)
+        self.assertNotIn("Monitoring", receipt)
+        self.assertNotIn("private-marker", receipt)
+        self.assertEqual(self.container.guest_commands, [])
+        self.assertEqual(list(self.home.glob(".sandbox/state/*.lease")), [])
+
+    def test_unavailable_worker_thread_does_not_strand_a_persistent_gateway(self):
+        (self.home / "listening").write_text("")
+
+        for module, attempt in (("session.publish", 1), ("session.publish", 2), ("runtime.network", 1)):
+            starts = 0
+            self.workspace = self.home / f"{module}-{attempt}"
+            self.workspace.mkdir()
+
+            class UnavailableWorker(threading.Thread):
+                def start(self):
+                    nonlocal starts
+                    starts += 1
+                    if starts == attempt:
+                        raise RuntimeError("cannot start worker thread")
+                    super().start()
+
+            with self.subTest(module=module, attempt=attempt):
+                with patch(f"sbx.{module}.threading", wraps=threading, Thread=UnavailableWorker):
+                    with self.assertRaisesRegex(SystemExit, "monitor|gateway"):
+                        self.launch("-f", "3000")
+                self.assertNotIn("Monitoring", self.errors.getvalue())
+                self.assertEqual(self.container.guest_commands, [])
+                self.assertEqual(list(self.home.glob(".sandbox/state/*.lease")), [])
+
     def test_unavailable_worker_never_reports_monitoring(self):
-        receipts = []
         startup_attempted = threading.Event()
         unavailable = RuntimeError("monitor worker unavailable")
 
@@ -208,25 +242,12 @@ class LifecycleTests(unittest.TestCase):
                 startup_attempted.set()
                 raise unavailable
 
-        def join(args):
-            if args[:2] != ["exec", "-it"]:
-                return
-            self.container.before = lambda args: None
-            offset = self.errors.tell()
-            with patch("sbx.session.publish.threading", wraps=threading, Thread=UnavailableWorker):
-                try:
-                    status = self.launch("--publish", "3000")
-                except RuntimeError as error:
-                    if error is not unavailable:
-                        raise
-                else:
-                    self.assertEqual(status, 37)
-            receipts.append(self.errors.getvalue()[offset:])
-
-        self.container.before = join
-        self.assertEqual(self.launch(), 37)
+        with patch("sbx.session.publish.threading", wraps=threading, Thread=UnavailableWorker):
+            with self.assertRaisesRegex(SystemExit, str(unavailable)):
+                self.launch("-e", "--forward", "3000")
+        self.assertEqual(list(self.home.glob("vm-*")), [])
         self.assertTrue(startup_attempted.is_set())
-        receipt, = receipts
+        receipt = self.errors.getvalue()
         self.assertNotIn("Monitoring", receipt)
         self.assertRegex(receipt, r"✘ Port +monitor +Failed")
 

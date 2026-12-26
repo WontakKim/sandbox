@@ -59,11 +59,14 @@ func (guest *guestLink) allows(frame header.Ethernet) bool {
 	if port == 0 || !isRoutableIPv4(destination) {
 		return false
 	}
+	if link.GatewayIP.Equal(destination) {
+		if port == 53 {
+			return guest.policy == nil || guest.policy.allows([4]byte(destination))
+		}
+		return ip.TransportProtocol() == header.TCPProtocolNumber && guest.policy != nil && guest.policy.reverse[port]
+	}
 	if guest.policy != nil && !guest.policy.allows([4]byte(destination)) {
 		return false
-	}
-	if link.GatewayIP.Equal(destination) {
-		return port == 53
 	}
 	// The pinned TCP forwarder only dials on SYN. Other segments cannot
 	// retarget an established socket. Every UDP datagram can start a flow.

@@ -40,7 +40,10 @@ Three separate decisions affect an outbound HTTPS request:
 
 Session network policies don't restrict image builds, including automatic first-use builds. Only the [packaged agent download steps](../how-tos/build-an-image.md#how-builds-use-host-cas) receive eligible roots as a temporary build secret.
 
-Inbound access is separate. `sbx` doesn't open any ports on your Mac by default. [Publishing a port](../../README.md#reach-a-development-server-from-your-mac) exposes a listening guest service on Mac loopback (`127.0.0.1`) to any local client. Seeing `Monitoring` means `sbx` is watching for a service, not that the port is open.
+[TCP port access](../reference/configuration.md#tcp-ports) is separate from outbound filtering and off by default. Grants apply to the entire running VM, not just one terminal or application:
+
+- [Forwarding](../../README.md#reach-a-development-server-from-your-mac) exposes a listening guest service on Mac loopback (`127.0.0.1`) to any local client. `Monitoring` means `sbx` is watching for a service, not that the port is open.
+- [Reverse access](../../README.md#reach-a-mac-service-from-the-guest) lets any guest process reach a selected Mac loopback port, even with `network.default: deny`. The guest helper maps `host.sbx` to the gateway in `/etc/hosts`; gateway DNS access isn't required. The gateway connects to `127.0.0.1` on the Mac, so a service that trusts loopback clients can grant the guest the same privileges.
 
 ## Disposable guests and host defaults
 

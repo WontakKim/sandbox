@@ -5,7 +5,7 @@ Launching the same persistent sandbox from a second terminal attaches a new shel
 | What a launch uses | What happens when a shell exits |
 | --- | --- |
 | **Session** — one terminal's guest command, working directory, environment, and exit status | That guest process ends. A later session starts a new process rather than reattaching or resuming an agent conversation. |
-| **VM** — the running Linux system, its services, and background jobs | The VM stays running while another session is active. The last confirmed exit stops the VM, including background jobs. |
+| **VM** — the running Linux system, its services, [network settings](../reference/setting-lifetimes.md#running-vm), and background jobs | A normal exit leaves other sessions running. The last confirmed exit stops the VM, including background jobs. A [forced stop](../how-tos/manage-disks.md#stop-an-active-vm) ends them all at once. |
 | **Persistent disk** — the guest filesystem, including `/home/sandbox` and saved credentials | Stopping the VM preserves the disk. The next matching launch starts a fresh process on the same filesystem. |
 
 Every shell runs as `sandbox` and sees the same guest files. Your [Mac workspace](host-access.md#files-and-credentials) is a separate live read-write mount, so even VMs with different persistent disks can modify the same project files.

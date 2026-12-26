@@ -33,7 +33,7 @@ Read `STATE` before `SESSIONS`. The session count tracks only recorded `sbx` ses
 | --- | --- |
 | `unknown` or `missing` under `STATE` | Don't attempt recovery. Check Apple Container availability and the diagnostic from `sbx ls`. |
 | `unresolved-create`, `unresolved-start`, `unresolved-stop`, or `unresolved-delete` | Stop here. A pending request may still take effect, and confirmation can't cancel it. Preserve `~/.sandbox/state` and seek operator assistance. |
-| `running` with one or more sessions | Exit the open guest shells normally. The last confirmed exit stops the VM, including background jobs. |
+| `running` with one or more sessions | Exit the guest shells normally. The last confirmed exit stops the VM, including background jobs. If you need to end all sessions at once, [stop the active VM](#stop-an-active-vm). |
 | `running` with `0` sessions | [Stop the VM](#stop-an-idle-vm) if any background jobs can safely end. |
 | `?` under `SESSIONS` (`unknown` in redirected output) | Don't assume the VM is idle. [Check whether session recovery is safe](recover-a-session.md). |
 | `stopped` with `0` sessions | [Check whether you can reopen the disk](#reopen-a-retained-disk), or [remove it](#remove-a-stopped-disk) if you no longer need its guest files. |
@@ -59,6 +59,23 @@ A normal stop works only when the VM has no active or uncertain sessions. If an 
    ```
 
    Expect the same `ID` with `STATE` `stopped` and `SESSIONS` `0`.
+
+## Stop an active VM
+
+**A forced stop ends all sessions and background processes in the VM. You can lose unsaved work.** `sbx` keeps the guest disk. Changes already written to your Mac remain in place.
+
+Use `--force` only when `sbx ls` shows a verified `running` VM with a known session count. If any session is uncertain, don't force a stop. Close live shells normally and [check whether recovery is safe](recover-a-session.md). You can't combine `--force` with `--recover`.
+
+1. **On your Mac**, run the following command with both stdin and stderr attached to a terminal:
+
+   ```sh
+   sbx stop ID --force
+   ```
+
+2. Check the image, workspace, trust mode, and active session count. Type the **full ID** from the preview only if you intend to stop that VM. A short ID can select the disk but can't confirm the stop.
+3. Run `sbx ls` again. Expect the same disk with `STATE` `stopped` and `SESSIONS` `0` unless another launcher has already restarted it.
+
+If the VM or session list changes during confirmation, check `sbx ls` again before retrying. If `sbx` can't verify that every guest command started, let the sessions finish normally. Don't delete state files to bypass the check.
 
 ## Reopen a retained disk
 
@@ -111,7 +128,7 @@ Rebuilding an image doesn't upgrade an existing disk, and stopping a VM alone do
 | `update` | Keep the [recorded build](../explanations/image-generations.md) or test the newer build in a disposable VM with `-e`. |
 | `stale-trust` | Check `sbx-builder`, your configuration, and [host CA trust](../reference/configuration.md#host-ca-trust). The trust setting or host roots changed, or verification failed. |
 | `stale shares` | Check [selected share sources](../reference/configuration.md#ssh-and-tool-sharing), file permissions, and the SSH agent socket. Replacing a file at the same path can change its identity. |
-| Network policy changed | Keep the disk. After background jobs finish, exit all sessions and check `sbx ls`. If the VM stays `running` with `0` sessions, [stop the idle VM](#stop-an-idle-vm). Once `sbx ls` shows `stopped` and `0`, [reopen the same disk](#reopen-a-retained-disk) to apply the new policy. |
+| Network policy changed | Keep the disk. [Review the change in a terminal](../reference/setting-lifetimes.md#review-a-network-change) or wait for all sessions and background jobs to finish before reopening it. Restarting ends all sessions and background jobs. |
 
 `update` and `stale-trust` appear as notices in `sbx ls` (under `NOTES` on a terminal); `stale shares` and network policy errors appear when you launch.
 

@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from contextlib import ExitStack
 import os
 from pathlib import Path
@@ -23,6 +24,7 @@ def network_executable() -> Path:
 
 def start_network(
     executable: Path, container: Path, name: str, *, policy: bytes | None = None, errors: int = subprocess.DEVNULL,
+    on_ready: Callable[[int], None] | None = None,
 ) -> subprocess.Popen:
     # Allow for the helper's 30-second TAP handshake, even if the reply is split.
     deadline = time.monotonic() + 35
@@ -51,14 +53,20 @@ def start_network(
                 reply += data
                 if not data or not b"READY\n".startswith(reply):
                     raise SystemExit(f"sbx: sbx-network not ready for {name}")
-        # A helper that exits as it writes READY has not established a gateway.
+            # A helper that exits as it writes READY has not established a gateway.
+            try:
+                helper.wait(timeout=0.05)
+            except subprocess.TimeoutExpired:
+                if on_ready:
+                    on_ready(ready.fileno())
+            else:
+                raise SystemExit(f"sbx: sbx-network exited for {name}")
+        # The gateway exits with the VM, which may outlive this launcher.
         try:
-            helper.wait(timeout=0.05)
-        except subprocess.TimeoutExpired:
-            # The gateway exits with the VM, which may outlive this launcher.
             threading.Thread(target=helper.wait, daemon=True).start()
-            return helper
-        raise SystemExit(f"sbx: sbx-network exited for {name}")
+        except RuntimeError as error:
+            raise SystemExit(f"sbx: cannot supervise the network gateway for {name}: {error}") from None
+        return helper
     except (OSError, SystemExit):
         helper.kill()
         helper.wait()

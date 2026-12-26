@@ -1,6 +1,6 @@
 # Local configuration
 
-Create `~/.sandbox/config.yaml` on your Mac to set defaults for **all projects** (`sbx` doesn't support per-project configuration). The file is optional, but omitting it still enables some default host access. Before changing settings for a running project, check [what the guest can access](../explanations/host-access.md) and [when changes take effect](setting-lifetimes.md).
+Create `~/.sandbox/config.yaml` on your Mac to set defaults for **all projects**. The file is optional, but omitting it still enables some default host access. A workspace can also [request TCP ports](#project-port-requests), not change your other defaults. Before changing settings for a running project, check [what the guest can access](../explanations/host-access.md) and [when changes take effect](setting-lifetimes.md).
 
 **Homebrew v0.1.2 ignores this file, including its network restrictions.** Use the [current `sbx` checkout or a local Homebrew build](../how-tos/install.md) for these settings.
 
@@ -12,7 +12,7 @@ Create `~/.sandbox/config.yaml` on your Mac to set defaults for **all projects**
 | [`codex`](#ssh-and-tool-sharing) | Share available instructions and skills. |
 | [`env`](#session-variables) | Pass no additional session variables. |
 | [`git.user`](#git-identity) | Read your Mac's global Git name and email when available. |
-| [`network`](#outbound-network-rules) | Allow outbound IPv4 TCP and UDP subject to [built-in exclusions](#built-in-exclusions). |
+| [`network`](#outbound-network-rules) | Allow outbound IPv4 TCP and UDP subject to [built-in exclusions](#built-in-exclusions). No [forward or reverse ports](#tcp-ports). |
 | [`trust_host_cas`](#host-ca-trust) | `true`: import eligible macOS root certificates. |
 
 ## Configuration file
@@ -45,7 +45,7 @@ trust_host_cas: true
 With these settings, `sbx .` opens Codex on a persistent disk and `sbx -e .` opens Codex in a fresh VM. Passing an image name on the command line overrides `default_image`: for example, `sbx ubuntu .` opens Bash. For a [custom image](../how-tos/build-an-image.md), specify its local name and build it before first use.
 
 - Both launch and build commands validate `config.yaml` even when you pass an explicit image name. `sbx build IMAGE` always builds the image you name, and it doesn't import session variables, Git identity, or shared Mac home files.
-- **`--no-config` skips configured network restrictions too.** For a single launch or build, it bypasses both configuration files, shared Mac home files, Git defaults, and host CA import. A persistent launch with `--no-config` selects a separate disk, while `/workspace` remains writable and [built-in network exclusions](#built-in-exclusions) still apply.
+- **`--no-config` skips configured network restrictions too.** It bypasses Mac and project configuration, shared Mac home files, Git defaults, and host CA import. A persistent launch with `--no-config` selects a separate disk, while `/workspace` remains writable and [built-in network exclusions](#built-in-exclusions) still apply.
 - Help, inventory, and disk-management commands don't require valid launch defaults, though `sbx ls` can report `stale-trust` if it can't verify current trust settings.
 
 ## SSH and tool sharing
@@ -143,16 +143,49 @@ The guest reads these defaults after `/etc/gitconfig`, so guest global settings,
 
 When `sbx` injects Git defaults, it writes them to a temporary file in the guest's writable `/tmp` directory rather than the guest home directory. Other processes running as the guest user can read that file. A normal exit removes it, whereas a forced shutdown can leave it on disk. Passing `--no-config` skips these defaults without clearing existing Git settings in the guest.
 
+## TCP ports
+
+**Ports in `~/.sandbox/config.yaml` are authorized for every project that uses your config, including disposable VMs.** Prefer launch flags for one-off access. Each direction is independent of [outbound rules](#outbound-network-rules), even with `network.default: deny`.
+
+- [`network.forward`](../../README.md#reach-a-development-server-from-your-mac) lets any local Mac client reach a listening guest service on the same port through Mac `127.0.0.1`. Any process in the VM can serve it.
+- [`network.reverse`](../../README.md#reach-a-mac-service-from-the-guest) lets any guest process reach the same port on Mac `127.0.0.1` through `host.sbx`. Don't expose services that trust all local clients unless you intend to extend that trust to the guest.
+
+Both lists default to `[]`. Use unquoted decimal integers from `1024` to `65535` without leading zeros. Duplicates count once. Address bindings, port remapping, and UDP aren't supported.
+
+```yaml
+network:
+  forward: [3000, 5173]
+  reverse: [8080]
+```
+
+At VM start, `sbx` chooses **one complete list per direction**: `--forward` (`-f`) or `--reverse` (`-r`) flags first, then the project list if present, then the Mac list. With the Mac settings above and no project file, `sbx -f 4000 -f 4001` forwards only `4000` and `4001` and retains reverse access to `8080`. When joining a running VM, [omitted directions inherit its settings](setting-lifetimes.md#running-vm).
+
+### Project port requests
+
+**The guest and other contributors can change this file.** Check the workspace, direction, and ports in the Mac terminal before granting access. At each VM start, including a restart or disposable launch, `sbx` asks you to approve any additional ports requested by the project. Ports you specify with flags or authorize in the same direction in your Mac config don't require this approval.
+
+Answer `y` at `[y/N]` to grant the displayed access until the VM stops. Pressing Enter cancels. If approval is required, both standard input and standard error must be terminals. `sbx` doesn't remember approvals for future starts. For a running VM, [review the change](setting-lifetimes.md#review-a-network-change) instead.
+
+To request ports, put `.sbx/config.yml` in the workspace root. `sbx` doesn't search parent directories or read this file for `sbx build`. Use a regular file without hard links. Neither `.sbx` nor `config.yml` can be a symbolic link. The same UTF-8, 64 KiB, and [YAML syntax requirements](#configuration-file) apply. Only `network.forward` and `network.reverse` are allowed. Invalid settings block launch even when flags override them.
+
+```yaml
+network:
+  forward: [5173]
+  reverse: []
+```
+
+With the Mac defaults above, this project forwards only `5173` and disables reverse access without asking for additional access. Omitting `reverse` would keep `8080`. **`--no-config` ignores both files, including the Mac's outbound restrictions**, but still applies explicit flags.
+
 ## Outbound network rules
 
-**These rules apply to sessions, not image builds or [published ports](../../README.md#reach-a-development-server-from-your-mac).** Automatic first-use builds also bypass them, and `--no-config` skips configured rules. If the gateway fails to start, `sbx` stops the launch rather than falling back to Apple Container's default network.
+**These rules apply to sessions, not image builds or [forward or reverse ports](#tcp-ports).** Automatic first-use builds also bypass them, and `--no-config` skips configured rules. If the gateway fails to start, `sbx` stops the launch rather than falling back to Apple Container's default network.
 
 Configure outbound filtering with these fields and constraints:
 
 - **`network.default`:** Action for unmatched destinations (`allow` or `deny`). Defaults to `allow`.
 - **`network.rules`:** List of per-address rules. Defaults to `[]`.
 - **Rule format:** Each entry must specify `allow` or `deny` for one exact IPv4 address, and each address can appear only once.
-- **Unsupported selectors and size limit:** Domains, wildcards, ranges, ports, HTTP methods, and paths aren't supported, and the JSON-encoded policy must fit within 64 KiB.
+- **Unsupported selectors and size limit:** Domains, wildcards, ranges, ports, HTTP methods, and paths aren't supported, and the JSON-encoded policy (including reverse ports) must fit within 64 KiB.
 
 To allow only gateway DNS and one server, replace `10.20.30.40` with the server's address:
 
@@ -174,13 +207,13 @@ network:
     - deny: '10.20.30.40'
 ```
 
-Changing the policy blocks new joins without interrupting active sessions. [Restart the VM](setting-lifetimes.md#running-vm) to apply the new policy.
+Changing the policy doesn't restrict a running VM. On your next persistent launch, [review the change in a terminal](setting-lifetimes.md#review-a-network-change). Only a restart applies the new policy. Continuing keeps the old rules for every session.
 
 ### Built-in exclusions
 
 The gateway forwards IPv4 TCP and UDP only; it doesn't forward IPv6 or fragmented packets. Configured rules can't override the exclusions below, even with `default: allow`:
 
-- The gateway blocks loopback, link-local, multicast, `0.0.0.0/8`, `255.255.255.255`, and its private `192.168.127.0/24` link except gateway DNS (`192.168.127.1:53`).
+- The gateway blocks loopback, link-local, multicast, `0.0.0.0/8`, `255.255.255.255`, and its private `192.168.127.0/24` link except gateway DNS (`192.168.127.1:53`) and explicitly granted [reverse TCP ports](#tcp-ports) at `192.168.127.1`.
 - Before forwarding a TCP packet with the SYN flag or a UDP datagram, the gateway checks the destination against your Mac's interface addresses. For directly connected IPv4 subnets with a prefix length below 31, it also blocks the network and broadcast addresses. That extra check doesn't apply to `/31` or `/32` subnets.
 
 The gateway performs these checks before forwarding rather than when opening a socket, and it doesn't repeat the interface check for TCP packets without SYN. These exclusions don't guarantee that your Mac is unreachable, and other private networks can still be reachable.

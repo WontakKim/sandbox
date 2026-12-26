@@ -5,6 +5,8 @@ import (
 	"errors"
 	"io"
 	"net"
+	"strconv"
+	"sync"
 
 	"network/link"
 
@@ -23,6 +25,21 @@ func serveGateway(conn net.Conn, ready io.Writer, policy *egressPolicy) error {
 		return err
 	}
 	defer gateway.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	var reverse sync.WaitGroup
+	defer reverse.Wait()
+	defer cancel()
+	if policy != nil {
+		for port := range policy.reverse {
+			number := strconv.Itoa(int(port))
+			listener, err := gateway.Listen("tcp", net.JoinHostPort(link.GatewayIP.String(), number))
+			if err != nil {
+				return err
+			}
+			defer listener.Close()
+			reverse.Go(func() { serveReverse(ctx, listener, net.JoinHostPort("127.0.0.1", number)) })
+		}
+	}
 	if _, err := io.WriteString(ready, "READY\n"); err != nil {
 		return err
 	}
@@ -31,4 +48,42 @@ func serveGateway(conn net.Conn, ready io.Writer, policy *egressPolicy) error {
 		return nil
 	}
 	return err
+}
+
+func serveReverse(ctx context.Context, listener net.Listener, target string) {
+	var connections sync.WaitGroup
+	defer connections.Wait()
+	for {
+		guest, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		connections.Go(func() { relayReverse(ctx, guest, target) })
+	}
+}
+
+func relayReverse(ctx context.Context, guest net.Conn, target string) {
+	defer guest.Close()
+	host, err := (&net.Dialer{}).DialContext(ctx, "tcp4", target)
+	if err != nil {
+		return
+	}
+	defer host.Close()
+	closeBoth := func() {
+		guest.Close()
+		host.Close()
+	}
+	stop := context.AfterFunc(ctx, closeBoth)
+	defer stop()
+	copyStream := func(dst, src net.Conn) {
+		_, err := io.Copy(dst, src)
+		writer, ok := dst.(interface{ CloseWrite() error })
+		if err != nil || !ok || writer.CloseWrite() != nil {
+			closeBoth()
+		}
+	}
+	var response sync.WaitGroup
+	response.Go(func() { copyStream(guest, host) })
+	copyStream(host, guest)
+	response.Wait()
 }

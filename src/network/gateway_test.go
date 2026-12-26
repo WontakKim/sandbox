@@ -5,9 +5,11 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
+	"syscall"
 	"testing"
 	"time"
 
@@ -47,6 +49,11 @@ func exchange(t *testing.T, guest net.Conn, frame []byte) []byte {
 	if _, err := guest.Write(encodeFrame(frame)); err != nil {
 		t.Fatal(err)
 	}
+	return readFrame(t, guest)
+}
+
+func readFrame(t *testing.T, guest net.Conn) []byte {
+	t.Helper()
 	var size uint16
 	if err := binary.Read(guest, binary.LittleEndian, &size); err != nil {
 		t.Fatal(err)
@@ -81,6 +88,126 @@ func TestRejectedFrameLength(t *testing.T) {
 		if err == nil {
 			t.Errorf("accepted malformed framing %x as clean EOF", input)
 		}
+	}
+}
+
+func TestGatewayReverseBindFailure(t *testing.T) {
+	// Occupied virtual port: the gateway already listens for TCP DNS here.
+	policy := &egressPolicy{reverse: map[uint16]bool{53: true}}
+	host, guest := net.Pipe()
+	defer host.Close()
+	guest.Close()
+	var ready bytes.Buffer
+	if err := serveGateway(host, &ready, policy); err == nil || ready.Len() != 0 {
+		t.Fatalf("expected startup failure before READY; got %q, %v", ready.String(), err)
+	}
+}
+
+func tcpReply(t *testing.T, frame []byte, port int) *layers.TCP {
+	t.Helper()
+	packet := gopacket.NewPacket(frame, layers.LayerTypeEthernet, gopacket.Default)
+	tcp, ok := packet.Layer(layers.LayerTypeTCP).(*layers.TCP)
+	if !ok || tcp.SrcPort != layers.TCPPort(port) || tcp.DstPort != 12345 || tcp.RST {
+		t.Fatalf("expected gateway TCP response from port %d: %x", port, frame)
+	}
+	return tcp
+}
+
+func TestGatewayReverseDenied(t *testing.T) {
+	policy := mustReadPolicy(t, `{"default":"deny","rules":[],"reverse":[2345]}`)
+	guest := serveGuest(t, policy)
+	resolveGateway(t, guest)
+	for _, port := range []int{2346, 53} {
+		if _, err := guest.Write(encodeFrame(syn(t, "192.168.127.1", port))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := guest.SetReadDeadline(time.Now().Add(250 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := guest.Read(make([]byte, 1)); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("expected no reply to unlisted TCP or denied DNS, got %v", err)
+	}
+	if err := guest.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	resolveGateway(t, guest)
+}
+
+func TestGatewayReverse(t *testing.T) {
+	t.Run("gateway shutdown", func(t *testing.T) { checkGatewayReverse(t, false) })
+	t.Run("guest half-close", func(t *testing.T) { checkGatewayReverse(t, true) })
+}
+
+func checkGatewayReverse(t *testing.T, halfClose bool) {
+	t.Helper()
+	listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	port := listener.Addr().(*net.TCPAddr).Port
+	policy := mustReadPolicy(t, fmt.Sprintf(`{"default":"deny","rules":[],"reverse":[%d]}`, port))
+	guest := serveGuest(t, policy)
+	resolveGateway(t, guest)
+	const gateway = "192.168.127.1"
+	reply := tcpReply(t, exchange(t, guest, syn(t, gateway, port)), port)
+	if !reply.SYN || !reply.ACK || reply.Ack != 1 {
+		t.Fatalf("expected SYN-ACK, got %v", reply)
+	}
+	request := &layers.TCP{
+		SrcPort: 12345, DstPort: layers.TCPPort(port), Seq: 1, Ack: reply.Seq + 1,
+		ACK: true, PSH: true, Window: 4096, DataOffset: 5,
+	}
+	request.Payload = []byte("request")
+	frame := tcpFrame(t, guestIPv4(gateway, layers.IPProtocolTCP), request)
+	// Drain the gateway's ACK before reading the service on this unbuffered pipe.
+	ack := tcpReply(t, exchange(t, guest, frame), port)
+	if !ack.ACK || ack.Ack != 1+uint32(len(request.Payload)) {
+		t.Fatalf("expected request acknowledgement, got %v", ack)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	if err := listener.SetDeadline(deadline); err != nil {
+		t.Fatal(err)
+	}
+	host, err := listener.AcceptTCP()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer host.Close()
+	if err := host.SetDeadline(deadline); err != nil {
+		t.Fatal(err)
+	}
+	got := make([]byte, len(request.Payload))
+	if _, err := io.ReadFull(host, got); err != nil || !bytes.Equal(got, request.Payload) {
+		t.Fatalf("expected loopback service to receive request; got %q, %v", got, err)
+	}
+	if halfClose {
+		finish := &layers.TCP{
+			SrcPort: 12345, DstPort: layers.TCPPort(port), Seq: ack.Ack, Ack: request.Ack,
+			ACK: true, FIN: true, Window: 4096, DataOffset: 5,
+		}
+		exchange(t, guest, tcpFrame(t, guestIPv4(gateway, layers.IPProtocolTCP), finish))
+		if _, err := host.Read(got); !errors.Is(err, io.EOF) {
+			t.Fatalf("expected guest FIN before service response: %v", err)
+		}
+	}
+	if _, err := host.Write([]byte("!")); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		response := tcpReply(t, readFrame(t, guest), port)
+		if len(response.Payload) == 0 && !response.FIN {
+			continue
+		}
+		if response.Seq != request.Ack || string(response.Payload) != "!" {
+			t.Fatalf("expected service response on the virtual connection, got %v", response)
+		}
+		break
+	}
+	guest.Close()
+	if _, err := host.Read(got); !errors.Is(err, io.EOF) && !errors.Is(err, syscall.ECONNRESET) {
+		t.Fatalf("loopback connection still open after gateway EOF: %v", err)
 	}
 }
 

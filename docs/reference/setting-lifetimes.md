@@ -22,15 +22,32 @@ These settings apply to each new session you start, including when you join a ru
 | --- | --- |
 | [`env`](configuration.md#session-variables) | Overrides matching image `ENV` values for the new command. Existing processes keep their values. |
 | [`git.user`](configuration.md#git-identity) | Supplies Git defaults unless `GIT_CONFIG_SYSTEM` is set in `env` or the image. Guest global and repository settings can override these defaults. |
-| [`--publish PORT`](../../README.md#reach-a-development-server-from-your-mac) | Starts monitoring for the requesting terminal. Forwarding ends when that session exits, not when the last session in the VM exits. |
 
 For example, adding `MODE=debug` to `env` applies to a second shell you open in the same VM without changing the first shell. Pass only values you're willing to share with the guest. Guest processes can read, print, or save them.
 
 ## Running VM
 
-All sessions in a VM share one network gateway. Changing your [`network`](configuration.md#outbound-network-rules) policy blocks new joins without interrupting active sessions. Even reordering rules can block a join because `sbx` compares the encoded policies, not just the destinations they allow. Session network policies don't apply to image builds.
+All sessions share one gateway and the same [forward and reverse ports](configuration.md#tcp-ports). Forward monitoring and reverse access belong to the running VM, not to the terminal that requested them. Network settings don't apply to image builds.
 
-To start a VM gateway with the updated policy:
+**Joining and restarting use different defaults.** When you join, omitting `-f` or `-r` inherits the running ports for that direction. Joining doesn't require another port approval. The launch receipt on a terminal shows the ports in effect. When you restart, `sbx` uses the current flags, [project port requests](configuration.md#project-port-requests), and Mac defaults, in that order for each direction. Repeat every command-line port you still need.
+
+For example, with no configured ports, `sbx -f 3000` followed by `sbx` in a second terminal shares port `3000`. If you then run `sbx -r 8080`, a restart adds reverse access to `8080` but drops forwarding for `3000`. To request both on restart, use `sbx -f 3000 -r 8080`.
+
+### Review a network change
+
+When you request different ports or change configured ports or [outbound rules](configuration.md#outbound-network-rules), `sbx` shows the active session count and compares the running settings (`-`) with a fresh start (`+`). It also reports changes to Mac and project lists that flags override, even when effective access would stay the same. Reordering rules counts as a change.
+
+**Current access remains in effect until the VM stops**, even if the new settings would restrict it. **Restarting ends all sessions and background processes.** Save your work first; you can lose unsaved changes.
+
+With standard input and standard error on a terminal, choose:
+
+- **Cancel** (default): Leave the VM alone and exit without opening a session.
+- **Continue with current settings**: Join with all the running ports and outbound rules. `sbx` doesn't apply or queue your request.
+- **Restart sandbox and apply changes**: Check the disk ID, image, workspace, session count, and any additional project port requests. Answering `y` at the separate `[y/N]` prompt **also grants the displayed access** for the new VM run. `sbx` stops the VM and opens only the requested session on the same disk. A restart doesn't restore previous sessions, even if the new launch fails.
+
+Without a terminal, a mismatch fails instead of choosing for you. If the VM, sessions, or settings change during confirmation, review `sbx ls` and retry. You can't use either choice to bypass [disk checks](#retained-disk) or join a VM started by an older launcher without a full network record.
+
+To apply the changes without interrupting anyone or to stop an older VM first:
 
 1. Wait for background jobs to finish and exit all sessions normally.
 2. Run `sbx ls` on your Mac.

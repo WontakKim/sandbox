@@ -109,8 +109,13 @@ def _run() -> int:
         )
         if verb == "ls":
             parser.description = "List persistent sandboxes. On a terminal, ? means the session count is uncertain."
+        parser.set_defaults(action=verb)
         if verb == "stop":
-            parser.add_argument("--recover", action="store_true", help="confirm stopping uncertain sessions")
+            mode = parser.add_mutually_exclusive_group()
+            mode.add_argument("--recover", action="store_const", dest="action", const="recover",
+                              help="confirm stopping uncertain sessions")
+            mode.add_argument("--force", action="store_const", dest="action", const="force",
+                              help="confirm stopping all active sessions and background jobs; keep the guest disk")
         if verb != "ls":
             parse_id = parse_id_for_terminal if is_terminal_stream(sys.stderr) else persistent.parse_id
             parser.add_argument("id", type=parse_id, metavar="ID")
@@ -138,13 +143,25 @@ def _run() -> int:
             prog="sbx", allow_abbrev=False,
             formatter_class=argparse.RawDescriptionHelpFormatter,
             description=(
-                "sbx DIRECTORY is now persistent by default. With no configuration it means\n"
-                "sbx ubuntu DIRECTORY. The last confirmed exit stops the VM, but its disk\n"
-                "can retain credentials. All modes share your writable checkout.\n\n"
+                "By default, sbx opens a persistent session in the current directory (.).\n"
+                "A single positional argument names a directory. To select an image,\n"
+                "use sbx IMAGE DIRECTORY.\n\n"
+                "The last confirmed exit stops the VM, but its disk can retain credentials.\n"
+                "All modes share your writable checkout.\n\n"
                 "By default, share ~/.ssh/known_hosts read-only. Claude and Codex also get\n"
                 "their instructions and skills, plus rules and agents for Claude, when present.\n"
                 "SSH agent forwarding is opt-in. Use --no-config to skip home directory\n"
                 "shares, Git defaults and host trust, not the writable checkout.\n\n"
+                "Port settings apply to every session until the VM stops. At startup,\n"
+                "flags replace the list for that direction in .sbx/config.yml (workspace),\n"
+                "which overrides the Mac default. The guest can edit this file. Extra\n"
+                "project ports require approval in a Mac terminal at each VM start.\n"
+                "When joining, omitted directions inherit the running ports. --no-config\n"
+                "skips project and Mac defaults, including outbound rules, not flags.\n\n"
+                "Review network changes in a terminal: cancel (default), continue with\n"
+                "the running settings, or restart on the same disk. Confirming [y/N]\n"
+                "will end all sessions and background jobs. You can lose unsaved work.\n"
+                "To keep command-line ports, repeat their flags on restart.\n\n"
                 "A command-line image overrides default_image. If neither is set,\n"
                 "both launch modes use managed Ubuntu."
             ),
@@ -155,10 +172,11 @@ def _run() -> int:
                 "  sbx ls                 Show IDs and session counts. Terminals show short IDs\n"
                 "                         when unique; redirected output always uses full IDs.\n"
                 "  sbx stop ID            Stop an idle VM and keep its disk.\n"
+                "  sbx stop ID --force    Confirm ending all active sessions and background jobs.\n"
                 "  sbx stop --recover ID  Recover after launcher loss; may kill unseen jobs.\n"
                 "  sbx rm ID              Permanently discard a stopped disk.\n\n"
                 "Examples:\n"
-                "  sbx -e .               Open a disposable VM in the current directory.\n"
+                "  sbx -e                 Open a disposable VM in the current directory.\n"
                 "  sbx codex-java .       Run your own image after sbx build codex-java.\n\n"
                 "First-use builds need DNS and HTTP for Ubuntu, HTTPS for agent downloads."
             ),
@@ -169,12 +187,22 @@ def _run() -> int:
             help="use a disposable VM with the same image selection as a persistent launch",
         )
         parser.add_argument(
-            "--publish", action="append", type=parse_port, metavar="PORT", default=[],
-            help="serve a guest TCP port (1024–65535) on 127.0.0.1 until this terminal exits; "
+            "--forward", "-f", action="append", type=parse_port, metavar="PORT", default=[],
+            help="serve a guest TCP port (1024–65535) on Mac 127.0.0.1; "
                  "any local client can connect; repeat for more ports",
         )
-        parser.add_argument("image", nargs="?", help="ubuntu, claude, codex or a previously built user image")
-        parser.add_argument("directory")
+        parser.add_argument(
+            "--reverse", "-r", action="append", type=parse_port, metavar="PORT", default=[],
+            help="let any guest process reach a Mac 127.0.0.1 TCP port (1024–65535) via host.sbx, "
+                 "even under outbound deny; repeat for more ports",
+        )
+        parser.add_argument(
+            "target", nargs="?", default=".",
+            help="workspace directory (default: .) or image name if followed by a directory",
+        )
+        parser.add_argument(
+            "directory", nargs="?", help="workspace for ubuntu, claude, codex or a previously built user image",
+        )
         args = sys.argv[1:]
         # Python 3.11's intermixed parser drops -- before the first positional.
         if "--" in args:
@@ -183,11 +211,14 @@ def _run() -> int:
         options = parser.parse_intermixed_args(args)
         if options.ephemeral > 1:
             parser.error("specify --ephemeral only once")
-        directory = options.directory
-        if options.image is None and directory in MANAGEMENT_VERBS and sys.argv[-2:] != ["--", directory]:
+        if options.directory is None:
+            image, directory = None, options.target
+        else:
+            image, directory = options.target, options.directory
+        if image is None and directory in MANAGEMENT_VERBS and sys.argv[-2:] != ["--", directory]:
             parser.error(f"reserved command: {directory}; use ./{directory} for a directory")
         return launch(
-            directory, options.image, options.publish,
+            directory, image, options.forward, options.reverse,
             is_ephemeral=bool(options.ephemeral), use_config=options.use_config, on_error=parser.error,
         )
 
@@ -197,8 +228,7 @@ def _run() -> int:
             return persistent.list_projects(container)
         prepare_container(container)
         if verb in ("stop", "rm"):
-            action = "recover" if verb == "stop" and args.recover else verb
-            return persistent.manage(container, action, args.id)
+            return persistent.manage(container, args.action, args.id)
         with state_lock("images") as state:
             build_selected_image(container, state, image, definition, host_cas)
         return 0

@@ -11,11 +11,8 @@ import sys
 import time
 import tty
 from types import SimpleNamespace
-from unittest.mock import patch
 
-import sbx
-
-from test_build import image
+from image_fixture import image
 
 
 NETWORK = r'''
@@ -95,6 +92,29 @@ while True:
 '''
 
 
+# The detached monitor invokes Container outside the launcher's mocks.
+PORT_CLIENT = r'''
+import os, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+assert args[:2] == ["exec", "-i"]
+assert "private-token" not in os.environ.values()
+assert "PYTHONPATH" not in os.environ
+name, = [arg for arg in args if arg.startswith("sbx-")]
+assert (Path.home() / ("network-" + name)).exists()
+assert args[args.index(name) + 1:][:2] == ["/usr/bin/env", "-i"]
+if "relay" in args:
+    sys.argv = args[args.index("relay"):]
+    exec(RELAY)
+else:
+    sys.argv = args[args.index("watch"):]
+    with (Path.home() / "watchers").open("a") as log:
+        print(os.getppid(), file=log)
+    exec(WATCH)
+'''
+
+
 spawn = subprocess.Popen
 
 
@@ -104,6 +124,7 @@ class Container:
         (self.root / "kernels").mkdir(exist_ok=True)
         (self.root / "kernels/default.kernel-arm64").touch()
         self.before = lambda args: None
+        self.after_guest = lambda: None
         self.studio_command = ["/bin/bash", "--noprofile"]
         self.guest_commands = []
         self.on_guest = None
@@ -114,6 +135,13 @@ class Container:
         self.receipt = None
 
     def client(self, command, **options):
+        if command[0] == sys.executable:
+            executable = self.root / "container"
+            executable.write_text(f"#!{sys.executable} -I\nWATCH = {WATCH!r}\nRELAY = {RELAY!r}\n" + PORT_CLIENT)
+            executable.chmod(0o700)
+            args = [executable if str(arg) == "/fake/container" else arg for arg in command]
+            self.port_worker = spawn(args, **options)
+            return self.port_worker
         if str(command[0]) == "/fake/sbx-network":
             return spawn([sys.executable, "-I", "-c", NETWORK, *command[1:]], **options)
         if command[1:3] == ["exec", "-i"]:
@@ -301,6 +329,7 @@ class Container:
             if not is_persistent:
                 return subprocess.CompletedProcess(command, status)
             (self.root / nonce).write_text(f"{nonce} {status}\n")
+            self.after_guest()
             return subprocess.CompletedProcess(command, self.transport)
         if args[0] == "exec" and args[-2] == "receipt":
             nonce = Path(args[-1]).parent.name.removeprefix("result-")
@@ -323,6 +352,11 @@ class Container:
 
 
 def run_cli():
+    # Image helper processes import Container without running the CLI.
+    from unittest.mock import patch
+
+    import sbx
+
     runtime = Container()
     runtime.status = int(os.environ.get("STATUS", 0))
     runtime.transport = int(os.environ.get("TRANSPORT", 0))
@@ -355,6 +389,7 @@ def run_cli():
         return flock(fd, operation)
 
     runtime.before = before
+    runtime.after_guest = lambda: before(["guest"])
     missing_tool = os.environ.get("MISSING_TOOL")
     with (
         patch("fcntl.flock", observe_contention) if project_lock else nullcontext(),

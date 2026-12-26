@@ -5,7 +5,7 @@ from unittest.mock import patch
 
 import yaml
 
-from sbx.settings import parse_defaults
+from sbx.settings import NetworkRequest, parse_defaults
 from fixtures import CA, OTHER_CA, simulate_owner
 from test_build import UBUNTU
 from test_launch import LaunchCase
@@ -239,10 +239,22 @@ class SelectionTests(LaunchCase, TrustCase):
                 self.assert_invalid_config()
 
     def test_network_policy_build_uses_the_ordinary_builder_protocol(self):
-        self.write_config("trust_host_cas: false\nnetwork: {default: deny, rules: [{allow: '10.2.3.4'}]}")
+        self.write_config("trust_host_cas: false\nnetwork: {default: deny, rules: [{allow: '10.2.3.4'}], "
+                          "forward: [1024], reverse: [65535]}")
         self.assertEqual(self.build("ubuntu"), 0)
         self.assertEqual(len(self.builder_calls), 1)
         self.assertNotIn("10.2.3.4", str(self.builder_calls))
+
+    def test_network_policy_ports_require_lists_of_unprivileged_decimal_integers(self):
+        for direction in ("forward", "reverse"):
+            for value in ("[]", "[1024, 65535, 1024]"):
+                parse_defaults(f"network: {{{direction}: {value}}}".encode())
+            for value in (
+                "null", "false", "{}", "3000", "[null]", "[true]", "['3000']", "[3000.0]", "[1024:1]",
+                "[1023]", "[65536]", "[01024]", "[0x1000]", "[3000, -1]", "['127.0.0.1:3000']",
+            ):
+                with self.subTest(direction=direction, value=value), self.assertRaises(ValueError):
+                    parse_defaults(f"network: {{{direction}: {value}}}".encode())
 
     def test_network_policy_fields_require_a_mapping_and_allow_or_deny_default(self):
         for policy in (
@@ -287,6 +299,13 @@ class SelectionTests(LaunchCase, TrustCase):
             data = f"network:\n  rules:\n    - allow: 10.2.3.4\n    - {action}: '10.2.3.4'"
             with self.subTest(action=action), self.assertRaisesRegex(ValueError, "rule 2"):
                 parse_defaults(data.encode())
+
+    def test_network_policy_size_counts_reverse_but_not_forward_ports(self):
+        # Each five-digit port takes six bytes with a delimiter on the gateway wire.
+        ports = list(range(10000, 21000))
+        self.assertIsNone(NetworkRequest(None, ports, []).gateway_policy())
+        with self.assertRaisesRegex(ValueError, "64 KiB"):
+            NetworkRequest(None, [], ports).gateway_policy()
 
     def test_network_policy_size_is_limited_after_json_encoding(self):
         rules = "".join(f" - deny: 10.0.{i // 256}.{i % 256}\n" for i in range(3072))

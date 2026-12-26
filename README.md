@@ -86,6 +86,8 @@ Choose an existing project without secrets, and replace `~/Projects/example` bel
 
 Before launching, review [what the guest can access](docs/explanations/host-access.md). Even without a configuration file, the guest can read selected host files, may see your Git name and email, and can trust eligible Mac root certificates for TLS connections.
 
+**Check [project port requests](docs/reference/configuration.md#project-port-requests) before approving them.** The guest can edit `.sbx/config.yml`. Extra ports require approval in a Mac terminal each time the VM starts. Press Enter at `[y/N]` to cancel.
+
 If you're upgrading from an earlier version, [migrate any TOML defaults](docs/reference/configuration.md#migrate-from-toml) and [check your retained disks](docs/how-tos/manage-disks.md#replace-a-disk-safely) before starting a session.
 
 1. **On the Mac**, open an Ubuntu shell. The first launch may start Container services, install a kernel, and build images; [session network rules](docs/reference/configuration.md#outbound-network-rules) don't restrict image builds.
@@ -109,24 +111,25 @@ If you're upgrading from an earlier version, [migrate any TOML defaults](docs/re
 
 ### Choose a command
 
+**The guest can modify your workspace.** Run the examples below from your project, **not the `sbx` checkout**. When launching from the checkout with `uv`, always pass your project's path explicitly, for example `uv run --locked sbx ~/Projects/example`.
+
 ```text
-sbx [IMAGE] [-e | --ephemeral] [--no-config]
-    [--publish PORT] DIRECTORY
+sbx [-e | --ephemeral] [--no-config] [-f PORT]... [-r PORT]... [[IMAGE] DIRECTORY]
 ```
+
+With no positional arguments, `sbx` uses the current directory (`.`), even with options such as `-e` or `--forward 3000`. A single positional argument names a directory: `sbx codex` looks for a directory named `codex`. To select an image, pass both the image and the directory, as in `sbx codex .`.
 
 Passing an `IMAGE` argument overrides [`default_image`](docs/reference/configuration.md#defaults-and-precedence); if neither is set, `sbx` uses its managed Ubuntu image. If a packaged image isn't built yet, `sbx` can build it on first use. [Custom images](docs/how-tos/build-an-image.md) must be built explicitly.
 
-**`--no-config` skips configured network restrictions**, as well as files shared from your Mac home directory, Git defaults, and host CA trust. [Built-in network exclusions](docs/reference/configuration.md#built-in-exclusions) still apply, and neither `--no-config` nor `-e` makes the workspace read-only.
-
-In the examples below, `.` refers to your project directory, **not the `sbx` checkout**. If you run with `uv`, invoke `uv run --locked sbx` from the `sbx` checkout and pass your project's path instead of `.`.
+**`--no-config` skips configured network restrictions and port lists**, as well as files shared from your Mac home directory, Git defaults, and host CA trust. Explicit `-f` and `-r` flags and [built-in network exclusions](docs/reference/configuration.md#built-in-exclusions) still apply, and neither `--no-config` nor `-e` makes the workspace read-only.
 
 | Command | Result |
 | --- | --- |
-| `sbx .` | Open a persistent session with your default image. |
+| `sbx` or `sbx .` | Open a persistent session with your default image. |
 | `sbx claude .` or `sbx codex .` | Start the selected coding agent on its own project disk. |
 | `sbx -e ubuntu .` | Start a separate VM with the configured shares and network rules. `sbx` tries to remove it on exit. |
 | `sbx --no-config .` | Use a separate persistent Ubuntu disk, even with an empty config file. |
-| `sbx --no-config -e .` | Start a disposable Ubuntu VM without host defaults. |
+| `sbx --no-config -e` | Start a disposable Ubuntu VM without host defaults. |
 
 Note that coding-agent sign-in and authenticated API calls haven't been verified end to end.
 
@@ -140,21 +143,25 @@ Depending on what happens when a session starts or exits, your terminal may show
 
 - `Reused`: You joined an already running VM.
 - `Detached`: Your session exited, while another session is still using the VM.
-- `Stopped`: The last confirmed exit stopped the VM **and its background jobs**; guest files remain on disk.
+- `Stopped`: The VM **and its background jobs** stopped, for example after the last confirmed exit. Guest files remain on disk.
 - `Removed`: The disposable VM was removed, though Container services and caches can remain on the Mac.
 
-Run `sbx ls` on the Mac to [inspect or manage a disk](docs/how-tos/manage-disks.md). If `SESSIONS` shows `?`, don't assume the VM is idle—[check whether recovery is safe](docs/how-tos/recover-a-session.md) first.
+Run `sbx ls` on the Mac to [inspect or manage a disk](docs/how-tos/manage-disks.md). Use `sbx stop ID` for an idle VM. To [end all active sessions and background jobs](docs/how-tos/manage-disks.md#stop-an-active-vm), save your work first, then use `sbx stop ID --force` and confirm the full ID in a terminal. Both commands keep the guest disk.
+
+If `SESSIONS` shows `?`, don't assume the VM is idle or try to force a stop. [Check whether recovery is safe](docs/how-tos/recover-a-session.md) first.
 
 ### Reach a development server from your Mac
 
-`sbx` doesn't open any host ports by default. `--publish` forwards a guest TCP port to the same port on `127.0.0.1` on your Mac. **Any local client on the Mac can connect, and any process in that VM can serve the port.**
+`sbx` doesn't open any host ports by default. `--forward PORT` (`-f`) forwards a guest TCP port to the same port on `127.0.0.1` on your Mac. `--forward` replaces `--publish`, which `sbx` no longer accepts.
 
-Seeing `Monitoring` next to a published port only means `sbx` is watching for a service—not that forwarding is active. If the Mac port is already in use, `sbx` warns and retries without replacing the existing service. **Don't open `http://127.0.0.1:<PORT>` yet**, because your browser could send cookies to the wrong local service.
+**Any local client on the Mac can connect, and any process in that VM can serve the port.** All sessions in the VM share the forwarding setting. Closing the terminal that requested it doesn't revoke access while the VM runs.
 
-1. **On the Mac**, launch a session with port forwarding:
+Seeing `Monitoring` next to a forwarded port only means `sbx` is watching for a service—not that forwarding is active. If the Mac port is already in use, `sbx` warns and retries without replacing the existing service. **Don't open `http://127.0.0.1:<PORT>` yet**, because your browser could send cookies to the wrong local service.
+
+1. **On the Mac**, start a VM with forwarding. If the VM is running with different settings, [review the change](docs/reference/setting-lifetimes.md#review-a-network-change). Save your work before confirming a restart: it ends all sessions and background jobs.
 
    ```sh
-   sbx ubuntu --publish 3000 ~/Projects/example
+   sbx ubuntu --forward 3000 ~/Projects/example
    ```
 
 2. **In the guest**, start your HTTP server on port `3000`, bound to localhost or a wildcard address.
@@ -165,13 +172,13 @@ Seeing `Monitoring` next to a published port only means `sbx` is watching for a 
    lsof -nP -iTCP:3000 -sTCP:LISTEN
    ```
 
-4. **On the Mac**, verify that the `127.0.0.1:3000` listener belongs to your `sbx` launch (which may appear as a Python process) by substituting its PID:
+4. **On the Mac**, verify that the `127.0.0.1:3000` listener belongs to your `sbx` launch by substituting its PID. For a persistent VM, look for the detached Python monitor with the full sandbox ID, not a particular terminal:
 
    ```sh
-   ps -p PID -o tty,command
+   ps -ww -p PID -o tty,command
    ```
 
-   If you can't confirm ownership, wait and check again, or choose another port for both the server and `--publish`.
+   If you can't confirm ownership, wait and check again, or choose another port for both the server and `--forward`.
 
 5. **On the Mac**, inspect the response without sending browser cookies:
 
@@ -186,9 +193,35 @@ Seeing `Monitoring` next to a published port only means `sbx` is watching for a 
 
 These checks help catch port conflicts, but they don't authenticate the service: another process can imitate the response or take the port after you check. If forwarding stops or restarts, repeat steps 3 through 5 before opening or reloading the URL.
 
-Choose ports in the range `1024`–`65535`, and repeat the flag to forward multiple ports (for example, `--publish 3000 --publish 5173`). You can also add forwarding when joining a running sandbox. If you close the terminal that added forwarding, forwarding stops even if the VM keeps running.
-
 Port forwarding requires `/usr/bin/perl` in the guest with the `Socket`, `IO::Handle`, and `IO::Select` modules. If port forwarding fails to start, launch can fail. If monitoring fails later, your shell continues without forwarding. Over a forwarded connection, blocked writes can time out, and a client that closes its sending side has up to 10 seconds to receive the remaining response.
+
+### Reach a Mac service from the guest
+
+**Only grant access to a service you trust every process in the VM to use.** `--reverse PORT` (`-r`) lets the guest connect through `host.sbx:PORT` to `127.0.0.1:PORT` on your Mac, even with outbound traffic denied. The grant applies to any service that takes over that port. Local services may trust loopback clients without authentication.
+
+All sessions in the VM share this grant. Closing the terminal that requested it doesn't revoke access while the VM runs.
+
+For example, if your Mac serves a test HTTP endpoint on `127.0.0.1:8080`, start a VM on the Mac:
+
+```sh
+sbx ubuntu --reverse 8080 ~/Projects/example
+```
+
+In the guest, request the endpoint directly:
+
+```sh
+curl -q --noproxy '*' --max-time 5 http://host.sbx:8080/
+```
+
+Expect your test server's response. `Allowed` means the gateway permits the connection, not that the service is running. `sbx` doesn't set a service URL or proxy environment variable.
+
+### Choose ports for a VM
+
+Use TCP ports `1024`–`65535`. You can combine and repeat the flags, for example `sbx -e -f 3000 -f 5173 -r 8080`. At VM start, flags for one direction replace its entire [configured list](docs/reference/configuration.md#tcp-ports) without changing the other direction. A list in `.sbx/config.yml` takes precedence over the Mac default for that direction, even if the list is empty.
+
+A new terminal inherits running ports for directions it omits.
+
+If you request different ports or change outbound rules, [review the changes in a terminal](docs/reference/setting-lifetimes.md#review-a-network-change). You can cancel (the default), continue with the running settings, or confirm a restart on the same disk. **Restarting ends all sessions and background jobs.** Save your work first and repeat any port flags you still need.
 
 ## Documentation
 

@@ -1,10 +1,9 @@
-from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
 import re
 import subprocess
 
 from ..runtime.process import check_status, prepare_guest_exec, restore_terminal
-from .publish import publish_ports
 
 
 # Container also returns 1 for transport failures. The observer alone returns
@@ -59,9 +58,9 @@ class ClientNotStarted(OSError):
 
 
 def run_guest(
-    container: Path, instance: dict, nonce: str, terminal: tuple, ports: list[int], *,
-    on_monitoring: Callable[[list[int]], None] | None = None, environment: dict[str, str] | None = None,
-    git_user: dict[str, str] | None = None,
+    container: Path, instance: dict, nonce: str, terminal: tuple, *,
+    environment: dict[str, str] | None = None,
+    git_user: dict[str, str] | None = None, receipt_lock: AbstractContextManager = nullcontext(),
 ) -> int:
     name = instance["id"]
     command = instance["generation"]["identity"]["command"]
@@ -72,23 +71,23 @@ def run_guest(
     except (OSError, ValueError) as error:
         raise ClientNotStarted(str(error)) from error
     try:
-        with publish_ports(container, name, ports, on_monitoring=on_monitoring):
+        try:
+            child = subprocess.Popen(args, env=client_env)
+        except OSError as error:
+            raise ClientNotStarted(str(error)) from error
+        with child as client:
             try:
-                child = subprocess.Popen(args, env=client_env)
-            except OSError as error:
-                raise ClientNotStarted(str(error)) from error
-            with child as client:
-                try:
-                    status = client.wait()
-                except (OSError, SystemExit):
-                    client.kill()
-                    raise
+                status = client.wait()
+            except (OSError, SystemExit):
+                client.kill()
+                raise
     finally:
         restored = restore_terminal(*terminal)
     check_status(status)
     # One byte more than the longest valid status detects oversized files.
     receipt = r'''[[ -f $1 && ! -L $1 && -O $1 ]] && /usr/bin/head -c 38 -- "$1"'''
-    data = observe(container, name, receipt, "receipt", f"/tmp/result-{nonce}/result")
+    with receipt_lock:
+        data = observe(container, name, receipt, "receipt", f"/tmp/result-{nonce}/result")
     match = re.fullmatch(nonce.encode() + rb" (0|[1-9][0-9]{0,2})\n", data)
     if not match or int(match[1]) > 255:
         raise SystemExit(f"sbx: uncertain guest status for {name}")

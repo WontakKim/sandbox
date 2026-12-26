@@ -1,0 +1,622 @@
+"""Opt-in network and consent checks through the checkout's interactive CLI and Apple Container."""
+
+import errno
+import http.server
+import json
+import os
+from pathlib import Path
+import pty
+import re
+import secrets
+import select
+import shlex
+import shutil
+import socket
+import stat
+import subprocess
+import sys
+import tempfile
+import termios
+import threading
+import time
+import tomllib
+import unittest
+from unittest.mock import patch
+
+import sbx
+from sbx.image.generations import current_image
+from sbx.session import persistent
+from sbx.settings import open_private_directory
+from sbx.state import read_state, state_lock, write_state
+
+
+ROOT = Path(__file__).resolve().parents[1]
+CLI = [sys.executable, "-I", "-B", Path(sys.executable).with_name("sbx")]
+INIT = "ghcr.io/apple/containerization/vminit:0.60.1"
+DEFAULTS = "trust_host_cas: false\nnetwork:\n  default: deny\n"
+LOOPBACK = "127.0.0.1"
+
+
+def run(*command, cwd=None, check=True):
+    return subprocess.run(command, cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True,
+                          text=True, timeout=30, check=check)
+
+
+def read_ubuntu_record():
+    # state_lock creates directories and lock files. Only open existing state in the caller's home.
+    with (open_private_directory(Path.home() / ".sandbox", check_entries=False) as root,
+          open_private_directory("state", root, check_entries=False) as state):
+        if stat.S_IMODE(os.fstat(state).st_mode) != 0o700:
+            raise PermissionError("expected private state with mode 0700")
+        record = read_state(state, "image-ubuntu")
+    if not record or set(record) != {"current"}:
+        raise RuntimeError("need a completed, managed sbx/ubuntu:latest build")
+    return record
+
+
+class Terminal:
+    def __init__(self, test, *args):
+        self.test = test
+        self.output = b""
+        self.master, slave = pty.openpty()
+        test.addCleanup(os.close, self.master)
+        try:
+            termios.tcsetwinsize(slave, (40, 160))
+            self.process = subprocess.Popen([*CLI, *map(str, args)], cwd=test.workspace, start_new_session=True,
+                                            stdin=slave, stdout=slave, stderr=slave)
+            test.addCleanup(self.close)
+        finally:
+            os.close(slave)
+
+    def read(self, deadline):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not select.select([self.master], [], [], remaining)[0]:
+            raise TimeoutError(f"no terminal response: {self.output[-400:]!r}")
+        try:
+            data = os.read(self.master, 65536)
+        except OSError as error:
+            if error.errno != errno.EIO:
+                raise
+            return False
+        self.output += data
+        return bool(data)
+
+    def expect(self, pattern, timeout=30):
+        deadline = time.monotonic() + timeout
+        while not (match := re.search(pattern, self.output)):
+            if not self.read(deadline):
+                self.test.fail(f"terminal closed before {pattern!r}: {self.output[-400:]!r}")
+        result = self.output[:match.end()]
+        self.output = self.output[match.end():]
+        return result.decode(errors="replace")
+
+    def send(self, line):
+        data = (line + "\n").encode()
+        self.test.assertEqual(os.write(self.master, data), len(data))
+
+    def finish(self, expected=None):
+        deadline = time.monotonic() + 45
+        while self.read(deadline):
+            pass
+        code = self.process.wait(timeout=5)
+        if expected is not None:
+            self.test.assertEqual(code, expected, self.output[-400:])
+        return code
+
+    def close(self):
+        if self.process.poll() is None:
+            try:
+                # A blank answer cancels either confirmation; a live shell then exits normally.
+                self.send("\nexit 0")
+                self.finish()
+            finally:
+                if self.process.poll() is None:
+                    self.process.terminate()
+                    try:
+                        self.process.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        self.process.kill()
+                        self.process.wait(timeout=5)
+                        raise
+
+    def reject(self, answer="", reason="cancelled"):
+        self.send(answer)
+        self.test.assertGreater(self.finish(), 0)
+        self.test.assertIn(reason.encode(), self.output)
+
+    def shell(self):
+        self.expect(rb"\$ ", timeout=60)
+        self.command('test "$(id -u)" -ne 0 && test "$PWD" = /workspace')
+        return self
+
+    def command(self, command):
+        # Neither terminal echo nor shell history contains the formatted status marker.
+        token = secrets.token_hex(12)
+        self.send(command + f"; printf '\\n<%s>:%s\\n' {token} \"$?\"")
+        output = self.expect(f"<{token}>:".encode() + rb"\d+\r*\n", timeout=15)
+        self.test.assertTrue(output.rstrip().endswith(f"<{token}>:0"), output[-400:])
+
+    def exit(self):
+        self.send("exit 0")
+        self.finish(0)
+
+
+class Endpoint(http.server.ThreadingHTTPServer):
+    def __init__(self):
+        super().__init__((LOOPBACK, 0), RequestHandler)
+        self.path, self.token = secrets.token_hex(12), secrets.token_hex(16)
+        self.accepts = 0
+
+    def get_request(self):
+        # Even a connection that never sends an HTTP request would violate a denial.
+        request = super().get_request()
+        self.accepts += 1
+        return request
+
+
+class RequestHandler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path != "/" + self.server.path:
+            self.send_error(404)
+            return
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(self.server.token.encode())
+
+    def log_message(self, *args):
+        pass
+
+
+# Send a unique greeting, then wait for EOF before returning the binary reply.
+SERVICE = r'''
+alarm 300;
+my ($port, $token) = @ARGV;
+my $server = IO::Socket::INET->new(LocalAddr=>"127.0.0.1", LocalPort=>$port, Listen=>4, ReuseAddr=>1) or die;
+while (my $client = $server->accept) {
+    $client->autoflush(1);
+    print $client $token;
+    my $data = do { local $/; <$client> };
+    print $client scalar reverse($data);
+}
+'''
+READY = r'''
+alarm 6;
+my ($port, $token) = @ARGV;
+my $client;
+until ($client = IO::Socket::INET->new(PeerAddr=>"127.0.0.1", PeerPort=>$port)) { select undef,undef,undef,0.05 }
+read($client, my $reply, length($token));
+die unless $reply eq $token;
+'''
+
+
+def free_port():
+    with socket.socket() as probe:
+        probe.bind((LOOPBACK, 0))
+        return probe.getsockname()[1]
+
+
+class NetworkIntegrationTests(unittest.TestCase):
+    def setUp(self):
+        self.assertEqual(os.getuid(), os.geteuid())
+        self.assertNotEqual(os.getuid(), 0, "run as a regular user")
+        self.assertTrue(Path(sbx.__file__).samefile(ROOT / "src/sbx/__init__.py"), "run through uv in this checkout")
+        self.assertTrue(CLI[-1].is_file() and sys.prefix != sys.base_prefix, "missing uv environment's sbx script")
+        container = shutil.which("container")
+        helper = shutil.which("sbx-network")
+        self.assertIsNotNone(container, "install Apple Container 1.8.0")
+        self.assertIsNotNone(helper, "build both network helpers from this checkout")
+        record = read_ubuntu_record()
+        root = Path(tempfile.mkdtemp(prefix="sbx-network-")).resolve()
+        self.keep = False
+        self.addCleanup(self.remove_directory, root)
+        self.home, self.workspace, tools = root / "home", root / "workspace", root / "bin"
+        for directory in (self.home, self.workspace, tools):
+            directory.mkdir(mode=0o700)
+        self.enterContext(patch.dict(os.environ, clear=True, HOME=str(self.home), CFFIXED_USER_HOME=str(self.home),
+                                     PATH=f"{tools}:/usr/bin:/bin", TMPDIR=str(root), NO_COLOR="1"))
+        self.container = Path(container).resolve(strict=True)
+        self.prepare_tools(tools, Path(helper).resolve(strict=True))
+        self.assertTrue(run(self.container, "--version").stdout.startswith("container CLI version 1.8.0 "))
+        status = json.loads(run(self.container, "system", "status", "--format", "json").stdout)
+        self.assertEqual(status["status"], "running", "start Apple Container before testing")
+        self.assertTrue((Path(status["paths"]["appRoot"]) / "kernels/default.kernel-arm64").is_file())
+        properties = tomllib.loads(run(self.container, "system", "property", "list").stdout)
+        self.assertEqual(properties["vminit"]["image"], INIT)
+        run(self.container, "image", "inspect", INIT)
+        with state_lock("images") as state:
+            write_state(state, "image-ubuntu", record)
+            self.generation = current_image(self.container, state, "ubuntu")
+            self.assertIsNotNone(self.generation)
+        self.config = self.home / ".sandbox/config.yaml"
+        self.config.touch(mode=0o600)
+        self.config.write_text(DEFAULTS)
+        self.state = self.home / ".sandbox/state"
+        self.before = {row["id"] for row in self.inventory()}
+        self.first, self.second = self.endpoint(), self.endpoint()
+        self.token = secrets.token_hex(16)
+        self.disk = None
+        self.addCleanup(self.remove_disk)
+
+    def prepare_tools(self, tools, helper):
+        guest = helper.with_name("sbx-network-guest")
+        self.assertTrue(guest.is_file() and os.access(guest, os.X_OK), "build sbx-network-guest beside sbx-network")
+        (tools / "sbx-network").symlink_to(helper)
+        # A disappearing prerequisite must not turn a launch or cleanup into system setup.
+        guard = tools / "container"
+        guard.write_text(f'''#!/bin/sh
+case "$1:$2" in
+    system:status|image:inspect|image:list) ;;
+    list:*|inspect:*|create:*|start:*|exec:*|stop:*|delete:*) ;;
+    *) exit 1 ;;
+esac
+exec {shlex.quote(str(self.container))} "$@"
+''')
+        guard.chmod(0o700)
+
+    def inventory(self):
+        return json.loads(run(self.container, "list", "--all", "--format", "json").stdout)
+
+    def workspace_ids(self):
+        return [row["id"] for row in self.inventory() if any(
+            mount.get("source") == str(self.workspace) for mount in row["configuration"]["mounts"])]
+
+    def target(self):
+        key, project = persistent.project_identity("ubuntu", self.workspace, True)
+        # Observe only stable CLI boundaries, including prompts where a lock regression could hang the runner.
+        with open_private_directory(self.state, check_entries=False) as state:
+            record = persistent.read_project(state, key)
+            if record is None:
+                return None
+            instance = record["instance"]
+            name = instance["id"]
+            self.assertRegex(name, r"^sbx-p-[0-9a-f]{32}$")
+            self.assertFalse(name in self.before, "refusing a pre-existing ID")
+            self.assertEqual(instance["project"], project)
+            self.assertEqual(instance["generation"], self.generation)
+            self.assertFalse(instance.get("shares"))
+            self.assertIsNone(instance["trust"])
+            self.assertIsNone(record["intent"])
+            identity = self.workspace.lstat()
+            self.assertEqual((instance["device"], instance["inode"]), (identity.st_dev, identity.st_ino))
+            status = persistent.inspect(self.container, instance, for_launch=True)
+            if self.disk is None:
+                self.disk = name
+            self.assertEqual(name, self.disk)
+            return status, len(record["sessions"]), record["run_id"]
+
+    def verify(self, count):
+        status = "running" if count else "stopped"
+        actual, sessions, run_id = self.target()
+        self.assertEqual((actual, sessions), (status, count))
+        listing = run(*CLI, "ls", cwd=self.workspace).stdout.split(maxsplit=6)
+        self.assertEqual(listing[:6], [self.disk, "ubuntu", "off", "rw", status, str(count)])
+        if not count:
+            self.assertFalse(list(self.state.glob("*.lease")))
+        return run_id
+
+    def remove_directory(self, root):
+        if self.keep:
+            self.fail(f"cleanup not confirmed; retained test home and workspace in {root}")
+        shutil.rmtree(root)
+
+    def remove_disk(self):
+        self.keep = True
+        target = self.target()
+        if target:
+            if target[:2] == ("running", 0):
+                run(*CLI, "stop", self.disk, cwd=self.workspace)
+                target = self.target()
+            self.assertEqual(target[:2], ("stopped", 0))
+            delete = Terminal(self, "rm", self.disk)
+            prompt = delete.expect(f"Type {self.disk} to confirm:".encode())
+            self.assertIn("permanently deletes the guest disk", prompt.lower())
+            self.assertEqual(self.target(), target)
+            delete.send(self.disk)
+            delete.finish(0)
+        self.assertFalse(self.workspace_ids())
+        self.assertFalse(list(self.state.glob("project-*.json")))
+        self.assertFalse(list(self.state.glob("*.lease")))
+        self.keep = False
+
+    def endpoint(self):
+        server = self.enterContext(Endpoint())
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+        return server
+
+    def reverse(self, shell, server, allowed, host="host.sbx"):
+        accepts = server.accepts
+        url = f"http://{host}:{server.server_port}/{server.path}"
+        fetch = f"curl -q -4 -fsS --noproxy '*' --max-time 3 {url}"
+        if allowed:
+            shell.command(f'body=$({fetch}) && test "$body" = {server.token}')
+            self.assertGreater(server.accepts, accepts, url)
+        else:
+            shell.command(f"connections=$({fetch} -o /dev/null -w '%{{num_connects}}' 2>/dev/null); "
+                          'status=$?; test "$connections" = 0 && [[ $status = 7 || $status = 28 ]]')
+            self.assertEqual(server.accepts, accepts, url)
+
+    def listen(self, shell, port):
+        args = f"{port} {self.token}-{port}"
+        service = f"perl -MIO::Socket::INET -e {shlex.quote(SERVICE)} {args}"
+        shell.command(f"{service} </dev/null >/dev/null 2>&1 & service=$!; "
+                      f"perl -MIO::Socket::INET -e {shlex.quote(READY)} {args}")
+
+    def listeners(self, port):
+        info = run("/usr/sbin/lsof", "-nP", "-a", f"-iTCP:{port}", "-sTCP:LISTEN", "-Fn", check=False)
+        self.assertIn(info.returncode, (0, 1))
+        self.assertFalse(info.stderr)
+        return {line[1:] for line in info.stdout.splitlines() if line.startswith("n")}
+
+    def forwarded(self, port):
+        deadline = time.monotonic() + 10
+        while not (listeners := self.listeners(port)):
+            if time.monotonic() >= deadline:
+                self.fail(f"no Mac listener on port {port}")
+            time.sleep(0.05)
+        self.assertEqual(listeners, {f"{LOOPBACK}:{port}"})
+        with socket.create_connection((LOOPBACK, port), timeout=6) as client, client.makefile("rb") as reply:
+            greeting = f"{self.token}-{port}".encode()
+            self.assertEqual(reply.read(len(greeting)), greeting)
+            data = secrets.token_bytes(65536)
+            client.sendall(data)
+            client.shutdown(socket.SHUT_WR)
+            self.assertTrue(reply.read(len(data) + 1) == data[::-1], "binary reply after EOF did not match")
+
+    def closed(self, port, *, guest_listening=False):
+        # A new guest listener may not have reached the asynchronous monitor yet.
+        deadline = time.monotonic() + (2 if guest_listening else 0)
+        while True:
+            self.assertFalse(self.listeners(port))
+            with socket.socket() as probe:
+                probe.settimeout(3)
+                self.assertEqual(probe.connect_ex((LOOPBACK, port)), errno.ECONNREFUSED)
+            if time.monotonic() >= deadline:
+                return
+            time.sleep(0.1)
+
+    def changed(self, count, *args, changes=()):
+        terminal = Terminal(self, *args)
+        prompt = terminal.expect(rb"Choice \[3\]:")
+        self.assertIn(self.disk, prompt)
+        self.assertIn(f"Active sessions: {count}", prompt)
+        for text in ("1. Restart sandbox", "2. Continue with current settings", "3. Cancel", *changes):
+            self.assertIn(text, prompt)
+        return terminal
+
+    def warning(self, terminal, count, question):
+        prompt = terminal.expect(re.escape(question.encode()))
+        for text in (f"Active sessions: {count}", "end all sessions", "background processes",
+                     "unsaved work", "keep the guest disk"):
+            self.assertIn(text, prompt)
+        return prompt
+
+    def force_stop(self, count):
+        terminal = Terminal(self, "stop", self.disk, "--force")
+        self.warning(terminal, count, f"Type {self.disk} to confirm:")
+        return terminal
+
+    def approval(self, terminal, forward, reverse, *, restart=False):
+        if restart:
+            terminal.send("1")
+            prompt = self.warning(terminal, 1, "Restart sandbox and grant this access until the VM stops? [y/N]")
+        else:
+            prompt = terminal.expect(rb"Allow this access until the VM stops\? \[y/N\]")
+        self.assertIn(".sbx/config.yml", prompt)
+        if forward:
+            self.assertIn(f"Forward TCP {forward}:", prompt)
+        else:
+            self.assertNotIn("Forward TCP", prompt)
+        self.assertIn("any guest process can reach Mac 127.0.0.1", prompt)
+        ports = re.search(r"Reverse TCP ([\d, ]+):", prompt)
+        self.assertIsNotNone(ports)
+        self.assertCountEqual(map(int, ports[1].split(",")), reverse)
+        return terminal
+
+    def test_ephemeral_reverse_under_default_deny(self):
+        shell = Terminal(self, "-e", "-r", self.first.server_port).shell()
+        name, = self.workspace_ids()
+        self.assertFalse(name in self.before)
+        shell.command("getent ahostsv4 host.sbx | grep -q '^192[.]168[.]127[.]1 '")
+        self.reverse(shell, self.first, True)
+        self.reverse(shell, self.second, False)
+        self.reverse(shell, self.second, False, "192.168.127.1")
+        self.reverse(shell, self.first, False, LOOPBACK)
+        shell.exit()
+        self.assertFalse(self.workspace_ids())
+
+    def test_join_and_restart_with_two_sessions(self):
+        port = free_port()
+        first = Terminal(self, "-f", port, "-r", self.first.server_port).shell()
+        original = self.verify(1)
+        first.command(f"printf %s {self.token} > ~/saved && cp /proc/sys/kernel/random/boot_id ~/boot")
+        self.reverse(first, self.first, True)
+        self.closed(port)
+        peer = Terminal(self).shell()
+        self.assertEqual(self.verify(2), original)
+        peer.command("cmp ~/boot /proc/sys/kernel/random/boot_id")
+        self.reverse(peer, self.first, True)
+        self.listen(peer, port)
+        self.forwarded(port)
+        first.exit()
+        self.assertEqual(self.verify(1), original)
+        self.forwarded(port)
+        self.reverse(peer, self.first, True)
+
+        args = ("-r", self.second.server_port)
+        changes = (f"-Forward TCP {port}", f"+Reverse TCP {self.second.server_port}")
+        self.changed(1, *args, changes=changes).reject()
+        self.assertEqual(self.verify(1), original)
+        decline = self.changed(1, *args)
+        decline.send("1")
+        question = "Restart sandbox and apply changes? [y/N]"
+        self.warning(decline, 1, question)
+        decline.reject()
+        self.assertEqual(self.verify(1), original)
+        self.reverse(peer, self.first, True)
+        self.reverse(peer, self.second, False)
+        self.forwarded(port)
+        ongoing = self.changed(1, *args)
+        ongoing.send("2")
+        ongoing.shell()
+        self.assertEqual(self.verify(2), original)
+        self.reverse(ongoing, self.first, True)
+        self.reverse(ongoing, self.second, False)
+
+        restart = self.changed(2, *args)
+        restart.send("1")
+        self.warning(restart, 2, question)
+        self.assertEqual(self.verify(2), original)
+        peer.command('kill -0 "$service"')
+        ongoing.command("true")
+        restart.send("y")
+        restart.shell()
+        peer.finish()
+        ongoing.finish()
+        self.assertNotEqual(self.verify(1), original)
+        restart.command(f'test "$(< ~/saved)" = {self.token}')
+        restart.command('read -r previous < ~/boot && read -r current < /proc/sys/kernel/random/boot_id && '
+                        'test -n "$previous" && test -n "$current" && test "$previous" != "$current"')
+        restart.command(f"curl -q --noproxy '*' --max-time 3 http://127.0.0.1:{port}/; test $? = 7")
+        self.listen(restart, port)
+        self.reverse(restart, self.first, False)
+        self.reverse(restart, self.second, True)
+        self.closed(port, guest_listening=True)
+        restart.exit()
+        self.verify(0)
+
+    def test_force_stop_keeps_disk_and_last_exit_releases_forward(self):
+        first = Terminal(self, "-r", self.first.server_port).shell()
+        first.command(f"printf %s {self.token} > ~/saved")
+        original = self.verify(1)
+        pending = self.force_stop(1)
+        peer = Terminal(self).shell()
+        self.assertEqual(self.verify(2), original)
+        pending.reject(self.disk, "sandbox changed during confirmation")
+        self.assertEqual(self.verify(2), original)
+        self.reverse(peer, self.first, True)
+        refused = run(*CLI, "stop", self.disk, cwd=self.workspace, check=False)
+        self.assertGreater(refused.returncode, 0)
+        self.assertIn("active sessions", refused.stderr)
+        self.assertIn("--force", refused.stderr)
+        self.force_stop(2).reject(self.disk[:-1])
+        self.assertEqual(self.verify(2), original)
+        first.command("true")
+        peer.command("true")
+        stop = self.force_stop(2)
+        self.assertEqual(self.verify(2), original)
+        stop.send(self.disk)
+        stop.finish(0)
+        first.finish()
+        peer.finish()
+        self.verify(0)
+
+        port = free_port()
+        last = Terminal(self, "-r", self.first.server_port, "-f", port).shell()
+        self.verify(1)
+        last.command(f'test "$(< ~/saved)" = {self.token}')
+        self.reverse(last, self.first, True)
+        self.listen(last, port)
+        self.forwarded(port)
+        last.exit()
+        self.verify(0)
+        self.closed(port)
+
+    def test_project_approval_and_guest_edits(self):
+        default = self.endpoint()
+        port = free_port()
+        ports = [self.first.server_port, self.second.server_port]
+        host = DEFAULTS + f"  reverse: [{default.server_port}]\n"
+        self.config.write_text(host)
+        project = self.workspace / ".sbx/config.yml"
+        project.parent.mkdir()
+        initial = f"network:\n  forward: [{port}]\n  reverse: {ports[:1]}\n"
+        expanded = f"network:\n  forward: [{port}]\n  reverse: {ports}\n"
+        project.write_text(initial)
+        refused = run(*CLI, cwd=self.workspace, check=False)
+        self.assertGreater(refused.returncode, 0)
+        self.assertIn("require approval in a terminal", refused.stderr)
+        self.approval(Terminal(self), port, ports[:1]).reject()
+        self.assertIsNone(self.target())
+        self.assertFalse(self.workspace_ids())
+
+        start = self.approval(Terminal(self), port, ports[:1])
+        start.send("y")
+        start.shell()
+        original = self.verify(1)
+        self.listen(start, port)
+        self.forwarded(port)
+        self.reverse(start, self.first, True)
+        self.reverse(start, self.second, False)
+        self.reverse(start, default, False)
+        peer = Terminal(self).shell()
+        self.assertEqual(self.verify(2), original)
+        self.reverse(peer, self.first, True)
+        peer.exit()
+
+        def edit(text):
+            start.command(f"printf %s {shlex.quote(text)} > .sbx/config.yml")
+            self.assertEqual(project.read_text(), text)
+
+        edit(expanded)
+        self.reverse(start, self.second, False)
+        refused = run(*CLI, cwd=self.workspace, check=False)
+        self.assertGreater(refused.returncode, 0)
+        self.assertIn("network policy changed", refused.stderr)
+        ongoing = self.changed(1)
+        ongoing.send("2")
+        ongoing.shell()
+        self.assertEqual(self.verify(2), original)
+        self.reverse(ongoing, self.first, True)
+        self.reverse(ongoing, self.second, False)
+        self.reverse(start, self.second, False)
+        ongoing.exit()
+        stale = self.approval(self.changed(1), port, ports, restart=True)
+        edit(initial)
+        stale.reject("y", "settings changed during launch")
+        self.assertEqual(self.verify(1), original)
+        self.reverse(start, self.first, True)
+        self.reverse(start, self.second, False)
+        self.forwarded(port)
+
+        edit(expanded)
+        restart = self.approval(self.changed(1), port, ports, restart=True)
+        self.assertEqual(self.verify(1), original)
+        restart.send("y")
+        restart.shell()
+        start.finish()
+        current = self.verify(1)
+        self.assertNotEqual(current, original)
+        self.reverse(restart, self.first, True)
+        self.reverse(restart, self.second, True)
+        self.reverse(restart, default, False)
+        self.listen(restart, port)
+        self.forwarded(port)
+        self.config.write_text(host + "  rules:\n    - deny: '192.0.2.10'\n")
+        self.changed(1, changes=("+Outbound: deny 192.0.2.10",)).reject()
+        self.assertEqual(self.verify(1), current)
+        self.reverse(restart, self.second, True)
+        override = free_port()
+        restart.exit()
+        self.verify(0)
+        self.closed(port)
+        self.approval(Terminal(self), port, ports).reject()
+        self.verify(0)
+
+        shell = Terminal(self, "-r", self.second.server_port, "-f", override).shell()
+        self.verify(1)
+        self.reverse(shell, self.first, False)
+        self.reverse(shell, self.second, True)
+        self.reverse(shell, default, False)
+        self.listen(shell, port)
+        self.listen(shell, override)
+        self.forwarded(override)
+        self.closed(port, guest_listening=True)
+        shell.exit()
+        self.verify(0)
+        self.closed(override)
+        self.approval(Terminal(self, "-e", "-f", override), None, ports).reject()
+        self.verify(0)
+        self.assertEqual(self.workspace_ids(), [self.disk])

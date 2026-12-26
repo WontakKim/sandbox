@@ -11,6 +11,7 @@ const (
 	MTU        = 1500
 	GuestMAC   = "\x02\x00\x00\x00\x00\x02"
 	GatewayMAC = "\x02\x00\x00\x00\x00\x01"
+	HostsReady = "host.sbx ready!\n"
 )
 
 var (

@@ -12,6 +12,7 @@ import (
 type egressPolicy struct {
 	allowByDefault bool
 	rules          map[[4]byte]bool
+	reverse        map[uint16]bool
 }
 
 func (policy *egressPolicy) allows(destination [4]byte) bool {
@@ -61,8 +62,20 @@ func readPolicy(input io.Reader) (*egressPolicy, error) {
 			if err := policy.readRules(decoder); err != nil {
 				return nil, err
 			}
+		case "reverse":
+			var ports []uint16
+			if policy.reverse != nil || decoder.Decode(&ports) != nil || ports == nil {
+				return nil, errors.New("expected one reverse array of integer TCP ports")
+			}
+			policy.reverse = make(map[uint16]bool)
+			for _, port := range ports {
+				if port < 1024 || policy.reverse[port] {
+					return nil, errors.New("expected unique reverse TCP ports from 1024 to 65535")
+				}
+				policy.reverse[port] = true
+			}
 		default:
-			return nil, errors.New("unknown policy field; expected default and rules")
+			return nil, errors.New("unknown policy field; expected default, rules and optional reverse")
 		}
 	}
 	if !consumeDelimiter(decoder, '}') || defaultAction == "" || policy.rules == nil {
