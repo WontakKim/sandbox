@@ -1,5 +1,4 @@
 from collections.abc import Callable
-from functools import partial
 import os
 from pathlib import Path
 from typing import Never
@@ -10,7 +9,7 @@ from ..image.selection import missing_build
 from ..runtime.container import container_executable, prepare_runtime
 from ..runtime.git import capture_git_user
 from ..runtime.process import install_signal_handlers, validate_environment
-from ..settings import BUILTIN_IMAGES, NetworkRequest, load_defaults
+from ..settings import BUILTIN_IMAGES, NetworkRequest, load_defaults, load_project_ports
 from ..state import state_lock
 from . import ephemeral, persistent
 from .verification import recheck_workspace, resolve_workspace
@@ -43,16 +42,20 @@ def launch(
 ) -> int:
     workspace, identity = resolve_workspace(directory, on_error)
 
-    def capture_settings() -> tuple[dict, NetworkRequest]:
-        config = get_defaults(use_config, on_error)
-        return config, NetworkRequest(config.get("network"), forward, reverse)
+    def get_project_ports() -> dict:
+        try:
+            return load_project_ports(workspace, identity) if use_config else {}
+        except OSError:
+            on_error("cannot read .sbx/config.yml; check permissions and remove symbolic links")
+        except ValueError as error:
+            on_error(f"cannot load .sbx/config.yml: {error}")
 
-    def recheck_settings() -> None:
-        current, network = capture_settings()
-        if current != original or network.snapshot() != request.snapshot():
-            raise SystemExit("sbx: settings changed during confirmation; review the changes and retry")
+    def recheck_settings(*, check_host: bool = True) -> None:
+        if get_project_ports() != request.project or (check_host and get_defaults(use_config, on_error) != original):
+            raise SystemExit("sbx: settings changed during launch; review the changes and retry")
 
-    original, request = capture_settings()
+    original = get_defaults(use_config, on_error)
+    request = NetworkRequest(original.get("network"), forward, reverse, get_project_ports())
     defaults = {**original, "env": dict(original.get("env", {}))}
     try:
         policy = request.gateway_policy()
@@ -92,8 +95,16 @@ def launch(
         on_error(f"cannot load host CAs: {error}")
     defaults["git_user"] = capture_git_user(defaults.get("git", {}), use_config=use_config)
     prepare_container(container)
-    checked_workspace = partial(recheck_workspace, directory, workspace, identity, on_error)
+
+    def checked_workspace() -> Path:
+        current = recheck_workspace(directory, workspace, identity, on_error)
+        recheck_settings(check_host=bool(request.project))
+        return current
+
     if is_ephemeral:
+        if grants := request.project_grants():
+            persistent.confirm_project_start(workspace, grants)
+            recheck_settings()
         return ephemeral.launch(
             container, image, host_cas, checked_workspace, request.snapshot()["effective"], policy, on_error,
             defaults=defaults, use_config=use_config,

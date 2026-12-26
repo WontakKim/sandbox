@@ -1,6 +1,6 @@
 from collections.abc import Iterator
 from contextlib import contextmanager, ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from ipaddress import IPv4Address
 import json
 import os
@@ -140,35 +140,52 @@ class NetworkRequest:
     source: dict | None
     forward: list[int]
     reverse: list[int]
+    project: dict = field(default_factory=dict)
 
     def snapshot(self, running: dict | None = None) -> dict:
         source = self.source or parse_network({})
-        inherited = running["effective"] if running else source
+        inherited = running["effective"] if running else {**source, **self.project}
         effective = {
             **source,
             "forward": sorted(set(self.forward)) if self.forward else inherited["forward"],
             "reverse": sorted(set(self.reverse)) if self.reverse else inherited["reverse"],
         }
-        return {"source": self.source, "effective": effective}
+        snapshot = {"source": self.source, "effective": effective}
+        if self.project:
+            snapshot["project"] = self.project
+        return snapshot
+
+    def project_grants(self) -> dict[str, list[int]]:
+        grants = {}
+        for direction, override in (("forward", self.forward), ("reverse", self.reverse)):
+            if override or direction not in self.project:
+                continue
+            authorized = self.source[direction] if self.source else []
+            extra = sorted(set(self.project[direction]).difference(authorized))
+            if extra:
+                grants[direction] = extra
+        return grants
 
     def gateway_policy(self) -> bytes | None:
-        if self.source is None and not self.reverse:
+        effective = self.snapshot()["effective"]
+        if self.source is None and not effective["reverse"]:
             return None
-        return encode_network_policy(self.snapshot()["effective"])
+        return encode_network_policy(effective)
 
 
 def is_network_snapshot(snapshot: object) -> bool:
-    if not isinstance(snapshot, dict) or snapshot.keys() != {"source", "effective"}:
+    if not isinstance(snapshot, dict) or not {"source", "effective"} <= snapshot.keys():
         return False
     source, effective = snapshot["source"], snapshot["effective"]
     try:
+        project = validate_project_ports(snapshot.get("project", {}))
         if source is not None and parse_network(source) != source:
             return False
         if parse_network(effective) != effective:
             return False
     except ValueError:
         return False
-    return NetworkRequest(source, effective["forward"], effective["reverse"]).snapshot() == snapshot
+    return NetworkRequest(source, effective["forward"], effective["reverse"], project).snapshot() == snapshot
 
 
 def parse_environment(entries: object) -> dict[str, str | None]:
@@ -187,14 +204,64 @@ def parse_environment(entries: object) -> dict[str, str | None]:
     return environment
 
 
+def parse_yaml(data: bytes) -> object:
+    try:
+        return yaml.load(data.decode("utf-8"), Loader=ConfigLoader)
+    except (yaml.YAMLError, ValueError, OverflowError, RecursionError):
+        raise ValueError("expected valid UTF-8 YAML with unique string keys and no tags or aliases") from None
+
+
+def parse_project_ports(data: bytes) -> dict:
+    config = parse_yaml(data)
+    if not isinstance(config, dict) or config.keys() - {"network"}:
+        raise ValueError("expected a mapping with only network")
+    return validate_project_ports(config.get("network", {}))
+
+
+def validate_project_ports(ports: object) -> dict:
+    if not isinstance(ports, dict) or ports.keys() - {"forward", "reverse"}:
+        raise ValueError("expected a network mapping with only forward and reverse")
+    network = parse_network(ports)
+    return {direction: network[direction] for direction in ports}
+
+
+def load_project_ports(workspace: Path, identity: os.stat_result) -> dict:
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    with ExitStack() as stack:
+        root = os.open(workspace, flags)
+        stack.callback(os.close, root)
+        if not os.path.samestat(os.fstat(root), identity):
+            raise ValueError("workspace changed during capture; retry")
+        try:
+            directory = os.open(".sbx", flags, dir_fd=root)
+            stack.callback(os.close, directory)
+            info = os.stat("config.yml", dir_fd=directory, follow_symlinks=False)
+        except FileNotFoundError:
+            return {}
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError("expected a regular file without links")
+        fd = os.open("config.yml", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        with os.fdopen(fd, "rb") as file:
+            if get_file_version(os.fstat(fd)) != get_file_version(info):
+                raise ValueError("file changed during capture; retry")
+            data = file.read(MAX_CONFIG_BYTES + 1)
+            if len(data) > MAX_CONFIG_BYTES:
+                raise ValueError("file exceeds 64 KiB")
+            if len(data) != info.st_size:
+                raise ValueError("incomplete file; retry")
+            ports = parse_project_ports(data)
+        current = os.stat("config.yml", dir_fd=directory, follow_symlinks=False)
+        parent = os.stat(".sbx", dir_fd=root, follow_symlinks=False)
+        if get_file_version(current) != get_file_version(info) or not os.path.samestat(parent, os.fstat(directory)):
+            raise ValueError("file changed during capture; retry")
+        return ports
+
+
 def parse_defaults(data: bytes) -> dict:
     # Share capture uses the private file and directory checks in this module.
     from .session.shares import validate_share_settings
 
-    try:
-        defaults = yaml.load(data.decode("utf-8"), Loader=ConfigLoader)
-    except (yaml.YAMLError, ValueError, OverflowError, RecursionError):
-        raise ValueError("expected valid UTF-8 YAML with unique string keys and no tags or aliases") from None
+    defaults = parse_yaml(data)
     fields = ("default_image", "trust_host_cas", "network", "env", "git", "ssh", "claude", "codex")
     if not isinstance(defaults, dict) or defaults.keys() - set(fields):
         raise ValueError(f"expected a mapping with only {', '.join(fields)}")

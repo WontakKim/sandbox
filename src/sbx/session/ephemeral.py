@@ -60,6 +60,7 @@ def launch(
             if shares.forward_agent:
                 check_shares()
                 instance.prepare_ssh_agent(container)
+            checked_workspace()
             progress.operation("Network  gateway", "Starting", "Ready")
             helper = start_network(network, container, instance.name, policy=policy)
             check_admission("running")

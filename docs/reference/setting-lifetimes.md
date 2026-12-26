@@ -29,13 +29,13 @@ For example, adding `MODE=debug` to `env` applies to a second shell you open in 
 
 All sessions share one gateway and the same [forward and reverse ports](configuration.md#tcp-ports). Forward monitoring and reverse access belong to the running VM, not to the terminal that requested them. Network settings don't apply to image builds.
 
-**Joining and restarting use different defaults.** When you join, omitting `-f` or `-r` inherits the running ports for that direction. The launch receipt on a terminal shows the ports in effect. When you restart, `sbx` uses the current configuration and flags. Repeat every command-line port you still need.
+**Joining and restarting use different defaults.** When you join, omitting `-f` or `-r` inherits the running ports for that direction. Joining doesn't require another port approval. The launch receipt on a terminal shows the ports in effect. When you restart, `sbx` uses the current flags, [project port requests](configuration.md#project-port-requests), and Mac defaults, in that order for each direction. Repeat every command-line port you still need.
 
 For example, with no configured ports, `sbx -f 3000` followed by `sbx` in a second terminal shares port `3000`. If you then run `sbx -r 8080`, a restart adds reverse access to `8080` but drops forwarding for `3000`. To request both on restart, use `sbx -f 3000 -r 8080`.
 
 ### Review a network change
 
-When you request different ports or change configured ports or [outbound rules](configuration.md#outbound-network-rules), `sbx` shows the active session count and compares the running settings (`-`) with a fresh start (`+`). It also reports changes to configured lists that flags override, even when effective access would stay the same. Reordering rules counts as a change.
+When you request different ports or change configured ports or [outbound rules](configuration.md#outbound-network-rules), `sbx` shows the active session count and compares the running settings (`-`) with a fresh start (`+`). It also reports changes to Mac and project lists that flags override, even when effective access would stay the same. Reordering rules counts as a change.
 
 **Current access remains in effect until the VM stops**, even if the new settings would restrict it. **Restarting ends all sessions and background processes.** Save your work first; you can lose unsaved changes.
 
@@ -43,7 +43,7 @@ With standard input and standard error on a terminal, choose:
 
 - **Cancel** (default): Leave the VM alone and exit without opening a session.
 - **Continue with current settings**: Join with all the running ports and outbound rules. `sbx` doesn't apply or queue your request.
-- **Restart sandbox and apply changes**: Check the disk ID, image, workspace, and session count. Answer `y` at the separate `[y/N]` prompt to stop the VM and open only the requested session on the same disk. A restart doesn't restore previous sessions, even if the new launch fails.
+- **Restart sandbox and apply changes**: Check the disk ID, image, workspace, session count, and any additional project port requests. Answering `y` at the separate `[y/N]` prompt **also grants the displayed access** for the new VM run. `sbx` stops the VM and opens only the requested session on the same disk. A restart doesn't restore previous sessions, even if the new launch fails.
 
 Without a terminal, a mismatch fails instead of choosing for you. If the VM, sessions, or settings change during confirmation, review `sbx ls` and retry. You can't use either choice to bypass [disk checks](#retained-disk) or join a VM started by an older launcher without a full network record.
 

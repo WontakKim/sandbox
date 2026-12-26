@@ -86,6 +86,8 @@ Choose an existing project without secrets, and replace `~/Projects/example` bel
 
 Before launching, review [what the guest can access](docs/explanations/host-access.md). Even without a configuration file, the guest can read selected host files, may see your Git name and email, and can trust eligible Mac root certificates for TLS connections.
 
+**Check [project port requests](docs/reference/configuration.md#project-port-requests) before approving them.** The guest can edit `.sbx/config.yml`. Extra ports require approval in a Mac terminal each time the VM starts. Press Enter at `[y/N]` to cancel.
+
 If you're upgrading from an earlier version, [migrate any TOML defaults](docs/reference/configuration.md#migrate-from-toml) and [check your retained disks](docs/how-tos/manage-disks.md#replace-a-disk-safely) before starting a session.
 
 1. **On the Mac**, open an Ubuntu shell. The first launch may start Container services, install a kernel, and build images; [session network rules](docs/reference/configuration.md#outbound-network-rules) don't restrict image builds.
@@ -211,7 +213,7 @@ Expect your test server's response. `Allowed` means the gateway permits the conn
 
 ### Choose ports for a VM
 
-Use TCP ports `1024`–`65535`. You can combine and repeat the flags, for example `sbx -e -f 3000 -f 5173 -r 8080`. Specifying ports in one direction replaces its entire [configured list](docs/reference/configuration.md#tcp-ports) without changing the other direction.
+Use TCP ports `1024`–`65535`. You can combine and repeat the flags, for example `sbx -e -f 3000 -f 5173 -r 8080`. At VM start, flags for one direction replace its entire [configured list](docs/reference/configuration.md#tcp-ports) without changing the other direction. A list in `.sbx/config.yml` takes precedence over the Mac default for that direction, even if the list is empty.
 
 **All sessions share these settings until the VM stops.** A new terminal inherits running ports for directions it omits. Exiting the terminal that requested the ports doesn't revoke access while the VM keeps running.
 

@@ -1,6 +1,6 @@
 # Local configuration
 
-Create `~/.sandbox/config.yaml` on your Mac to set defaults for **all projects** (`sbx` doesn't support per-project configuration). The file is optional, but omitting it still enables some default host access. Before changing settings for a running project, check [what the guest can access](../explanations/host-access.md) and [when changes take effect](setting-lifetimes.md).
+Create `~/.sandbox/config.yaml` on your Mac to set defaults for **all projects**. The file is optional, but omitting it still enables some default host access. A workspace can also [request TCP ports](#project-port-requests), not change your other defaults. Before changing settings for a running project, check [what the guest can access](../explanations/host-access.md) and [when changes take effect](setting-lifetimes.md).
 
 **Homebrew v0.1.2 ignores this file, including its network restrictions.** Use the [current `sbx` checkout or a local Homebrew build](../how-tos/install.md) for these settings.
 
@@ -45,7 +45,7 @@ trust_host_cas: true
 With these settings, `sbx .` opens Codex on a persistent disk and `sbx -e .` opens Codex in a fresh VM. Passing an image name on the command line overrides `default_image`: for example, `sbx ubuntu .` opens Bash. For a [custom image](../how-tos/build-an-image.md), specify its local name and build it before first use.
 
 - Both launch and build commands validate `config.yaml` even when you pass an explicit image name. `sbx build IMAGE` always builds the image you name, and it doesn't import session variables, Git identity, or shared Mac home files.
-- **`--no-config` skips configured network restrictions too.** For a single launch or build, it bypasses both configuration files, shared Mac home files, Git defaults, and host CA import. A persistent launch with `--no-config` selects a separate disk, while `/workspace` remains writable and [built-in network exclusions](#built-in-exclusions) still apply.
+- **`--no-config` skips configured network restrictions too.** It bypasses Mac and project configuration, shared Mac home files, Git defaults, and host CA import. A persistent launch with `--no-config` selects a separate disk, while `/workspace` remains writable and [built-in network exclusions](#built-in-exclusions) still apply.
 - Help, inventory, and disk-management commands don't require valid launch defaults, though `sbx ls` can report `stale-trust` if it can't verify current trust settings.
 
 ## SSH and tool sharing
@@ -145,7 +145,7 @@ When `sbx` injects Git defaults, it writes them to a temporary file in the guest
 
 ## TCP ports
 
-**These defaults apply to every project that uses your config, including disposable VMs.** Prefer launch flags for one-off access. Each direction is independent of [outbound rules](#outbound-network-rules), even with `network.default: deny`.
+**Ports in `~/.sandbox/config.yaml` are authorized for every project that uses your config, including disposable VMs.** Prefer launch flags for one-off access. Each direction is independent of [outbound rules](#outbound-network-rules), even with `network.default: deny`.
 
 - [`network.forward`](../../README.md#reach-a-development-server-from-your-mac) lets any local Mac client reach a listening guest service on the same port through Mac `127.0.0.1`. Any process in the VM can serve it.
 - [`network.reverse`](../../README.md#reach-a-mac-service-from-the-guest) lets any guest process reach the same port on Mac `127.0.0.1` through `host.sbx`. Don't expose services that trust all local clients unless you intend to extend that trust to the guest.
@@ -158,7 +158,23 @@ network:
   reverse: [8080]
 ```
 
-With these settings, starting a VM with `sbx -f 4000 -f 4001` forwards only `4000` and `4001` and retains reverse access to `8080`. `--forward` (`-f`) and `--reverse` (`-r`) each replace the entire list for their direction. `--no-config` skips both configured lists and configured outbound restrictions, not explicit flags. When joining a running VM, [omitted directions inherit its settings](setting-lifetimes.md#running-vm).
+At VM start, `sbx` chooses **one complete list per direction**: `--forward` (`-f`) or `--reverse` (`-r`) flags first, then the project list if present, then the Mac list. With the Mac settings above and no project file, `sbx -f 4000 -f 4001` forwards only `4000` and `4001` and retains reverse access to `8080`. When joining a running VM, [omitted directions inherit its settings](setting-lifetimes.md#running-vm).
+
+### Project port requests
+
+**The guest and other contributors can change this file.** Check the workspace, direction, and ports in the Mac terminal before granting access. At each VM start, including a restart or disposable launch, `sbx` asks you to approve any additional ports requested by the project. Ports you specify with flags or authorize in the same direction in your Mac config don't require this approval.
+
+Answer `y` at `[y/N]` to grant the displayed access until the VM stops. Pressing Enter cancels. If approval is required, both standard input and standard error must be terminals. `sbx` doesn't remember approvals for future starts. For a running VM, [review the change](setting-lifetimes.md#review-a-network-change) instead.
+
+To request ports, put `.sbx/config.yml` in the workspace root. `sbx` doesn't search parent directories or read this file for `sbx build`. Use a regular file without hard links. Neither `.sbx` nor `config.yml` can be a symbolic link. The same UTF-8, 64 KiB, and [YAML syntax requirements](#configuration-file) apply. Only `network.forward` and `network.reverse` are allowed. Invalid settings block launch even when flags override them.
+
+```yaml
+network:
+  forward: [5173]
+  reverse: []
+```
+
+With the Mac defaults above, this project forwards only `5173` and disables reverse access without asking for additional access. Omitting `reverse` would keep `8080`. **`--no-config` ignores both files, including the Mac's outbound restrictions**, but still applies explicit flags.
 
 ## Outbound network rules
 

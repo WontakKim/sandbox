@@ -754,6 +754,7 @@ class SessionTests(unittest.TestCase):
             "--forward PORT", "--reverse PORT", "host.sbx", "127.0.0.1", "any local client can connect",
             "until the VM stops", "inherit", "replace", "network changes", "restart", "continue", "cancel",
             "end all sessions", "unsaved", "repeat", "[y/N]",
+            ".sbx/config.yml", "approval", "each VM start",
         ):
             self.assertIn(phrase, help_text)
 
@@ -2100,6 +2101,127 @@ class SessionTests(unittest.TestCase):
         config.chmod(0o600)
         return config
 
+    def write_project_config(self, text):
+        config = self.workspace / ".sbx/config.yml"
+        config.parent.mkdir(exist_ok=True)
+        config.write_text(text)
+        return config
+
+    def test_project_config_launch_rejects_untrusted_fields_before_setup_even_with_cli_override(self):
+        alias = self.home / "alias"
+        alias.symlink_to(self.workspace)
+        for mode in ((), ("-e",)):
+            for extra in ("env: [private-marker]", "private-marker: 1", '"\\x1bprivate-marker": ['):
+                self.write_project_config(f"network: {{reverse: [9000]}}\n{extra}\n")
+                with self.assertRaises(SystemExit) as error:
+                    self.cli(alias, *mode, "-r", 8080)
+                self.assertEqual(error.exception.code, 2)
+                self.assertIn(".sbx/config.yml", self.errors.getvalue())
+                self.assertNotIn("private-marker", self.errors.getvalue())
+                self.assertNotIn("\x1b", self.errors.getvalue())
+        self.run_container.assert_not_called()
+
+    def test_project_config_launch_does_not_echo_untrusted_paths_on_io_errors(self):
+        with patch("sbx.session.launch.load_project_ports", side_effect=OSError("\x1bprivate-marker")):
+            with self.assertRaises(SystemExit):
+                self.cli(self.workspace)
+        self.assertIn(".sbx/config.yml", self.errors.getvalue())
+        self.assertNotIn("private-marker", self.errors.getvalue())
+        self.run_container.assert_not_called()
+
+    def test_project_config_launch_skips_build_no_config_and_other_directories(self):
+        self.write_project_config("network: {default: deny}")
+        with chdir(self.workspace):
+            self.assertEqual(self.cli("build", "ubuntu"), 0)
+            for mode in ((), ("-e",)):
+                self.assertEqual(self.cli("--no-config", *mode, "-r", 8080), 0)
+                self.assertEqual(self.calls("network")[-1][-1]["reverse"], [8080])
+            child = self.workspace / "child"
+            child.mkdir()
+            self.assertEqual(self.cli(child), 0)
+
+    def test_project_approval_requires_terminal_input_and_visible_stderr(self):
+        self.write_network_policy("{default: deny, reverse: [8000]}")
+        self.write_project_config("network: {reverse: [9000]}")
+        for mode in ((), ("-e",)):
+            for input_tty, error_tty in ((True, False), (False, True)):
+                answer = io.StringIO("yes\n")
+                answer.isatty = lambda: input_tty
+                with patch("sys.stdin", answer), self.assertRaisesRegex(SystemExit, "project.*terminal"):
+                    self.cli(*mode, self.workspace, is_terminal=error_tty)
+                self.assertEqual(answer.tell(), 0)
+        self.assertFalse(self.calls("create", "start", "network", "exec", "stop", "delete"))
+
+    def test_project_approval_displays_grants_before_a_default_no_each_start(self):
+        port = self.available_port()
+        (self.home / "listening").write_text(str(port))
+        self.write_network_policy("{default: deny, rules: [{allow: 10.1.2.3}], reverse: [8000]}")
+        self.write_project_config(f"network: {{forward: [{port}], reverse: [8000, 9000]}}")
+
+        def approve():
+            prompt = self.errors.getvalue()
+            self.assertIn(str(self.workspace), prompt)
+            self.assertIn(".sbx/config.yml", prompt)
+            self.assertRegex(prompt, rf"(?i)forward.*\b{port}\b.*local.*guest")
+            self.assertRegex(prompt, r"(?i)reverse.*\b9000\b.*guest.*127\.0\.0\.1.*deny")
+            self.assertNotRegex(prompt, r"(?i)reverse.*\b8000\b")
+            self.assertIn("[y/N]", prompt)
+            self.assertEqual(self.calls("create", "start", "exec", "network"), before)
+            return "yes\n"
+
+        for index, mode in enumerate(((), ("-e",), ())):
+            before = self.calls("create", "start", "exec", "network") if index else []
+            for answer in ("", "\n", "n\n", "y"):
+                with self.assertRaisesRegex(SystemExit, "cancelled"):
+                    self.launch_with_answers([answer], *mode, is_first_start=index < 2)
+                self.assertEqual(self.calls("create", "start", "exec", "network"), before)
+            self.assertEqual(self.launch_with_answers([approve], *mode, is_first_start=index < 2), 0)
+            self.assertEqual(self.calls("network")[-1][-1], {
+                "default": "deny", "rules": [{"allow": "10.1.2.3"}], "reverse": [8000, 9000],
+            })
+            self.assertIn(f"127.0.0.1:{port}", self.errors.getvalue())
+        self.assertEqual(len(self.calls("create")), 2)
+        self.assertEqual(len(self.calls("start")), 3)
+
+    def test_project_approval_display_fails_without_consuming_consent(self):
+        self.write_project_config("network: {reverse: [9000]}")
+
+        def write(text):
+            if "9000" not in text:
+                return len(text)
+            if broken:
+                raise OSError("private-marker")
+            return len(text) - 1
+
+        for mode, broken in (((), False), (("-e",), True), ((), True)):
+            answer = io.StringIO("yes\n")
+            with (
+                patch("sys.argv", ["sbx", *mode, str(self.workspace)]), patch("subprocess.Popen", self.container.client),
+                patch("sys.stdin", answer), patch.object(answer, "isatty", return_value=True),
+                redirect_stderr(io.StringIO()) as errors, patch.object(errors, "isatty", return_value=True),
+                patch.object(errors, "write", side_effect=write), self.assertRaises(SystemExit) as failure,
+            ):
+                sbx.main()
+            self.assertNotIn("private-marker", str(failure.exception))
+            self.assertEqual(answer.tell(), 0)
+            self.assertFalse(self.calls("create", "start", "network", "exec"))
+
+    def test_project_preapproved_uses_host_subset_or_cli_and_preserves_private_config_checks(self):
+        host = self.write_network_policy("{default: deny, forward: [3000], reverse: [8000, 8001]}")
+        for mode in ((), ("-e",)):
+            self.write_project_config("network: {forward: [], reverse: [8001]}")
+            self.assertEqual(self.cli(*mode, self.workspace), 0)
+            self.assertEqual(self.calls("network")[-1][-1], {"default": "deny", "rules": [], "reverse": [8001]})
+            self.write_project_config("network: {forward: [], reverse: [9000, 9001]}")
+            self.assertEqual(self.cli(*mode, self.workspace, "-r", 9000), 0)
+            self.assertEqual(self.calls("network")[-1][-1], {"default": "deny", "rules": [], "reverse": [9000]})
+        self.assertFalse((self.home / "watchers").exists())
+        host.chmod(0o644)
+        with self.assertRaises(SystemExit):
+            self.cli(self.workspace, "-r", 9000)
+        self.assertIn("private", self.errors.getvalue())
+        self.assertEqual(len(self.calls("start")), 4)
+
     def test_configured_ports_are_replaced_independently_and_skipped_with_no_config(self):
         default, explicit = self.available_port(), self.available_port()
         (self.home / "listening").write_text(f"{default} {explicit}")
@@ -2167,13 +2289,16 @@ class SessionTests(unittest.TestCase):
                 self.assertEqual(terminal.tell(), 0)
         self.assert_no_network_action()
 
-    def launch_with_answers(self, answers, *args):
+    def launch_with_answers(self, answers, *args, is_first_start=False):
         replies = iter(answers)
-        lock, = (self.home / ".sandbox/state").glob("project-*.lock")
+        state = self.home / ".sandbox/state"
+        if not is_first_start:
+            lock, = state.glob("project-*.lock")
 
         def read_answer():
-            with lock.open() as competitor:
-                fcntl.flock(competitor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            for path in state.glob("*.lock") if is_first_start else [lock]:
+                with path.open() as competitor:
+                    fcntl.flock(competitor, fcntl.LOCK_EX | fcntl.LOCK_NB)
             answer = next(replies)
             return answer() if callable(answer) else answer
 
@@ -2182,6 +2307,201 @@ class SessionTests(unittest.TestCase):
         terminal.readline = read_answer
         with patch("sys.stdin", terminal), patch.dict(os.environ, NO_COLOR="1"):
             return self.cli(self.workspace, *args, is_terminal=True)
+
+    def test_project_race_competing_start_invalidates_approval_without_joining_or_stopping_it(self):
+        self.write_project_config("network: {reverse: [9000]}")
+
+        def compete():
+            nonlocal peer, marker, before
+            with patch("subprocess.Popen", spawn):
+                peer = self.process(self.workspace, "-r", "8080", WAIT="guest")
+                marker = self.wait_for(peer, "guest")
+            before = self.calls("start", "stop", "network", "exec")
+            return "y\n"
+
+        for is_first in (True, False):
+            peer = marker = before = None
+            with self.assertRaisesRegex(SystemExit, "changed"):
+                self.launch_with_answers([compete], is_first_start=is_first)
+            self.assertEqual(self.calls("start", "stop", "network", "exec"), before)
+            marker.unlink()
+            self.finish(peer, 0)
+
+    def test_project_race_source_changes_during_start_approval_abort_before_creation(self):
+        for mode in ((), ("-e",)):
+            for source in ("host", "project"):
+                host = self.write_network_policy("{default: deny}")
+                project = self.write_project_config("network: {forward: [], reverse: [9000]}")
+
+                def approve():
+                    if source == "host":
+                        host.write_text("network: {default: allow}")
+                    else:
+                        project.write_text("network: {forward: [], reverse: [9001]}")
+                    return "y\n"
+
+                with self.assertRaisesRegex(SystemExit, "changed"):
+                    self.launch_with_answers([approve], *mode, is_first_start=True)
+                self.assertFalse(self.calls("create", "start", "network", "exec"))
+
+    def test_project_race_change_during_creation_blocks_start(self):
+        for mode in (("-e",), ()):
+            project = self.write_project_config("network: {reverse: [9000]}")
+
+            def change(args):
+                if args[0] == "create":
+                    project.unlink()
+
+            self.container.before = change
+            with self.assertRaisesRegex(SystemExit, "changed"):
+                self.launch_with_answers(["yes\n"], *mode, is_first_start=True)
+            self.assertFalse(project.exists())
+            self.assertFalse(self.calls("start", "network", "exec"))
+
+    def test_project_race_change_during_start_blocks_gateway_and_guest(self):
+        for mode in (("-e",), ()):
+            config = self.write_project_config("network: {reverse: [9000]}")
+
+            def change(args):
+                if args[0] == "start":
+                    config.write_text("network: {reverse: [9001]}")
+
+            self.container.before = change
+            with self.assertRaisesRegex(SystemExit, "changed"):
+                self.launch_with_answers(["y\n"], *mode, is_first_start=True)
+            self.assertIn("9001", config.read_text())
+            self.assertFalse(self.calls("network", "exec"))
+        self.assertEqual(len(self.calls("stop", "delete")), 2)
+
+    def test_project_race_new_request_during_join_cannot_bypass_mismatch_check(self):
+        self.hold_guest()
+
+        def introduce_project(args):
+            if args[0] == "inspect":
+                self.write_project_config("network: {reverse: [9000]}")
+
+        self.container.before = introduce_project
+        with self.assertRaisesRegex(SystemExit, "changed"):
+            self.cli(self.workspace)
+        self.assert_no_network_action()
+
+    def test_project_join_inherits_active_ports_without_first_start_consent(self):
+        self.write_project_config("network: {reverse: [9000]}")
+        peer = self.process(self.workspace, "-r", "8080", WAIT="guest")
+        self.wait_for(peer, "guest")
+        self.assertEqual(self.cli(self.workspace, is_terminal=True), 0)
+        self.assertIn("host.sbx:8080", self.errors.getvalue())
+        self.assertNotIn("9000", self.errors.getvalue())
+        self.assertEqual(len(self.calls("network")), 1)
+
+    def test_project_join_exposes_masked_changes_and_distinguishes_clears_from_omissions(self):
+        config = self.write_project_config("network: {forward: [], reverse: [9000]}")
+        peer = self.process(self.workspace, "-r", "8080", WAIT="guest")
+        self.wait_for(peer, "guest")
+        config.write_text("network: {reverse: [9001]}")
+        with self.assertRaisesRegex(SystemExit, "network.*terminal"):
+            self.cli(self.workspace, "-r", 8080)
+        with self.assertRaisesRegex(SystemExit, "cancelled"):
+            self.launch_with_answers(["\n"], "-r", 8080)
+        preview = self.errors.getvalue()
+        self.assertRegex(preview, "(?i)effective.*unchanged")
+        self.assertIn(".sbx/config.yml", preview)
+        self.assertRegex(preview, r"(?im)^-.*reverse.*9000")
+        self.assertRegex(preview, r"(?im)^\+.*reverse.*9001")
+        self.assertRegex(preview, r"(?im)^-.*forward.*(empty|none|\[\])")
+        self.assertNotRegex(preview, r"(?m)^[+-].*8080")
+        config.unlink()
+        with self.assertRaisesRegex(SystemExit, "cancelled"):
+            self.launch_with_answers(["3\n"], "-r", 8080)
+        self.assertRegex(self.errors.getvalue(), r"(?im)^-.*reverse.*9000")
+        self.assert_no_network_action()
+
+    def test_project_restart_only_the_second_step_grants_access_not_continue_or_cancel(self):
+        self.write_network_policy("{default: deny}")
+        peer = self.process(self.workspace, "-r", "8080", WAIT="guest")
+        self.wait_for(peer, "guest")
+        self.write_project_config("network: {reverse: [9000]}")
+        name = self.calls("start")[0][1]
+        self.assertEqual(self.launch_with_answers(["2\n"]), 0)
+        preview = self.errors.getvalue()
+        with self.assertRaisesRegex(SystemExit, "network.*terminal"):
+            self.cli(self.workspace)
+        self.assertRegex(preview, r"(?im)^-.*reverse.*8080")
+        self.assertRegex(preview, r"(?im)^\+.*reverse.*9000")
+        self.assertNotIn("[y/N]", preview)
+        self.assertIn("host.sbx:8080", preview)
+        self.assertNotIn("host.sbx:9000", preview)
+        before = self.calls("start", "stop", "network", "exec")
+
+        def confirm():
+            prompt = self.errors.getvalue().partition("Continue with current settings")[2]
+            self.assertIn(str(self.workspace), prompt)
+            self.assertIn(".sbx/config.yml", prompt)
+            self.assertRegex(prompt, r"(?i)reverse.*\b9000\b.*guest.*127\.0\.0\.1.*deny")
+            self.assertIn("[y/N]", prompt)
+            self.assertIn("unsaved", prompt)
+            self.assertEqual(self.calls("start", "stop", "network", "exec"), before)
+            return answer
+
+        answer = "\n"
+        with self.assertRaisesRegex(SystemExit, "cancelled"):
+            self.launch_with_answers(["1\n", confirm])
+        self.assertEqual(self.calls("start", "stop", "network", "exec"), before)
+        answer = "y\n"
+        self.assertEqual(self.launch_with_answers(["1\n", confirm]), 0)
+        self.assertEqual(self.calls("network")[-1][-1], {"default": "deny", "rules": [], "reverse": [9000]})
+        self.assertEqual(self.calls("start", "stop"), [["start", name], ["stop", name]] * 2)
+
+    def test_project_restart_broken_grant_display_cannot_authorize_a_stop(self):
+        self.hold_guest()
+        self.write_project_config("network: {reverse: [9000]}")
+
+        def write(text):
+            if part in text:
+                raise OSError("private-marker")
+            return len(text)
+
+        for part, consumed in (("Continue", ""), ("[y/N]", "1\n")):
+            answer = io.StringIO("1\ny\n")
+            with (
+                patch("sys.argv", ["sbx", str(self.workspace)]), patch("subprocess.Popen", self.container.client),
+                patch("sys.stdin", answer), patch.object(answer, "isatty", return_value=True),
+                redirect_stderr(io.StringIO()) as errors, patch.object(errors, "isatty", return_value=True),
+                patch.object(errors, "write", side_effect=write), self.assertRaises(SystemExit) as failure,
+            ):
+                sbx.main()
+            self.assertEqual(answer.tell(), len(consumed))
+            self.assertNotIn("private-marker", str(failure.exception))
+            self.assert_no_network_action()
+
+    def test_project_restart_revalidates_changes_after_consent_and_peer_proof(self):
+        self.hold_guest()
+        config = self.write_project_config("network: {reverse: [9000]}")
+
+        def change():
+            config.write_text("network: {reverse: [9001]}")
+            return "yes\n"
+
+        with self.assertRaisesRegex(SystemExit, "changed"):
+            self.launch_with_answers(["1\n", change])
+        self.assert_no_network_action()
+
+        def change_during_proof(args):
+            if args[0] == "exec" and args[-2] == "start":
+                change()
+
+        config.write_text("network: {reverse: [9000]}")
+        self.container.before = change_during_proof
+        with self.assertRaisesRegex(SystemExit, "changed"):
+            self.launch_with_answers(["1\n", "y\n"], "-r", 8080)
+        self.assertIn("9001", config.read_text())
+        self.assertFalse(self.calls("stop", "delete"))
+        self.assertEqual(len(self.calls("start")), 1)
+
+    def test_project_restart_masked_change_during_stop_leaves_the_disk_idle(self):
+        self.assert_restart_aborts_after_stop(
+            lambda: self.write_project_config("network: {reverse: [9000]}"), "settings changed",
+        )
 
     def test_network_change_preview_compares_running_to_fresh_start_and_defaults_to_cancel(self):
         config = self.write_network_policy("{rules: [{deny: 10.1.2.3}]}")

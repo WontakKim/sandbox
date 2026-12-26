@@ -175,7 +175,38 @@ def trust_mode(instance: dict) -> str:
     return "host" if instance["trust"] is not None else "off"
 
 
-def confirm(record: dict, status: str, action: str) -> None:
+def project_access(workspace: Path, grants: dict[str, list[int]]) -> str:
+    if not grants:
+        return ""
+    prompt = f"Project port requests from .sbx/config.yml in {json.dumps(str(workspace))}:\n"
+    if ports := grants.get("forward"):
+        prompt += (f"Forward TCP {', '.join(map(str, ports))}: any local Mac client can reach guest services "
+                   "on these ports.\n")
+    if ports := grants.get("reverse"):
+        prompt += (f"Reverse TCP {', '.join(map(str, ports))}: any guest process can reach Mac 127.0.0.1 "
+                   "on these ports, even under outbound deny.\n")
+    return prompt
+
+
+def read_confirmation(prompt: str) -> str:
+    try:
+        if sys.stderr.write(prompt) != len(prompt):
+            raise SystemExit("sbx: cannot display confirmation")
+        sys.stderr.flush()
+        return sys.stdin.readline()
+    except (OSError, ValueError):
+        raise SystemExit("sbx: cannot confirm; retry in a terminal") from None
+
+
+def confirm_project_start(workspace: Path, grants: dict[str, list[int]]) -> None:
+    if not is_terminal_stream(sys.stdin) or not is_terminal_stream(sys.stderr):
+        raise SystemExit("sbx: project port requests require approval in a terminal")
+    prompt = project_access(workspace, grants) + "Allow this access until the VM stops? [y/N] "
+    if read_confirmation(prompt).lower() not in ("y\n", "yes\n"):
+        raise SystemExit("sbx: cancelled")
+
+
+def confirm(record: dict, status: str, action: str, *, access: str = "") -> None:
     instance = record["instance"]
     name = instance["id"]
     if not is_terminal_stream(sys.stdin):
@@ -203,11 +234,9 @@ def confirm(record: dict, status: str, action: str) -> None:
     else:
         warning = "Stopping may kill unobserved jobs. " if action == "recover" else "Permanently discard the guest disk. "
     question = "Restart sandbox and apply changes? [y/N] " if action == "restart" else f"Type {name} to confirm: "
-    prompt = warning + question
-    if sys.stderr.write(prompt) != len(prompt):
-        raise SystemExit(f"sbx: cannot display confirmation for {name}")
-    sys.stderr.flush()
-    answer = sys.stdin.readline()
+    if access:
+        question = "Restart sandbox and grant this access until the VM stops? [y/N] "
+    answer = read_confirmation(warning + access + question)
     is_confirmed = answer.lower() in ("y\n", "yes\n") if action == "restart" else answer == name + "\n"
     if not is_confirmed:
         raise SystemExit("sbx: cancelled")
@@ -225,16 +254,27 @@ def network_diff(running: dict, fresh: dict) -> str:
             result.append(f"Outbound: {action} {address}\n")
         return result
 
+    def project_lines(snapshot: dict) -> list[str]:
+        project = snapshot.get("project", {})
+        result = []
+        for direction in ("forward", "reverse"):
+            if direction in project:
+                for port in project[direction] or ["(empty)"]:
+                    result.append(f"{direction.capitalize()} TCP {port}\n")
+        return result
+
     diff = list(unified_diff(lines(running["effective"]), lines(fresh["effective"]), "running", "after restart"))
     if not diff:
         diff.append("Effective settings are unchanged.\n")
     if any(snapshot["source"] != snapshot["effective"] for snapshot in (running, fresh)):
         diff.extend(unified_diff(lines(running["source"]), lines(fresh["source"]),
                                  "configured at start", "configured now"))
+    diff.extend(unified_diff(project_lines(running), project_lines(fresh),
+                             ".sbx/config.yml at start", ".sbx/config.yml now"))
     return "".join(diff)
 
 
-def should_restart(record: dict, fresh: dict) -> bool:
+def should_restart(record: dict, fresh: dict, access: str) -> bool:
     name = record["instance"]["id"]
     if not is_terminal_stream(sys.stdin) or not is_terminal_stream(sys.stderr):
         raise SystemExit(f"sbx: network policy changed for {name}; "
@@ -245,15 +285,12 @@ def should_restart(record: dict, fresh: dict) -> bool:
         f"{network_diff(record['network'], fresh)}"
         "1. Restart sandbox and apply changes\n2. Continue with current settings\n3. Cancel\nChoice [3]: "
     )
-    if sys.stderr.write(prompt) != len(prompt):
-        raise SystemExit(f"sbx: cannot display network changes for {name}")
-    sys.stderr.flush()
-    choice = sys.stdin.readline()
+    choice = read_confirmation(prompt)
     if choice == "2\n":
         return False
     if choice != "1\n":
         raise SystemExit("sbx: cancelled")
-    confirm(record, "running", "restart")
+    confirm(record, "running", "restart", access=access)
     return True
 
 
@@ -512,6 +549,7 @@ def launch(
     workspace = checked_workspace()
     network = network_executable()
     fresh = request.snapshot()
+    grants = request.project_grants()
     snapshot = fresh
     key, project = project_identity(image, workspace, use_config)
     trust = host_cas.fingerprint if host_cas is not None else None
@@ -523,6 +561,9 @@ def launch(
         record = read_project(state, key)
         if record is None:
             locks.close()
+            if grants:
+                confirm_project_start(workspace, grants)
+                recheck_settings()
             images = locks.enter_context(state_lock("images"))
             # A competing creator may have won while we waited. Keep its lock
             # for admission, but never hold a project lock through a build.
@@ -537,6 +578,8 @@ def launch(
                 base, generation = selection
                 state = locks.enter_context(state_lock(key))
                 record = read_project(state, key)
+            if grants and record is not None:
+                raise SystemExit("sbx: sandbox changed during confirmation; retry")
         if checked_workspace() != workspace:
             raise SystemExit("sbx: workspace path changed during setup")
         is_new = record is None
@@ -606,11 +649,18 @@ def launch(
                     raise SystemExit(f"sbx: uncertain session; check sbx stop --recover {instance['id']}")
             return current
 
+        if grants and not is_new and not is_running:
+            locks.close()
+            confirm_project_start(workspace, grants)
+            recheck_settings()
+            state = locks.enter_context(state_lock(key))
+            if read_project(state, key) != record:
+                raise SystemExit(f"sbx: sandbox changed during confirmation: {instance['id']}")
         is_restart = False
         if has_network_change:
             check_retained()
             locks.close()
-            is_restart = should_restart(record, fresh)
+            is_restart = should_restart(record, fresh, project_access(workspace, grants))
             # Keep the lock from approval validation through admission on the retained disk.
             state = locks.enter_context(state_lock(key))
             shares = check_retained()
@@ -642,6 +692,7 @@ def launch(
                 shares = check_shares("stopped")
             elif is_restart or not has_network_change:
                 shares = check_retained()
+            checked_workspace()
             record["sessions"].append(nonce)
             if is_running:
                 save_project(state, key, record)
