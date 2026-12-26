@@ -358,29 +358,43 @@ class SessionTests(unittest.TestCase):
         config.parent.mkdir(mode=0o700)
         config.write_text("default_image: claude")
         config.chmod(0o600)
-        first = self.process("-w", self.workspace, "-r", "8080", "--", "first-argument", WAIT="guest")
+        state = self.home / ".sandbox/state"
+        first_argument = "first-argument"
+        next_argument = "next-argument"
+
+        def assert_arguments_not_saved():
+            for path in state.rglob("*"):
+                if path.is_symlink() or not path.is_file():
+                    continue
+                data = path.read_bytes()
+                for value in (first_argument, next_argument):
+                    self.assertNotIn(value.encode(), data, path)
+
+        first = self.process("-w", self.workspace, "-r", "8080", "--", first_argument, WAIT="guest")
         marker = self.wait_for(first, "guest")
         try:
-            state = self.home / ".sandbox/state"
             project, = state.glob("project-*.json")
             before = json.loads(project.read_text())
             name = before["instance"]["id"]
-            arguments = ["next-argument", "--no-config", "-r", "9090", "-w", "other", "--", "-e"]
+            arguments = [next_argument, "--no-config", "-r", "9090", "-w", "other", "--", "-e"]
+            self.container.after_guest = Mock(side_effect=assert_arguments_not_saved)
             with chdir(self.workspace):
                 self.assertEqual(self.cli("claude", "--", "--help"), 0)
                 self.assertEqual(self.cli("--", *arguments, is_terminal=True), 0)
+            self.assertEqual(self.container.after_guest.call_count, 2)
             self.assertEqual(self.container.guest_commands, [
                 (name, ["claude", "--help"]), (name, ["claude", *arguments]),
             ])
             self.assertIn("host.sbx:8080", self.errors.getvalue())
             self.assertEqual(json.loads(project.read_text())["network"], before["network"])
             self.assertEqual(self.calls("start", "stop"), [["start", name]])
-            saved = "".join(path.read_text() for path in state.glob("*.json"))
-            for value in ("first-argument", "next-argument"):
-                self.assertNotIn(value, saved + self.output.getvalue() + self.errors.getvalue())
+            assert_arguments_not_saved()
+            for value in (first_argument, next_argument):
+                self.assertNotIn(value, self.output.getvalue() + self.errors.getvalue())
         finally:
             marker.unlink()
             self.finish(first, 0)
+        assert_arguments_not_saved()
 
     def test_no_config_resumes_its_ubuntu_disk_even_during_migration(self):
         self.assertEqual(self.cli("--no-config", "ubuntu", "-w", self.workspace), 0)
