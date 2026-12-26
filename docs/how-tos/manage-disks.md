@@ -86,13 +86,13 @@ Use the `IMAGE` from `sbx ls` and the full original project path in place of `IM
 - For a `host` or `off` disk, launch with your original trust and share settings on your Mac:
 
   ```sh
-  sbx IMAGE DIRECTORY
+  sbx IMAGE -w DIRECTORY
   ```
 
 - For a `bare` disk, **`--no-config` also skips configured network restrictions**. If that's appropriate for this project, launch on your Mac:
 
   ```sh
-  sbx --no-config IMAGE DIRECTORY
+  sbx --no-config IMAGE -w DIRECTORY
   ```
 
 While the guest shell stays open, run `sbx ls` in a **different Mac terminal** and confirm that the original `ID` now shows `STATE` `running`.
@@ -139,13 +139,13 @@ Rebuilding an image doesn't upgrade an existing disk, and stopping a VM alone do
    - For a configured (`host` or `off`) disk, test on your Mac:
 
      ```sh
-     sbx -e IMAGE TEST_DIRECTORY
+     sbx -e IMAGE -w TEST_DIRECTORY
      ```
 
    - For a `bare` disk, **`--no-config` also skips configured network restrictions**. If that's appropriate for the test copy, test on your Mac:
 
      ```sh
-     sbx --no-config -e IMAGE TEST_DIRECTORY
+     sbx --no-config -e IMAGE -w TEST_DIRECTORY
      ```
 
 3. **Back up guest files and remove the old disk.** Confirm that the replacement VM works and copy any guest files you need while the old disk is still accessible. If you can't retrieve important data, keep the old disk. Otherwise, stop the old VM if it is still running and [remove the stopped disk](#remove-a-stopped-disk) by ID.

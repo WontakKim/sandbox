@@ -93,7 +93,7 @@ If you're upgrading from an earlier version, [migrate any TOML defaults](docs/re
 1. **On the Mac**, open an Ubuntu shell. The first launch may start Container services, install a kernel, and build images; [session network rules](docs/reference/configuration.md#outbound-network-rules) don't restrict image builds.
 
    ```sh
-   sbx ubuntu ~/Projects/example
+   sbx ubuntu -w ~/Projects/example
    ```
 
 2. **In the guest**, check the working directory and user:
@@ -111,13 +111,13 @@ If you're upgrading from an earlier version, [migrate any TOML defaults](docs/re
 
 ### Choose a command
 
-**The guest can modify your workspace.** Run the examples below from your project, **not the `sbx` checkout**. When launching from the checkout with `uv`, always pass your project's path explicitly, for example `uv run --locked sbx ~/Projects/example`.
+**The guest can modify your workspace.** By default, `sbx` shares the current directory (`.`). Run the examples below from your project, **not the `sbx` checkout**. When launching from the checkout with `uv`, always specify your project with `-w`, for example `uv run --locked sbx -w ~/Projects/example`.
 
 ```text
-sbx [-e | --ephemeral] [--no-config] [-f PORT]... [-r PORT]... [[IMAGE] DIRECTORY]
+sbx [OPTIONS] [IMAGE]
 ```
 
-With no positional arguments, `sbx` uses the current directory (`.`), even with options such as `-e` or `--forward 3000`. A single positional argument names a directory: `sbx codex` looks for a directory named `codex`. To select an image, pass both the image and the directory, as in `sbx codex .`.
+**Directories are no longer positional arguments.** Use `-w DIRECTORY` or `--workspace DIRECTORY` before or after the image name. For example, `sbx claude` runs Claude in the current directory even if a subdirectory named `claude` exists. Use `sbx -w claude` to open that subdirectory with your default image.
 
 Passing an `IMAGE` argument overrides [`default_image`](docs/reference/configuration.md#defaults-and-precedence); if neither is set, `sbx` uses its managed Ubuntu image. If a packaged image isn't built yet, `sbx` can build it on first use. [Custom images](docs/how-tos/build-an-image.md) must be built explicitly.
 
@@ -125,15 +125,15 @@ Passing an `IMAGE` argument overrides [`default_image`](docs/reference/configura
 
 | Command | Result |
 | --- | --- |
-| `sbx` or `sbx .` | Open a persistent session with your default image. |
-| `sbx claude .` or `sbx codex .` | Start the selected coding agent on its own project disk. |
-| `sbx -e ubuntu .` | Start a separate VM with the configured shares and network rules. `sbx` tries to remove it on exit. |
-| `sbx --no-config .` | Use a separate persistent Ubuntu disk, even with an empty config file. |
+| `sbx` or `sbx -w .` | Open a persistent session with your default image. |
+| `sbx claude` or `sbx codex` | Start the selected coding agent on its own project disk. |
+| `sbx -e ubuntu` | Start a separate VM with the configured shares and network rules. `sbx` tries to remove it on exit. |
+| `sbx --no-config` | Use a separate persistent Ubuntu disk, even with an empty config file. |
 | `sbx --no-config -e` | Start a disposable Ubuntu VM without host defaults. |
 
 Note that coding-agent sign-in and authenticated API calls haven't been verified end to end.
 
-For directory names that collide with a subcommand or flag, use `sbx ./ls` or `sbx -- ls` (for a directory named `ls`), and `sbx -- -e` (for a directory named `-e`). Run `sbx --help` to see other commands.
+If a directory has the same name as a command, use `sbx -w ls` for the directory and `sbx ls` for the command. For a name starting with a hyphen, use `=` as in `sbx --workspace=-e`. Run `sbx --help` to see all options and commands.
 
 ### Keep a project sandbox
 
@@ -161,7 +161,7 @@ Seeing `Monitoring` next to a forwarded port only means `sbx` is watching for a 
 1. **On the Mac**, start a VM with forwarding. If the VM is running with different settings, [review the change](docs/reference/setting-lifetimes.md#review-a-network-change). Save your work before confirming a restart: it ends all sessions and background jobs.
 
    ```sh
-   sbx ubuntu --forward 3000 ~/Projects/example
+   sbx ubuntu --forward 3000 -w ~/Projects/example
    ```
 
 2. **In the guest**, start your HTTP server on port `3000`, bound to localhost or a wildcard address.
@@ -204,7 +204,7 @@ All sessions in the VM share this grant. Closing the terminal that requested it 
 For example, if your Mac serves a test HTTP endpoint on `127.0.0.1:8080`, start a VM on the Mac:
 
 ```sh
-sbx ubuntu --reverse 8080 ~/Projects/example
+sbx ubuntu --reverse 8080 -w ~/Projects/example
 ```
 
 In the guest, request the endpoint directly:

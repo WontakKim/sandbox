@@ -14,7 +14,7 @@ Every shell runs as `sandbox` and sees the same guest files. Your [Mac workspace
 
 A persistent launch looks up its disk using four inputs: the image name, the resolved workspace path, workspace access (currently always read-write), and whether configuration is enabled. Passing an explicit image overrides [`default_image`](../reference/configuration.md#defaults-and-precedence); if neither is set, `sbx` selects `ubuntu`.
 
-Starting from `sbx ubuntu ~/Projects/example`, here's how each change affects the next launch:
+Starting from `sbx ubuntu -w ~/Projects/example`, here's how each change affects the next launch:
 
 | Change | Result |
 | --- | --- |

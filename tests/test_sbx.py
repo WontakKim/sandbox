@@ -165,7 +165,7 @@ with (
     patch("termios.tcgetattr", side_effect=error if sys.argv[1] == "read" else None),
     patch("termios.tcsetattr", side_effect=error),
 ):
-    sys.argv = ["sbx", "--ephemeral", "."]
+    sys.argv = ["sbx", "--ephemeral", "-w", "."]
     sys.exit(main())
 """
 
@@ -261,7 +261,7 @@ class SandboxTests(unittest.TestCase):
 
     def test_stopped_service_attempts_noninteractive_setup_and_stops_on_failure(self):
         self.install_container()
-        result = self.launch(".", STATUS_JSON='{"status":"unregistered"}', STATUS_CODE="1", FAIL_SETUP="1")
+        result = self.launch("-w", ".", STATUS_JSON='{"status":"unregistered"}', STATUS_CODE="1", FAIL_SETUP="1")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("kernel download failed", result.stderr)
         self.assertNotIn("Traceback", result.stderr)
@@ -269,7 +269,9 @@ class SandboxTests(unittest.TestCase):
 
     def test_stopped_service_starts_before_running(self):
         self.install_container()
-        result = self.launch("--ephemeral", self.workspace, STATUS_JSON='{"status":"not running"}', STATUS_CODE="1")
+        result = self.launch(
+            "--ephemeral", "-w", self.workspace, STATUS_JSON='{"status":"not running"}', STATUS_CODE="1",
+        )
         self.assertEqual(result.returncode, 0, result.stderr)
         start, *calls = self.get_actions_after_status()
         self.assertEqual(start, SYSTEM_START)
@@ -277,7 +279,7 @@ class SandboxTests(unittest.TestCase):
 
     def test_kernel_install_failure_prevents_launch(self):
         self.install_container()
-        result = self.launch(".", FAIL_SETUP="1")
+        result = self.launch("-w", ".", FAIL_SETUP="1")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("kernel download failed", result.stderr)
         self.assertNotIn("Traceback", result.stderr)
@@ -285,7 +287,7 @@ class SandboxTests(unittest.TestCase):
 
     def test_ephemeral_directory_installs_missing_kernel_and_runs_disposable_bash(self):
         self.install_container()
-        result = self.launch(".", "--ephemeral")
+        result = self.launch("-w", ".", "--ephemeral")
         self.assertEqual(result.returncode, 0, result.stderr)
         install, *calls = self.get_actions_after_status()
         self.assertEqual(install, INSTALL_KERNEL)
@@ -297,19 +299,19 @@ class SandboxTests(unittest.TestCase):
         config.parent.mkdir(mode=0o700)
         config.write_text("default_image: codex")
         config.chmod(0o600)
-        result = self.launch("--ephemeral", ".", SBX_DEFAULT_IMAGE="claude")
+        result = self.launch("--ephemeral", "-w", ".", SBX_DEFAULT_IMAGE="claude")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assert_session_cleanup(self.get_actions_after_status()[1:])
 
     def test_disposable_refuses_missing_or_broken_gateway_without_a_fallback(self):
         self.install_container()
         (self.root / "sbx-network").unlink()
-        result = self.launch("--ephemeral", ".")
+        result = self.launch("--ephemeral", "-w", ".")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("sbx-network", result.stderr)
         self.assertEqual(self.get_actions_after_status(), [INSTALL_KERNEL])
         self.install_container()
-        result = self.launch("--ephemeral", ".", NETWORK_REPLY="NO\n")
+        result = self.launch("--ephemeral", "-w", ".", NETWORK_REPLY="NO\n")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("network", result.stderr)
         _, create, *actions = self.session_actions(self.get_actions_after_status())
@@ -322,7 +324,7 @@ class SandboxTests(unittest.TestCase):
         self.install_container()
         for phase in ("nic", "running-nic"):
             with self.subTest(phase=phase):
-                result = self.launch("--ephemeral", ".", BEFORE_EXEC=phase)
+                result = self.launch("--ephemeral", "-w", ".", BEFORE_EXEC=phase)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("network", result.stderr)
                 helpers = [json.loads(line) for line in (self.home / "calls").read_text().splitlines()]
@@ -334,7 +336,7 @@ class SandboxTests(unittest.TestCase):
         private = self.home / ".sandbox"
         private.mkdir()
         private.chmod(0o770)
-        result = self.launch("--ephemeral", ".")
+        result = self.launch("--ephemeral", "-w", ".")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(".sandbox", result.stderr)
         self.assertIn("writable", result.stderr)
@@ -346,7 +348,7 @@ class SandboxTests(unittest.TestCase):
         private = self.home / ".sandbox"
         private.mkdir(mode=0o700)
         os.mkfifo(private / "config.yaml", mode=0o600)
-        result = self.launch("--ephemeral", ".")
+        result = self.launch("--ephemeral", "-w", ".")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("config.yaml", result.stderr)
         self.assertNotIn("Traceback", result.stderr)
@@ -361,7 +363,7 @@ class SandboxTests(unittest.TestCase):
             ('{"status":"running","paths":{"appRoot":""}}', "0"),
         ]:
             with self.subTest(status=status):
-                result = self.launch(".", STATUS_JSON=status, STATUS_CODE=code)
+                result = self.launch("-w", ".", STATUS_JSON=status, STATUS_CODE=code)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("system status", result.stderr)
                 self.assertNotIn("Traceback", result.stderr)
@@ -372,7 +374,7 @@ class SandboxTests(unittest.TestCase):
         (self.root / "file").touch()
         for path in ["", "missing", "file", "codex"]:
             with self.subTest(path=path):
-                result = self.launch(path)
+                result = self.launch("-w", path)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("directory", result.stderr)
                 self.assertNotIn("Traceback", result.stderr)
@@ -380,7 +382,7 @@ class SandboxTests(unittest.TestCase):
                 self.assertFalse((self.home / ".sandbox").exists())
 
     def assert_private_rejection(self, directory):
-        result = self.launch(directory)
+        result = self.launch("-w", directory)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(".sandbox", result.stderr)
         self.assertNotIn("Traceback", result.stderr)
@@ -417,7 +419,7 @@ class SandboxTests(unittest.TestCase):
                 if sibling.samefile(private):
                     self.assert_private_rejection(sibling)
                 else:
-                    result = self.launch("--ephemeral", sibling, GUEST_EXIT="37")
+                    result = self.launch("--ephemeral", "-w", sibling, GUEST_EXIT="37")
                     self.assertEqual(result.returncode, 37, result.stderr)
                     self.assert_workspace_mount(result, self.get_actions_after_status()[1:], sibling)
 
@@ -433,7 +435,7 @@ class SandboxTests(unittest.TestCase):
 
     def test_rejects_replaced_workspace_after_setup(self):
         self.install_container()
-        result = self.launch(self.workspace, REPLACE_WORKSPACE=str(self.workspace))
+        result = self.launch("-w", self.workspace, REPLACE_WORKSPACE=str(self.workspace))
         self.assertFalse(self.workspace.samefile(self.root / "original"))
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("directory", result.stderr)
@@ -442,7 +444,7 @@ class SandboxTests(unittest.TestCase):
 
     def test_rechecks_private_root_after_setup(self):
         self.install_container()
-        result = self.launch(self.workspace, LINK_PRIVATE_ROOT=str(self.workspace))
+        result = self.launch("-w", self.workspace, LINK_PRIVATE_ROOT=str(self.workspace))
         self.assertTrue((self.home / ".sandbox").samefile(self.workspace))
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(".sandbox", result.stderr)
@@ -462,7 +464,8 @@ class SandboxTests(unittest.TestCase):
         (self.root / "--ephemeral").symlink_to(directory)
         (self.root / "-e").symlink_to(directory)
         for arguments in [
-            ("--ephemeral", "link"), ("-e", "codex"), ("--ephemeral", "--", "--ephemeral"), ("-e", "--", "-e"),
+            ("--ephemeral", "-w", "link"), ("-e", "--workspace", "codex"),
+            ("--ephemeral", "--workspace=--ephemeral"), ("-e", "--workspace=-e"),
         ]:
             with self.subTest(arguments=arguments):
                 result = self.launch(*arguments, CONTAINER_DEFAULT_PLATFORM="linux/amd64", GUEST_EXIT="37")
@@ -481,7 +484,7 @@ class SandboxTests(unittest.TestCase):
 
     def test_interrupt_before_launch_exits_without_deleting_anything(self):
         self.install_container()
-        result = self.launch(".", INTERRUPT_SETUP="1")
+        result = self.launch("-w", ".", INTERRUPT_SETUP="1")
         self.assertEqual(result.returncode, 130, result.stderr)
         self.assertNotIn("Traceback", result.stderr)
         self.assertEqual(self.calls(), [SYSTEM_STATUS])
@@ -525,7 +528,7 @@ class SandboxTests(unittest.TestCase):
         names = set()
         tokens = set()
         for event, code in [("CRASH", 137), ("CRASH", 137), ("TERMINATE", 143)]:
-            result = self.launch("--ephemeral", ".", **{event: "1"})
+            result = self.launch("--ephemeral", "-w", ".", **{event: "1"})
             self.assertEqual(result.returncode, code)
             self.assertEqual(result.stderr, "")
             install, *calls = self.get_actions_after_status()
@@ -537,7 +540,7 @@ class SandboxTests(unittest.TestCase):
         self.assertEqual(len(tokens), 3)
 
     def crash(self, **environment):
-        result = self.launch("--ephemeral", ".", CRASH="1", **environment)
+        result = self.launch("--ephemeral", "-w", ".", CRASH="1", **environment)
         self.assertEqual(result.returncode, 137, result.stderr)
         self.assertNotIn("Traceback", result.stderr)
         install, *calls = self.get_actions_after_status()
@@ -620,13 +623,13 @@ class SandboxTests(unittest.TestCase):
         executable = self.root / "container"
         executable.write_text("#!/nonexistent/interpreter\n")
         executable.chmod(0o755)
-        result = self.launch(".")
+        result = self.launch("-w", ".")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("container", result.stderr)
         self.assertNotIn("Traceback", result.stderr)
 
     def test_missing_container_reports_install_guidance(self):
-        result = self.launch(".")
+        result = self.launch("-w", ".")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("container", result.stderr)
         self.assertIn("install", result.stderr.lower())
@@ -639,7 +642,7 @@ class SandboxTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assert_workspace_mount(result, self.get_actions_after_status()[1:], self.root)
 
-    def test_management_verbs_as_directories_require_an_escape(self):
+    def test_management_verbs_as_directories_require_the_workspace_option(self):
         self.install_container()
         for verb in ("ls", "shell", "stop", "rm", "images", "profiles", "build"):
             (self.root / verb).mkdir()
@@ -651,7 +654,7 @@ class SandboxTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("reserved", result.stderr)
         self.assertEqual(self.calls(), [])
-        for args in [("--ephemeral", "./ls"), ("--ephemeral", "--", "ls")]:
+        for args in [("--ephemeral", "-w", "./ls"), ("--ephemeral", "--workspace", "ls")]:
             with self.subTest(args=args):
                 result = self.launch(*args)
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -665,6 +668,11 @@ class SandboxTests(unittest.TestCase):
         self.assertTrue(heading, result.stdout)
         self.assertIn("-e", options.replace(",", " ").split())
         self.assertIn("--ephemeral", options)
+        self.assertIn("sbx [OPTIONS] [IMAGE]", options)
+        self.assertIn("-w", options.replace(",", " ").split())
+        self.assertIn("--workspace DIRECTORY", options)
+        self.assertIn("current directory", options)
+        self.assertNotIn("IMAGE DIRECTORY", result.stdout)
         for command in ("images", "build IMAGE", "ls", "stop ID", "stop --recover ID", "rm ID"):
             self.assertIn(f"sbx {command}", commands)
 
@@ -673,20 +681,51 @@ class SandboxTests(unittest.TestCase):
         for first in ("-e", "--ephemeral"):
             for second in ("-e", "--ephemeral"):
                 with self.subTest(first=first, second=second):
-                    result = self.launch(first, ".", second)
+                    result = self.launch(first, "-w", ".", second)
                     self.assertEqual(result.returncode, 2)
                     self.assertIn("only once", result.stderr)
                     self.assertEqual(self.calls(), [])
 
+    def test_rejects_extra_positionals_before_accessing_container(self):
+        self.install_container()
+        for arguments in [("-e", "ubuntu", "."), ("ubuntu", "-e", self.workspace)]:
+            with self.subTest(arguments=arguments):
+                result = self.launch(*arguments)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertRegex(result.stderr, r"(?<!-)-w\b")
+                self.assertIn("--workspace", result.stderr)
+                self.assertEqual(self.calls(), [])
+
+    def test_rejects_positional_paths_before_accessing_container(self):
+        self.install_container()
+        (self.root / "claude").mkdir()
+        for path in (".", "..", "./claude", self.workspace):
+            with self.subTest(path=path):
+                result = self.launch(path)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertRegex(result.stderr, r"(?<!-)-w\b")
+                self.assertIn("--workspace", result.stderr)
+                self.assertEqual(self.calls(), [])
+
+    def test_rejects_reserved_separator_before_accessing_container(self):
+        self.install_container()
+        for arguments in [("-e", "--"), ("-e", "--", "ubuntu"), ("-e", "--", "-e")]:
+            with self.subTest(arguments=arguments):
+                result = self.launch(*arguments)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("--workspace", result.stderr)
+                self.assertEqual(self.calls(), [])
+
     def test_rejects_invalid_launch_arguments_before_accessing_container(self):
         self.install_container()
-        for arguments in [
-            (".", "."), ("--ephemeral", ".", "."),
-            ("--ephem", "."), (".", "--ephemeral=no"),
+        for arguments, detail in [
+            ((".", "."), "directory"), (("--ephemeral", ".", "."), "directory"),
+            (("--ephem", "-w", "."), "--ephem"), (("-w", ".", "--ephemeral=no"), "--ephemeral"),
+            (("-w",), "-w"), (("ubuntu", "--workspace"), "--workspace"),
         ]:
             with self.subTest(arguments=arguments):
                 result = self.launch(*arguments)
                 self.assertEqual(self.calls(), [])
-                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.returncode, 2)
                 self.assertIn("usage: sbx", result.stderr)
-                self.assertIn("directory", result.stderr)
+                self.assertIn(detail, result.stderr)

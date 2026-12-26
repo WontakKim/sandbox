@@ -35,7 +35,7 @@ class LifecycleTests(unittest.TestCase):
         self.errors.isatty = lambda: True
 
     def launch(self, *args):
-        with patch("sys.argv", ["sbx", *args, str(self.workspace)]):
+        with patch("sys.argv", ["sbx", *args, "-w", str(self.workspace)]):
             return sbx.main()
 
     def test_default_disposable_reports_managed_setup_before_guest_and_removal_afterwards(self):
@@ -371,7 +371,7 @@ class DisposableProgressTests(LaunchCase):
         self.delete_status = 1
         with (redirect_stderr(io.StringIO()) as errors, patch.object(errors, "isatty", return_value=True),
               patch.dict(os.environ, NO_COLOR="1", COLUMNS="90")):
-            self.assertEqual(self.launch("-e", "codex", self.workspace), 37)
+            self.assertEqual(self.launch("-e", "codex", "-w", self.workspace), 37)
         text = errors.getvalue()
         self.assertIn("[+] Running 3/3 (ephemeral)", text)
         self.assertRegex(text, r"(?s)\[\+\] Removing 0/1.*✘ Sandbox +codex +Failed +\d+\.\ds")

@@ -20,7 +20,7 @@ Open three Mac terminal tabs:
 1. **A · Mac** — Launch an Ubuntu shell:
 
    ```sh
-   sbx ubuntu ~/Projects/example
+   sbx ubuntu -w ~/Projects/example
    ```
 
 2. **A · Guest** — Change to `/tmp` and leave the shell open:
@@ -46,7 +46,7 @@ If `SESSIONS` shows `?` for the disk you're using, [check for an uncertain sessi
 1. **B · Mac** — Run the same launch command:
 
    ```sh
-   sbx ubuntu ~/Projects/example
+   sbx ubuntu -w ~/Projects/example
    ```
 
    On a terminal, the startup progress may show `Reused` because tab B joins the running VM instead of starting a new one.
@@ -92,7 +92,7 @@ If `SESSIONS` shows `?` for the disk you're using, [check for an uncertain sessi
 1. **A · Mac** — Run the original launch command again:
 
    ```sh
-   sbx ubuntu ~/Projects/example
+   sbx ubuntu -w ~/Projects/example
    ```
 
 2. **A · Guest** — Run `pwd`. Expect `/workspace` rather than `/tmp`—you started a fresh shell process on the retained disk rather than resuming the earlier shell.

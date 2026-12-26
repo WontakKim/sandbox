@@ -66,7 +66,7 @@ class StartupTests(unittest.TestCase):
         workspace = self.root / project
         workspace.mkdir()
         process = self.enterContext(subprocess.Popen(
-            [shutil.which("sbx"), ".", *options], cwd=workspace,
+            [shutil.which("sbx"), "-w", ".", *options], cwd=workspace,
             env={"HOME": str(self.home), "PATH": str(self.root), "TMPDIR": str(self.root)},
             stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
         ))

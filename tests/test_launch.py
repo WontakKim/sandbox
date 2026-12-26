@@ -155,8 +155,8 @@ class LaunchCase(BuildCase):
 class LaunchTests(LaunchCase):
     def test_first_use_builds_parents_once_and_attaches_to_fresh_verified_instances(self):
         for args in [
-            ("--ephemeral", "codex", self.workspace), ("codex", "--ephemeral", self.workspace),
-            ("claude", self.workspace, "--ephemeral"), ("ubuntu", self.workspace, "--ephemeral"),
+            ("--ephemeral", "-w", self.workspace, "codex"), ("codex", "--ephemeral", "--workspace", self.workspace),
+            ("claude", "-w", self.workspace, "--ephemeral"), ("ubuntu", "--workspace", self.workspace, "--ephemeral"),
         ]:
             self.assertEqual(self.launch(*args), 37)
         self.assertEqual([alias for _, alias in self.tags], ["sbx/ubuntu:latest", "sbx/codex:latest", "sbx/claude:latest"])
@@ -183,14 +183,14 @@ class LaunchTests(LaunchCase):
             physical, _ = child.communicate(timeout=3)
             self.assertEqual(child.returncode, 0)
         self.assertEqual(physical.decode().rstrip("\n"), str(self.workspace))
-        self.assertEqual(self.launch("--ephemeral", "ubuntu", alias), 37)
+        self.assertEqual(self.launch("--ephemeral", "ubuntu", "-w", alias), 37)
         self.assertEqual(len(self.started), 1)
         self.assertEqual(self.deleted, self.started)
 
     def test_user_image_requires_an_explicit_build(self):
         self.write_recipe("dev")
         with redirect_stderr(io.StringIO()) as error, self.assertRaises(SystemExit):
-            self.launch("--ephemeral", "dev", self.workspace)
+            self.launch("--ephemeral", "dev", "-w", self.workspace)
         self.assertIn("`sbx build dev`", error.getvalue())
         self.assertEqual(self.calls, [])
 
@@ -203,7 +203,7 @@ class LaunchTests(LaunchCase):
         recipe = self.write_recipe("dev", USER_RECIPE.replace(b'"/bin/bash"]', b'"/bin/bash", "--noprofile", "-i"]'))
         self.assertEqual(self.build("dev", "--no-config"), 0)
         recipe.unlink()
-        self.assertEqual(self.launch("dev", "--ephemeral", self.workspace), 37)
+        self.assertEqual(self.launch("dev", "--ephemeral", "-w", self.workspace), 37)
         self.assertEqual(len(self.builds), 1)
         self.assertEqual(self.created[0][2], self.tags[0][0])
         self.assertEqual(self.commands, [["/bin/bash", "--noprofile", "-i"]])
@@ -220,7 +220,7 @@ class LaunchTests(LaunchCase):
             return self.container(command, **options)
 
         with patch("subprocess.run", side_effect=lose_record), self.assertRaises(SystemExit):
-            self.launch("dev", "--ephemeral", self.workspace)
+            self.launch("dev", "--ephemeral", "-w", self.workspace)
         self.assertEqual(self.images, {})
         self.assertEqual(len(self.builds), 1)
         self.assertEqual(self.created, [])
@@ -258,7 +258,7 @@ class LaunchTests(LaunchCase):
             ("config", {"publishedPorts": [{}]}), ("config", {"readOnly": True}),
         ]:
             with self.subTest(section=section, change=change), self.assertRaises(SystemExit):
-                self.launch("ubuntu", "--ephemeral", self.workspace)
+                self.launch("ubuntu", "--ephemeral", "-w", self.workspace)
         self.assertEqual(self.started, [])
 
     def test_disposable_network_drift_blocks_gateway_and_command(self):
@@ -270,7 +270,7 @@ class LaunchTests(LaunchCase):
             self.on_boot = change_network if phase == "boot" else lambda instance: None
             with self.subTest(phase=phase):
                 with self.assertRaisesRegex(SystemExit, "network"):
-                    self.launch("--ephemeral", "ubuntu", self.workspace)
+                    self.launch("--ephemeral", "ubuntu", "-w", self.workspace)
                 self.assertEqual(len(self.started), int(phase == "boot"))
                 self.assertFalse((self.home / "calls").exists())
                 self.assertEqual(self.commands, [])
@@ -282,7 +282,7 @@ class LaunchTests(LaunchCase):
 
         self.on_create = add_mount
         with self.assertRaises(SystemExit):
-            self.launch("--ephemeral", "ubuntu", self.workspace)
+            self.launch("--ephemeral", "ubuntu", "-w", self.workspace)
         self.assertEqual(self.started, [])
 
     def test_requires_owned_unchanged_generation_before_create(self):
@@ -290,7 +290,7 @@ class LaunchTests(LaunchCase):
         stage, alias = self.tags[0]
         self.images[stage]["variants"][0]["digest"] = "sha256:" + "b" * 64
         with self.assertRaises(SystemExit):
-            self.launch("--ephemeral", "ubuntu", self.workspace)
+            self.launch("--ephemeral", "ubuntu", "-w", self.workspace)
         self.assertEqual(self.created, [])
         self.assertEqual(self.tags, [(stage, alias)])
 
@@ -301,7 +301,7 @@ class LaunchTests(LaunchCase):
 
         self.on_create = replace_manifest
         with self.assertRaises(SystemExit):
-            self.launch("--ephemeral", "ubuntu", self.workspace)
+            self.launch("--ephemeral", "ubuntu", "-w", self.workspace)
         self.assertEqual(self.started, [])
 
     def test_recheck_directory_identity_after_build_and_before_start(self):
@@ -311,11 +311,11 @@ class LaunchTests(LaunchCase):
 
         self.on_build = replace_workspace
         with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
-            self.launch("--ephemeral", "ubuntu", self.workspace)
+            self.launch("--ephemeral", "ubuntu", "-w", self.workspace)
         self.assertEqual(self.created, [])
         self.on_create = replace_workspace
         with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
-            self.launch("--ephemeral", "ubuntu", self.workspace)
+            self.launch("--ephemeral", "ubuntu", "-w", self.workspace)
         self.assertEqual(self.started, [])
 
     def test_ambiguous_or_failed_inspect_blocks_start(self):
@@ -323,7 +323,7 @@ class LaunchTests(LaunchCase):
                        (0, b"[{}, {}]", b""), (1, b"", b"offline")]:
             self.inspection = result
             with self.subTest(result=result), self.assertRaises(SystemExit):
-                self.launch("--ephemeral", "ubuntu", self.workspace)
+                self.launch("--ephemeral", "ubuntu", "-w", self.workspace)
         self.assertEqual(self.started, [])
 
     def test_managed_attach_restores_terminal_settings_and_blocking(self):
@@ -338,7 +338,7 @@ class LaunchTests(LaunchCase):
         self.addCleanup(os.close, slave)
         self.enterContext(redirect_descriptor(0, slave))
         settings = termios.tcgetattr(slave)
-        self.assertEqual(self.launch("--ephemeral", "ubuntu", self.workspace), 0)
+        self.assertEqual(self.launch("--ephemeral", "ubuntu", "-w", self.workspace), 0)
         self.assertEqual(termios.tcgetattr(slave), settings)
         self.assertTrue(os.get_blocking(slave))
 
@@ -348,15 +348,15 @@ class LaunchTests(LaunchCase):
 
         self.on_create = interrupt
         with self.assertRaises(SystemExit) as interrupted:
-            self.launch("ubuntu", "--ephemeral", self.workspace)
+            self.launch("ubuntu", "--ephemeral", "-w", self.workspace)
         self.assertEqual(interrupted.exception.code, 143)
         self.assertEqual(self.started, [])
         self.on_create = lambda instance: None
         self.on_start = lambda: 1
-        self.assertEqual(self.launch("ubuntu", "--ephemeral", self.workspace), 1)
+        self.assertEqual(self.launch("ubuntu", "--ephemeral", "-w", self.workspace), 1)
         self.on_start = lambda: -9
         with self.assertRaises(SystemExit) as killed:
-            self.launch("ubuntu", "--ephemeral", self.workspace)
+            self.launch("ubuntu", "--ephemeral", "-w", self.workspace)
         self.assertEqual(killed.exception.code, 137)
         self.assertEqual(self.deleted, [name for name, *_ in self.created])
 
@@ -367,11 +367,11 @@ class LaunchTests(LaunchCase):
             return 37
 
         self.on_start = remove_guest
-        self.assertEqual(self.launch("ubuntu", "--ephemeral", self.workspace), 37)
+        self.assertEqual(self.launch("ubuntu", "--ephemeral", "-w", self.workspace), 37)
         self.assertEqual(self.deleted, [])
         self.on_start = lambda: 37
         self.auto_remove_during_delete = True
-        self.assertEqual(self.launch("ubuntu", "--ephemeral", self.workspace), 37)
+        self.assertEqual(self.launch("ubuntu", "--ephemeral", "-w", self.workspace), 37)
         self.assertEqual(self.errors.tell(), 0)
 
     def test_create_collision_never_starts_or_deletes_the_existing_container(self):
@@ -381,7 +381,7 @@ class LaunchTests(LaunchCase):
 
         self.on_create = collision
         with self.assertRaises(SystemExit) as failure:
-            self.launch("ubuntu", "--ephemeral", self.workspace)
+            self.launch("ubuntu", "--ephemeral", "-w", self.workspace)
         self.assertEqual(failure.exception.code, 17)
         self.assertEqual(self.started, [])
         self.assertEqual(self.deleted, [])
@@ -389,7 +389,7 @@ class LaunchTests(LaunchCase):
     def test_failed_cleanup_after_guest_success_returns_failure(self):
         self.delete_status = 1
         self.on_start = lambda: 0
-        self.assertEqual(self.launch("ubuntu", "--ephemeral", self.workspace), 1)
+        self.assertEqual(self.launch("ubuntu", "--ephemeral", "-w", self.workspace), 1)
         self.assertEqual(self.deleted, [self.instance["id"]])
         self.assertIsNotNone(self.helper.poll(), "gateway still running after failed deletion")
         self.errors.seek(0)
@@ -398,7 +398,7 @@ class LaunchTests(LaunchCase):
     def test_failed_cleanup_reports_the_leftover_without_hiding_guest_status(self):
         self.delete_status = 1
         self.on_start = lambda: 37
-        self.assertEqual(self.launch("ubuntu", "--ephemeral", self.workspace), 37)
+        self.assertEqual(self.launch("ubuntu", "--ephemeral", "-w", self.workspace), 37)
         sys.stderr.flush()
         self.errors.seek(0)
         self.assertIn(self.created[-1][0], self.errors.read().decode())
@@ -411,7 +411,7 @@ class LaunchTests(LaunchCase):
 
         self.on_start = replaced
         with self.assertRaises(SystemExit) as interrupted:
-            self.launch("--ephemeral", "codex", self.workspace)
+            self.launch("--ephemeral", "codex", "-w", self.workspace)
         self.assertEqual(interrupted.exception.code, 130)
         self.assertEqual(self.deleted, [])
         self.assertIsNotNone(self.helper.poll(), "gateway still running after ownership changed")
@@ -420,10 +420,10 @@ class LaunchTests(LaunchCase):
         self.build_status = 19
         ubuntu = (RECIPES / "ubuntu/Containerfile").read_bytes()
         for args in [
-            (self.workspace,),
-            ("--ephemeral", "ubuntu", self.workspace),
-            ("ubuntu", "--ephemeral", self.workspace),
-            ("ubuntu", self.workspace, "--ephemeral"),
+            ("-w", self.workspace),
+            ("--ephemeral", "ubuntu", "-w", self.workspace),
+            ("ubuntu", "--ephemeral", "-w", self.workspace),
+            ("ubuntu", "-w", self.workspace, "--ephemeral"),
         ]:
             with self.subTest(args=args):
                 self.builds.clear()
@@ -437,20 +437,20 @@ class LaunchTests(LaunchCase):
         self.workspace.chmod(0o600)
         self.addCleanup(self.workspace.chmod, 0o700)
         if os.access(self.workspace, os.X_OK):  # A privileged account can still enter the directory.
-            self.assertEqual(self.launch("--ephemeral", "ubuntu", self.workspace), 37)
+            self.assertEqual(self.launch("--ephemeral", "ubuntu", "-w", self.workspace), 37)
         else:
             with self.assertRaises(SystemExit):
-                self.launch("--ephemeral", "ubuntu", self.workspace)
+                self.launch("--ephemeral", "ubuntu", "-w", self.workspace)
             self.assertEqual(self.calls, [])
 
     def test_invalid_launch_requests_do_not_access_container(self):
         for args in [
-            ("--ephemeral", self.workspace, "--ephemeral"),
-            ("--ephemeral", "codex", "--ephemeral", self.workspace),
-            ("--ephemeral", "unknown", self.workspace),
-            ("codex", self.workspace, "extra", "--ephemeral"),
-            ("--ephemeral", "codex", self.home), ("--ephemeral", "codex", ""),
-            ("--ephemeral", "codex", self.home / "missing"),
+            ("--ephemeral", "-w", self.workspace, "--ephemeral"),
+            ("--ephemeral", "codex", "--ephemeral", "-w", self.workspace),
+            ("--ephemeral", "unknown", "-w", self.workspace),
+            ("codex", "-w", self.workspace, "extra", "--ephemeral"),
+            ("--ephemeral", "codex", "-w", self.home), ("--ephemeral", "codex", "-w", ""),
+            ("--ephemeral", "codex", "-w", self.home / "missing"),
         ]:
             with self.subTest(args=args), redirect_stderr(io.StringIO()):
                 self.calls.clear()
