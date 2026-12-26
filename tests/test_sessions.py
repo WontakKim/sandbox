@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import select
 import socket
 import subprocess
@@ -15,7 +16,7 @@ import termios
 import threading
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from rich.cells import cell_len
 from rich.color import Color
@@ -1878,7 +1879,10 @@ class SessionTests(unittest.TestCase):
 
         self.container.before = terminal
         self.container.status = 37
-        self.assertEqual(self.cli(self.workspace, "-f", port), 37)
+        with tempfile.TemporaryFile() as errors, redirect_descriptor(2, errors.fileno()):
+            self.assertEqual(self.cli(self.workspace, "-f", port), 37)
+            errors.seek(0)
+            self.assertNotIn(b"private-marker", errors.read())
         self.assertNotIn("private-marker", self.errors.getvalue())
 
     def test_shared_forward_monitor_loss_blocks_join_without_mutating_the_peer(self):
@@ -2416,6 +2420,14 @@ class SessionTests(unittest.TestCase):
         self.assertRegex(self.errors.getvalue(), r"(?im)^-.*reverse.*9000")
         self.assert_no_network_action()
 
+    def restart_answers(self, answer, check_prompt):
+        offset = self.errors.tell()
+        yield "1\n"
+        prompt = self.errors.getvalue()[offset:]
+        self.assertIn("[y/N]", prompt)
+        check_prompt(prompt)
+        yield answer
+
     def test_project_restart_only_the_second_step_grants_access_not_continue_or_cancel(self):
         self.write_network_policy("{default: deny}")
         peer = self.process(self.workspace, "-r", "8080", WAIT="guest")
@@ -2433,22 +2445,21 @@ class SessionTests(unittest.TestCase):
         self.assertNotIn("host.sbx:9000", preview)
         before = self.calls("start", "stop", "network", "exec")
 
-        def confirm():
-            prompt = self.errors.getvalue().partition("Continue with current settings")[2]
+        def check_grant(prompt):
             self.assertIn(str(self.workspace), prompt)
             self.assertIn(".sbx/config.yml", prompt)
             self.assertRegex(prompt, r"(?i)reverse.*\b9000\b.*guest.*127\.0\.0\.1.*deny")
-            self.assertIn("[y/N]", prompt)
             self.assertIn("unsaved", prompt)
             self.assertEqual(self.calls("start", "stop", "network", "exec"), before)
-            return answer
 
-        answer = "\n"
+        grant = Mock(side_effect=check_grant)
         with self.assertRaisesRegex(SystemExit, "cancelled"):
-            self.launch_with_answers(["1\n", confirm])
+            self.launch_with_answers(self.restart_answers("\n", grant))
+        grant.assert_called_once()
         self.assertEqual(self.calls("start", "stop", "network", "exec"), before)
-        answer = "y\n"
-        self.assertEqual(self.launch_with_answers(["1\n", confirm]), 0)
+        grant.reset_mock()
+        self.assertEqual(self.launch_with_answers(self.restart_answers("y\n", grant)), 0)
+        grant.assert_called_once()
         self.assertEqual(self.calls("network")[-1][-1], {"default": "deny", "rules": [], "reverse": [9000]})
         self.assertEqual(self.calls("start", "stop"), [["start", name], ["stop", name]] * 2)
 
@@ -2532,11 +2543,20 @@ class SessionTests(unittest.TestCase):
         config.write_text("network: {rules: [{allow: 10.1.2.4}, {deny: 10.1.2.3}]}")
         with self.assertRaisesRegex(SystemExit, "cancelled"):
             self.launch_with_answers([""])
-        preview = self.errors.getvalue()
-        self.assertRegex(preview, r"(?m)^-.*10\.1\.2\.[34]")
-        self.assertRegex(preview, r"(?m)^\+.*10\.1\.2\.[34]")
-        self.assertNotRegex(preview, r"10\.1\.2\.\d.*10\.1\.2\.\d")
+        preview = self.errors.getvalue().lower()
         self.assertNotIn("unchanged", preview)
+
+        def signed_rules(sign):
+            return [
+                rule for line in preview.splitlines() if line.startswith(sign)
+                for rule in re.findall(r"\b(allow|deny)\b\W+([\d./]+)\b", line)
+            ]
+
+        deny = ("deny", "10.1.2.3")
+        allow = ("allow", "10.1.2.4")
+        removed = signed_rules("-")
+        self.assertIn(removed, ([deny], [allow], [deny, allow]))
+        self.assertEqual(signed_rules("+"), removed[::-1])
 
     def test_network_change_masked_by_cli_reports_source_only_drift(self):
         config = self.write_network_policy("{reverse: [7000]}")
@@ -2558,22 +2578,22 @@ class SessionTests(unittest.TestCase):
         project, = (self.home / ".sandbox/state").glob("project-*.json")
         original = project.read_bytes()
 
-        def decline():
-            preview = self.errors.getvalue().partition("Continue with current settings")[2].lower()
-            for detail in (name, "ubuntu", self.workspace.name.lower(), "active sessions: 1", "end all sessions",
-                           "background processes", "unsaved", "keep the guest disk", "[y/n]"):
-                self.assertIn(detail, preview)
-            return "n\n"
+        def check_warning(prompt):
+            for detail in (name, "ubuntu", self.workspace.name, "active sessions: 1", "end all sessions",
+                           "background processes", "unsaved", "keep the guest disk"):
+                self.assertIn(detail.lower(), prompt.lower())
 
         def interrupt():
             raise SystemExit(130)
 
-        for answer in (decline, "", "\n", "y", "maybe\n", interrupt):
-            with self.subTest(answer=answer), self.assertRaises(SystemExit) as failure:
-                self.launch_with_answers(["1\n", answer], "-r", 8080)
-            self.assertIn("[y/N]", self.errors.getvalue())
-            if answer is interrupt:
-                self.assertEqual(failure.exception.code, 130)
+        for answer in ("n\n", "", "\n", "y", "maybe\n", interrupt):
+            with self.subTest(answer=answer):
+                warning = Mock(side_effect=check_warning)
+                with self.assertRaises(SystemExit) as failure:
+                    self.launch_with_answers(self.restart_answers(answer, warning), "-r", 8080)
+                warning.assert_called_once()
+                if answer is interrupt:
+                    self.assertEqual(failure.exception.code, 130)
         self.assertEqual(original, project.read_bytes())
         self.assert_no_network_action()
 
@@ -3258,12 +3278,18 @@ class SessionTests(unittest.TestCase):
         for answer in ("", "yes\n", short + "\n", name + " \n", name):
             with self.subTest(answer=answer), self.assertRaisesRegex(SystemExit, "cancelled"):
                 self.force_stop(short, answer)
-        preview = Text.from_ansi(self.errors.getvalue()).plain
-        for detail in (name, "ubuntu", self.workspace.name, "active sessions: 0", "end all sessions",
-                       "background", "lose unsaved", "keep the guest disk"):
-            self.assertIn(detail.lower(), preview.lower())
         self.assertEqual(self.calls("stop", "delete"), [["stop", name]])
-        self.assertEqual(self.force_stop(short, name + "\n"), 0)
+
+        def confirm():
+            preview = Text.from_ansi(self.errors.getvalue()).plain
+            for detail in (name, "ubuntu", self.workspace.name, "active sessions: 0", "end all sessions",
+                           "background", "lose unsaved", "keep the guest disk"):
+                self.assertIn(detail.lower(), preview.lower())
+            return name + "\n"
+
+        answer = Mock(side_effect=confirm)
+        self.assertEqual(self.force_stop(short, answer), 0)
+        answer.assert_called_once()
         self.assertEqual(self.calls("stop", "delete"), [["stop", name]] * 2)
 
     def test_force_stop_sessions_requires_delivery_of_every_exec_before_stopping(self):
