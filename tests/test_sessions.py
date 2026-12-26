@@ -319,6 +319,19 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(self.cli("ls"), 0)
         self.assert_inventory_row(self.calls("start")[0][1], "stopped", 0)
 
+    def test_persistent_guest_arguments_do_not_select_a_workspace_or_change_the_disk_command(self):
+        (self.workspace / "ls").mkdir()
+        with chdir(self.workspace):
+            self.assertEqual(self.cli("--", "ls"), 0)
+            self.assertEqual(self.cli("ubuntu", "--"), 0)
+            self.assertEqual(self.cli(), 0)
+        name = self.calls("start")[0][1]
+        self.assertEqual(self.container.guest_commands, [
+            (name, ["/bin/bash", "ls"]), (name, ["/bin/bash"]), (name, ["/bin/bash"]),
+        ])
+        self.assertEqual(self.cli("ls"), 0)
+        self.assert_inventory_row(name, "stopped", 0)
+
     def test_image_name_selects_the_image_even_when_a_directory_matches(self):
         (self.workspace / "claude").mkdir()
         with chdir(self.workspace):
@@ -340,6 +353,35 @@ class SessionTests(unittest.TestCase):
         name = self.calls("start")[0][1]
         self.assertEqual(self.container.guest_commands, [(name, ["codex"])] * 3)
 
+    def test_guest_arguments_are_local_to_each_join_and_never_saved(self):
+        config = self.home / ".sandbox/config.yaml"
+        config.parent.mkdir(mode=0o700)
+        config.write_text("default_image: claude")
+        config.chmod(0o600)
+        first = self.process("-w", self.workspace, "-r", "8080", "--", "first-argument", WAIT="guest")
+        marker = self.wait_for(first, "guest")
+        try:
+            state = self.home / ".sandbox/state"
+            project, = state.glob("project-*.json")
+            before = json.loads(project.read_text())
+            name = before["instance"]["id"]
+            arguments = ["next-argument", "--no-config", "-r", "9090", "-w", "other", "--", "-e"]
+            with chdir(self.workspace):
+                self.assertEqual(self.cli("claude", "--", "--help"), 0)
+                self.assertEqual(self.cli("--", *arguments, is_terminal=True), 0)
+            self.assertEqual(self.container.guest_commands, [
+                (name, ["claude", "--help"]), (name, ["claude", *arguments]),
+            ])
+            self.assertIn("host.sbx:8080", self.errors.getvalue())
+            self.assertEqual(json.loads(project.read_text())["network"], before["network"])
+            self.assertEqual(self.calls("start", "stop"), [["start", name]])
+            saved = "".join(path.read_text() for path in state.glob("*.json"))
+            for value in ("first-argument", "next-argument"):
+                self.assertNotIn(value, saved + self.output.getvalue() + self.errors.getvalue())
+        finally:
+            marker.unlink()
+            self.finish(first, 0)
+
     def test_no_config_resumes_its_ubuntu_disk_even_during_migration(self):
         self.assertEqual(self.cli("--no-config", "ubuntu", "-w", self.workspace), 0)
         (self.home / ".sandbox/config.toml").write_text('default_image = "codex"')
@@ -347,6 +389,18 @@ class SessionTests(unittest.TestCase):
         first, resumed = self.calls("start")
         self.assertEqual(resumed, first)
         self.assertEqual(len(self.calls("create")), 1)
+
+    def test_separator_keeps_management_argument_parsing(self):
+        self.assertEqual(self.cli("-w", self.workspace), 0)
+        name = self.calls("start")[0][1]
+        self.assertEqual(self.cli("stop", "--", name), 0)
+        self.run_container.reset_mock()
+        for args in [("ls",), ("stop", name), ("rm", name), ("images",), ("build", "ubuntu")]:
+            with self.subTest(args=args):
+                with self.assertRaises(SystemExit) as failure:
+                    self.cli(*args, "--", "extra")
+                self.assertEqual(failure.exception.code, 2)
+        self.run_container.assert_not_called()
 
     def test_management_works_with_legacy_or_broken_defaults(self):
         for filename in ("config.toml", "config.yaml"):
@@ -1285,7 +1339,7 @@ class SessionTests(unittest.TestCase):
         (self.home / "guest").mkdir()
         self.enterContext(patch("sbx.runtime.git.SYSTEM_CONFIG", os.devnull))
 
-    def studio_session(self, *flags):
+    def studio_session(self, *flags, suffix=()):
         outputs = []
 
         def on_guest(command, environment):
@@ -1303,9 +1357,22 @@ class SessionTests(unittest.TestCase):
                 return child.returncode
 
         self.container.on_guest = on_guest
-        self.assertEqual(self.cli(*flags, "studio", "-w", self.workspace), 37, self.errors.getvalue())
+        self.assertEqual(self.cli(*flags, "studio", "-w", self.workspace, *suffix), 37, self.errors.getvalue())
         output, = outputs
         return output
+
+    def test_guest_arguments_follow_the_full_image_command_through_env_and_git(self):
+        self.build_session_probe(r'''printf '%s\0' "$0" "$MODE" "$@"
+/usr/bin/git config --get user.name''')
+        self.container.git_user = {"name": "Guest Author"}
+        config = self.home / ".sandbox/config.yaml"
+        config.write_text("env: [MODE=session]")
+        config.chmod(0o600)
+        arguments = ["-p", "review this", "", "한 글", "$(false); $HOME * ' \"", "--", "--help", "--no-config"]
+        for flags in ((), ("-e",)):
+            with self.subTest(flags=flags):
+                output = self.studio_session(*flags, suffix=("--", *arguments))
+                self.assertEqual(output.split("\0"), ["probe", "session", *arguments, "Guest Author\n"])
 
     def assert_session_values_private(self, *values):
         files = [self.home / "calls", *self.home.glob("vm-*"), *self.home.glob(".sandbox/state/*.json")]

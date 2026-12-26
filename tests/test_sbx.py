@@ -668,7 +668,11 @@ class SandboxTests(unittest.TestCase):
         self.assertTrue(heading, result.stdout)
         self.assertIn("-e", options.replace(",", " ").split())
         self.assertIn("--ephemeral", options)
-        self.assertIn("sbx [OPTIONS] [IMAGE]", options)
+        usage = "sbx [OPTIONS] [IMAGE] [-- ARGS...]"
+        self.assertIn(usage, options)
+        with_image = self.launch("claude", "--help")
+        self.assertEqual(with_image.returncode, 0, with_image.stderr)
+        self.assertIn(usage, with_image.stdout)
         self.assertIn("-w", options.replace(",", " ").split())
         self.assertIn("--workspace DIRECTORY", options)
         self.assertIn("current directory", options)
@@ -707,13 +711,36 @@ class SandboxTests(unittest.TestCase):
                 self.assertIn("--workspace", result.stderr)
                 self.assertEqual(self.calls(), [])
 
-    def test_rejects_reserved_separator_before_accessing_container(self):
+    def test_separator_passes_arguments_to_the_default_disposable_command(self):
         self.install_container()
-        for arguments in [("-e", "--"), ("-e", "--", "ubuntu"), ("-e", "--", "-e")]:
+        (self.root / "ls").mkdir()
+        for arguments in [(), ("ubuntu",), ("-e",), ("ls",)]:
             with self.subTest(arguments=arguments):
-                result = self.launch(*arguments)
+                result = self.launch("-e", "--", *arguments, GUEST_EXIT="37")
+                self.assertEqual(result.returncode, 37, result.stderr)
+                self.assertEqual(Path(result.stdout.strip()), self.root)
+                command, = [call for call in self.calls() if call[0] == "exec"]
+                self.assertEqual(command[command.index("--") + 1:], ["/bin/bash", *arguments])
+
+    def test_misplaced_guest_arguments_suggest_the_separator_without_echoing_prompts(self):
+        self.install_container()
+        for arguments in [("-p", "private-prompt"), ("--prompt=private-prompt",), ("private-prompt",)]:
+            with self.subTest(arguments=arguments):
+                result = self.launch("claude", *arguments)
                 self.assertEqual(result.returncode, 2, result.stderr)
-                self.assertIn("--workspace", result.stderr)
+                detail = result.stderr.splitlines()[-1]
+                self.assertIn("--", detail.split())
+                self.assertIn("guest", detail)
+                self.assertNotIn("private-prompt", result.stdout + result.stderr)
+                self.assertEqual(self.calls(), [])
+
+    def test_invalid_launch_prefix_never_consumes_or_discloses_guest_arguments(self):
+        self.install_container()
+        for prefix in [("-w",), ("-r", "80"), ("./bad",), ("claude", "."), ("claude", "-p")]:
+            with self.subTest(prefix=prefix):
+                result = self.launch(*prefix, "--", "private-prompt", "--help")
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertNotIn("private-prompt", result.stdout + result.stderr)
                 self.assertEqual(self.calls(), [])
 
     def test_rejects_invalid_launch_arguments_before_accessing_container(self):

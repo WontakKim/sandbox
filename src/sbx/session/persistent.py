@@ -544,7 +544,7 @@ def retained_instance(image: str, workspace: Path, use_config: bool) -> dict | N
 def launch(
     container: Path, image: str, host_cas: HostCAs | None, identity: os.stat_result,
     checked_workspace: Callable[[], Path], request: NetworkRequest, policy: bytes | None,
-    *, defaults: dict, use_config: bool, recheck_settings: Callable[[], None],
+    *, guest_args: tuple[str, ...], defaults: dict, use_config: bool, recheck_settings: Callable[[], None],
 ) -> int:
     workspace = checked_workspace()
     network = network_executable()
@@ -759,7 +759,7 @@ def launch(
                 if ports:
                     progress.monitoring(ports)
                 status = run_guest(
-                    container, instance, nonce, terminal,
+                    container, instance, nonce, terminal, guest_args=guest_args,
                     environment=defaults.get("env"), git_user=defaults["git_user"], receipt_lock=receipt_lock(),
                 )
         except ClientNotStarted:

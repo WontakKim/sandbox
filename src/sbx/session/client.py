@@ -59,11 +59,11 @@ class ClientNotStarted(OSError):
 
 def run_guest(
     container: Path, instance: dict, nonce: str, terminal: tuple, *,
-    environment: dict[str, str] | None = None,
+    guest_args: tuple[str, ...] = (), environment: dict[str, str] | None = None,
     git_user: dict[str, str] | None = None, receipt_lock: AbstractContextManager = nullcontext(),
 ) -> int:
     name = instance["id"]
-    command = instance["generation"]["identity"]["command"]
+    command = [*instance["generation"]["identity"]["command"], *guest_args]
     try:
         args, client_env = prepare_guest_exec(
             container, name, [*BASH, OBSERVER, "observer", nonce], command, environment=environment, git_user=git_user,

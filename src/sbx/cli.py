@@ -140,12 +140,14 @@ def _run() -> int:
             parser.error(f"cannot load host CAs: {error}")
     else:
         parser = ArgumentParser(
-            prog="sbx", usage="%(prog)s [OPTIONS] [IMAGE]", allow_abbrev=False,
+            prog="sbx", usage="%(prog)s [OPTIONS] [IMAGE] [-- ARGS...]", allow_abbrev=False,
             formatter_class=argparse.RawDescriptionHelpFormatter,
             description=(
                 "By default, sbx opens a persistent session in the current directory (.).\n"
                 "Use -w DIRECTORY to select another workspace. Options can come before\n"
-                "or after the image name.\n\n"
+                "or after the image name, but must precede --.\n\n"
+                "sbx appends each argument after -- to the image command for this\n"
+                "session only. Don't pass secrets: process listings can show arguments.\n\n"
                 "The last confirmed exit stops the VM, but its disk can retain credentials.\n"
                 "All modes share your writable checkout.\n\n"
                 "By default, share ~/.ssh/known_hosts read-only. Claude and Codex also get\n"
@@ -178,6 +180,7 @@ def _run() -> int:
                 "Examples:\n"
                 "  sbx -e                 Open a disposable VM in the current directory.\n"
                 "  sbx claude -w project  Run Claude in the project directory.\n"
+                "  sbx claude -- --help   Pass --help to Claude instead of sbx.\n"
                 "  sbx codex-java         Run your own image after sbx build codex-java.\n\n"
                 "First-use builds need DNS and HTTP for Ubuntu, HTTPS for agent downloads."
             ),
@@ -206,14 +209,15 @@ def _run() -> int:
             help="ubuntu, claude, codex or a previously built user image",
         )
         args = sys.argv[1:]
+        separator = args.index("--") if "--" in args else len(args)
+        guest_args = tuple(args[separator + 1:])
+        options, extra = parser.parse_known_args(args[:separator])
         workspace_hint = "use -w/--workspace DIRECTORY to select a directory"
-        if "--" in args:
-            parser.error(f"-- is reserved; {workspace_hint}")
-        options, extra = parser.parse_known_args(args)
         if extra:
+            guest_hint = "use -- before guest arguments"
             if extra[0].startswith("-"):
-                parser.error(f"unrecognized arguments: {' '.join(extra)}")
-            parser.error(f"expected at most one image; {workspace_hint}")
+                parser.error(f"unrecognized option {extra[0].partition('=')[0]}; {guest_hint}")
+            parser.error(f"expected at most one image; {workspace_hint}; {guest_hint}")
         if options.ephemeral > 1:
             parser.error("specify --ephemeral only once")
         if options.image is not None and options.image not in BUILTIN_IMAGES:
@@ -222,7 +226,7 @@ def _run() -> int:
             except ValueError as error:
                 parser.error(f"{error}; {workspace_hint}")
         return launch(
-            options.workspace, options.image, options.forward, options.reverse,
+            options.workspace, options.image, options.forward, options.reverse, guest_args=guest_args,
             is_ephemeral=bool(options.ephemeral), use_config=options.use_config, on_error=parser.error,
         )
 

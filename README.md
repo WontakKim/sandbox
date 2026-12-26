@@ -114,7 +114,7 @@ If you're upgrading from an earlier version, [migrate any TOML defaults](docs/re
 **The guest can modify your workspace.** By default, `sbx` shares the current directory (`.`). Run the examples below from your project, **not the `sbx` checkout**. When launching from the checkout with `uv`, always specify your project with `-w`, for example `uv run --locked sbx -w ~/Projects/example`.
 
 ```text
-sbx [OPTIONS] [IMAGE]
+sbx [OPTIONS] [IMAGE] [-- ARGS...]
 ```
 
 **Directories are no longer positional arguments.** Use `-w DIRECTORY` or `--workspace DIRECTORY` before or after the image name. For example, `sbx claude` runs Claude in the current directory even if a subdirectory named `claude` exists. Use `sbx -w claude` to open that subdirectory with your default image.
@@ -133,7 +133,17 @@ Passing an `IMAGE` argument overrides [`default_image`](docs/reference/configura
 
 Note that coding-agent sign-in and authenticated API calls haven't been verified end to end.
 
-If a directory has the same name as a command, use `sbx -w ls` for the directory and `sbx ls` for the command. For a name starting with a hyphen, use `=` as in `sbx --workspace=-e`. Run `sbx --help` to see all options and commands.
+Use `sbx -w ls` for a directory named `ls` and `sbx ls` to list sandboxes. **`sbx -- ls` no longer selects that directory.** It shares the current directory read-write and passes `ls` to the default image command. With Ubuntu, Bash treats `ls` as a script name. For a directory name starting with a hyphen, use `=` as in `sbx --workspace=-e`.
+
+### Pass arguments to the guest
+
+**Don't pass secrets.** Arguments can appear in process listings, and the guest can read or save them. `sbx` still opens an interactive terminal (TTY); `--` doesn't enable a separate stdin or automation mode.
+
+Put all `sbx` options before the first standalone `--`. For this session only, `sbx` appends each following argument to the image's full `CMD`, including any arguments already in it. Quote spaces and shell metacharacters on your Mac. A trailing `--` alone adds nothing.
+
+- `sbx --help` and `sbx claude --help` show `sbx` options and commands.
+- `sbx claude -- --help` passes `--help` to Claude.
+- `sbx -e ubuntu -- -c 'printf "%s\n" "$PWD"'` asks Bash in a disposable VM to print `/workspace`.
 
 ### Keep a project sandbox
 
