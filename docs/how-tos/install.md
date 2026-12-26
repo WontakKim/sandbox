@@ -14,7 +14,7 @@ In the procedures below, run each step separately and stop to fix any error befo
 
 ## Before you switch
 
-**If you're upgrading from v0.1.2, copy important guest files off your old disks while v0.1.2 is still installed.** Do this before closing sessions. The current checkout can [manage legacy disks by ID](manage-disks.md#identify-the-disk), but it can't reopen them.
+**Back up important guest files with your old CLI before closing sessions or upgrading.** The current checkout can [manage older disks by ID](manage-disks.md#identify-the-disk), but it can't reopen disks created without read-only protection for `/workspace/.sbx`. This includes disks from v0.1.2 and v0.3.0.
 
 Check which executables your shell currently resolves. Both versions list the same three packaged images, so `sbx images` alone won't tell you which installation is active:
 

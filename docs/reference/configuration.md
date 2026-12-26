@@ -33,7 +33,7 @@ Version 0.3.0 reads Mac defaults from `~/.sandbox/config.yaml` and project port 
 
 **If both `~/.sandbox` and `~/.sbx` exist, stop.** Preserve both trees and seek help identifying the correct state. Don't merge, overwrite, or delete either one. If only the workspace file needs migration, go to step 4.
 
-1. **Before switching versions**, [back up important guest files](../how-tos/install.md#before-you-switch). Close all sessions and finish any builds. Use the old CLI to confirm the VMs are stopped and note their full IDs. Resolve uncertain sessions or operations before proceeding.
+1. **Before switching versions**, [back up important guest files with the old CLI](../how-tos/install.md#before-you-switch). Moving state preserves ownership records, not access to the guest: the new CLI won't start or join disks created without read-only protection for `/workspace/.sbx`. Close all sessions and finish any builds. Use the old CLI to confirm the VMs are stopped and note their full IDs. Resolve uncertain sessions or operations before proceeding.
 2. **Back up the entire `~/.sandbox` directory privately.** Verify that you own it, that it isn't a link, and that `~/.sbx` doesn't exist, even as a dangling link.
 3. **Manually rename `~/.sandbox` to `~/.sbx`.** Keep the configuration, `images/`, and all of `state/` together, including locks, disk IDs, and ownership records. Preserve ownership and permissions. Don't edit the records, move the guest disks, or run an older CLI after the move. If you have `config.toml`, [convert it separately](#migrate-from-toml).
 4. **In each workspace**, review `.sbx/config.yml` before renaming it to `.sbx/config.yaml`. Check that the old file is a regular file without links and the new name is unused. If both exist, preserve both and resolve the conflict manually without overwriting either. Launches refuse the old name even alongside the new one. Builds and `--no-config` launches skip project files.
@@ -187,11 +187,13 @@ At VM start, `sbx` chooses **one complete list per direction**: `--forward` (`-f
 
 ### Project port requests
 
-**The guest and other contributors can change this file.** Check the workspace, direction, and ports in the Mac terminal before granting access. At each VM start, including a restart or disposable launch, `sbx` asks you to approve any additional ports requested by the project. Ports you specify with flags or authorize in the same direction in your Mac config don't require this approval.
+**Review requests even if you track `.sbx/config.yaml` in Git.** Other contributors can change the file. Check the workspace, direction, and ports in the Mac terminal before granting access. At each VM start, including a restart or disposable launch, `sbx` asks you to approve any additional ports requested by the project. Ports you specify with flags or authorize in the same direction in your Mac config don't require this approval.
 
 Answer `y` at `[y/N]` to grant the displayed access until the VM stops. Pressing Enter cancels. If approval is required, both standard input and standard error must be terminals. `sbx` doesn't remember approvals for future starts. For a running VM, [review the change](setting-lifetimes.md#review-a-network-change) instead.
 
-To request ports, put `.sbx/config.yaml` in the workspace root. `sbx` doesn't search parent directories or read this file for `sbx build`. Use a regular file without hard links. Neither `.sbx` nor `config.yaml` can be a symbolic link. The same UTF-8, 64 KiB, and [YAML syntax requirements](#configuration-file) apply. Only `network.forward` and `network.reverse` are allowed. Invalid settings block launch even when flags override them.
+**Edit `.sbx/config.yaml` on your Mac.** At launch, `sbx` creates the workspace's top-level `.sbx` directory if missing, not the file. The directory must be a real directory, not a symbolic link. The guest can read `/workspace/.sbx` but can't write through this mount, even with `-e` or `--no-config`. If `sbx` can't verify the read-only mount, it refuses the session. Keep the directory in place while the VM runs.
+
+`sbx` doesn't search parent directories or read this file for `sbx build`. Use a regular file without symbolic or hard links. The same UTF-8, 64 KiB, and [YAML syntax requirements](#configuration-file) apply. Only `network.forward` and `network.reverse` are allowed. Invalid settings block launch even when flags override them.
 
 ```yaml
 network:

@@ -60,7 +60,12 @@ if arguments == ["system", "kernel", "set", "--recommended"]:
             private.rename(root / "original-private")
         private.symlink_to(os.environ["LINK_PRIVATE_ROOT"])
 calls = [json.loads(line) for line in (root / "calls").read_text().splitlines()]
-launched = any(call[0] == "exec" for call in calls)
+if arguments[0] == "exec" and arguments[1] != "-it" and arguments[-1] == "/proc/self/mountinfo":
+    sys.path.insert(0, tests)
+    from session_runtime import MOUNTINFO
+    sys.stdout.buffer.write(MOUNTINFO)
+    sys.exit()
+launched = any(call[:2] == ["exec", "-it"] for call in calls)
 if launched and arguments[0] == os.environ.get("DISAPPEAR_AFTER"):
     Path(__file__).unlink()
 if arguments[0] == "create":
@@ -83,6 +88,7 @@ if arguments[0] == "inspect":
         "mounts": [{"type": {"virtiofs": {}}, "options": [], "destination": "/workspace",
                     "source": (root / "source").read_text()}],
         "ssh": False, "publishedSockets": [], "publishedPorts": [], "readOnly": False,
+        "readonlyPaths": [run[i + 1] for i, flag in enumerate(run) if flag == "--read-only-path"],
         "networks": [], "capAdd": ["CAP_NET_ADMIN"], "capDrop": [],
         "dns": {"nameservers": ["192.168.127.1"], "options": [], "searchDomains": []},
     }
@@ -242,7 +248,7 @@ class SandboxTests(unittest.TestCase):
         # Extra options can share host data or override the isolated network.
         flags, command = getopt.getopt(run[1:], "", [
             "init", "name=", "label=", "platform=", "mount=", "workdir=", "user=", "entrypoint=",
-            "network=", "dns=", "cap-add=",
+            "network=", "dns=", "cap-add=", "read-only-path=",
         ])
         self.assertRegex(command[0], r"^sbx/ubuntu:[a-f0-9]{32}$")
         self.assertEqual(command[1:], ["infinity"])
@@ -253,6 +259,7 @@ class SandboxTests(unittest.TestCase):
         self.assertEqual(options["--network"], "none")
         self.assertEqual(options["--dns"], "192.168.127.1")
         self.assertEqual(options["--cap-add"], "NET_ADMIN")
+        self.assertEqual(options.get("--read-only-path"), "/workspace/.sbx")
         self.assertIn("--init", options)
         self.assertIn("--mount", options)
         self.assertEqual(options.get("--platform"), "linux/arm64")
@@ -508,6 +515,9 @@ class SandboxTests(unittest.TestCase):
         actions = self.after_inspections(actions, name)
         self.assertEqual(actions[0], ["start", name])
         actions = self.after_inspections(actions[1:], name)
+        probe, *actions = actions
+        self.assertEqual(probe[:5], ["exec", name, "/usr/bin/setpriv", "--no-new-privs", "--"])
+        self.assertEqual(probe[-1], "/proc/self/mountinfo")
         self.assertEqual(actions[0], ["exec", "-it", name, "/usr/bin/setpriv", "--no-new-privs", "--", "/bin/bash"])
         helpers = [json.loads(line) for line in (self.home / "calls").read_text().splitlines()]
         self.assertEqual(helpers[-1], ["network", str(self.root / "container"), name])
@@ -719,7 +729,8 @@ class SandboxTests(unittest.TestCase):
                 result = self.launch("-e", "--", *arguments, GUEST_EXIT="37")
                 self.assertEqual(result.returncode, 37, result.stderr)
                 self.assertEqual(Path(result.stdout.strip()), self.root)
-                command, = [call for call in self.calls() if call[0] == "exec"]
+                probe, command = [call for call in self.calls() if call[0] == "exec"]
+                self.assertEqual(probe[-1], "/proc/self/mountinfo")
                 self.assertEqual(command[command.index("--") + 1:], ["/bin/bash", *arguments])
 
     def test_misplaced_guest_arguments_suggest_the_separator_without_echoing_prompts(self):

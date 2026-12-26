@@ -149,15 +149,16 @@ def _run() -> int:
                 "sbx appends each argument after -- to the image command for this\n"
                 "session only. Don't pass secrets: process listings can show arguments.\n\n"
                 "The last confirmed exit stops the VM, but its disk can retain credentials.\n"
-                "All modes share your writable checkout.\n\n"
+                "All modes share your writable checkout. sbx creates its top-level .sbx\n"
+                "directory if missing and mounts /workspace/.sbx read-only.\n\n"
                 "By default, share ~/.ssh/known_hosts read-only. Claude and Codex also get\n"
                 "their instructions and skills, plus rules and agents for Claude, when present.\n"
                 "SSH agent forwarding is opt-in. Use --no-config to skip home directory\n"
                 "shares, Git defaults and host trust, not the writable checkout.\n\n"
                 "Port settings apply to every session until the VM stops. At startup,\n"
                 "flags replace the list for that direction in .sbx/config.yaml (workspace),\n"
-                "which overrides the Mac default. The guest can edit this file. Extra\n"
-                "project ports require approval in a Mac terminal at each VM start.\n"
+                "which overrides the Mac default. Extra project ports require approval\n"
+                "in a Mac terminal at each VM start.\n"
                 "When joining, omitted directions inherit the running ports. --no-config\n"
                 "skips project and Mac defaults, including outbound rules, not flags.\n\n"
                 "Review network changes in a terminal: cancel (default), continue with\n"
@@ -202,7 +203,7 @@ def _run() -> int:
         )
         parser.add_argument(
             "-w", "--workspace", metavar="DIRECTORY", default=".",
-            help="workspace directory to share read-write (default: .)",
+            help="share the workspace read-write except for its top-level .sbx directory (default: .)",
         )
         parser.add_argument(
             "image", nargs="?", metavar="IMAGE",

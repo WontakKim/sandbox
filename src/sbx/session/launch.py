@@ -12,7 +12,7 @@ from ..runtime.process import install_signal_handlers, validate_environment
 from ..settings import BUILTIN_IMAGES, NetworkRequest, load_defaults, load_project_ports
 from ..state import state_lock
 from . import ephemeral, persistent
-from .verification import recheck_workspace, resolve_workspace
+from .verification import ensure_workspace_settings_directory, recheck_workspace, resolve_workspace
 
 
 def get_defaults(use_config: bool, on_error: Callable[[str], Never]) -> dict:
@@ -85,6 +85,7 @@ def launch(
         on_error(f"env: {error}")
 
     container = get_container()
+    settings_directory = ensure_workspace_settings_directory(workspace, identity)
     try:
         host_cas = get_host_cas(defaults, use_config)
     except (OSError, ValueError) as error:
@@ -98,6 +99,7 @@ def launch(
 
     def checked_workspace() -> Path:
         current = recheck_workspace(directory, workspace, identity, on_error)
+        ensure_workspace_settings_directory(current, identity, settings_directory)
         recheck_settings(check_host=bool(request.project))
         return current
 

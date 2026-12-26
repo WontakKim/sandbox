@@ -30,6 +30,7 @@ def inspection(mounts, *, ssh=False, state="stopped"):
                 "environment": ["PATH=/usr/bin", "HOME=/home/sandbox"],
             },
             "mounts": mounts, "ssh": ssh, "publishedSockets": [], "publishedPorts": [], "readOnly": False,
+            "readonlyPaths": ["/proc/bus", "/proc/fs", "/proc/irq", "/proc/sys", "/proc/sysrq-trigger", "/workspace/.sbx"],
         },
     }
 
@@ -50,6 +51,23 @@ class RuntimeSharesTests(unittest.TestCase):
         self.assertEqual(create.kwargs["cwd"], Path("/project,readonly"))
         self.assertEqual(inspect.args[0], [CONTAINER, "inspect", "vm"])
         return create.args[0]
+
+    def test_workspace_settings_use_read_only_path_inside_writable_mount(self):
+        instance = Instance("vm", "token", Path("/project,readonly"), GENERATION)
+        args = self.create(instance, inspection([WORKSPACE]))
+        self.assertEqual([args[i + 1] for i, flag in enumerate(args) if flag == "--read-only-path"],
+                         ["/workspace/.sbx"])
+
+    def test_workspace_settings_must_be_declared_on_the_created_container(self):
+        instance = Instance("vm", "token", Path("/project,readonly"), GENERATION)
+        for paths in ([], "/workspace/.sbx", ["/workspace/.sbx/config.yaml"], ["/workspace/.sbx", "/workspace"]):
+            row = inspection([WORKSPACE])
+            row["configuration"]["readonlyPaths"] = paths
+            self.run_command.side_effect = [subprocess.CompletedProcess([], 0), inspected(row)]
+            with self.subTest(paths=paths):
+                with self.assertRaisesRegex(SystemExit, r"\.sbx") as error:
+                    instance.create(CONTAINER)
+                self.assertNotIn("sbx ls", str(error.exception))
 
     def test_file_volume_precedes_workspace_in_inspect(self):
         instance = Instance("vm", "token", Path("/project,readonly"), GENERATION, mounts=(

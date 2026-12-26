@@ -79,7 +79,7 @@ If the VM or session list changes during confirmation, check `sbx ls` again befo
 
 ## Reopen a retained disk
 
-A `stopped` VM with `0` sessions isn't guaranteed to be reusable. The current CLI can't reopen disks marked `legacy` or `legacy=NAME`, and it can't start or join VMs created on Apple's old default network. For other disks, check for [trust or share changes](#replace-a-disk-safely) before launching.
+A `stopped` VM with `0` sessions isn't guaranteed to be reusable. The current CLI won't start or join disks marked `legacy` or `legacy=NAME`, VMs created on Apple's old default network, or disks created without read-only protection for `/workspace/.sbx`. The last restriction applies even to `bare` disks. For other disks, check for [trust or share changes](#replace-a-disk-safely) before launching.
 
 Use the `IMAGE` from `sbx ls` and the full original project path in place of `IMAGE` and `DIRECTORY` below, quoting any path that contains spaces (don't copy a truncated or escaped `WORKSPACE` display directly). Naming the image explicitly avoids selecting a different disk if `default_image` has changed, and omitting `-e` avoids creating a separate disposable VM.
 
@@ -128,11 +128,12 @@ Rebuilding an image doesn't upgrade an existing disk, and stopping a VM alone do
 | `update` | Keep the [recorded build](../explanations/image-generations.md) or test the newer build in a disposable VM with `-e`. |
 | `stale-trust` | Check `sbx-builder`, your configuration, and [host CA trust](../reference/configuration.md#host-ca-trust). The trust setting or host roots changed, or verification failed. |
 | `stale shares` | Check [selected share sources](../reference/configuration.md#ssh-and-tool-sharing), symbolic link targets, permissions, and the SSH agent socket. A different resolved path or a replacement file or directory at the original path can block reuse. |
+| `incompatible read-only paths` | Check the disk ID against your pre-upgrade inventory. Moving ownership records doesn't add the missing protection. `sbx ls`, `sbx stop` (including [recovery](recover-a-session.md)), and `sbx rm` still work for verified disks. `sbx` never replaces or deletes the incompatible disk automatically. |
 | Network policy changed | Keep the disk. [Review the change in a terminal](../reference/setting-lifetimes.md#review-a-network-change) or wait for all sessions and background jobs to finish before reopening it. Restarting ends all sessions and background jobs. |
 
 `update` and `stale-trust` appear as notices in `sbx ls` (under `NOTES` on a terminal); `stale shares` and network policy errors appear when you launch.
 
-1. **Resolve configuration or permission issues first.** If your original settings and share sources are still appropriate, restore them and retry before replacing the disk. Before upgrading, back up any guest data you need from `legacy` profile-based disks and old-network disks while they are still accessible. The current CLI can't start or join disks that use profiles or Apple's old default network.
+1. **Resolve configuration or permission issues first.** If your original settings and share sources are still appropriate, restore them and retry before replacing the disk. Before upgrading, back up guest data from [incompatible disks](#reopen-a-retained-disk) while you can still access them with the old CLI.
 
 2. **Test the replacement before deleting the old disk.** A disposable test VM (`-e`) still mounts your workspace read-write and can modify your original project files. Use a separate project copy as `TEST_DIRECTORY` if you need independent edits, and quote the path if it contains spaces. If you're replacing a custom image, [build it](build-an-image.md) first; pass `--no-config` to `sbx build` when replacing a `bare` disk.
 

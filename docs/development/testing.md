@@ -88,10 +88,11 @@ Use this opt-in suite to check `-f`, `-r`, [project port approvals](../reference
 
 The suite also checks [read-only shares](../reference/configuration.md#ssh-and-tool-sharing) with synthetic files. Opening a shared file for writing must fail with a read-only filesystem error (`EROFS`), not just a permissions error.
 
+- **Workspace settings:** A disposable `--no-config` launch starts with no `.sbx` directory. A persistent launch reads Git-tracked settings through a join, restart, and reopen. The guest must be able to write source files but not create, edit, delete, rename, or replace settings. The port approval test changes the file on the Mac.
 - **Linked `known_hosts` file:** The CLI can reopen a retained disk after switching from a relative link to an absolute link to the same file at the same path. A different target triggers `stale shares` even with identical contents.
 - **Linked skill:** A separate disposable Ubuntu VM mounts a skill selected by `sbx` without running Claude. Links inside the skill resolve in the guest: they can reach the writable workspace but not an unshared Mac file.
 
-**Use a trusted Mac and image.** Other local clients can reach the test listeners on Mac loopback. Guest processes can reach the granted Mac ports. Each test uses a private home and a new writable workspace. CLI launches deny outbound traffic by default. The skill test runs without a network gateway. The suite doesn't mount the checkout or use your Mac `sbx` defaults.
+**Use a trusted Mac and image.** Other local clients can reach the test listeners on Mac loopback. Guest processes can reach the granted Mac ports. Each test uses a private home and a new writable workspace. Configured CLI launches deny outbound traffic by default. The `--no-config` test skips that policy and only checks local files. The skill test runs without a network gateway. The suite doesn't mount the checkout or use your Mac `sbx` defaults.
 
 Before running the suite:
 

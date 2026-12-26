@@ -434,6 +434,18 @@ read -r && exit 37'''
         terminal.expect(re.escape(expected.encode()), timeout=60)
         return terminal
 
+    def test_missing_workspace_settings_are_protected_even_without_config(self):
+        settings = self.workspace / ".sbx"
+        self.assertFalse(settings.exists())
+        shell = Terminal(self, "-e", "--no-config").shell()
+        shell.command("test -d .sbx")
+        shell.command(f"{CHECK_READ_ONLY} .sbx/config.yaml")
+        shell.command("mkdir -p nested/.sbx && touch nested/.sbx/source")
+        shell.exit()
+        self.assertFalse(self.workspace_ids())
+        self.assertEqual(list(settings.iterdir()), [])
+        self.assertTrue((self.workspace / "nested/.sbx/source").is_file())
+
     def test_ephemeral_guest_arguments(self):
         terminal = self.open_argument_probe("-e")
         terminal.send("")
@@ -653,6 +665,22 @@ cp SKILL.md workspace/probe
         initial = f"network:\n  forward: [{port}]\n  reverse: {ports[:1]}\n"
         expanded = f"network:\n  forward: [{port}]\n  reverse: {ports}\n"
         project.write_text(initial)
+        run("git", "init", "--template=", "-q", cwd=self.workspace)
+        run("git", "add", "--", ".sbx/config.yaml", cwd=self.workspace)
+
+        def check_settings(shell, expected):
+            shell.command("git -c safe.directory=/workspace ls-files --error-unmatch -- .sbx/config.yaml")
+            shell.command(f'test "$(< .sbx/config.yaml)" = {shlex.quote(expected.rstrip())}')
+            shell.command(f"{CHECK_READ_ONLY} .sbx/config.yaml")
+            shell.command(f"{CHECK_READ_ONLY} .sbx/new")
+            shell.command(f"printf %s {self.token} > source")
+            shell.command('''perl -e 'unlink ".sbx/config.yaml" and die "deleted";
+                rename "source", ".sbx/config.yaml" and die "replaced";
+                rename ".sbx", "moved" and die "renamed"' ''')
+            self.assertEqual((self.workspace / "source").read_text(), self.token)
+            self.assertEqual(project.read_text(), expected)
+            self.assertFalse((project.parent / "new").exists())
+
         refused = run(*CLI, cwd=self.workspace, check=False)
         self.assertGreater(refused.returncode, 0)
         self.assertIn("require approval in a terminal", refused.stderr)
@@ -663,6 +691,7 @@ cp SKILL.md workspace/probe
         start = self.approval(Terminal(self), port, ports[:1])
         start.send("y")
         start.shell()
+        check_settings(start, initial)
         original = self.verify(1)
         self.listen(start, port)
         self.forwarded(port)
@@ -672,13 +701,10 @@ cp SKILL.md workspace/probe
         peer = Terminal(self).shell()
         self.assertEqual(self.verify(2), original)
         self.reverse(peer, self.first, True)
+        check_settings(peer, initial)
         peer.exit()
 
-        def edit(text):
-            start.command(f"printf %s {shlex.quote(text)} > .sbx/config.yaml")
-            self.assertEqual(project.read_text(), text)
-
-        edit(expanded)
+        project.write_text(expanded)
         self.reverse(start, self.second, False)
         refused = run(*CLI, cwd=self.workspace, check=False)
         self.assertGreater(refused.returncode, 0)
@@ -692,19 +718,20 @@ cp SKILL.md workspace/probe
         self.reverse(start, self.second, False)
         ongoing.exit()
         stale = self.approval(self.changed(1), port, ports, restart=True)
-        edit(initial)
+        project.write_text(initial)
         stale.reject("y", "settings changed during launch")
         self.assertEqual(self.verify(1), original)
         self.reverse(start, self.first, True)
         self.reverse(start, self.second, False)
         self.forwarded(port)
 
-        edit(expanded)
+        project.write_text(expanded)
         restart = self.approval(self.changed(1), port, ports, restart=True)
         self.assertEqual(self.verify(1), original)
         restart.send("y")
         restart.shell()
         start.finish()
+        check_settings(restart, expanded)
         current = self.verify(1)
         self.assertNotEqual(current, original)
         self.reverse(restart, self.first, True)
@@ -724,6 +751,7 @@ cp SKILL.md workspace/probe
         self.verify(0)
 
         shell = Terminal(self, "-r", self.second.server_port, "-f", override).shell()
+        check_settings(shell, expanded)
         self.verify(1)
         self.reverse(shell, self.first, False)
         self.reverse(shell, self.second, True)

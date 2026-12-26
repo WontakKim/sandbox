@@ -28,7 +28,7 @@ from ..terminal import print_table
 from .client import ClientNotStarted, remove_receipt, run_guest, verify_started
 from .publish import report_conflicts, start_monitor
 from .shares import Shares, require_shares
-from .verification import verify_created_generation
+from .verification import verify_created_generation, verify_workspace_mount
 
 
 FULL_ID = re.compile(r"sbx-p-(?P<short>[0-9a-f]{12})[0-9a-f]{20}")
@@ -727,6 +727,9 @@ def launch(
             if not has_current_host_cas(host_cas):
                 raise stale_trust(instance)
             check_shares("running")
+            check_gateway(state, instance["id"], ports)
+            verify_workspace_mount(container, instance["id"])
+            checked_workspace()
             check_gateway(state, instance["id"], ports)
             reports = resources.enter_context(ExitStack())
             if ports:

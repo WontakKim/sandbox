@@ -11,12 +11,15 @@ Where a file lives determines which guest changes reach your Mac and what surviv
 | Location | Effect of a guest change |
 | --- | --- |
 | `/workspace/notes.txt` | Edits and deletions affect your Mac immediately, even with `-e`. |
+| `/workspace/.sbx/` | The guest can read [workspace settings](../reference/configuration.md#project-port-requests), not edit or replace them through this mount. This applies even with `--no-config`. |
 | `/home/sandbox/notes.txt` | Ordinary guest files survive a persistent VM stop, and removing the guest disk deletes that copy. |
 | A shared home file or directory | Live host mount, not a copy. Discarding a guest doesn't roll back changes made through writable mounts. |
 
 By default, `sbx` mounts your Mac's `~/.ssh/known_hosts` and [selected tool files](../reference/configuration.md#ssh-and-tool-sharing) read-only when present. Tool selection follows the verified executable rather than the image name—for example, a custom image running `/opt/tools/claude` uses the Claude defaults regardless of what you name the image.
 
-**Review link targets, not just filenames.** `sbx` follows symbolic links in read-only source paths, including parent directories. The guest sees the target under the selected name. A linked `known_hosts` can expose an unrelated file, and a linked skill exposes the whole target directory, even outside your Mac home directory. Disable any share whose target you don't want the guest to read.
+**Choose the workspace root carefully.** Only its top-level `.sbx` directory gets read-only protection. If you share a parent folder, `/workspace/project/.sbx` remains writable. Git can read tracked settings, but operations that need to update them in the working tree must run on your Mac. The guest can still modify `.git`, including the index.
+
+**Review link targets, not just filenames.** `sbx` follows symbolic links in read-only Mac home share paths, including parent directories. The guest sees the target under the selected name. A linked `known_hosts` can expose an unrelated file, and a linked skill exposes the whole target directory, even outside your Mac home directory. Disable any share whose target you don't want the guest to read.
 
 Read-only mounts prevent writes through the mount, not copying or disclosure. In-place edits on your Mac can reach a running guest. Retargeting a link in the selected Mac source path doesn't redirect a running mount and can [block the next launch](../reference/setting-lifetimes.md#retained-disk).
 

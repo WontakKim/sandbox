@@ -2,7 +2,7 @@
 
 Run Bash, Claude Code, or Codex inside a Linux ARM64 VM while you edit the same project on your Mac. You can open a second terminal in the same VM to run tests alongside a dev server. When the last session exits normally, the VM stops.
 
-**The guest can change your original files.** `sbx` mounts your project read-write at `/workspace`, including `.git`, `.env`, and project settings. Even a disposable VM can edit or delete those files, and removing the VM doesn't undo those changes.
+**The guest can change your original files.** `sbx` mounts your project read-write at `/workspace`, including `.git` and `.env`. Even a disposable VM can edit or delete those files, and removing the VM doesn't undo those changes. The exception is `/workspace/.sbx`: `sbx` creates this directory on your Mac if missing and mounts it read-only in every mode.
 
 - [Installation](#installation)
 - [Quick start](#quick-start)
@@ -88,7 +88,7 @@ Choose an existing project without secrets, and replace `~/Projects/example` bel
 
 Before launching, review [what the guest can access](docs/explanations/host-access.md). Even without a configuration file, the guest can read selected host files, **including the targets of symbolic links** in `~/.ssh/known_hosts` and [tool share paths](docs/reference/configuration.md#ssh-and-tool-sharing). The guest may also see your Git name and email and can trust eligible Mac root certificates for TLS connections.
 
-**Check [project port requests](docs/reference/configuration.md#project-port-requests) before approving them.** The guest can edit `.sbx/config.yaml`. Extra ports require approval in a Mac terminal each time the VM starts. Press Enter at `[y/N]` to cancel.
+**Check [project port requests](docs/reference/configuration.md#project-port-requests) before approving them.** Other contributors can change `.sbx/config.yaml`. Extra ports require approval in a Mac terminal each time the VM starts. Press Enter at `[y/N]` to cancel.
 
 If you're upgrading from an earlier version, [migrate your state and configuration](docs/reference/configuration.md#migrate-the-old-paths) and [check your retained disks](docs/how-tos/manage-disks.md#replace-a-disk-safely) before starting a session.
 
