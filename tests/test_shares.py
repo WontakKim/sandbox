@@ -69,6 +69,22 @@ class ShareTests(unittest.TestCase):
     def capture(self, command="/bin/bash", **defaults):
         return capture_shares(defaults, [command], self.workspace, use_config=True)
 
+    def forbid_listing(self, *directories):
+        # Guard lookups must not trigger the test's os.stat substitution.
+        read_stat = os.stat
+        forbidden = {directory: read_stat(directory) for directory in directories}
+
+        def guard(enumerate_directory):
+            def list_directory(path=None):
+                info = os.fstat(path) if isinstance(path, int) else read_stat("." if path is None else path)
+                for directory, identity in forbidden.items():
+                    self.assertFalse(os.path.samestat(info, identity), f"listed {directory}")
+                return enumerate_directory(path)
+
+            return list_directory
+
+        return patch.multiple(os, listdir=guard(os.listdir), scandir=guard(os.scandir))
+
     def listen(self, path):
         listener = self.enterContext(socket.socket(socket.AF_UNIX))
         listener.bind(str(path))
@@ -505,14 +521,7 @@ class ShareTests(unittest.TestCase):
         target = self.create_file(".claude/skills/review/lib/private-marker")
         target.unlink()
         target.symlink_to(secret.parent)
-        list_directory = os.listdir
-
-        def list_selected(directory):
-            info = os.fstat(directory) if isinstance(directory, int) else os.stat(directory)
-            self.assertFalse(os.path.samestat(info, secret.parent.stat()), "listed an unshared directory")
-            return list_directory(directory)
-
-        with patch("os.listdir", list_selected):
+        with self.forbid_listing(secret.parent):
             self.assertCountEqual(self.capture("claude").mounts, [
                 self.mount(".claude/skills/ok", "directory"), self.mount(".claude/skills/review", "directory"),
             ])
@@ -590,18 +599,12 @@ class ShareTests(unittest.TestCase):
             capture_shares({}, ["claude"], root / "workspace", use_config=True)
         link.unlink()
         (link.parent / "skills").symlink_to(root / "workspace")
-        with (
-            patch("os.listdir", side_effect=AssertionError("read workspace")),
-            self.assertRaisesRegex(ValueError, "workspace"),
-        ):
+        with self.forbid_listing(root / "workspace"), self.assertRaisesRegex(ValueError, "workspace"):
             capture_shares({}, ["claude"], root / "workspace", use_config=True)
 
     def test_writable_workspace_is_not_an_input_to_skill_discovery(self):
         directory = self.create_file(".agents/skills/demo/SKILL.md").parents[1]
-        with (
-            patch("os.listdir", side_effect=AssertionError("read workspace")),
-            self.assertRaisesRegex(ValueError, "workspace"),
-        ):
+        with self.forbid_listing(directory, directory / "demo"), self.assertRaisesRegex(ValueError, "workspace"):
             capture_shares({}, ["codex"], directory, use_config=True)
 
     def test_a_link_substituted_during_directory_inspection_is_not_admitted(self):
@@ -696,7 +699,7 @@ class ShareTests(unittest.TestCase):
             return info
 
         with (
-            patch("os.stat", redirect), patch("os.listdir", side_effect=AssertionError("read workspace")),
+            self.forbid_listing(self.workspace, self.workspace / "rules"), patch("os.stat", redirect),
             self.assertRaisesRegex(ValueError, "rules"),
         ):
             self.capture("claude")
