@@ -38,7 +38,7 @@ def prepare_container(container: Path) -> None:
 
 def launch(
     directory: str, image: str | None, forward: list[int], reverse: list[int],
-    *, is_ephemeral: bool, use_config: bool, on_error: Callable[[str], Never],
+    *, guest_args: tuple[str, ...], is_ephemeral: bool, use_config: bool, on_error: Callable[[str], Never],
 ) -> int:
     workspace, identity = resolve_workspace(directory, on_error)
 
@@ -107,12 +107,12 @@ def launch(
             recheck_settings()
         return ephemeral.launch(
             container, image, host_cas, checked_workspace, request.snapshot()["effective"], policy, on_error,
-            defaults=defaults, use_config=use_config,
+            guest_args=guest_args, defaults=defaults, use_config=use_config,
         )
     try:
         return persistent.launch(
             container, image, host_cas, identity, checked_workspace, request, policy,
-            defaults=defaults, use_config=use_config, recheck_settings=recheck_settings,
+            guest_args=guest_args, defaults=defaults, use_config=use_config, recheck_settings=recheck_settings,
         )
     except OSError as error:
         raise SystemExit(f"sbx: cannot launch container: {error}") from None

@@ -84,7 +84,7 @@ If a prerequisite check fails, fix the reported prerequisite before retrying. A 
 
 ## Test CLI networking with real VMs
 
-Use this opt-in suite to check `-f`, `-r`, [project port approvals](../reference/configuration.md#project-port-requests), and [network changes across sessions](../reference/setting-lifetimes.md#review-a-network-change). It drives the checkout's `sbx` in terminals, including confirmed restarts, forced stops, and permanent removal of test disks.
+Use this opt-in suite to check `-f`, `-r`, [project port approvals](../reference/configuration.md#project-port-requests), and [network changes across sessions](../reference/setting-lifetimes.md#review-a-network-change). It also checks that Bash receives separate arguments after `--` in disposable and shared VMs. The suite drives the checkout's `sbx` in terminals, including confirmed restarts, forced stops, and permanent removal of test disks.
 
 **Use a trusted Mac and image.** Other local clients can reach the test listeners on Mac loopback. Guest processes can reach the granted Mac ports. Each test uses a private home, a new writable workspace, and outbound deny. It doesn't mount the checkout or use your Mac `sbx` defaults.
 

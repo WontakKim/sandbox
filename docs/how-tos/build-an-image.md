@@ -76,7 +76,7 @@ If any recipe or record is invalid, `sbx images` prints a diagnostic and exits n
 5. **Test the image in a disposable VM.** Choose a test project without secrets, and replace `~/Projects/example` with its path. **A disposable VM still has write access to the Mac project**, and `-e` keeps your configured [SSH and Codex shares](../reference/configuration.md#ssh-and-tool-sharing)—review those shares before launching.
 
    ```sh
-   sbx -e codex-java ~/Projects/example
+   sbx -e codex-java -w ~/Projects/example
    ```
 
    Expect Codex rather than a Bash prompt, because the image inherits the Codex startup command.
@@ -84,7 +84,7 @@ If any recipe or record is invalid, `sbx images` prints a diagnostic and exits n
 6. **Start a persistent session** when you are ready to keep a disk. Exit the disposable VM and run the command without `-e`:
 
    ```sh
-   sbx codex-java ~/Projects/example
+   sbx codex-java -w ~/Projects/example
    ```
 
    If a disk already exists for this image and project, it keeps its original build. [Test the new build and back up guest files before replacing that disk](manage-disks.md#replace-a-disk-safely).

@@ -415,6 +415,34 @@ exec {shlex.quote(str(self.container))} "$@"
         self.assertCountEqual(map(int, ports[1].split(",")), reverse)
         return terminal
 
+    def open_argument_probe(self, *flags):
+        script = '''[[ -t 0 && -t 1 && $PWD == /workspace ]] || exit 1
+printf '<%s>' "$#" "$@"
+read -r && exit 37'''
+        terminal = Terminal(self, *flags, "-w", self.workspace, "--", "-c", script, "probe",
+                            "--help", "two words", "", "--", "$HOME; $(false)", "한 글")
+        expected = "<6><--help><two words><><--><$HOME; $(false)><한 글>"
+        terminal.expect(re.escape(expected.encode()), timeout=60)
+        return terminal
+
+    def test_ephemeral_guest_arguments(self):
+        terminal = self.open_argument_probe("-e")
+        terminal.send("")
+        terminal.finish(37)
+        self.assertFalse(self.workspace_ids())
+
+    def test_join_with_different_guest_arguments(self):
+        first = Terminal(self, "-w", self.workspace, "ubuntu", "--", "-s", "--", "first").shell()
+        original = self.verify(1)
+        peer = self.open_argument_probe("ubuntu")
+        self.assertEqual(self.verify(2), original)
+        peer.send("")
+        peer.finish(37)
+        self.assertEqual(self.verify(1), original)
+        first.command('[[ $# == 1 && $1 == first ]]')
+        first.exit()
+        self.verify(0)
+
     def test_ephemeral_reverse_under_default_deny(self):
         shell = Terminal(self, "-e", "-r", self.first.server_port).shell()
         name, = self.workspace_ids()

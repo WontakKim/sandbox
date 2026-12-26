@@ -42,7 +42,7 @@ default_image: codex
 trust_host_cas: true
 ```
 
-With these settings, `sbx .` opens Codex on a persistent disk and `sbx -e .` opens Codex in a fresh VM. Passing an image name on the command line overrides `default_image`: for example, `sbx ubuntu .` opens Bash. For a [custom image](../how-tos/build-an-image.md), specify its local name and build it before first use.
+With these settings, `sbx` opens Codex on a persistent disk and `sbx -e` opens Codex in a fresh VM. Both share the current directory unless you pass `-w DIRECTORY`. Passing an image name on the command line overrides `default_image`: for example, `sbx ubuntu` opens Bash. For a [custom image](../how-tos/build-an-image.md), specify its local name and build it before first use.
 
 - Both launch and build commands validate `config.yaml` even when you pass an explicit image name. `sbx build IMAGE` always builds the image you name, and it doesn't import session variables, Git identity, or shared Mac home files.
 - **`--no-config` skips configured network restrictions too.** It bypasses Mac and project configuration, shared Mac home files, Git defaults, and host CA import. A persistent launch with `--no-config` selects a separate disk, while `/workspace` remains writable and [built-in network exclusions](#built-in-exclusions) still apply.

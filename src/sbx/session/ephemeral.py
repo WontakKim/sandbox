@@ -17,7 +17,8 @@ from .verification import verify_created_generation
 
 def launch(
     container: Path, image: str, host_cas: HostCAs | None, checked_workspace: Callable[[], Path],
-    effective: dict, policy: bytes | None, on_error: Callable[[str], Never], *, defaults: dict, use_config: bool,
+    effective: dict, policy: bytes | None, on_error: Callable[[str], Never], *,
+    guest_args: tuple[str, ...], defaults: dict, use_config: bool,
 ) -> int:
     ports = effective["forward"]
     instance = None
@@ -68,7 +69,8 @@ def launch(
                 raise SystemExit(f"sbx: network unavailable for {instance.name}")
         command, client_env = prepare_guest_exec(
             container, instance.name, ["/usr/bin/setpriv", "--no-new-privs", "--"],
-            generation["identity"]["command"], environment=defaults.get("env"), git_user=defaults["git_user"],
+            [*generation["identity"]["command"], *guest_args],
+            environment=defaults.get("env"), git_user=defaults["git_user"],
         )
         with forward_ports(container, instance.name, ports, on_monitoring=progress.monitoring):
             status = run_interactive(command, workspace, terminal, client_env=client_env)

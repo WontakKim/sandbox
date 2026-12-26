@@ -11,7 +11,7 @@ from .image.inventory import get_image_inventory
 from .image.selection import build_selected_image, load_build_definition
 from .session import persistent
 from .session.launch import get_container, get_defaults, launch, prepare_container
-from .settings import MANAGEMENT_VERBS
+from .settings import BUILTIN_IMAGES, validate_user_name
 from .state import state_lock
 from .terminal import print_table
 
@@ -140,12 +140,14 @@ def _run() -> int:
             parser.error(f"cannot load host CAs: {error}")
     else:
         parser = ArgumentParser(
-            prog="sbx", allow_abbrev=False,
+            prog="sbx", usage="%(prog)s [OPTIONS] [IMAGE] [-- ARGS...]", allow_abbrev=False,
             formatter_class=argparse.RawDescriptionHelpFormatter,
             description=(
                 "By default, sbx opens a persistent session in the current directory (.).\n"
-                "A single positional argument names a directory. To select an image,\n"
-                "use sbx IMAGE DIRECTORY.\n\n"
+                "Use -w DIRECTORY to select another workspace. Options can come before\n"
+                "or after the image name, but must precede --.\n\n"
+                "sbx appends each argument after -- to the image command for this\n"
+                "session only. Don't pass secrets: process listings can show arguments.\n\n"
                 "The last confirmed exit stops the VM, but its disk can retain credentials.\n"
                 "All modes share your writable checkout.\n\n"
                 "By default, share ~/.ssh/known_hosts read-only. Claude and Codex also get\n"
@@ -177,7 +179,9 @@ def _run() -> int:
                 "  sbx rm ID              Permanently discard a stopped disk.\n\n"
                 "Examples:\n"
                 "  sbx -e                 Open a disposable VM in the current directory.\n"
-                "  sbx codex-java .       Run your own image after sbx build codex-java.\n\n"
+                "  sbx claude -w project  Run Claude in the project directory.\n"
+                "  sbx claude -- --help   Pass --help to Claude instead of sbx.\n"
+                "  sbx codex-java         Run your own image after sbx build codex-java.\n\n"
                 "First-use builds need DNS and HTTP for Ubuntu, HTTPS for agent downloads."
             ),
         )
@@ -187,38 +191,42 @@ def _run() -> int:
             help="use a disposable VM with the same image selection as a persistent launch",
         )
         parser.add_argument(
-            "--forward", "-f", action="append", type=parse_port, metavar="PORT", default=[],
+            "-f", "--forward", action="append", type=parse_port, metavar="PORT", default=[],
             help="serve a guest TCP port (1024–65535) on Mac 127.0.0.1; "
                  "any local client can connect; repeat for more ports",
         )
         parser.add_argument(
-            "--reverse", "-r", action="append", type=parse_port, metavar="PORT", default=[],
+            "-r", "--reverse", action="append", type=parse_port, metavar="PORT", default=[],
             help="let any guest process reach a Mac 127.0.0.1 TCP port (1024–65535) via host.sbx, "
                  "even under outbound deny; repeat for more ports",
         )
         parser.add_argument(
-            "target", nargs="?", default=".",
-            help="workspace directory (default: .) or image name if followed by a directory",
+            "-w", "--workspace", metavar="DIRECTORY", default=".",
+            help="workspace directory to share read-write (default: .)",
         )
         parser.add_argument(
-            "directory", nargs="?", help="workspace for ubuntu, claude, codex or a previously built user image",
+            "image", nargs="?", metavar="IMAGE",
+            help="ubuntu, claude, codex or a previously built user image",
         )
         args = sys.argv[1:]
-        # Python 3.11's intermixed parser drops -- before the first positional.
-        if "--" in args:
-            start = args.index("--") + 1
-            args[start:] = [f"./{arg}" if arg.startswith("-") else arg for arg in args[start:]]
-        options = parser.parse_intermixed_args(args)
+        separator = args.index("--") if "--" in args else len(args)
+        guest_args = tuple(args[separator + 1:])
+        options, extra = parser.parse_known_args(args[:separator])
+        workspace_hint = "use -w/--workspace DIRECTORY to select a directory"
+        if extra:
+            guest_hint = "use -- before guest arguments"
+            if extra[0].startswith("-"):
+                parser.error(f"unrecognized option {extra[0].partition('=')[0]}; {guest_hint}")
+            parser.error(f"expected at most one image; {workspace_hint}; {guest_hint}")
         if options.ephemeral > 1:
             parser.error("specify --ephemeral only once")
-        if options.directory is None:
-            image, directory = None, options.target
-        else:
-            image, directory = options.target, options.directory
-        if image is None and directory in MANAGEMENT_VERBS and sys.argv[-2:] != ["--", directory]:
-            parser.error(f"reserved command: {directory}; use ./{directory} for a directory")
+        if options.image is not None and options.image not in BUILTIN_IMAGES:
+            try:
+                validate_user_name(options.image)
+            except ValueError as error:
+                parser.error(f"{error}; {workspace_hint}")
         return launch(
-            directory, image, options.forward, options.reverse,
+            options.workspace, options.image, options.forward, options.reverse, guest_args=guest_args,
             is_ephemeral=bool(options.ephemeral), use_config=options.use_config, on_error=parser.error,
         )
 

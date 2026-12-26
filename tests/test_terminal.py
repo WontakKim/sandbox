@@ -141,9 +141,9 @@ class DiagnosticTests(unittest.TestCase):
                 if problem == "incompatible":
                     row["variants"][0]["platform"]["architecture"] = "amd64"
                     tag.write_text(json.dumps(row))
-                pipe = self.cli("-e", "ubuntu", ".", use_runtime=True, is_stderr_tty=False)
+                pipe = self.cli("-e", "ubuntu", "-w", ".", use_runtime=True, is_stderr_tty=False)
                 self.assertEqual(pipe, b"sbx: missing or incompatible Linux ARM64 sandbox image: sbx/ubuntu:latest\n")
-                error = self.cli("-e", "ubuntu", ".", use_runtime=True, NO_COLOR="1").decode()
+                error = self.cli("-e", "ubuntu", "-w", ".", use_runtime=True, NO_COLOR="1").decode()
                 self.assertIn(f"ERROR: {problem}", error)
                 self.assertIn("Linux ARM64", error)
                 self.assertIn("sbx/ubuntu:latest", error)
@@ -154,7 +154,7 @@ class DiagnosticTests(unittest.TestCase):
         self.addCleanup(os.umask, os.umask(0o077))
         anchor = self.home / "host-cas"
         anchor.write_bytes(CA)
-        launch = (".",)
+        launch = ("-w", ".")
         self.cli(*launch, use_runtime=True, status=0, is_stderr_tty=False)
         disk, = self.home.glob("vm-*")
         name = disk.name.removeprefix("vm-")
@@ -172,7 +172,7 @@ class DiagnosticTests(unittest.TestCase):
     def test_gateway_timeout_reports_the_missing_handshake_after_cleanup(self):
         for terminal in (False, True):
             with self.subTest(terminal=terminal):
-                error = self.cli("-e", ".", use_runtime=True, is_stderr_tty=terminal, GATEWAY_TIMEOUT="1", NO_COLOR="1")
+                error = self.cli("-e", use_runtime=True, is_stderr_tty=terminal, GATEWAY_TIMEOUT="1", NO_COLOR="1")
                 calls = [json.loads(line) for line in (self.home / "calls").read_text().splitlines()]
                 name, = [call[1] for call in calls if call[0] == "start"]
                 self.assertIn(["delete", "--force", name], calls)
@@ -185,7 +185,7 @@ class DiagnosticTests(unittest.TestCase):
                     self.assertIn(b"check", error.lower())
                 else:
                     self.assertEqual(error, f"sbx: sbx-network timed out for {name}\n".encode())
-        invalid = self.cli("-e", ".", use_runtime=True, NETWORK_REPLY="private-marker", NO_COLOR="1")
+        invalid = self.cli("-e", "-w", ".", use_runtime=True, NETWORK_REPLY="private-marker", NO_COLOR="1")
         self.assertIn(b"not ready", invalid)
         self.assertNotIn(b"timed out", invalid)
         self.assertNotIn(b"private-marker", invalid)
@@ -202,15 +202,15 @@ if arguments[0] == os.environ.get("FAIL_ACTION"):
         for action in ("start", "exec"):
             with self.subTest(action=action):
                 output = b"guest output" if action == "exec" else b""
-                errors = self.cli("-e", ".", status=37, stdout=output, FAIL_ACTION=action, DETAIL=detail)
+                errors = self.cli("-e", "-w", ".", status=37, stdout=output, FAIL_ACTION=action, DETAIL=detail)
                 self.assertEqual(errors.count(detail.encode()), 1)
                 self.assertNotIn(b"ERROR:", errors)
 
     def test_cleanup_warning_preserves_the_guest_signal_and_pipe_format(self):
         self.install_client('if arguments[0] == "exec":\n    os.kill(os.getpid(), signal.SIGKILL)\n')
-        pipe = self.cli("-e", ".", status=137, DELETE="failed", is_stderr_tty=False)
+        pipe = self.cli("-e", "-w", ".", status=137, DELETE="failed", is_stderr_tty=False)
         self.assertRegex(pipe, rb"^sbx: cannot confirm cleanup of sbx-[0-9a-f]{32}: delete failed\n\Z")
-        error = self.cli("-e", ".", status=137, DELETE="failed", NO_COLOR="1")
+        error = self.cli("-e", "-w", ".", status=137, DELETE="failed", NO_COLOR="1")
         self.assertIn(b"WARNING: cannot confirm cleanup of sbx-", error)
         self.assertEqual(error.count(b"delete failed"), 1)
         self.assertNotIn(b"ERROR:", error)
@@ -219,8 +219,8 @@ if arguments[0] == os.environ.get("FAIL_ACTION"):
         self.install_client('if arguments[:2] == ["image", "inspect"]:\n    sys.exit(os.environ["DETAIL"])\n')
         detail = "[red]text[/red]\x1b[2J\r\n\u202esbx-network timed out for fake"
         legacy = f"sbx: cannot inspect sbx/ubuntu:latest: {detail}\n".encode()
-        self.assertEqual(self.cli("-e", "ubuntu", ".", DETAIL=detail, is_stderr_tty=False), legacy)
-        error = self.cli("-e", "ubuntu", ".", DETAIL=detail, NO_COLOR="1").decode()
+        self.assertEqual(self.cli("-e", "ubuntu", "-w", ".", DETAIL=detail, is_stderr_tty=False), legacy)
+        error = self.cli("-e", "ubuntu", "-w", ".", DETAIL=detail, NO_COLOR="1").decode()
         self.assertEqual(error.count("cannot inspect sbx/ubuntu:latest"), 1)
         self.assertEqual(error.count("ERROR: "), 1)
         diagnostic = error.partition("ERROR: ")[2]
@@ -247,7 +247,7 @@ if arguments[0] == os.environ.get("FAIL_ACTION"):
         stream.close()
         with (
             patch.dict(os.environ, HOME=str(self.home), PATH=str(self.home)), patch("sys.stderr", stream),
-            patch("sys.argv", ["sbx", str(self.home / "work")]), self.assertRaises(SystemExit) as failure,
+            patch("sys.argv", ["sbx", "-w", str(self.home / "work")]), self.assertRaises(SystemExit) as failure,
         ):
             sbx.main()
         self.assertEqual(
@@ -274,10 +274,10 @@ if arguments[0] == os.environ.get("FAIL_ACTION"):
     def test_missing_tools_report_container_on_stderr_only(self):
         self.assertIn(b"ERROR: container not found on PATH", self.cli("ls", NO_COLOR="1"))
         legacy = b"sbx: install Apple Container: https://github.com/apple/container/releases\n"
-        self.assertEqual(self.cli(".", is_stderr_tty=False, FORCE_COLOR="1"), legacy)
-        colored = self.cli(".")
+        self.assertEqual(self.cli("-w", ".", is_stderr_tty=False, FORCE_COLOR="1"), legacy)
+        colored = self.cli("-w", ".")
         self.assertIn(b"\x1b[", colored)
-        plain = self.cli(".", NO_COLOR="1")
+        plain = self.cli("-w", ".", NO_COLOR="1")
         self.assertEqual(Text.from_ansi(colored.decode()).plain.splitlines(), plain.decode().splitlines())
         self.assertTrue(plain.startswith(b"ERROR: "), plain)
         self.assertIn(b"PATH", plain)
@@ -285,9 +285,9 @@ if arguments[0] == os.environ.get("FAIL_ACTION"):
 
     def test_missing_tools_report_network_helper_and_guest_installation(self):
         options = {"use_runtime": True, "MISSING": "sbx-network", "NO_COLOR": "1"}
-        self.assertEqual(self.cli("-e", ".", is_stderr_tty=False, **options),
+        self.assertEqual(self.cli("-e", "-w", ".", is_stderr_tty=False, **options),
                          b"sbx: install sbx-network and sbx-network-guest\n")
-        error = self.cli("-e", ".", **options)
+        error = self.cli("-e", "-w", ".", **options)
         self.assertIn(b"ERROR: ", error)
         self.assertIn(b"sbx-network", error)
         self.assertIn(b"PATH", error)
@@ -333,7 +333,7 @@ def run_client(command, **options):
     return result
 
 with patch("subprocess.run", run_client), patch("sbx.session.launch.prepare_runtime"):
-    sys.argv = ["sbx", "--ephemeral", "work"]
+    sys.argv = ["sbx", "--ephemeral", "-w", "work"]
     raise SystemExit(main())
 """
 

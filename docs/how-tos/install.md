@@ -111,7 +111,7 @@ Keep `container` on `PATH` as well. Run these checks to verify your setup (none 
 
    [Check the status column](build-an-image.md#check-the-image-inventory) separately from the image definitions.
 
-You can now follow the [quick start](../../README.md#quick-start), replacing `sbx` with `uv run --locked sbx` in Mac commands. Pass your project's path—for example, `uv run --locked sbx ubuntu ~/Projects/example`—rather than running `uv run --locked sbx .` from the `sbx` checkout.
+You can now follow the [quick start](../../README.md#quick-start), replacing `sbx` with `uv run --locked sbx` in Mac commands. Always pass your project's path with `-w`, for example `uv run --locked sbx ubuntu -w ~/Projects/example`. Otherwise, the guest can modify the `sbx` checkout itself.
 
 If you want a standalone Python command, `uv tool install .` installs **only the CLI**. Re-run `uv tool install --reinstall .` after Python edits, and rebuild the native helpers separately whenever they change.
 

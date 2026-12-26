@@ -61,7 +61,7 @@ class AutoBuildProgressTests(LaunchCase, TrustCase):
             return 37
 
         self.on_start = guest
-        args = ("--ephemeral", "ubuntu", self.workspace)
+        args = ("--ephemeral", "ubuntu", "-w", self.workspace)
         with (redirect_stderr(io.StringIO()) as errors, patch.object(errors, "isatty", return_value=True),
               patch.dict(os.environ, NO_COLOR="1", COLUMNS="100")):
             self.assertEqual(self.launch(*args), 37)
@@ -82,7 +82,7 @@ class AutoBuildProgressTests(LaunchCase, TrustCase):
 
     def test_redirected_first_launch_is_silent_even_with_forced_color(self):
         with redirect_stderr(io.StringIO()) as errors, patch.dict(os.environ, FORCE_COLOR="1"):
-            self.assertEqual(self.launch("--ephemeral", "ubuntu", self.workspace), 37)
+            self.assertEqual(self.launch("--ephemeral", "ubuntu", "-w", self.workspace), 37)
         self.assertEqual(len(self.builds), 2)
         self.assertEqual(errors.getvalue(), "")
 

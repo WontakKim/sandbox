@@ -20,6 +20,7 @@ These settings apply to each new session you start, including when you join a ru
 
 | Input | Effect without restarting the VM |
 | --- | --- |
+| Arguments after `--` | `sbx` appends them to the image command for this session only. They don't select a different disk or change network settings. |
 | [`env`](configuration.md#session-variables) | Overrides matching image `ENV` values for the new command. Existing processes keep their values. |
 | [`git.user`](configuration.md#git-identity) | Supplies Git defaults unless `GIT_CONFIG_SYSTEM` is set in `env` or the image. Guest global and repository settings can override these defaults. |
 
