@@ -20,7 +20,7 @@ import sbx
 from sbx.image.generations import begin_publication, image_identity, record_current
 from sbx.state import state_lock
 from sbx.terminal import print_table
-from test_build import image as inspected_image
+from image_fixture import image as inspected_image
 
 
 LINUX_ARM64 = {"os": "linux", "architecture": "arm64"}

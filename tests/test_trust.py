@@ -16,7 +16,8 @@ from sbx.host_cas import capture_host_cas
 from sbx.progress import Progress
 from sbx.state import state_lock
 from fixtures import CA, OTHER_CA
-from test_build import BuildCase, image, RECIPES, UBUNTU, USER_RECIPE
+from image_fixture import image
+from test_build import BuildCase, RECIPES, UBUNTU, USER_RECIPE
 
 
 class TrustCase(BuildCase):

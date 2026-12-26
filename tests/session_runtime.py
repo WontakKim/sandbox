@@ -11,11 +11,8 @@ import sys
 import time
 import tty
 from types import SimpleNamespace
-from unittest.mock import patch
 
-import sbx
-
-from test_build import image
+from image_fixture import image
 
 
 NETWORK = r'''
@@ -355,6 +352,11 @@ class Container:
 
 
 def run_cli():
+    # Image helper processes import Container without running the CLI.
+    from unittest.mock import patch
+
+    import sbx
+
     runtime = Container()
     runtime.status = int(os.environ.get("STATUS", 0))
     runtime.transport = int(os.environ.get("TRANSPORT", 0))

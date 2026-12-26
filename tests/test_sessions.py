@@ -26,8 +26,8 @@ from rich.text import Text
 import sbx
 from sbx.session import persistent
 from fixtures import CA, OTHER_CA
+from image_fixture import image
 from session_runtime import Container, spawn
-from test_build import image
 from test_launch import redirect_descriptor
 
 
