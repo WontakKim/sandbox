@@ -87,6 +87,7 @@ class SelectionTests(LaunchCase, TrustCase):
                 with self.assertRaises(SystemExit):
                     self.launch("--no-config", *flags, "dev", "-w", self.workspace)
                 self.assertIn("`sbx build dev --no-config`", errors.getvalue())
+                self.assertNotIn("trust_host_cas", errors.getvalue())
         self.assertEqual(self.exports, 0)
         self.assertEqual(self.calls, [])
 
@@ -463,6 +464,29 @@ class SelectionTests(LaunchCase, TrustCase):
         self.assertEqual(self.calls, [])
         self.assertEqual(self.build("dev", "--no-config"), 0)
         self.assert_user_variant_required()
+
+    def test_missing_user_variant_explains_why_workspace_trust_alone_is_not_enough(self):
+        self.write_recipe("dev")
+        self.write_config("trust_host_cas: false")
+        project = self.workspace / ".sbx/config.yaml"
+        project.parent.mkdir()
+        project.write_text("trust_host_cas: true")
+        self.enterContext(chdir(self.workspace))
+
+        for has_base in (False, True):
+            if has_base:
+                self.assertEqual(self.build("dev"), 0)
+            with self.subTest(has_base=has_base), redirect_stderr(io.StringIO()) as errors:
+                with self.assertRaises(SystemExit):
+                    self.launch("-e", "dev")
+                message = errors.getvalue()
+                for term in ("sbx build dev", "host CA", "~/.sbx/config.yaml", "workspace"):
+                    self.assertIn(term, message)
+                self.assertRegex(message, r"(?i)enable.*trust_host_cas|trust_host_cas.*true")
+
+        self.write_config("trust_host_cas: true")
+        self.assertEqual(self.build("dev"), 0)
+        self.assertEqual(self.launch("-e", "dev"), 37)
 
     def test_user_variant_requires_the_current_base_and_trust_but_not_the_recipe(self):
         recipe = self.write_recipe("dev")
