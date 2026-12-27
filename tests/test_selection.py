@@ -480,10 +480,16 @@ class SelectionTests(LaunchCase, TrustCase):
             with self.subTest(has_base=has_base), redirect_stderr(io.StringIO()) as errors:
                 with self.assertRaises(SystemExit):
                     self.launch("-e", "dev")
-                message = errors.getvalue()
-                for term in ("sbx build dev", "host CA", "~/.sbx/config.yaml", "workspace"):
-                    self.assertIn(term, message)
-                self.assertRegex(message, r"(?i)enable.*trust_host_cas|trust_host_cas.*true")
+                message = " ".join(errors.getvalue().replace("`", "").split())
+                self.assertIn("sbx build dev", message)
+                self.assertIn("host CA", message)
+                enable_trust = r"(?:enable trust_host_cas|(?:set )?trust_host_cas(?::| to) true)"
+                mac_config = r"~/\.sbx/config\.yaml\b"
+                self.assertRegex(message, rf"(?i)\b{enable_trust} (?:in|to) {mac_config}|"
+                                          rf"\bin {mac_config},? {enable_trust}\b")
+                self.assertRegex(message, r"(?i)\bbuilds?(?: dev)?(?:[.,;:] (?:this command|it|which))? "
+                                          r"(?:ignores?|skips?|(?:do|does)(?: not|n't) (?:read|use|apply)) "
+                                          r"(?:the )?workspace\b")
 
         self.write_config("trust_host_cas: true")
         self.assertEqual(self.build("dev"), 0)
