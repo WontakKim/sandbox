@@ -56,23 +56,31 @@ class RuntimeSharesTests(unittest.TestCase):
         self.assertEqual(inspect.args[0], [CONTAINER, "inspect", "vm"])
         return create.args[0]
 
-    def test_retained_mount_records_preserve_builtin_layout_and_distinguish_explicit_access(self):
-        known = {"source": "/missing/hosts", "destination": "/home/sandbox/.ssh/known_hosts", "kind": "file"}
-        history = {"source": "/missing/bucket", "destination": "/home/sandbox/.claude/projects/-workspace",
-                   "kind": "transcripts"}
+    def test_retained_mount_records_bind_sources_and_access_without_reopening_files(self):
+        known = BindMount("/missing/hosts", "/home/sandbox/.ssh/known_hosts", "file")
+        history = BindMount("/missing/bucket", "/home/sandbox/.claude/projects/-workspace", "transcripts")
         for access in (None, False, True):
-            mounts = [known, history]
-            identities = [(1, 2), (3, 4)]
+            mounts = (known, history)
+            identities = ((1, 2), (3, 4))
             if access is not None:
-                mounts.append({"source": "/missing/data", "destination": "/home/sandbox/data", "kind": "file",
-                               "writable": access})
-                identities.append((5, 6))
-            record = {"mounts": mounts, "forward_agent": False,
-                      "identity": fingerprint({"mounts": identities, "agent": None})}
+                mounts += (BindMount("/missing/data", "/home/sandbox/data", "file", writable=access),)
+                identities += ((5, 6),)
+            selected = Shares(mounts, identities, additional_sources=() if access is None else ("~/link",),
+                              additional_hops=() if access is None else (((7, 8), (9, 10)),))
             with self.subTest(access=access):
+                record = share_record(selected)
                 instance = make_instance({"id": "vm", "generation": GENERATION, "project": {"workspace": "/project"},
                                           "shares": record})
-                self.assertEqual(share_record(Shares(instance.mounts, tuple(identities))), record)
+                self.assertEqual(instance.mounts, mounts)
+                self.assertIs(record["forward_agent"], False)
+                self.assertEqual(record["identity"], fingerprint({"mounts": [(1, 2), (3, 4)], "agent": None}))
+                self.assertNotIn("writable", record["mounts"][0])
+                self.assertNotIn("writable", record["mounts"][1])
+                if access is not None:
+                    self.assertIs(record["mounts"][2]["writable"], access)
+                    self.assertEqual(record["additional"], [
+                        {"source": "~/link", "identity": [5, 6], "hops": [[7, 8], [9, 10]]},
+                    ])
 
     def test_workspace_settings_use_read_only_path_inside_writable_mount(self):
         instance = Instance("vm", "token", Path("/project,readonly"), GENERATION)

@@ -9,7 +9,7 @@ Before starting or joining a VM, review the selected workspace's `.sbx/config.ya
 | Input | Effect on the next launch |
 | --- | --- |
 | [`default_image`](configuration.md#defaults-and-precedence) | Selects the image unless your command names one. Choosing a different image selects a different disk for the same workspace. |
-| `--no-config` | Bypasses configuration, shared Mac home files, Git defaults, host CA trust, and configured network rules, while [built-in network exclusions](configuration.md#built-in-exclusions) still apply. A persistent launch selects a separate disk even when no config file exists. |
+| `--no-config` | Bypasses configuration, additional and built-in host shares, Git defaults, host CA trust, and configured network rules, while [built-in network exclusions](configuration.md#built-in-exclusions) still apply. A persistent launch selects a separate disk even when no config file exists. |
 | `-e`, `--ephemeral` | Starts a fresh VM instead of joining or restarting a persistent disk. Configuration still applies unless you also pass `--no-config`. |
 
 For the full selection rules, see [how `sbx` selects a disk](../explanations/session-lifecycle.md#disk-selection).
@@ -44,7 +44,7 @@ With standard input and standard error on a terminal, choose:
 
 - **Cancel** (default): Leave the VM alone and exit without opening a session.
 - **Continue with current settings**: Join with all the running ports and outbound rules. `sbx` doesn't apply or queue your request.
-- **Restart sandbox and apply changes**: Check the disk ID, image, workspace, session count, and any additional project port requests. Answering `y` at the separate `[y/N]` prompt **also grants the displayed access** for the new VM run. `sbx` stops the VM and opens only the requested session on the same disk. A restart doesn't restore previous sessions, even if the new launch fails.
+- **Restart sandbox and apply changes**: Check the disk ID, image, workspace, session count, and any additional project ports and [shares](configuration.md#project-share-approval). Answering `y` at the separate `[y/N]` prompt **also grants the displayed access** for the new VM run. `sbx` stops the VM and opens only the requested session on the same disk. A restart doesn't restore previous sessions, even if the new launch fails.
 
 Without a terminal, a mismatch fails instead of choosing for you. If the VM, sessions, or settings change during confirmation, review `sbx ls` and retry. You can't use either choice to bypass [disk checks](#retained-disk) or join a VM started by an older launcher without a full network record.
 
@@ -62,9 +62,12 @@ Some settings are bound to a persistent disk when it is created, so changing the
 | Input | What can block a join or restart |
 | --- | --- |
 | [`trust_host_cas`](configuration.md#host-ca-trust) and eligible roots | Turning import on or off, changing the eligible root set, or failing to verify it. Enabled with no eligible roots counts as different from disabled. |
+| [`share`](configuration.md#additional-host-paths) | Adding or removing a mount, changing its source path, link chain, file or directory identity, guest target, or access mode. Reordering entries is fine. |
 | [`ssh.known_hosts`, `claude.*`, `codex.*`](configuration.md#ssh-and-tool-sharing) | Changing the set of mounts, replacing a shared source, or having a source fail safety checks. |
 | [`ssh.forward_agent`](configuration.md#ssh-and-tool-sharing) | Changing the forwarding setting, or having a replaced, missing, or inaccessible agent socket. |
 
-For read-only Mac home shares, `sbx` records the resolved Mac path and the identity of the mounted file or directory. Rewriting a symbolic link to reach the same path and the same file or directory doesn't change the grant. A different path or a replacement at the same path blocks reuse. Running sessions may see in-place edits to a shared file.
+**A matching disk doesn't grant access by itself.** To join, each additional mount needs a current Mac grant or your [explicit approval](configuration.md#project-share-approval) from this VM start. If you remove a Mac grant that covered the project request at startup, `sbx` refuses new joins. You can't change a running VM's mounts.
+
+For built-in read-only Mac home shares, `sbx` records the resolved Mac path and the identity of the mounted file or directory. Rewriting a symbolic link to reach the same path and the same file or directory doesn't change the grant. A different path or a replacement at the same path blocks reuse. Running sessions may see in-place edits to a shared file.
 
 Stopping the VM doesn't rewrite a disk's grants or remove old certificates, and a failed check doesn't revoke access from sessions already running. Review [the original settings and sources](../how-tos/manage-disks.md#replace-a-disk-safely) before deciding to replace a disk. A [rebuilt image](../explanations/image-generations.md) also leaves a retained disk on its original generation.

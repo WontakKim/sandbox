@@ -2,6 +2,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 import stat
+from typing import Literal
 
 from ..runtime.container import Instance, validate_share_destination
 from ..state import read_state, state_lock, write_state
@@ -33,10 +34,12 @@ def _overlap(path: Path, route: list, peer: Path, saved: list, *, allow_equal_di
 
 
 @contextmanager
-def admit_mounts(container: Path, instance: Instance, shares: Shares, *, creating: bool) -> Iterator[None]:
+def admit_mounts(
+    container: Path, instance: Instance, shares: Shares, *, action: Literal["create", "start", "join"],
+) -> Iterator[None]:
     # Hold the same lock through start on every project, including disposable and --no-config launches.
     with state_lock("shares") as state:
-        peers = instance.active_peers(container, creating=creating)
+        peers = instance.active_peers(container, creating=action == "create")
         # Inspect reports paths, not their mounted inodes or the links used to authorize them.
         routes = {"/workspace": [_identity(instance.workspace)]}
         sources = [(instance.workspace, True, False, routes["/workspace"])]
@@ -45,6 +48,10 @@ def admit_mounts(container: Path, instance: Instance, shares: Shares, *, creatin
             route = [list(root), *map(list, parents)]
             routes[mount.destination] = route
             sources.append((Path(mount.source), mount.is_writable, mount.is_additional, route))
+        # A project can name the same root directly while its Mac grant depends on a link elsewhere.
+        for grant in shares.mac_grants:
+            route = routes[grant.mount.destination]
+            route.extend(hop for hop in map(list, grant.hops) if hop not in route)
         previous = read_state(state, "share-routes") or {}
         active = {}
         try:
@@ -64,7 +71,7 @@ def admit_mounts(container: Path, instance: Instance, shares: Shares, *, creatin
                                              "close conflicting sessions and retry")
         except (AttributeError, KeyError, TypeError, ValueError, OSError):
             raise SystemExit("sbx: cannot verify active sandbox share paths; check running sandboxes") from None
-        if not creating:
+        if action == "start":
             active[instance.token] = routes
             if active != previous:
                 write_state(state, "share-routes", active)

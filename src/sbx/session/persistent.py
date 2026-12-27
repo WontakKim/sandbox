@@ -28,7 +28,7 @@ from ..terminal import print_table
 from .admission import admit_mounts
 from .client import ClientNotStarted, remove_receipt, run_guest, verify_started
 from .publish import report_conflicts, start_monitor
-from .shares import Shares, require_shares
+from .shares import ShareGrant, Shares
 from .targets import verify_stopped_targets
 from .verification import verify_created_generation, verify_session_mounts, verify_share_image
 
@@ -177,10 +177,19 @@ def trust_mode(instance: dict) -> str:
     return "host" if instance["trust"] is not None else "off"
 
 
-def project_access(workspace: Path, grants: dict[str, list[int]]) -> str:
-    if not grants:
+def project_access(workspace: Path, grants: dict[str, list[int]], shares: tuple[ShareGrant, ...]) -> str:
+    if not grants and not shares:
         return ""
-    prompt = f"Project port requests from .sbx/config.yaml in {json.dumps(str(workspace))}:\n"
+    prompt = f"Project access requests from .sbx/config.yaml in {json.dumps(str(workspace))}:\n"
+    for grant in shares:
+        mount = grant.mount
+        mode = "read-write" if mount.is_writable else "read-only"
+        prompt += (f"Mac {mount.kind} ({mode}): {json.dumps(grant.source)} resolves to {json.dumps(mount.source)}"
+                   f" -> guest {json.dumps(mount.destination)}\n")
+    if shares:
+        prompt += "Guest processes can read and copy shared data.\n"
+        if any(grant.mount.is_writable for grant in shares):
+            prompt += "They can also modify or delete data on your Mac through read-write shares.\n"
     if ports := grants.get("forward"):
         prompt += (f"Forward TCP {', '.join(map(str, ports))}: any local Mac client can reach guest services "
                    "on these ports.\n")
@@ -200,10 +209,10 @@ def read_confirmation(prompt: str) -> str:
         raise SystemExit("sbx: cannot confirm; retry in a terminal") from None
 
 
-def confirm_project_start(workspace: Path, grants: dict[str, list[int]]) -> None:
+def confirm_project_start(access: str) -> None:
     if not is_terminal_stream(sys.stdin) or not is_terminal_stream(sys.stderr):
-        raise SystemExit("sbx: project port requests require approval in a terminal")
-    prompt = project_access(workspace, grants) + "Allow this access until the VM stops? [y/N] "
+        raise SystemExit("sbx: project access requests require approval in a terminal")
+    prompt = access + "Allow this access until the VM stops? [y/N] "
     if read_confirmation(prompt).lower() not in ("y\n", "yes\n"):
         raise SystemExit("sbx: cancelled")
 
@@ -375,13 +384,24 @@ def begin(state: int, key: str, record: dict, operation: str) -> None:
 def share_record(shares: Shares) -> dict:
     if not shares.mounts and not shares.forward_agent:
         return {}
-    return {
-        # Built-in grants must retain the exact schema used in existing disk fingerprints.
+    builtin_count = len(shares.mounts) - len(shares.additional_sources)
+    record = {
+        # Built-in access is fixed by kind; only additional mounts specify an access mode.
         "mounts": [{key: value for key, value in asdict(mount).items() if value is not None}
                    for mount in shares.mounts],
         "forward_agent": shares.forward_agent,
-        "identity": fingerprint({"mounts": shares.mount_ids, "agent": shares.agent}),
+        "identity": fingerprint({"mounts": shares.mount_ids[:builtin_count], "agent": shares.agent}),
     }
+    if shares.additional_sources:
+        record["additional"] = [
+            {"source": grant.source, "identity": list(grant.identity), "hops": list(map(list, grant.hops))}
+            for grant in shares.additional
+        ]
+    return record
+
+
+def share_approvals(run_id: str, grants: tuple[ShareGrant, ...]) -> dict[str, str]:
+    return {grant.mount.destination: fingerprint({"run": run_id, "grant": asdict(grant)}) for grant in grants}
 
 
 def make_instance(instance: dict) -> Instance:
@@ -428,6 +448,7 @@ def complete_transition(
         for nonce in record["sessions"]:
             os.unlink(nonce + ".lease", dir_fd=state)
         record["sessions"] = []
+        record.pop("share_approvals", None)
     record["intent"] = None
     save_project(state, key, record)
 
@@ -529,7 +550,7 @@ def create(
     instance = record["instance"]
     runtime = make_instance(instance)
     verify_share_image(container, instance["project"]["image"], runtime)
-    with admit_mounts(container, runtime, shares, creating=True):
+    with admit_mounts(container, runtime, shares, action="create"):
         if check_shares() != shares:
             raise SystemExit("sbx: host shares changed during admission; retry")
         reserve_id(state, key, instance)
@@ -556,13 +577,13 @@ def retained_instance(image: str, workspace: Path, use_config: bool) -> dict | N
 
 def launch(
     container: Path, image: str, host_cas: HostCAs | None, identity: os.stat_result,
-    checked_workspace: Callable[[], Path], request: NetworkRequest, policy: bytes | None,
-    *, guest_args: tuple[str, ...], defaults: dict, use_config: bool,
+    checked_workspace: Callable[[], Path], request: NetworkRequest, policy: bytes | None, grants: tuple[ShareGrant, ...],
+    *, guest_args: tuple[str, ...], defaults: dict, use_config: bool, checked_shares: Callable[[dict], Shares],
 ) -> int:
     workspace = checked_workspace()
     network = network_executable()
     fresh = request.snapshot()
-    grants = request.project_grants()
+    access = project_access(workspace, request.project_grants(), grants)
     snapshot = fresh
     key, project = project_identity(image, workspace, use_config)
     trust = host_cas.fingerprint if host_cas is not None else None
@@ -574,8 +595,9 @@ def launch(
         record = read_project(state, key)
         if record is None:
             locks.close()
-            if grants:
-                confirm_project_start(workspace, grants)
+            if access:
+                checked_workspace()
+                confirm_project_start(access)
                 checked_workspace()
             images = locks.enter_context(state_lock("images"))
             # A competing creator may have won while we waited. Keep its lock
@@ -591,7 +613,7 @@ def launch(
                 base, generation = selection
                 state = locks.enter_context(state_lock(key))
                 record = read_project(state, key)
-            if grants and record is not None:
+            if access and record is not None:
                 raise SystemExit("sbx: sandbox changed during confirmation; retry")
         if checked_workspace() != workspace:
             raise SystemExit("sbx: workspace path changed during setup")
@@ -624,7 +646,7 @@ def launch(
                 "id": "sbx-p-" + uuid4().hex, "token": uuid4().hex, "project": project,
                 "device": identity.st_dev, "inode": identity.st_ino, "generation": generation, "trust": trust,
             }
-            shares = require_shares(defaults, generation, workspace, use_config=use_config)
+            shares = checked_shares(generation)
             if metadata := share_record(shares):
                 instance["shares"] = metadata
             if host_cas and host_cas.certificates:
@@ -634,11 +656,17 @@ def launch(
         def check_shares(expected: str | None = None) -> Shares:
             if expected and inspect(container, instance, for_launch=True) != expected:
                 raise SystemExit(f"sbx: expected a {expected} container {instance['id']}")
-            current = require_shares(defaults, instance["generation"], workspace, use_config=use_config)
+            current = checked_shares(instance["generation"])
             if expected is None or current.additional_sources:
                 checked_workspace()
             if share_record(current) != instance.get("shares", {}):
                 raise SystemExit(f"sbx: stale shares on {instance['id']}; review host shares and recreate the sandbox")
+            if is_running and grants:
+                approvals = record.get("share_approvals")
+                required = share_approvals(record["run_id"], grants)
+                if not isinstance(approvals, dict) or not required.items() <= approvals.items():
+                    raise SystemExit(f"sbx: cannot verify share approval for {instance['id']}; "
+                                     "review Mac grants or close all sessions and retry")
             return current
 
         has_network_change = is_running and request.snapshot(snapshot) != snapshot
@@ -649,6 +677,11 @@ def launch(
             else:
                 verify_variant(container, image, instance["base"], instance["generation"])
             current = check_shares("running" if is_running else "stopped")
+            if is_running and current.additional_sources:
+                with admit_mounts(container, make_instance(instance), current, action="join"):
+                    checked_workspace()
+                if has_network_change:
+                    verify_session_mounts(container, instance["id"], current.mounts)
             if not has_network_change:
                 return current
             if not has_current_host_cas(host_cas):
@@ -663,9 +696,11 @@ def launch(
                     raise SystemExit(f"sbx: uncertain session; check sbx stop --recover {instance['id']}")
             return current
 
-        if grants and not is_new and not is_running:
+        if access and not is_new and not is_running:
+            if grants:
+                check_shares("stopped")
             locks.close()
-            confirm_project_start(workspace, grants)
+            confirm_project_start(access)
             checked_workspace()
             state = locks.enter_context(state_lock(key))
             if read_project(state, key) != record:
@@ -674,7 +709,7 @@ def launch(
         if has_network_change:
             check_retained()
             locks.close()
-            is_restart = should_restart(record, fresh, project_access(workspace, grants))
+            is_restart = should_restart(record, fresh, access)
             # Keep the lock from approval validation through admission on the retained disk.
             state = locks.enter_context(state_lock(key))
             shares = check_retained()
@@ -721,7 +756,7 @@ def launch(
                 save_project(state, key, record)
             else:
                 progress.operation(sandbox, "Starting", "Started")
-                with admit_mounts(container, make_instance(instance), shares, creating=False):
+                with admit_mounts(container, make_instance(instance), shares, action="start"):
                     checked_workspace()
                     if check_shares("stopped") != shares:
                         raise SystemExit("sbx: host shares changed during admission; retry")
@@ -730,6 +765,8 @@ def launch(
                     record.pop("network_policy", None)
                     record["network"] = snapshot
                     begin(state, key, record, "start")
+                    if grants:
+                        record["share_approvals"] = share_approvals(record["intent"]["id"], grants)
                     complete_transition(container, state, key, record, agent_socket=shares.agent_socket)
         except (OSError, SystemExit):
             if is_restart:

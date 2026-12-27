@@ -12,14 +12,14 @@ from ..runtime.process import prepare_guest_exec, read_terminal, run_interactive
 from ..state import state_lock
 from .admission import admit_mounts
 from .publish import forward_ports
-from .shares import require_shares
+from .shares import Shares
 from .verification import verify_created_generation, verify_session_mounts, verify_share_image
 
 
 def launch(
     container: Path, image: str, host_cas: HostCAs | None, checked_workspace: Callable[[], Path],
     effective: dict, policy: bytes | None, on_error: Callable[[str], Never], *,
-    guest_args: tuple[str, ...], defaults: dict, use_config: bool,
+    guest_args: tuple[str, ...], defaults: dict, use_config: bool, checked_shares: Callable[[dict], Shares],
 ) -> int:
     ports = effective["forward"]
     instance = None
@@ -35,17 +35,19 @@ def launch(
                     on_error(missing_build(image, use_config))
                 base, generation = selection
                 workspace = checked_workspace()
-                shares = require_shares(defaults, generation, workspace, use_config=use_config)
+                shares = checked_shares(generation)
                 candidate = Instance(f"sbx-{uuid4().hex}", uuid4().hex, workspace, generation,
                                      mounts=shares.mounts, forward_agent=shares.forward_agent)
 
                 def check_shares() -> None:
-                    if require_shares(defaults, generation, workspace, use_config=use_config) != shares:
+                    if checked_shares(generation) != shares:
                         raise SystemExit(f"sbx: host shares changed for {candidate.name}; review and retry")
+                    if shares.additional_sources:
+                        checked_workspace()
 
                 progress.operation(sandbox, "Creating", "Created")
                 verify_share_image(container, image, candidate)
-                with admit_mounts(container, candidate, shares, creating=True):
+                with admit_mounts(container, candidate, shares, action="create"):
                     checked_workspace()
                     check_shares()
                     instance = candidate
@@ -61,7 +63,7 @@ def launch(
                 check_shares()
 
             progress.operation(sandbox, "Starting", "Started")
-            with admit_mounts(container, instance, shares, creating=False):
+            with admit_mounts(container, instance, shares, action="start"):
                 check_admission("stopped")
                 run_transition(container, "start", instance.name, agent_socket=shares.agent_socket)
                 if instance.inspect(container, for_launch=True) != "running":
