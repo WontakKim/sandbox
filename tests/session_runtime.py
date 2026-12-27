@@ -141,6 +141,8 @@ class Container:
         self.transport = 0
         self.receipt = None
         self.mountinfo = MOUNTINFO
+        self.writable_files = set()
+        self.mount_modes = {}
 
     def client(self, command, **options):
         if command[0] == sys.executable:
@@ -247,9 +249,9 @@ class Container:
             assert binds[0] == "type=bind,source=.,target=/workspace"
             mounts = []
             for volume in volumes:
-                source, destination, mode = volume.split(":")
-                assert mode == "ro"
-                mounts.append({"type": {"virtiofs": {}}, "source": source, "destination": destination, "options": [mode]})
+                source, destination, *mode = volume.split(":")
+                assert mode == ([] if destination in self.writable_files else ["ro"])
+                mounts.append({"type": {"virtiofs": {}}, "source": source, "destination": destination, "options": mode})
             for bind in binds:
                 kind, source, target, *mode = bind.split(",")
                 assert kind == "type=bind" and source.startswith("source=") and target.startswith("target=")
@@ -346,6 +348,9 @@ class Container:
             if self.mountinfo is None:
                 return subprocess.CompletedProcess(command, 1, b"", b"failed")
             return subprocess.CompletedProcess(command, 0, self.mountinfo, b"")
+        if args[0] == "exec" and args[-2] == "mount type":
+            assert args[-3] == 'exec /usr/bin/stat --printf=%f -- "$1"'
+            return subprocess.CompletedProcess(command, 0, self.mount_modes[args[-1]], b"")
         if args[0] == "exec" and args[-2] == "receipt":
             nonce = Path(args[-1]).parent.name.removeprefix("result-")
             data = (self.root / nonce).read_bytes() if self.receipt is None else self.receipt

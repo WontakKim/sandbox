@@ -24,7 +24,9 @@ from rich.console import Console
 from rich.text import Text
 
 import sbx
+from sbx.runtime.container import BindMount
 from sbx.session import persistent
+from sbx.session.shares import Shares
 from fixtures import CA, OTHER_CA
 from image_fixture import image
 from session_runtime import MOUNTINFO, Container, spawn
@@ -1114,6 +1116,57 @@ class SessionTests(unittest.TestCase):
         self.assertFalse(self.calls("create", "start", "exec"))
         self.assertEqual(self.cli("-e", "codex", "-w", self.workspace), 0)
         self.assert_share_flags(self.calls("create")[0])
+
+    def grant_writable_file(self):
+        source = self.share_file("output/index")
+        info = source.stat()
+        mount = BindMount(str(source), "/mnt/index", "file", writable=True)
+        shares = Shares((mount,), ((info.st_dev, info.st_ino),))
+        self.enterContext(patch("sbx.session.shares.capture_shares", return_value=shares))
+        self.container.writable_files.add("/mnt/index")
+        self.container.mount_modes["/mnt/index"] = b"8180"
+        self.container.mountinfo = MOUNTINFO + b"52 47 0:29 /share/index /mnt/index rw,relatime - virtiofs virtiofs rw\n"
+
+    def test_share_live_mode_mismatch_prevents_guest_access_and_releases_new_starts(self):
+        self.grant_writable_file()
+        valid = self.container.mountinfo
+        for mode in ((), ("-e",)):
+            with self.subTest(mode=mode):
+                self.container.mountinfo = valid.replace(b"/mnt/index rw", b"/mnt/index ro")
+                with self.assertRaisesRegex(SystemExit, "mount"):
+                    self.cli(*mode, "-w", self.workspace)
+                self.assertFalse([call for call in self.calls("exec") if call[1] == "-it"])
+                name = self.calls("start")[-1][1]
+                expected = ["delete", "--force", name] if mode else ["stop", name]
+                self.assertEqual(self.calls("stop", "delete")[-1], expected)
+                self.assert_no_leases()
+        self.container.mountinfo = valid
+        for mode in ((), ("-e",)):
+            self.assertEqual(self.cli(*mode, "-w", self.workspace), 0)
+        self.assertEqual(len([call for call in self.calls("exec") if call[1] == "-it"]), 2)
+
+    def test_share_live_type_mismatch_refuses_join_without_stopping_peer(self):
+        self.grant_writable_file()
+
+        failures = []
+
+        def on_guest(command, environment):
+            self.container.on_guest = None
+            self.container.mount_modes["/mnt/index"] = b"41ed"
+            try:
+                self.cli("-w", self.workspace)
+            except SystemExit as error:
+                failures.append(str(error))
+            self.assertFalse(self.calls("stop", "delete"))
+            self.assertEqual(self.cli("ls"), 0)
+            self.assert_inventory_row(self.calls("start")[0][1], "running", 1)
+            return 0
+
+        self.container.on_guest = on_guest
+        self.assertEqual(self.cli("-w", self.workspace), 0)
+        self.assertIn("mount", "".join(failures))
+        self.assertEqual(len([call for call in self.calls("exec") if call[1] == "-it"]), 1)
+        self.assert_no_leases()
 
     def test_share_disposable_rechecks_sources_before_start_and_command(self):
         known = self.share_file(".ssh/known_hosts")
