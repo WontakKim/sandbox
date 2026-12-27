@@ -3,13 +3,13 @@ class Sbx < Formula
 
   desc "Run project sandboxes in Linux VMs on Apple Silicon"
   # Begin stable release (scripts/bottle.py)
-  url "https://github.com/WontakKim/sandbox/archive/d1a1ae95968c53fba105be70b00879b6837af232.tar.gz"
-  version "0.3.0"
-  sha256 "0efa80e116b50dd64968f59589571d59f1763fec89bce6bb3f58b8ce6765c1cf"
+  url "https://github.com/WontakKim/sandbox/archive/472638e31289d97a94f4494fc3e487ee122b5d0f.tar.gz"
+  version "0.4.0"
+  sha256 "dce88bb64d84ee8f9645ed845aea5e235a0ff9ccdd5bb9f923d1e39decbddbce"
 
   bottle do
-    root_url "https://github.com/WontakKim/sandbox/releases/download/v0.3.0"
-    sha256 cellar: :any_skip_relocation, arm64_tahoe: "dee60e4326dce1794514cf87e481cf544f12930556a18d0ac705a060e4d86512"
+    root_url "https://github.com/WontakKim/sandbox/releases/download/v0.4.0"
+    sha256 cellar: :any_skip_relocation, arm64_tahoe: "ecae3deded4583c629176b2a3514f2608d2a6019b8ddb11409c2ff782be9f2fb"
   end
   # End stable release
   head "file://#{File.dirname(__dir__)}", using: :git, branch: "main"
