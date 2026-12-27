@@ -17,10 +17,6 @@ Run Bash, Claude Code, or Codex inside a Linux ARM64 VM while you edit the same 
 
 ## Installation
 
-**This guide describes the current Git checkout.** Homebrew v0.3.0 uses `~/.sandbox/config.yaml` and accepts only port requests in the workspace's `.sbx/config.yml`. It ignores the new paths, **including network restrictions**. If you're upgrading, [migrate the old paths](docs/reference/configuration.md#migrate-the-old-paths) before using this checkout.
-
-The older v0.1.2 release reads TOML instead of YAML. It lacks `--no-config` and automatic host CA import. Without configured defaults, `sbx -e .` on that release opens a **root shell** in stock Ubuntu.
-
 | Goal | Installation |
 | --- | --- |
 | Follow this guide with an installed `sbx` command | Build your local `main` with Homebrew below. |
@@ -91,8 +87,6 @@ Before launching, review [what the guest can access](docs/explanations/host-acce
 **Launch only projects you trust. Review `.sbx/config.yaml` in the selected workspace before each launch, including joins and `-e`.** It accepts the [same settings](docs/reference/configuration.md#defaults-and-precedence) as `~/.sbx/config.yaml` and can override them without separate approval. Contributors can choose the image, import exported Mac variables, forward your SSH agent, share Claude settings and writable history, change host CA trust, or loosen [outbound restrictions](docs/reference/configuration.md#outbound-network-rules).
 
 Only the selected workspace's top-level `.sbx` gets read-only protection. Nested copies and `.git` remain writable. [Additional project ports](docs/reference/configuration.md#project-port-requests) still require approval in a Mac terminal each time the VM starts. Press Enter at `[y/N]` to cancel.
-
-If you're upgrading from an earlier version, [migrate your state and configuration](docs/reference/configuration.md#migrate-the-old-paths) and [check your retained disks](docs/how-tos/manage-disks.md#replace-a-disk-safely) before starting a session.
 
 1. **On the Mac**, open an Ubuntu shell. The first launch may start Container services, install a kernel, and build images; [session network rules](docs/reference/configuration.md#outbound-network-rules) don't restrict image builds.
 

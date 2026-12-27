@@ -2,7 +2,7 @@
 
 Build a custom image when you want to add tools without changing a packaged recipe. The walkthrough below adds Java 21 to Codex while keeping Codex as the startup command. If you only need Bash, Claude Code, or Codex, [launch the packaged image](../../README.md#choose-a-command) directly instead—`sbx` can build missing packaged images automatically on first use.
 
-Before you start, [migrate any old `sbx` paths](../reference/configuration.md#migrate-the-old-paths) and make sure you are running the [current CLI and matching helpers](install.md) on your Mac with Apple Container 1.8.0. If you run with `uv` from a trusted `sbx` checkout instead of an installed binary, replace `sbx` with `uv run --locked sbx` from the root of the `sbx` checkout.
+Before you start, make sure you are running the [current CLI and matching helpers](install.md) on your Mac with Apple Container 1.8.0. If you run with `uv` from a trusted `sbx` checkout instead of an installed binary, replace `sbx` with `uv run --locked sbx` from the root of the `sbx` checkout.
 
 ## Check the image inventory
 
