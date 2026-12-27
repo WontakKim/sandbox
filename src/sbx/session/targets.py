@@ -25,7 +25,7 @@ def _archive(container: Path, command: list[str], reference: str) -> Iterator[ta
             )
             if result.returncode:
                 raise ValueError
-            with tarfile.open(output, "r:", stream=command == ["export"]) as archive:
+            with tarfile.open(output, "r:") as archive:
                 yield archive
     except (OSError, ValueError, EOFError, KeyError, TypeError, RecursionError, tarfile.TarError, zlib.error):
         raise SystemExit(f"sbx: cannot verify share targets for {reference}; check disk space and Apple Container") from None
@@ -38,7 +38,9 @@ def _check_targets(archive: tarfile.TarFile, instance: Instance, *, stopped: boo
     # An earlier redirected mount could replace an otherwise safe parent before this mount is prepared.
     companions = {PurePosixPath("/workspace"), *(PurePosixPath(m.destination) for m in instance.mounts)}
     routes = companions | {parent for target in companions for parent in target.parents}
-    for member in archive:
+    # Keep the archive seekable for the end-marker check without caching every header.
+    while member := archive.next():
+        archive.members.clear()
         path = PurePosixPath("/" + member.name.lstrip("/"))
         if ".." in path.parts:
             raise ValueError
@@ -93,7 +95,7 @@ def verify_image_targets(container: Path, instance: Instance) -> None:
             raise ValueError
         # Reject collisions even in lower layers rather than replaying overlay operations on the host.
         for layer in layers:
-            with blob(layer["digest"]) as data, tarfile.open(fileobj=data, mode="r:*", stream=True) as archive:
+            with blob(layer["digest"]) as data, tarfile.open(fileobj=data, mode="r:*") as archive:
                 _check_targets(archive, instance, stopped=False)
 
 
