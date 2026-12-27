@@ -35,7 +35,8 @@ class SelectionTests(LaunchCase, TrustCase):
                 for term in ("--no-config", "~/.sbx/config.yaml", "default_image", "trust_host_cas", "pinned", "recipes"):
                     self.assertIn(term, output.getvalue())
                 if args[0] == "build":
-                    self.assertRegex(" ".join(output.getvalue().split()), r"(?i)(skip|ignore|not).*workspace")
+                    self.assertRegex(" ".join(output.getvalue().split()),
+                                     r"(?i)\b(?:skips?|ignores?|not (?:read|use|apply)) (?:the )?workspace\b")
                 self.assertNotIn("private-marker", output.getvalue())
         self.assertEqual(self.calls, [])
 

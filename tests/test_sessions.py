@@ -1875,10 +1875,11 @@ class SessionTests(unittest.TestCase):
 
     def test_workspace_settings_must_be_mounted_read_only_before_guest_access(self):
         parent, settings = MOUNTINFO.splitlines(keepends=True)
-        writable = settings.replace(b"ro,relatime", b"rw,relatime").replace(b"virtiofs rw", b"virtiofs ro")
+        writable = settings.replace(b"ro,relatime", b"rw,relatime")
+        writable_on_read_only_superblock = writable.replace(b"virtiofs rw", b"virtiofs ro")
         for mode in ((), ("-e", "--no-config")):
-            for data in (parent, settings.replace(b"/.sbx ", b"/.sbx-old "), writable,
-                         MOUNTINFO + writable, None):
+            for data in (parent, settings.replace(b"/.sbx ", b"/.sbx-old "), parent + writable,
+                         writable_on_read_only_superblock, MOUNTINFO + writable_on_read_only_superblock, None):
                 with self.subTest(mode=mode, mountinfo=data):
                     self.container.mountinfo = data
                     with self.assertRaisesRegex(SystemExit, r"\.sbx"):

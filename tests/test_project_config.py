@@ -1,3 +1,4 @@
+from copy import deepcopy
 import json
 import os
 from pathlib import Path
@@ -144,7 +145,7 @@ class ProjectConfigTests(unittest.TestCase):
             ({"default": "allow", "rules": []}, "allow", []),
         ):
             with self.subTest(project=project):
-                request = settings.NetworkRequest(host, [3001], [], project)
+                request = settings.NetworkRequest(deepcopy(host), [3001], [], deepcopy(project))
                 running = request.snapshot()
                 self.assertEqual(running["source"], host)
                 self.assertEqual(running.get("project", {}), project)
@@ -152,7 +153,8 @@ class ProjectConfigTests(unittest.TestCase):
                     "default": default, "rules": expected_rules, "forward": [3001], "reverse": [8000],
                 })
                 self.assertTrue(settings.is_network_snapshot(running))
-                self.assertEqual(settings.NetworkRequest(host, [], [], project).snapshot(running), running)
+                join = settings.NetworkRequest(deepcopy(host), [], [], deepcopy(project))
+                self.assertEqual(join.snapshot(deepcopy(running)), running)
                 self.assertEqual(json.loads(request.gateway_policy()), {
                     "default": default, "rules": expected_rules, "reverse": [8000],
                 })
