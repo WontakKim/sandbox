@@ -11,7 +11,7 @@ import stat
 
 from ..diagnostics import write_diagnostic
 from ..image.definitions import FILE_NAME
-from ..runtime.container import BindMount, canonical_path, validate_share_destination
+from ..runtime.container import BindMount, canonical_path, validate_share_destination, validate_share_runtime
 from ..settings import get_file_version, open_private_directory, validate_private_permissions
 from ..state import get_entry_info, get_private_root, read_state, state_lock, write_state
 from ..terminal import escape_controls
@@ -109,6 +109,7 @@ class Shares:
     agent: tuple[str, int, int] | None = None
     additional_sources: tuple[str, ...] = ()
     additional_hops: tuple[tuple[FileIdentity, ...], ...] = ()
+    builtin_hops: tuple[tuple[FileIdentity, ...], ...] = ()
 
     @property
     def forward_agent(self) -> bool:
@@ -526,11 +527,17 @@ def capture_shares(defaults: dict, command: list[str], workspace: Path, *, use_c
         tuple(mounts), tuple(source.identity for source in mounts.values()), agent,
         additional_sources=tuple(entry.source for entry in entries),
         additional_hops=tuple(source.hops for source in selected.values()),
+        builtin_hops=tuple(source.hops for mount, source in mounts.items() if not mount.is_additional),
     )
 
 
 def require_shares(defaults: dict, generation: dict, workspace: Path, *, use_config: bool) -> Shares:
     try:
-        return capture_shares(defaults, generation["identity"]["command"], workspace, use_config=use_config)
+        command = generation["identity"]["command"]
+        shares = capture_shares(defaults, command, workspace, use_config=use_config)
+        if shares.additional_sources:
+            environment = [f"{key}={value}" for key, value in defaults.get("env", {}).items()]
+            validate_share_runtime(shares.mounts, command, environment)
+        return shares
     except (OSError, ValueError) as error:
         raise SystemExit(f"sbx: cannot verify host shares: {error}") from None

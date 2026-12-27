@@ -11,6 +11,7 @@ import select
 import socket
 import subprocess
 import sys
+import tarfile
 import tempfile
 import termios
 import threading
@@ -24,12 +25,10 @@ from rich.console import Console
 from rich.text import Text
 
 import sbx
-from sbx.runtime.container import BindMount
 from sbx.session import persistent
-from sbx.session.shares import Shares
 from fixtures import CA, OTHER_CA
 from image_fixture import image
-from session_runtime import MOUNTINFO, Container, spawn
+from session_runtime import MOUNTINFO, Container, archive, spawn
 from test_launch import redirect_descriptor
 
 
@@ -1119,13 +1118,347 @@ class SessionTests(unittest.TestCase):
 
     def grant_writable_file(self):
         source = self.share_file("output/index")
-        info = source.stat()
-        mount = BindMount(str(source), "/mnt/index", "file", writable=True)
-        shares = Shares((mount,), ((info.st_dev, info.st_ino),))
-        self.enterContext(patch("sbx.session.shares.capture_shares", return_value=shares))
+        self.defaults = {"share": [{"source": str(source), "target": "/mnt/index", "writable": True}]}
+        self.enterContext(patch("sbx.session.launch.load_defaults", return_value=self.defaults))
+        self.container.set_image_layers(archive([("mnt", tarfile.DIRTYPE, "")], mode="w:gz"), archive([]))
+        self.container.exported_disk = archive([("mnt", tarfile.DIRTYPE, ""), ("mnt/index", tarfile.REGTYPE, b"")])
         self.container.writable_files.add("/mnt/index")
         self.container.mount_modes["/mnt/index"] = b"8180"
         self.container.mountinfo = MOUNTINFO + b"52 47 0:29 /share/index /mnt/index rw,relatime - virtiofs virtiofs rw\n"
+
+    def assert_unsafe_share_image(self):
+        for mode in (("-e",), ()):
+            with self.subTest(mode=mode):
+                with self.assertRaisesRegex(SystemExit, "share") as refused:
+                    self.cli(*mode, "-w", self.workspace)
+                self.assertNotIn("private-marker", str(refused.exception))
+                self.assertFalse(self.calls("create", "start", "exec", "delete"))
+        self.assertFalse(list((self.home / ".sbx/state").glob("project-*.json")))
+        self.assert_no_leases()
+
+    def test_share_image_refuses_link_in_lower_layer_before_mount_preparation(self):
+        self.grant_writable_file()
+        self.container.set_image_layers(archive([("./mnt", tarfile.SYMTYPE, "/private-marker")], mode="w:gz"), archive([]))
+        self.assert_unsafe_share_image()
+
+    def test_share_image_cannot_hide_an_implicit_directory_or_existing_file(self):
+        self.grant_writable_file()
+        self.container.set_image_layers(archive([]), archive([("mnt/index/private-marker", tarfile.REGTYPE, b"x")]))
+        self.assert_unsafe_share_image()
+
+    def test_share_image_checks_the_pinned_manifest_and_all_layers(self):
+        self.grant_writable_file()
+        saved = self.container.saved_image
+        self.container.set_image_layers(archive([]), archive([]))
+        self.container.saved_image = saved
+        self.assert_unsafe_share_image()
+
+    def test_share_image_refuses_invalid_layer_even_after_valid_headers(self):
+        self.grant_writable_file()
+        invalid = archive([("mnt", tarfile.DIRTYPE, "")])[:512] + b"x" * 1024
+        self.container.set_image_layers(archive([]), invalid)
+        self.assert_unsafe_share_image()
+
+    def test_share_disk_rechecks_real_stopped_parents_and_empty_file_before_restart(self):
+        self.grant_writable_file()
+        self.assertEqual(self.cli("-w", self.workspace), 0)
+        self.assertFalse(self.calls("export"))
+        valid = self.container.exported_disk
+        parent = ("mnt", tarfile.DIRTYPE, "")
+        file = ("mnt/index", tarfile.REGTYPE, b"")
+        original = self.calls("start", "stop", "create", "delete", "exec")
+        for disk in (
+            None, b"", valid[:1024], archive([]), archive([parent]), archive([file]),
+            archive([("mnt", tarfile.SYMTYPE, "/workspace"), file]),
+            archive([parent, ("mnt/index", tarfile.SYMTYPE, "/private-marker")]),
+            archive([parent, ("mnt/index", tarfile.LNKTYPE, "private-marker")]),
+            archive([parent, file, ("another", tarfile.LNKTYPE, "mnt/index")]),
+            archive([parent, ("mnt/index", tarfile.DIRTYPE, "")]),
+            archive([parent, ("mnt/index", tarfile.REGTYPE, b"private-marker")]),
+        ):
+            self.container.exported_disk = disk
+            with self.assertRaisesRegex(SystemExit, "share") as refused:
+                self.cli("-w", self.workspace)
+            self.assertNotIn("private-marker", str(refused.exception))
+            self.assertEqual(self.calls("start", "stop", "create", "delete", "exec"), original)
+            self.assert_no_leases()
+        self.container.exported_disk = valid
+        self.assertEqual(self.cli("-w", self.workspace), 0)
+        self.assertEqual(len(self.calls("start")), 2)
+        self.assertTrue(all(not Path(call[call.index("--output") + 1]).exists() for call in self.calls("export")))
+
+    def test_share_disk_denies_indirect_aliases_and_redirected_companion_mounts(self):
+        self.grant_writable_file()
+        self.share_file(".ssh/known_hosts")
+        self.assertEqual(self.cli("-w", self.workspace), 0)
+        for path, target in (("workspace", "mnt"), ("home/sandbox/.ssh", "/mnt"),
+                             ("home/sandbox/.bashrc", "../../mnt/index"), ("usr/bin/tool", "/mnt/index")):
+            with self.subTest(path=path):
+                self.container.exported_disk = archive([
+                    ("mnt", tarfile.DIRTYPE, ""), ("mnt/index", tarfile.REGTYPE, b""),
+                    (path, tarfile.SYMTYPE, target),
+                ])
+                with self.assertRaisesRegex(SystemExit, "share"):
+                    self.cli("-w", self.workspace)
+                self.assertEqual(len(self.calls("start")), 1)
+
+    def test_share_disk_requires_an_empty_directory_not_just_a_directory_header(self):
+        self.grant_writable_file()
+        self.defaults["share"][0]["source"] = str(self.home / "output")
+        self.container.mount_modes["/mnt/index"] = b"41ed"
+        self.assertEqual(self.cli("-w", self.workspace), 0)
+        directories = [("mnt", tarfile.DIRTYPE, ""), ("mnt/index", tarfile.DIRTYPE, "")]
+        self.container.exported_disk = archive([*directories, ("mnt/index/data", tarfile.REGTYPE, b"private-marker")])
+        with self.assertRaisesRegex(SystemExit, "share"):
+            self.cli("-w", self.workspace)
+        self.assertEqual(len(self.calls("start")), 1)
+        self.container.exported_disk = archive([*directories, ("mnt/index-other", tarfile.REGTYPE, b"sibling")])
+        self.assertEqual(self.cli("-w", self.workspace), 0)
+
+    def test_share_rechecks_image_paths_after_slow_fresh_preflight(self):
+        self.grant_writable_file()
+
+        def change_path(args):
+            if args[:2] == ["image", "save"]:
+                tag = self.home / ("tag-" + args[-1].replace("/", "-"))
+                row = json.loads(tag.read_text())
+                row["variants"][0]["config"]["config"]["Env"] = ["HOME=/home/sandbox", "PATH=/mnt:/bin"]
+                tag.write_text(json.dumps(row))
+
+        self.container.before = change_path
+        self.assert_unsafe_share_image()
+
+    def test_share_runtime_refusal_on_an_owned_stopped_disk_keeps_management_available(self):
+        self.grant_writable_file()
+
+        def change_environment(args):
+            if args[0] == "inspect":
+                row = json.loads(self.disk().read_text())
+                row["configuration"]["initProcess"]["environment"] = ["HOME=/home/sandbox", "PATH=/mnt:/bin"]
+                self.disk().write_text(json.dumps(row))
+
+        self.container.before = change_environment
+        with self.assertRaisesRegex(SystemExit, "overlap"):
+            self.cli("-w", self.workspace)
+        self.assertFalse(self.calls("start", "exec"))
+        self.assert_no_leases()
+        self.assertEqual(self.cli("ls"), 0)
+        self.assert_inventory_row(json.loads(self.disk().read_text())["id"], "stopped", 0)
+
+    def test_share_rechecks_same_file_link_hops_between_create_and_start(self):
+        self.grant_writable_file()
+        link = self.home / "selected"
+        link.symlink_to("output/index")
+        self.defaults["share"] = [{"source": "~/selected", "target": "/mnt/index"}]
+        self.container.writable_files.clear()
+        self.container.mountinfo = self.container.mountinfo.replace(b"/mnt/index rw", b"/mnt/index ro")
+
+        def replace_link(args):
+            if args[0] == "create":
+                link.rename(self.home / "previous")
+                link.symlink_to("output/index")
+
+        self.container.before = replace_link
+        with self.assertRaisesRegex(SystemExit, "share"):
+            self.cli("-w", self.workspace)
+        self.assertFalse(self.calls("start", "exec"))
+        self.assert_no_leases()
+        self.assertEqual(self.cli("ls"), 0)
+        self.assert_inventory_row(json.loads(self.disk().read_text())["id"], "stopped", 0)
+
+    def test_share_rechecks_source_after_slow_image_and_disk_checks(self):
+        self.grant_writable_file()
+        source = self.home / "output/index"
+        original = self.home / "moved"
+
+        def replace(args):
+            if args[:2] == ["image", "save"] or args[0] == "export":
+                source.rename(original)
+                source.write_text("replacement")
+
+        for mode in (("-e",), ()):
+            self.container.before = replace
+            with self.assertRaisesRegex(SystemExit, "share"):
+                self.cli(*mode, "-w", self.workspace)
+            original.replace(source)
+            self.assertFalse(self.calls("create", "start"))
+        self.container.before = lambda args: None
+        self.assertEqual(self.cli("-w", self.workspace), 0)
+        self.container.before = replace
+        with self.assertRaisesRegex(SystemExit, "share"):
+            self.cli("-w", self.workspace)
+        self.assertEqual(len(self.calls("start")), 1)
+        original.replace(source)
+        self.container.before = lambda args: None
+        self.assertEqual(self.cli("-w", self.workspace), 0)
+        self.assert_no_leases()
+
+    def launch_with_peer(self, first, second, *, allow=False):
+        def on_guest(*args):
+            self.container.on_guest = None
+            before = self.calls("create", "start", "stop", "delete")
+            if allow:
+                self.assertEqual(second(), 0)
+            else:
+                with self.assertRaisesRegex(SystemExit, "overlap"):
+                    second()
+                self.assertEqual(self.calls("create", "start", "stop", "delete"), before)
+            return 0
+
+        self.container.on_guest = on_guest
+        self.assertEqual(first(), 0)
+        self.assertIsNone(self.container.on_guest)
+        self.assert_no_leases()
+
+    def test_share_active_workspace_and_extra_exclude_each_other_in_both_orders(self):
+        self.grant_writable_file()
+        for mode in (("-e",), ()):
+            def shared():
+                return self.cli(*mode, "-w", self.workspace)
+
+            def workspace():
+                return self.cli("--no-config", "-w", self.home / "output")
+
+            self.launch_with_peer(workspace, shared)
+            self.launch_with_peer(shared, workspace)
+
+    def test_share_active_builtin_and_writable_parent_exclude_each_other_in_both_orders(self):
+        self.grant_writable_file()
+        self.share_file(".ssh/known_hosts")
+        self.container.mount_modes["/mnt/index"] = b"41ed"
+        other = self.home / "other"
+        other.mkdir()
+
+        def builtin():
+            with patch.dict(self.defaults, {"share": [], "ssh": {"known_hosts": True}}):
+                return self.cli("-w", other)
+
+        def shared():
+            with patch.dict(self.defaults, {"ssh": {"known_hosts": False}, "share": [
+                {"source": "~/.ssh", "target": "/mnt/index", "writable": True},
+            ]}):
+                return self.cli("-e", "-w", self.workspace)
+
+        self.launch_with_peer(builtin, shared)
+        self.launch_with_peer(shared, builtin)
+
+    def test_share_active_link_route_is_protected_in_both_orders(self):
+        self.grant_writable_file()
+        links = self.home / "links"
+        links.mkdir()
+        (links / "index").symlink_to(self.home / "output/index")
+        self.defaults["share"] = [{"source": "~/links/index", "target": "/mnt/index"}]
+        self.container.writable_files.clear()
+        self.container.mountinfo = self.container.mountinfo.replace(b"/mnt/index rw", b"/mnt/index ro")
+
+        def shared():
+            return self.cli("-e", "-w", self.workspace)
+
+        def workspace():
+            return self.cli("--no-config", "-w", links)
+
+        self.launch_with_peer(shared, workspace)
+        self.launch_with_peer(workspace, shared)
+
+    def test_share_active_workspace_cannot_be_hidden_by_replacing_its_path(self):
+        self.grant_writable_file()
+        other = self.home / "output"
+        moved = self.home / "moved"
+
+        def after_rename():
+            other.rename(moved)
+            other.mkdir()
+            self.defaults["share"][0]["source"] = "~/moved/index"
+            return self.cli("-e", "-w", self.workspace)
+
+        self.launch_with_peer(lambda: self.cli("--no-config", "-w", other), after_rename)
+
+    def test_share_active_concurrent_starts_serialize_even_on_distinct_retained_disks(self):
+        self.grant_writable_file()
+        other = self.home / "output"
+        self.assertEqual(self.cli("-w", self.workspace), 0)
+        self.assertEqual(self.cli("--no-config", "-w", other), 0)
+        child = self.process("--no-config", "-w", other, WAIT="start exec")
+        starting = self.wait_for(child, "start")
+        flock = fcntl.flock
+
+        def on_lock(fd, operation):
+            try:
+                return flock(fd, operation | fcntl.LOCK_NB)
+            except BlockingIOError:
+                if operation & fcntl.LOCK_NB:
+                    raise
+                # Let the first VM finish starting when the second actually contends.
+                starting.unlink()
+                return flock(fd, operation)
+
+        with patch("fcntl.flock", on_lock), self.assertRaisesRegex(SystemExit, "overlap"):
+            self.cli("-w", self.workspace)
+        self.wait_for(child, "exec").unlink()
+        self.finish(child, 0)
+        self.assertEqual(len(self.calls("start")), 3)
+        self.assert_no_leases()
+
+    def test_share_active_independently_approved_same_directory_is_allowed(self):
+        self.grant_writable_file()
+        self.defaults["share"][0]["source"] = "~/output"
+        self.container.mount_modes["/mnt/index"] = b"41ed"
+        other = self.home / "other"
+        other.mkdir()
+
+        def read_only():
+            self.defaults["share"][0]["writable"] = False
+            self.container.mountinfo = self.container.mountinfo.replace(b"/mnt/index rw", b"/mnt/index ro")
+            return self.cli("-e", "-w", other)
+
+        self.launch_with_peer(lambda: self.cli("-w", self.workspace), read_only, allow=True)
+
+    def test_share_runtime_shadow_denied_before_reservation_and_create(self):
+        self.grant_writable_file()
+        self.build_studio(["/mnt/index"])
+        for tag in self.home.glob("tag-sbx-studio:*"):
+            row = json.loads(tag.read_text())
+            row["variants"][0]["config"]["config"]["Env"] = ["PATH=/mnt/tools:/bin", "HOME=/home/sandbox"]
+            tag.write_text(json.dumps(row))
+        self.container.writable_files.add("/mnt/tools/library")
+        for mode in (("-e",), ()):
+            for target in ("/mnt/index", "/mnt/tools/library"):
+                self.defaults["share"][0]["target"] = target
+                with self.subTest(mode=mode, target=target), self.assertRaisesRegex(SystemExit, "overlap"):
+                    self.cli(*mode, "studio", "-w", self.workspace)
+        self.assertFalse(self.calls("create", "start", "exec", "delete"))
+        state = self.home / ".sbx/state"
+        self.assertFalse(list(state.glob("sbx-p-*.json")) + list(state.glob("project-*.json")))
+        self.assert_no_leases()
+
+    def test_share_runtime_session_paths_checked_on_create_join_and_restart(self):
+        self.grant_writable_file()
+        self.container.on_guest = lambda *args: 0
+
+        def check_denied(*mode):
+            before = self.calls("create", "start", "exec", "stop")
+            for path in ("/mnt/index", "//mnt/index", "../mnt/index"):
+                self.defaults["env"] = {"PYTHONPATH": f"/private-marker:{path}"}
+                with self.subTest(path=path, mode=mode):
+                    with self.assertRaisesRegex(SystemExit, "overlap") as denied:
+                        self.cli(*mode, "-w", self.workspace)
+                    self.assertNotIn("private-marker", str(denied.exception))
+            self.assertEqual(self.calls("create", "start", "exec", "stop"), before)
+            self.defaults.pop("env")
+
+        self.assertEqual(self.cli("build", "ubuntu", "--no-config"), 0)
+        check_denied("-e")
+        check_denied()
+
+        def on_guest(*args):
+            self.container.on_guest = lambda *args: 0
+            check_denied()
+            return 0
+
+        self.container.on_guest = on_guest
+        self.assertEqual(self.cli("-w", self.workspace), 0)
+        check_denied()
+        self.assert_no_leases()
 
     def test_share_live_mode_mismatch_prevents_guest_access_and_releases_new_starts(self):
         self.grant_writable_file()

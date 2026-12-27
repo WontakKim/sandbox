@@ -25,10 +25,12 @@ from ..runtime.process import read_terminal
 from ..settings import NetworkRequest, is_network_snapshot, load_defaults, load_project_defaults, merge_launch_defaults
 from ..state import check_private_file, get_private_root, read_state, state_lock, write_state
 from ..terminal import print_table
+from .admission import admit_mounts
 from .client import ClientNotStarted, remove_receipt, run_guest, verify_started
 from .publish import report_conflicts, start_monitor
 from .shares import Shares, require_shares
-from .verification import verify_created_generation, verify_session_mounts
+from .targets import verify_stopped_targets
+from .verification import verify_created_generation, verify_session_mounts, verify_share_image
 
 
 FULL_ID = re.compile(r"sbx-p-(?P<short>[0-9a-f]{12})[0-9a-f]{20}")
@@ -521,14 +523,18 @@ def list_projects(container: Path) -> int:
     return result
 
 
-def create(container: Path, state: int, key: str, record: dict, check_shares: Callable[[], Shares]) -> None:
+def create(
+    container: Path, state: int, key: str, record: dict, shares: Shares, check_shares: Callable[[], Shares],
+) -> None:
     instance = record["instance"]
     runtime = make_instance(instance)
-    runtime.check_conflicts(container)
-    check_shares()
-    reserve_id(state, key, instance)
-    begin(state, key, record, "create")
-    runtime.create(container)
+    verify_share_image(container, instance["project"]["image"], runtime)
+    with admit_mounts(container, runtime, shares, creating=True):
+        if check_shares() != shares:
+            raise SystemExit("sbx: host shares changed during admission; retry")
+        reserve_id(state, key, instance)
+        begin(state, key, record, "create")
+        runtime.create(container)
 
 
 def project_identity(image: str, workspace: Path, use_config: bool) -> tuple[str, dict]:
@@ -629,6 +635,8 @@ def launch(
             if expected and inspect(container, instance, for_launch=True) != expected:
                 raise SystemExit(f"sbx: expected a {expected} container {instance['id']}")
             current = require_shares(defaults, instance["generation"], workspace, use_config=use_config)
+            if expected is None or current.additional_sources:
+                checked_workspace()
             if share_record(current) != instance.get("shares", {}):
                 raise SystemExit(f"sbx: stale shares on {instance['id']}; review host shares and recreate the sandbox")
             return current
@@ -688,27 +696,41 @@ def launch(
                 progress.operation(sandbox, "Reusing", "Reused")
             if is_new:
                 progress.operation(sandbox, "Creating", "Created")
-                create(container, state, key, record, check_shares)
-                verify_created_generation(
-                    container, state, image, instance.get("base", instance["generation"]), generation, host_cas,
-                )
+                try:
+                    create(container, state, key, record, shares, check_shares)
+                    verify_created_generation(
+                        container, state, image, instance.get("base", instance["generation"]), generation, host_cas,
+                    )
+                except SystemExit as error:
+                    # Launch policy can fail on a verifiably owned disk. Never clear an interrupted create.
+                    if (shares.additional_sources and record.get("intent") and not isinstance(error.code, int)
+                            and make_instance(instance).inspect(container) == "stopped"):
+                        record["intent"] = None
+                        save_project(state, key, record)
+                    raise
                 # A confirmed creation is an idle disk even if admission subsequently fails.
                 record["intent"] = None
                 save_project(state, key, record)
-                shares = check_shares("stopped")
             elif is_restart or not has_network_change:
                 shares = check_retained()
-            checked_workspace()
-            record["sessions"].append(nonce)
+                if not is_running and shares.additional_sources:
+                    verify_stopped_targets(container, make_instance(instance))
             if is_running:
+                checked_workspace()
+                record["sessions"].append(nonce)
                 save_project(state, key, record)
             else:
                 progress.operation(sandbox, "Starting", "Started")
-                # The policy belongs to this gateway, not the retained disk's ownership labels.
-                record.pop("network_policy", None)
-                record["network"] = snapshot
-                begin(state, key, record, "start")
-                complete_transition(container, state, key, record, agent_socket=shares.agent_socket)
+                with admit_mounts(container, make_instance(instance), shares, creating=False):
+                    checked_workspace()
+                    if check_shares("stopped") != shares:
+                        raise SystemExit("sbx: host shares changed during admission; retry")
+                    record["sessions"].append(nonce)
+                    # The policy belongs to this gateway, not the retained disk's ownership labels.
+                    record.pop("network_policy", None)
+                    record["network"] = snapshot
+                    begin(state, key, record, "start")
+                    complete_transition(container, state, key, record, agent_socket=shares.agent_socket)
         except (OSError, SystemExit):
             if is_restart:
                 write_diagnostic(f"sbx: previous sessions ended, but restart of {instance['id']} was not confirmed; "

@@ -174,7 +174,10 @@ def validate_share_runtime(mounts: tuple[BindMount, ...], command: list[str], en
             value = value.replace(";", ":")
         elif key not in ("PATH", "PYTHONPATH", "NODE_PATH"):
             continue
-        paths.extend(Path(os.path.normpath(path)) for path in value.split(":") if path.startswith("/"))
+        # Linux resolves relative entries from the guest workdir and treats // like /.
+        for path in value.split(":"):
+            absolute = "/" + path.lstrip("/") if path.startswith("/") else "/workspace/" + path
+            paths.append(Path(os.path.normpath(absolute)))
     for mount in mounts:
         if mount.is_additional and any(_overlaps(Path(mount.destination), path) for path in paths):
             raise ValueError("share destination overlaps the image command or a runtime search path")
@@ -269,17 +272,24 @@ class Instance:
     def user(self) -> str:
         return "0:0" if self.generation is None else "sandbox"
 
-    def check_conflicts(self, container: Path) -> None:
+    def active_peers(self, container: Path, *, creating: bool) -> list[dict]:
         listing = subprocess.run([container, "list", "--all", "--format", "json"],
                                  stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
         check_status(listing.returncode)
         try:
-            rows = json.loads(listing.stdout)
+            rows = json.loads(listing.stdout, object_pairs_hook=require_unique_keys)
             if not isinstance(rows, list):
                 raise ValueError
+            peers = []
             for row in rows:
-                if row["id"] == self.name or row["configuration"]["labels"].get("sbx.project") == self.project:
+                labels = row["configuration"]["labels"]
+                if creating and (row["id"] == self.name or (
+                    self.project is not None and labels.get("sbx.project") == self.project
+                )):
                     raise SystemExit(f"sbx: conflicting container {row['id']}; cannot create sandbox")
+                if "sbx.instance" in labels and row["id"] != self.name and row["status"]["state"] != "stopped":
+                    peers.append(row["configuration"])
+            return peers
         except (AttributeError, KeyError, TypeError, ValueError):
             raise SystemExit("sbx: cannot verify container inventory") from None
 

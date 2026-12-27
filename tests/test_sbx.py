@@ -60,6 +60,9 @@ if arguments == ["system", "kernel", "set", "--recommended"]:
             private.rename(root / "original-private")
         private.symlink_to(os.environ["LINK_PRIVATE_ROOT"])
 calls = [json.loads(line) for line in (root / "calls").read_text().splitlines()]
+if arguments == ["list", "--all", "--format", "json"]:
+    print("[]")
+    sys.exit()
 if arguments[0] == "exec" and arguments[1] != "-it" and arguments[-1] == "/proc/self/mountinfo":
     sys.path.insert(0, tests)
     from session_runtime import MOUNTINFO
@@ -218,7 +221,11 @@ class SandboxTests(unittest.TestCase):
         return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
 
     def session_actions(self, calls):
-        return [call for call in calls if call[0] not in ("image", "build")]
+        inventory = ["list", "--all", "--format", "json"]
+        if any(call[0] == "start" for call in calls):
+            self.assertEqual([call[0] for call in calls if call[0] in ("list", "create", "start")],
+                             ["list", "create", "list", "start"])
+        return [call for call in calls if call[0] not in ("image", "build") and call != inventory]
 
     def get_actions_after_status(self):
         calls = self.calls()

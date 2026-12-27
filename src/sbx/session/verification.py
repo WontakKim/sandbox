@@ -7,11 +7,12 @@ import stat
 from typing import Never
 
 from ..host_cas import HostCAs
-from ..image.generations import verify_generation
+from ..image.generations import image_identity, inspect_image, verify_generation
 from ..image.trust import current_variant
-from ..runtime.container import WORKSPACE_SETTINGS, BindMount, canonical_path
+from ..runtime.container import WORKSPACE_SETTINGS, BindMount, Instance, canonical_path, validate_share_runtime
 from ..state import get_entry_info, get_private_root
 from .client import observe
+from .targets import verify_image_targets
 
 
 def contains_directory(root: os.stat_result, directory: Path) -> bool:
@@ -110,6 +111,21 @@ def verify_session_mounts(container: Path, name: str, mounts: tuple[BindMount, .
         check_type = stat.S_ISREG if mount.kind == "file" else stat.S_ISDIR
         if not re.fullmatch(rb"[0-9a-f]{4}", mode) or not check_type(int(mode, 16)):
             raise SystemExit(f"sbx: expected a {mount.kind} mount at {mount.destination} on {name}")
+
+
+def verify_share_image(container: Path, image: str, instance: Instance) -> None:
+    if not any(mount.is_additional for mount in instance.mounts):
+        return
+    verify_image_targets(container, instance)
+    stage = instance.generation["stage"]
+    row = inspect_image(container, stage)
+    identity = image_identity(row, stage, image)
+    if identity != instance.generation["identity"]:
+        raise SystemExit("sbx: image changed while checking shares; retry")
+    try:
+        validate_share_runtime(instance.mounts, identity["command"], row["variants"][0]["config"]["config"]["Env"])
+    except ValueError as error:
+        raise SystemExit(f"sbx: {error}") from None
 
 
 def verify_created_generation(
