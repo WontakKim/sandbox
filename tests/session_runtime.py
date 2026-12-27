@@ -3,11 +3,14 @@
 from contextlib import nullcontext
 import fcntl
 import getopt
+from hashlib import sha256
+import io
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
+import tarfile
 import time
 import tty
 from types import SimpleNamespace
@@ -125,6 +128,22 @@ MOUNTINFO = (
 spawn = subprocess.Popen
 
 
+def archive(entries, *, mode="w"):
+    data = io.BytesIO()
+    with tarfile.open(fileobj=data, mode=mode) as output:
+        for path, kind, value in entries:
+            member = tarfile.TarInfo(path)
+            member.type = kind
+            member.mode = 0o755 if member.isdir() else 0o644
+            if member.isreg():
+                member.size = len(value)
+                output.addfile(member, io.BytesIO(value))
+            else:
+                member.linkname = value
+                output.addfile(member)
+    return data.getvalue()
+
+
 class Container:
     def __init__(self):
         self.root = Path.home()
@@ -143,6 +162,20 @@ class Container:
         self.mountinfo = MOUNTINFO
         self.writable_files = set()
         self.mount_modes = {}
+        self.manifest = None
+        self.exported_disk = None
+
+    def set_image_layers(self, *layers):
+        blobs = []
+
+        def add_blob(data):
+            digest = sha256(data).hexdigest()
+            blobs.append(("blobs/sha256/" + digest, tarfile.REGTYPE, data))
+            return "sha256:" + digest
+
+        descriptors = [{"digest": add_blob(layer), "size": len(layer)} for layer in layers]
+        self.manifest = add_blob(json.dumps({"layers": descriptors}).encode())
+        self.saved_image = archive(blobs)
 
     def client(self, command, **options):
         if command[0] == sys.executable:
@@ -201,9 +234,16 @@ class Container:
             return result([json.loads(path.read_text())]) if path.exists() else missing("image", args[2])
         if args == ["image", "list", "--format", "json"]:
             return result([json.loads(p.read_text()) for p in self.root.glob("tag-*")])
+        if args[:2] == ["image", "save"]:
+            assert option("--platform") == "linux/arm64"
+            assert json.loads(tag(args[-1]).read_text())["variants"][0]["digest"] == self.manifest
+            Path(option("--output")).write_bytes(self.saved_image)
+            return result(None)
         if args[0] == "build":
             stage = option("--tag")
             row = image(stage, len(list(self.root.glob("tag-*"))) + 1)
+            if self.manifest:
+                row["variants"][0]["digest"] = self.manifest
             agent = stage.split("/")[1].split(":")[0]
             if agent in ("claude", "codex"):
                 child = row["variants"][0]["config"]
@@ -231,6 +271,13 @@ class Container:
         if args[0] == "inspect":
             path = self.root / ("vm-" + args[1])
             return result([json.loads(path.read_text())]) if path.exists() else missing("container", args[1])
+        if args[0] == "export":
+            row = json.loads((self.root / ("vm-" + args[-1])).read_text())
+            assert row["status"]["state"] == "stopped"
+            if self.exported_disk is None:
+                return subprocess.CompletedProcess(command, 1, b"", b"private-marker")
+            Path(option("--output")).write_bytes(self.exported_disk)
+            return result(None)
         if args[0] == "create":
             flags, target = getopt.getopt(args[1:], "", [
                 "name=", "label=", "platform=", "init", "entrypoint=", "mount=", "workdir=",

@@ -52,6 +52,11 @@ class LaunchCase(BuildCase):
         if command[0] == "git":
             return subprocess.CompletedProcess(command, 1, b"", b"")
         _, action, *args = command
+        if action == "list":
+            self.assertEqual(args, ["--all", "--format", "json"])
+            self.calls.append([action, *args])
+            rows = [self.instance] if self.instance else []
+            return subprocess.CompletedProcess(command, 0, json.dumps(rows).encode(), b"")
         if action not in ("create", "inspect", "start", "exec", "delete"):
             return super().container(command, **options)
         self.calls.append([action, *args])
