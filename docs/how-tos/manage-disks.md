@@ -99,7 +99,7 @@ While the guest shell stays open, run `sbx ls` in a **different Mac terminal** a
 
 ## Remove a stopped disk
 
-**Copy any guest files you need to another location while the disk is still accessible.** `sbx` has no disk export command, and removal permanently deletes the guest disk (your Mac project directory and local images are not deleted).
+**Copy any guest files you need to another location while the disk is still accessible.** If a missing mount prevents launch, [export the stopped guest filesystem](#export-a-stopped-guest-filesystem) first. Removal permanently deletes the guest disk (your Mac project directory and local images are not deleted).
 
 Removal requires a `stopped` VM with no active or uncertain sessions. Run the command with stdin attached to a terminal (TTY) and stderr visible in the terminal so you can inspect the preview and confirmation prompt.
 
@@ -127,7 +127,8 @@ Rebuilding an image doesn't upgrade an existing disk, and stopping a VM alone do
 | --- | --- |
 | `update` | Keep the [recorded build](../explanations/image-generations.md) or test the newer build in a disposable VM with `-e`. |
 | `stale-trust` | Check that the recorded workspace still exists and hasn't been replaced. Review both config files, `sbx-builder`, and [host CA trust](../reference/configuration.md#host-ca-trust). The effective trust setting or host roots changed, or `sbx ls` couldn't verify them. |
-| `stale shares` | Check [selected share sources](../reference/configuration.md#ssh-and-tool-sharing), symbolic link targets, permissions, and the SSH agent socket. A different resolved path or a replacement file or directory at the original path can block reuse. |
+| `stale shares` | Check [additional paths and access modes](../reference/configuration.md#additional-host-paths), [built-in shares](../reference/configuration.md#ssh-and-tool-sharing), symbolic links, permissions, and the SSH agent socket. A different resolved path or a replacement file or directory at the original path can block reuse. |
+| Cannot verify share approval | Check your current Mac grants. A project can't join on the strength of a removed grant. Wait for all sessions to finish before approving a new run. |
 | `incompatible read-only paths` | Check the disk ID in `sbx ls`. The only read-only path under `/workspace` must be `/workspace/.sbx`. `sbx ls`, `sbx stop` (including [recovery](recover-a-session.md)), and `sbx rm` still work for verified disks. `sbx` never replaces or deletes the incompatible disk automatically. |
 | Network policy changed | Keep the disk. [Review the change in a terminal](../reference/setting-lifetimes.md#review-a-network-change) or wait for all sessions and background jobs to finish before reopening it. Restarting ends all sessions and background jobs. |
 
@@ -152,6 +153,27 @@ Rebuilding an image doesn't upgrade an existing disk, and stopping a VM alone do
 3. **Back up guest files and remove the old disk.** Confirm that the replacement VM works and copy any guest files you need while the old disk is still accessible. If you can't retrieve important data, keep the old disk. Otherwise, stop the old VM if it is still running and [remove the stopped disk](#remove-a-stopped-disk) by ID.
 
 4. **Create the new persistent disk.** On your Mac, launch the intended image and full original project path without `-e` (with `--no-config` only if you want a `bare` disk). While that shell stays open, run `sbx ls` in a **different Mac terminal** to confirm the new disk ID.
+
+## Export a stopped guest filesystem
+
+If a share source is missing, don't create a substitute or edit `sbx` state. You can still manage the disk by ID. To recover guest-only files without starting the VM, use Apple Container 1.8 on your Mac. This exports a filesystem, not a bootable disk or a backup of the workspace and other Mac mounts.
+
+**The archive can contain credentials and untrusted guest files.** Keep it private, outside any shared directory. Don't upload it or extract it over your files. Allow disk space for both a temporary archive and the saved copy.
+
+1. Run `sbx ls | less` and verify the full `sbx-p-…` ID, `stopped` state, and `0` sessions. Prevent other launches while exporting.
+2. Replace `FULL_ID` with that full ID. This creates a new private directory and refuses to overwrite an existing archive:
+
+   ```sh
+   (
+     umask 077
+     set -C
+     backup=$(mktemp -d "$HOME/.sbx/recovery.XXXXXXXX") || exit 1
+     TMPDIR="$backup" container export FULL_ID > "$backup/guest.tar" || exit 1
+     printf 'Saved %s/guest.tar\n' "$backup"
+   )
+   ```
+
+3. Expect a `Saved` path. If export fails, the archive may be incomplete. Keep the disk until you've verified that you can recover the files you need.
 
 ## Check a disposable guest
 

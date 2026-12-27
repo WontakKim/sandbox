@@ -1,4 +1,5 @@
 from collections.abc import Callable
+from dataclasses import replace
 import os
 from pathlib import Path
 from typing import Never
@@ -12,6 +13,7 @@ from ..runtime.process import install_signal_handlers, validate_environment
 from ..settings import BUILTIN_IMAGES, NetworkRequest, load_defaults, load_project_defaults, merge_launch_defaults
 from ..state import state_lock
 from . import ephemeral, persistent
+from .shares import Shares, capture_share_request, require_shares
 from .verification import ensure_workspace_settings_directory, recheck_workspace, resolve_workspace
 
 
@@ -95,26 +97,43 @@ def launch(
     defaults["git_user"] = capture_git_user(defaults.get("git", {}), use_config=use_config)
     prepare_container(container)
 
+    share_request = capture_share_request(host, project, identity)
+
+    def checked_shares(generation: dict) -> Shares:
+        shares = require_shares(defaults, generation, workspace, use_config=use_config)
+        if shares.additional != share_request.selected:
+            raise SystemExit("sbx: host shares changed during launch; review the changes and retry")
+        if not share_request.authorized:
+            return shares
+        writable = {root for mount, root in zip(shares.mounts, shares.mount_ids, strict=True) if mount.is_writable}
+        if any(not writable.isdisjoint(grant.hops) for grant in share_request.authorized):
+            raise SystemExit("sbx: Mac share approval overlaps a writable host path")
+        return replace(shares, mac_grants=share_request.authorized)
+
     def checked_workspace() -> Path:
         current = recheck_workspace(directory, workspace, identity, on_error)
         ensure_workspace_settings_directory(current, identity, settings_directory)
         if get_project_defaults() != project or get_defaults(use_config, on_error) != host:
             raise SystemExit("sbx: settings changed during launch; review the changes and retry")
+        if share_request.selected and capture_share_request(host, project, identity) != share_request:
+            raise SystemExit("sbx: host shares changed during launch; review the changes and retry")
         return current
 
+    grants = share_request.project_grants()
     if is_ephemeral:
         checked_workspace()
-        if grants := request.project_grants():
-            persistent.confirm_project_start(workspace, grants)
+        access = persistent.project_access(workspace, request.project_grants(), grants)
+        if access:
+            persistent.confirm_project_start(access)
             checked_workspace()
         return ephemeral.launch(
             container, image, host_cas, checked_workspace, request.snapshot()["effective"], policy, on_error,
-            guest_args=guest_args, defaults=defaults, use_config=use_config,
+            guest_args=guest_args, defaults=defaults, use_config=use_config, checked_shares=checked_shares,
         )
     try:
         return persistent.launch(
-            container, image, host_cas, identity, checked_workspace, request, policy,
-            guest_args=guest_args, defaults=defaults, use_config=use_config,
+            container, image, host_cas, identity, checked_workspace, request, policy, grants,
+            guest_args=guest_args, defaults=defaults, use_config=use_config, checked_shares=checked_shares,
         )
     except OSError as error:
         raise SystemExit(f"sbx: cannot launch container: {error}") from None

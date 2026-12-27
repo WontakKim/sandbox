@@ -101,6 +101,14 @@ def validate_share_settings(defaults: dict) -> tuple[ShareEntry, ...]:
 
 
 @dataclass(frozen=True)
+class ShareGrant:
+    source: str
+    mount: BindMount
+    identity: FileIdentity
+    hops: tuple[FileIdentity, ...]
+
+
+@dataclass(frozen=True)
 class Shares:
     """Recapture before start or reuse: device/inode pairs identify the live bind roots, not their contents."""
 
@@ -110,6 +118,14 @@ class Shares:
     additional_sources: tuple[str, ...] = ()
     additional_hops: tuple[tuple[FileIdentity, ...], ...] = ()
     builtin_hops: tuple[tuple[FileIdentity, ...], ...] = ()
+    mac_grants: tuple[ShareGrant, ...] = ()
+
+    @property
+    def additional(self) -> tuple[ShareGrant, ...]:
+        start = len(self.mounts) - len(self.additional_sources)
+        return tuple(ShareGrant(*fields) for fields in zip(
+            self.additional_sources, self.mounts[start:], self.mount_ids[start:], self.additional_hops, strict=True,
+        ))
 
     @property
     def forward_agent(self) -> bool:
@@ -310,6 +326,41 @@ def resolve_share(
                 os.close(fd)
     kind = "directory" if stat.S_ISDIR(info.st_mode) else "file"
     return BindMount(str(source), entry.destination, kind, writable=entry.writable), resolved
+
+
+@dataclass(frozen=True)
+class ShareRequest:
+    selected: tuple[ShareGrant, ...]
+    authorized: tuple[ShareGrant, ...]
+
+    def project_grants(self) -> tuple[ShareGrant, ...]:
+        destinations = {grant.mount.destination for grant in self.authorized}
+        return tuple(grant for grant in self.selected if grant.mount.destination not in destinations)
+
+
+def capture_share_request(host: dict, project: dict, workspace: os.stat_result) -> ShareRequest:
+    def capture(entry: ShareEntry) -> ShareGrant:
+        mount, source = resolve_share(entry, workspace)
+        return ShareGrant(entry.source, mount, source.identity, source.hops)
+
+    configured = {entry.destination: entry for entry in parse_shares(host.get("share", []))}
+    entries = parse_shares(project["share"]) if "share" in project else configured.values()
+    try:
+        selected = tuple(capture(entry) for entry in entries)
+    except (OSError, ValueError) as error:
+        raise SystemExit(f"sbx: cannot verify host shares: {error}") from None
+    if "share" not in project:
+        return ShareRequest(selected, selected)
+    authorized = []
+    for grant in selected:
+        mac = configured.get(grant.mount.destination)
+        if mac and (mac.writable or not grant.mount.is_writable):
+            # An unavailable, overridden Mac source cannot authorize a project request.
+            with suppress(OSError, ValueError):
+                original = capture(mac)
+                if original.identity == grant.identity and original.mount.kind == grant.mount.kind:
+                    authorized.append(original)
+    return ShareRequest(selected, tuple(authorized))
 
 
 def _check_source_conflicts(mounts: dict[BindMount, ResolvedSource]) -> None:
