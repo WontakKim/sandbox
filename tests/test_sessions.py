@@ -968,6 +968,9 @@ class SessionTests(unittest.TestCase):
         self.assertRegex(help_text, r"(?i)loosen outbound .*without separate approval")
         self.assertRegex(help_text, r"\bshare:.*read-only.*writable: true")
         self.assertRegex(help_text, r"(?i)share:.*replac.*file.*stop.*reopen.*approv")
+        replacement_help = [sentence for sentence in help_text.lower().split(".")
+                            if "replac" in sentence and "file" in sentence]
+        self.assertIn("persistent", " ".join(replacement_help))
         self.assertRegex(help_text, r"(?i)project.*shares.*approval.*each VM start")
         self.assertIn("/workspace/.sbx", help_text)
         self.assertNotIn("guest can edit this file", help_text)
@@ -1779,9 +1782,13 @@ class SessionTests(unittest.TestCase):
         self.configure_share_file()
         self.share_settings("share: [{source: ~/index, target: /mnt/index}]")
         self.assertEqual(self.cli("-w", self.workspace), 0)
+        name = self.calls("start")[0][1]
         self.write_project_config("share: [~/index]")
-        with self.assertRaisesRegex(SystemExit, "stale shares"):
+        with self.assertRaisesRegex(SystemExit, f"stale shares on {name}") as refused:
             self.launch_with_answers(["\n"])
+        message = str(refused.exception).lower()
+        for detail in ("review", "original", "restore", "trust", "back up", "guest files"):
+            self.assertIn(detail, message)
         self.assertNotIn("[y/N]", self.errors.getvalue())
         self.assertEqual(len(self.calls("start")), 1)
 
@@ -2441,8 +2448,9 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(self.cli("claude", "-w", self.workspace), 0)
         before = self.calls("create", "start", "exec", "stop", "delete")
         config = self.share_settings("ssh: {known_hosts: false}")
-        with self.assertRaisesRegex(SystemExit, f"{name}.*recreate"):
+        with self.assertRaisesRegex(SystemExit, f"stale shares on {name}") as refused:
             self.cli("claude", "-w", self.workspace)
+        self.assertIn("restore", str(refused.exception).lower())
         config.unlink()
         skill = self.share_file(".claude/skills/new/SKILL.md")
         with self.assertRaisesRegex(SystemExit, name):
