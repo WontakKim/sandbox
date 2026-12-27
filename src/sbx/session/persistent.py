@@ -22,13 +22,13 @@ from ..progress import Lifecycle
 from ..runtime.container import BindMount, Instance, run_transition
 from ..runtime.network import network_executable, start_network
 from ..runtime.process import read_terminal
-from ..settings import NetworkRequest, is_network_snapshot, load_defaults
-from ..state import check_private_file, read_state, state_lock, write_state
+from ..settings import NetworkRequest, is_network_snapshot, load_defaults, load_project_defaults, merge_launch_defaults
+from ..state import check_private_file, get_private_root, read_state, state_lock, write_state
 from ..terminal import print_table
 from .client import ClientNotStarted, remove_receipt, run_guest, verify_started
 from .publish import report_conflicts, start_monitor
 from .shares import Shares, require_shares
-from .verification import verify_created_generation
+from .verification import verify_created_generation, verify_workspace_mount
 
 
 FULL_ID = re.compile(r"sbx-p-(?P<short>[0-9a-f]{12})[0-9a-f]{20}")
@@ -178,7 +178,7 @@ def trust_mode(instance: dict) -> str:
 def project_access(workspace: Path, grants: dict[str, list[int]]) -> str:
     if not grants:
         return ""
-    prompt = f"Project port requests from .sbx/config.yml in {json.dumps(str(workspace))}:\n"
+    prompt = f"Project port requests from .sbx/config.yaml in {json.dumps(str(workspace))}:\n"
     if ports := grants.get("forward"):
         prompt += (f"Forward TCP {', '.join(map(str, ports))}: any local Mac client can reach guest services "
                    "on these ports.\n")
@@ -243,24 +243,22 @@ def confirm(record: dict, status: str, action: str, *, access: str = "") -> None
 
 
 def network_diff(running: dict, fresh: dict) -> str:
-    def lines(settings: dict | None) -> list[str]:
+    def lines(settings: dict | None, *, show_empty: bool = False) -> list[str]:
         if settings is None:
             return ["No configured network settings\n"]
-        result = [f"Forward TCP {port}\n" for port in settings["forward"]]
-        result.extend(f"Reverse TCP {port}\n" for port in settings["reverse"])
-        result.append(f"Outbound default: {settings['default']}\n")
-        for rule in settings["rules"]:
-            (action, address), = rule.items()
-            result.append(f"Outbound: {action} {address}\n")
-        return result
-
-    def project_lines(snapshot: dict) -> list[str]:
-        project = snapshot.get("project", {})
         result = []
         for direction in ("forward", "reverse"):
-            if direction in project:
-                for port in project[direction] or ["(empty)"]:
-                    result.append(f"{direction.capitalize()} TCP {port}\n")
+            if show_empty and settings.get(direction) == []:
+                result.append(f"{direction.capitalize()} TCP (empty)\n")
+            for port in settings.get(direction, []):
+                result.append(f"{direction.capitalize()} TCP {port}\n")
+        if "default" in settings:
+            result.append(f"Outbound default: {settings['default']}\n")
+        if show_empty and settings.get("rules") == []:
+            result.append("Outbound rules: (empty)\n")
+        for rule in settings.get("rules", []):
+            (action, address), = rule.items()
+            result.append(f"Outbound: {action} {address}\n")
         return result
 
     diff = list(unified_diff(lines(running["effective"]), lines(fresh["effective"]), "running", "after restart"))
@@ -269,8 +267,9 @@ def network_diff(running: dict, fresh: dict) -> str:
     if any(snapshot["source"] != snapshot["effective"] for snapshot in (running, fresh)):
         diff.extend(unified_diff(lines(running["source"]), lines(fresh["source"]),
                                  "configured at start", "configured now"))
-    diff.extend(unified_diff(project_lines(running), project_lines(fresh),
-                             ".sbx/config.yml at start", ".sbx/config.yml now"))
+    diff.extend(unified_diff(lines(running.get("project", {}), show_empty=True),
+                             lines(fresh.get("project", {}), show_empty=True),
+                             ".sbx/config.yaml at start", ".sbx/config.yaml now"))
     return "".join(diff)
 
 
@@ -439,9 +438,13 @@ def stale_trust(instance: dict) -> SystemExit:
 
 def list_projects(container: Path) -> int:
     @cache
-    def current_trust() -> str | None:
+    def current_trust(workspace: Path, device: int, inode: int) -> str | None:
         try:
-            roots = get_host_cas(load_defaults(), use_config=True)
+            identity = workspace.lstat()
+            if (identity.st_dev, identity.st_ino) != (device, inode):
+                return "unverified"
+            defaults = merge_launch_defaults(load_defaults(), load_project_defaults(workspace, identity))
+            roots = get_host_cas(defaults, use_config=True)
         except (OSError, ValueError):
             return "unverified"
         return roots.fingerprint if roots is not None else None
@@ -464,7 +467,9 @@ def list_projects(container: Path) -> int:
             status = "unresolved-" + intent["operation"] if intent else "unknown"
             count = "?" if is_terminal else "unknown"
             notices = []
-            if project.get("use_config") and instance["trust"] != current_trust():
+            if project.get("use_config") and instance["trust"] != current_trust(
+                Path(project["workspace"]), instance["device"], instance["inode"],
+            ):
                 notices.append("stale-trust")
             try:
                 if not intent:
@@ -532,7 +537,7 @@ def project_identity(image: str, workspace: Path, use_config: bool) -> tuple[str
 def retained_instance(image: str, workspace: Path, use_config: bool) -> dict | None:
     key, _ = project_identity(image, workspace, use_config)
     try:
-        if not (Path.home() / ".sandbox/state" / f"{key}.json").is_file():
+        if not (get_private_root() / "state" / f"{key}.json").is_file():
             return None
         with state_lock(key) as state:
             record = read_project(state, key)
@@ -544,7 +549,7 @@ def retained_instance(image: str, workspace: Path, use_config: bool) -> dict | N
 def launch(
     container: Path, image: str, host_cas: HostCAs | None, identity: os.stat_result,
     checked_workspace: Callable[[], Path], request: NetworkRequest, policy: bytes | None,
-    *, guest_args: tuple[str, ...], defaults: dict, use_config: bool, recheck_settings: Callable[[], None],
+    *, guest_args: tuple[str, ...], defaults: dict, use_config: bool,
 ) -> int:
     workspace = checked_workspace()
     network = network_executable()
@@ -563,7 +568,7 @@ def launch(
             locks.close()
             if grants:
                 confirm_project_start(workspace, grants)
-                recheck_settings()
+                checked_workspace()
             images = locks.enter_context(state_lock("images"))
             # A competing creator may have won while we waited. Keep its lock
             # for admission, but never hold a project lock through a build.
@@ -640,7 +645,6 @@ def launch(
                 raise stale_trust(instance)
             if checked_workspace() != workspace:
                 raise SystemExit("sbx: workspace path changed during confirmation")
-            recheck_settings()
             if read_project(state, key) != record:
                 raise SystemExit(f"sbx: sandbox changed during confirmation: {instance['id']}")
             if is_running:
@@ -652,7 +656,7 @@ def launch(
         if grants and not is_new and not is_running:
             locks.close()
             confirm_project_start(workspace, grants)
-            recheck_settings()
+            checked_workspace()
             state = locks.enter_context(state_lock(key))
             if read_project(state, key) != record:
                 raise SystemExit(f"sbx: sandbox changed during confirmation: {instance['id']}")
@@ -727,6 +731,9 @@ def launch(
             if not has_current_host_cas(host_cas):
                 raise stale_trust(instance)
             check_shares("running")
+            check_gateway(state, instance["id"], ports)
+            verify_workspace_mount(container, instance["id"])
+            checked_workspace()
             check_gateway(state, instance["id"], ports)
             reports = resources.enter_context(ExitStack())
             if ports:

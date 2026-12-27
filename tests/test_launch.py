@@ -12,7 +12,7 @@ import tty
 from unittest.mock import patch
 
 import sbx
-from session_runtime import NETWORK, spawn
+from session_runtime import MOUNTINFO, NETWORK, spawn
 from test_build import BuildCase, RECIPES, USER_RECIPE
 
 
@@ -76,6 +76,8 @@ class LaunchCase(BuildCase):
         if action == "exec":
             name = self.instance["id"]
             self.assertEqual(self.instance["status"]["state"], "running")
+            if args[0] == name and args[-1] == "/proc/self/mountinfo":
+                return subprocess.CompletedProcess(command, 0, MOUNTINFO, b"")
             self.assertEqual(args[:5], ["-it", name, "/usr/bin/setpriv", "--no-new-privs", "--"])
             self.assertTrue((self.home / ("network-" + name)).exists())
             self.commands.append(args[5:])
@@ -99,7 +101,7 @@ class LaunchCase(BuildCase):
             fcntl.flock(competitor, fcntl.LOCK_SH | fcntl.LOCK_NB)
         flags, (stage, *argv) = getopt.getopt(args, "itu:w:", [
             "tty", "interactive", "init", "rm", "name=", "label=", "platform=", "mount=", "workdir=", "user=",
-            "entrypoint=", "network=", "dns=", "cap-add=",
+            "entrypoint=", "network=", "dns=", "cap-add=", "read-only-path=",
         ])
         aliases = {"-i": "--interactive", "-t": "--tty", "-u": "--user", "-w": "--workdir"}
         values = {aliases.get(key, key): value for key, value in flags}
@@ -136,6 +138,7 @@ class LaunchCase(BuildCase):
                 },
                 "mounts": [{"type": {"virtiofs": {}}, "source": str(self.workspace), "destination": "/workspace", "options": []}],
                 "ssh": False, "publishedSockets": [], "publishedPorts": [], "readOnly": False,
+                "readonlyPaths": [value for flag, value in flags if flag == "--read-only-path"],
             },
         }
         status = self.on_create(self.instance)

@@ -24,7 +24,7 @@ Note that both `sbx stop` and `sbx stop --recover` may start Apple Container ser
 | `running` | `0` | Recovery isn't needed. [Stop the idle VM](manage-disks.md#stop-an-idle-vm) only if its background jobs can safely end. |
 | `running` | `?` or `unknown` | Continue only if no live launchers remain and you accept stopping unseen jobs. |
 | `stopped` | `0` | Recovery isn't needed. [Check whether you can reopen the disk](manage-disks.md#reopen-a-retained-disk). |
-| `stopped` | Any other count | Don't attempt recovery. Preserve `~/.sandbox/state` and seek operator assistance. |
+| `stopped` | Any other count | Don't attempt recovery. Preserve `~/.sbx/state` and seek operator assistance. |
 
 If the launch error concerns trust, shares, or a changed network policy, [check when settings take effect](../reference/setting-lifetimes.md) instead—recovery doesn't change those settings.
 
@@ -56,4 +56,4 @@ sbx ls
 
 Recovery succeeded if the same disk `ID` now shows `STATE` `stopped` and `SESSIONS` `0`. A successful stop doesn't guarantee that the disk can be reopened: the current CLI can't reopen `legacy` disks or VMs created on Apple's old default network, and changes to trust or shares can still block reuse. [Check how to reopen a retained disk](manage-disks.md#reopen-a-retained-disk) before launching.
 
-If a live launcher blocks recovery, close that session normally. If `sbx` can't verify VM ownership, request delivery, or the outcome of a pending operation, preserve `~/.sandbox/state` and seek operator assistance—don't delete lock files, edit state records, or force removal.
+If a live launcher blocks recovery, close that session normally. If `sbx` can't verify VM ownership, request delivery, or the outcome of a pending operation, preserve `~/.sbx/state` and seek operator assistance—don't delete lock files, edit state records, or force removal.

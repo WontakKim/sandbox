@@ -12,6 +12,9 @@ from ..settings import is_image_path
 from .process import check_status
 
 
+WORKSPACE_SETTINGS = "/workspace/.sbx"
+
+
 def container_executable() -> Path:
     executable = shutil.which("container")
     if not executable:
@@ -179,6 +182,17 @@ class Instance:
                 and config.get("dns") == {"nameservers": ["192.168.127.1"], "options": [], "searchDomains": []}
             ):
                 raise SystemExit(f"sbx: incompatible network on {self.name}; cannot launch")
+            paths = config.get("readonlyPaths")
+            if for_launch and not (
+                isinstance(paths, list) and all(isinstance(path, str) for path in paths)
+                and [path for path in paths if path == "/workspace" or path.startswith("/workspace/")]
+                == [WORKSPACE_SETTINGS]
+            ):
+                advice = "Check your Apple Container version."
+                if self.project is not None:
+                    advice = "Check the ID in sbx ls and back up guest files before replacing the disk."
+                raise SystemExit(f"sbx: incompatible read-only paths on {self.name}; "
+                                 f"expected {WORKSPACE_SETTINGS}. {advice}")
             return state
         except (KeyError, TypeError, ValueError, AttributeError, RecursionError):
             raise SystemExit(f"sbx: cannot verify container {self.name}") from None
@@ -216,7 +230,8 @@ class Instance:
             container, "create", "--init", "--name", self.name,
             "--label", f"sbx.instance={self.token}", *selection, "--platform", "linux/arm64",
             "--network", "none", "--dns", "192.168.127.1", "--cap-add", "NET_ADMIN",
-            "--mount", "type=bind,source=.,target=/workspace", *shares, "--workdir", "/workspace",
+            "--mount", "type=bind,source=.,target=/workspace", "--read-only-path", WORKSPACE_SETTINGS,
+            *shares, "--workdir", "/workspace",
             "--entrypoint", "/usr/bin/sleep", stage, "infinity",
         ], cwd=self.workspace, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
         check_status(result.returncode)

@@ -1,8 +1,10 @@
 # Local configuration
 
-Create `~/.sandbox/config.yaml` on your Mac to set defaults for **all projects**. The file is optional, but omitting it still enables some default host access. A workspace can also [request TCP ports](#project-port-requests), not change your other defaults. Before changing settings for a running project, check [what the guest can access](../explanations/host-access.md) and [when changes take effect](setting-lifetimes.md).
+Set Mac defaults in `~/.sbx/config.yaml` and override them in the selected workspace's `.sbx/config.yaml`. Both files are optional and accept the **same keys and values**. The built-in defaults below allow some [host access](../explanations/host-access.md) even without either file.
 
-**Homebrew v0.1.2 ignores this file, including its network restrictions.** Use the [current `sbx` checkout or a local Homebrew build](../how-tos/install.md) for these settings.
+**Trust the workspace and review its file before each launch, including joins and `-e`.** Without separate approval, contributors can select an image, import exported Mac variables, forward your SSH agent, share Claude settings and writable project history, change host CA trust, or loosen [outbound restrictions](#outbound-network-rules). Mac defaults aren't limits. The [project port prompt](#project-port-requests) covers only additional TCP ports. Check [when changes take effect](setting-lifetimes.md) for a running VM.
+
+**Upgrading?** [Migrate the old paths](#migrate-the-old-paths) before creating `~/.sbx` or running the current [checkout or local Homebrew build](../how-tos/install.md). Older versions ignore the new paths, including network restrictions.
 
 | Key | Default if omitted |
 | --- | --- |
@@ -17,36 +19,70 @@ Create `~/.sandbox/config.yaml` on your Mac to set defaults for **all projects**
 
 ## Configuration file
 
-Keep credentials out of `config.yaml`. You must own `~/.sandbox` and its configuration file, and `~/.sandbox` must not allow group or other write access. Save `config.yaml` as a private regular file with no symbolic or hard links, and restrict its permissions:
+Keep credentials out of both files. Use regular files without symbolic or hard links. Write each as UTF-8, at most 64 KiB, containing a single YAML mapping with unique string keys. Use `true` and `false` for booleans, and quote ambiguous strings. `sbx` rejects unknown keys, tags, anchors, aliases, and explicit `null`. An empty file supplies no overrides. Combine examples into one mapping without repeating top-level keys.
+
+**Mac defaults.** Use an absolute `HOME` path without `..`. You must own `~/.sbx` and its configuration file. `~/.sbx` must be a real directory with no group or other write access. `sbx` creates it with mode `0700` when it first needs to write state. Restrict the Mac file's permissions:
 
 ```sh
-chmod 600 ~/.sandbox/config.yaml
+chmod 600 ~/.sbx/config.yaml
 ```
 
-Write the file as UTF-8, at most 64 KiB, containing a single YAML mapping with unique string keys. Use `true` and `false` for booleans, and quote ambiguous strings. `sbx` rejects unknown keys, tags, anchors, and aliases. An empty file uses the defaults. When combining examples from this page, merge them into one mapping without repeating any top-level key.
+`sbx` stores internal state in `~/.sbx/state`. Keep that directory private (`0700`) and leave its files (`0600`), including `startup.lock`, in place between runs. Don't edit state files directly to change a setting.
 
-`sbx` stores internal state in `~/.sandbox/state`. Keep that directory private (`0700`) and leave its files (`0600`), including `startup.lock`, in place between runs. Don't edit state files directly to change a setting.
+**Workspace settings.** `sbx` looks only in the directory selected with `-w` or, by default, the current directory. It doesn't search parent directories or locate the Git root. At launch it creates the top-level `.sbx` directory if missing, not the file. The directory must be a real directory, not a symbolic link.
+
+Edit the file on your Mac. The guest can read `/workspace/.sbx` but can't write through this mount, even with `-e` or `--no-config`. If `sbx` can't verify the read-only mount, it refuses the session. Keep the directory in place while the VM runs. Only this path is protected: `.git` and nested directories such as `/workspace/child/.sbx` remain writable. [Review the limits of read-only mounts](../explanations/host-access.md#files-and-credentials).
+
+### Migrate the old paths
+
+Version 0.3.0 reads Mac defaults from `~/.sandbox/config.yaml` and project port requests from `.sbx/config.yml`. The current checkout doesn't move or import either layout. While `~/.sandbox` exists, it refuses launches, builds, image inventory, and disk management. `--no-config` skips settings, not this check: creating a second state directory could separate existing disks from their ownership records.
+
+**If both `~/.sandbox` and `~/.sbx` exist, stop.** Preserve both trees and seek help identifying the correct state. Don't merge, overwrite, or delete either one. If only the workspace file needs migration, go to step 4.
+
+1. **Before switching versions**, [back up important guest files with the old CLI](../how-tos/install.md#before-you-switch). Moving state preserves ownership records, not access to the guest: the new CLI won't start or join disks created without read-only protection for `/workspace/.sbx`. Close all sessions and finish any builds. Use the old CLI to confirm the VMs are stopped and note their full IDs. Resolve uncertain sessions or operations before proceeding.
+2. **Back up the entire `~/.sandbox` directory privately.** Verify that you own it, that it isn't a link, and that `~/.sbx` doesn't exist, even as a dangling link.
+3. **Manually rename `~/.sandbox` to `~/.sbx`.** Keep the configuration, `images/`, and all of `state/` together, including locks, disk IDs, and ownership records. Preserve ownership and permissions. Don't edit the records, move the guest disks, or run an older CLI after the move. If you have `config.toml`, [convert it separately](#migrate-from-toml).
+4. **In each workspace**, review `.sbx/config.yml` before renaming it to `.sbx/config.yaml`. Check that the old file is a regular file without links and the new name is unused. If both exist, preserve both and resolve the conflict manually without overwriting either. Launches refuse the old name even alongside the new one. Builds and `--no-config` launches skip project files.
+5. **With the new CLI**, check `sbx images` and [compare the full IDs from `sbx ls`](../how-tos/manage-disks.md#identify-the-disk) with your previous inventory. If disks are missing, stop before launching and preserve the backup. Renaming the directory doesn't make an incompatible disk reusable.
 
 ### Migrate from TOML
 
-If `~/.sandbox/config.toml` exists—even alongside `config.yaml`—the current `sbx` checkout refuses to launch or build unless you pass [`--no-config`](#defaults-and-precedence). Keep in mind that `--no-config` also skips configured network restrictions.
+Version 0.1.2 used `~/.sandbox/config.toml` and ignored YAML, including network restrictions. [Move the complete directory first](#migrate-the-old-paths). If `~/.sbx/config.toml` exists—even alongside `config.yaml`—the current `sbx` checkout refuses to launch or build unless you pass [`--no-config`](#defaults-and-precedence). Keep in mind that `--no-config` also skips configured network restrictions.
 
-Translate `default_image` into `config.yaml` and move `config.toml` out of `~/.sandbox`; renaming `config.toml` without converting its syntax isn't enough. Remove `default_profile`, `-p`, `--profile`, and `--no-profile` from your setup. There is no `sbx profiles` command, and `sbx` neither imports nor deletes old profile directories.
+Translate `default_image` into `config.yaml` without overwriting existing settings, then move `config.toml` out of `~/.sbx`. Renaming `config.toml` without converting its syntax isn't enough. Remove `default_profile`, `-p`, `--profile`, and `--no-profile` from your setup. There is no `sbx profiles` command, and `sbx` neither imports nor deletes old profile directories.
 
 Review [host CA trust](#host-ca-trust) before launching, because `sbx` now imports eligible roots from your Mac rather than certificates from a named profile. [Check any legacy disks](../how-tos/manage-disks.md#replace-a-disk-safely) before upgrading.
 
 ## Defaults and precedence
 
+For both persistent and disposable launches, the first applicable value wins: **command-line image or port flags → workspace file → Mac file → built-in default**. Launches validate both files before applying overrides. Invalid settings block launch even when another file or a flag would replace them. If settings change during setup or confirmation, review both files and retry.
+
+- The image name selects the persistent disk. For a [custom image](../how-tos/build-an-image.md), specify its local name and build it before first use.
+- `ssh`, `claude`, `codex`, `git`, and `network` inherit each omitted field. An empty mapping (`{}`) inherits everything. Explicit `false` overrides `true`, including for `trust_host_cas`. Keep [Git name and email](#git-identity) together.
+- Each list of skills, outbound rules, or ports replaces its inherited list. Use `[]` to clear it. At VM start, [port flags](#tcp-ports) override only their direction. [Session variables](#session-variables) merge by name instead.
+
+For example, suppose `~/.sbx/config.yaml` specifies these defaults, including a [required skill](#ssh-and-tool-sharing) named `review`:
+
 ```yaml
 default_image: codex
-trust_host_cas: true
+ssh: {known_hosts: false}
+codex: {instructions: false, skills: [review]}
+env: [MODE=debug, REGION=local]
 ```
 
-With these settings, `sbx` opens Codex on a persistent disk and `sbx -e` opens Codex in a fresh VM. Both share the current directory unless you pass `-w DIRECTORY`. Passing an image name on the command line overrides `default_image`: for example, `sbx ubuntu` opens Bash. For a [custom image](../how-tos/build-an-image.md), specify its local name and build it before first use.
+In one workspace's `.sbx/config.yaml`, override just these settings:
 
-- Both launch and build commands validate `config.yaml` even when you pass an explicit image name. `sbx build IMAGE` always builds the image you name, and it doesn't import session variables, Git identity, or shared Mac home files.
+```yaml
+default_image: ubuntu
+codex: {skills: []}
+env: [MODE=test]
+```
+
+From this workspace, `sbx` and `sbx -e` open Bash with `MODE=test` and `REGION=local`, without sharing `known_hosts`. `sbx codex` selects Codex without sharing instructions or skills.
+
+- `sbx build IMAGE` validates only the Mac file. It always builds the image you name and doesn't import session variables, Git identity, or shared Mac home files.
 - **`--no-config` skips configured network restrictions too.** It bypasses Mac and project configuration, shared Mac home files, Git defaults, and host CA import. A persistent launch with `--no-config` selects a separate disk, while `/workspace` remains writable and [built-in network exclusions](#built-in-exclusions) still apply.
-- Help, inventory, and disk-management commands don't require valid launch defaults, though `sbx ls` can report `stale-trust` if it can't verify current trust settings.
+- Help, inventory, and disk management don't require valid launch defaults. `sbx ls` checks trust for each configured disk against its recorded workspace without importing session variables or creating a workspace `.sbx` directory. If verification fails, it marks that disk [`stale-trust`](../how-tos/manage-disks.md#replace-a-disk-safely).
 
 ## SSH and tool sharing
 
@@ -63,7 +99,7 @@ SSH settings apply to all images. Tool settings follow the executable name in th
 | `codex.instructions` | `~/.codex/AGENTS.md` |
 | `codex.skills` | Individual skills in `~/.agents/skills/` |
 
-For file and directory switches, omitting a key skips a missing default source, setting `true` requires the source to exist, and setting `false` disables sharing. A broken or looping link in an enabled source path blocks launch, even for a default.
+For file and directory switches, omitting a key **in both files** skips a missing default source. Setting `true` requires the source to exist, and `false` disables sharing. A broken or looping link in an enabled source path blocks launch, even for a default.
 
 For `claude.skills` and `codex.skills`, choose one of these forms:
 
@@ -116,6 +152,8 @@ Opening a session doesn't resume a conversation automatically. An offline check 
 
 Pass only values that the guest may read and use. There is no separate `secrets` key, and the guest doesn't inherit your entire Mac shell environment. Check [variable names and reserved words](#variable-names-and-reserved-words) before adding entries.
 
+List each name only once per file. A workspace entry replaces the Mac entry for that name and leaves other names alone. `env: []` clears **all** inherited configured variables, not image defaults. `sbx` imports bare names only after merging both files. For example, if the Mac file lists `LANG` but the workspace sets `LANG=`, launch doesn't require `LANG` on your Mac.
+
 ```yaml
 env:
   - 'MODE=debug=verbose'
@@ -143,7 +181,7 @@ Reserved shell names: `_`, `BASH`, `BASHOPTS`, `BASHPID`, `DIRSTACK`, `ENV`, `EP
 
 By default, `sbx` reads only `user.name` and `user.email` from your Mac's global Git configuration, without following includes. These fields supply commit defaults rather than credentials, and missing fields remain unspecified. If Git is unavailable or the lookup fails, launch continues with a warning and no Git defaults.
 
-To skip the Mac lookup, supply both nonblank values:
+To skip the Mac lookup, supply both nonblank values in the same file. A workspace `git.user` replaces the entire pair. `git: {}` inherits the Mac pair or, if neither file supplies one, uses the global Git lookup.
 
 ```yaml
 git:
@@ -158,7 +196,7 @@ When `sbx` injects Git defaults, it writes them to a temporary file in the guest
 
 ## TCP ports
 
-**Ports in `~/.sandbox/config.yaml` are authorized for every project that uses your config, including disposable VMs.** Prefer launch flags for one-off access. Each direction is independent of [outbound rules](#outbound-network-rules), even with `network.default: deny`.
+**Ports in `~/.sbx/config.yaml` are authorized for every project that uses your config, including disposable VMs.** Prefer launch flags for one-off access. Each direction is independent of [outbound rules](#outbound-network-rules), even with `network.default: deny`.
 
 - [`network.forward`](../../README.md#reach-a-development-server-from-your-mac) lets any local Mac client reach a listening guest service on the same port through Mac `127.0.0.1`. Any process in the VM can serve it.
 - [`network.reverse`](../../README.md#reach-a-mac-service-from-the-guest) lets any guest process reach the same port on Mac `127.0.0.1` through `host.sbx`. Don't expose services that trust all local clients unless you intend to extend that trust to the guest.
@@ -175,11 +213,11 @@ At VM start, `sbx` chooses **one complete list per direction**: `--forward` (`-f
 
 ### Project port requests
 
-**The guest and other contributors can change this file.** Check the workspace, direction, and ports in the Mac terminal before granting access. At each VM start, including a restart or disposable launch, `sbx` asks you to approve any additional ports requested by the project. Ports you specify with flags or authorize in the same direction in your Mac config don't require this approval.
+**Review requests even if you track `.sbx/config.yaml` in Git.** Other contributors can change the file. Check the workspace, direction, and ports in the Mac terminal before granting access. At each VM start, including a restart or disposable launch, `sbx` asks you to approve any additional ports requested by the project. Ports you specify with flags or authorize in the same direction in your Mac config don't require this approval.
 
 Answer `y` at `[y/N]` to grant the displayed access until the VM stops. Pressing Enter cancels. If approval is required, both standard input and standard error must be terminals. `sbx` doesn't remember approvals for future starts. For a running VM, [review the change](setting-lifetimes.md#review-a-network-change) instead.
 
-To request ports, put `.sbx/config.yml` in the workspace root. `sbx` doesn't search parent directories or read this file for `sbx build`. Use a regular file without hard links. Neither `.sbx` nor `config.yml` can be a symbolic link. The same UTF-8, 64 KiB, and [YAML syntax requirements](#configuration-file) apply. Only `network.forward` and `network.reverse` are allowed. Invalid settings block launch even when flags override them.
+For example, set these ports in the [workspace file](#configuration-file) on your Mac:
 
 ```yaml
 network:
@@ -187,18 +225,19 @@ network:
   reverse: []
 ```
 
-With the Mac defaults above, this project forwards only `5173` and disables reverse access without asking for additional access. Omitting `reverse` would keep `8080`. **`--no-config` ignores both files, including the Mac's outbound restrictions**, but still applies explicit flags.
+With the Mac defaults above, this project forwards only `5173` and disables reverse access without asking for additional access. Omitting `reverse` would keep `8080`. **`--no-config` ignores both files, including their outbound restrictions**, but still applies explicit flags.
 
 ## Outbound network rules
 
 **These rules apply to sessions, not image builds or [forward or reverse ports](#tcp-ports).** Automatic first-use builds also bypass them, and `--no-config` skips configured rules. If the gateway fails to start, `sbx` stops the launch rather than falling back to Apple Container's default network.
 
-Configure outbound filtering with these fields and constraints:
+Set the following fields in either file. **The Mac policy isn't a hard limit.** For example, if your Mac sets `default: deny` and allows a server, a workspace that sets only `rules: []` removes that exception but keeps `deny`. A workspace that sets only `default: allow` keeps the Mac rules but allows unmatched destinations without a separate prompt.
 
 - **`network.default`:** Action for unmatched destinations (`allow` or `deny`). Defaults to `allow`.
 - **`network.rules`:** List of per-address rules. Defaults to `[]`.
 - **Rule format:** Each entry must specify `allow` or `deny` for one exact IPv4 address, and each address can appear only once.
-- **Unsupported selectors and size limit:** Domains, wildcards, ranges, ports, HTTP methods, and paths aren't supported, and the JSON-encoded policy (including reverse ports) must fit within 64 KiB.
+- **Unsupported selectors:** Domains, wildcards, ranges, ports, HTTP methods, and paths aren't supported.
+- **Size limit:** The JSON-encoded policy, including reverse ports, must fit within 64 KiB in each file and after applying overrides.
 
 To allow only gateway DNS and one server, replace `10.20.30.40` with the server's address:
 
@@ -216,6 +255,7 @@ To block one server instead, use this alternative `network` mapping:
 
 ```yaml
 network:
+  default: allow
   rules:
     - deny: '10.20.30.40'
 ```

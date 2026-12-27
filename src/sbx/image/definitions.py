@@ -7,6 +7,7 @@ import re
 import stat
 
 from ..settings import BUILTIN_IMAGES, get_file_version, validate_private_permissions, validate_user_name
+from ..state import get_private_root
 
 
 PACKAGED = Path(__file__).parent / "builtin"
@@ -117,7 +118,7 @@ def get_sandbox_root() -> Path:
         raise ValueError("HOME must be an absolute directory")
     if any(path.is_symlink() for path in (home, *home.parents)):
         raise ValueError("HOME must not contain symlinks")
-    return _check_directory(home / ".sandbox")
+    return _check_directory(get_private_root())
 
 
 def get_user_images() -> Path:

@@ -116,7 +116,7 @@ class TranscriptTests(unittest.TestCase):
         self.assertEqual(len(Path(self.capture(limit).mounts[0].source).name), 200)
 
     def test_cannot_create_history_or_bindings_through_an_aliased_parent(self):
-        for name in (".Sandbox", ".Claude"):
+        for name in (".Sbx", ".Claude"):
             other = self.home / name
             other.mkdir()
             if (self.home / name.lower()).exists():
@@ -168,7 +168,7 @@ class TranscriptTests(unittest.TestCase):
         self.assertFalse(self.bucket.exists())
 
     def test_cannot_keep_the_binding_inside_the_writable_workspace(self):
-        state = self.home / ".sandbox/state"
+        state = self.home / ".sbx/state"
         state.mkdir(parents=True)
         for workspace in (state.parent, state):
             with self.subTest(workspace=workspace), self.assertRaisesRegex(ValueError, "workspace"):

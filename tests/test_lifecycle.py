@@ -207,7 +207,7 @@ class LifecycleTests(unittest.TestCase):
         self.assertNotIn("Monitoring", receipt)
         self.assertNotIn("private-marker", receipt)
         self.assertEqual(self.container.guest_commands, [])
-        self.assertEqual(list(self.home.glob(".sandbox/state/*.lease")), [])
+        self.assertEqual(list(self.home.glob(".sbx/state/*.lease")), [])
 
     def test_unavailable_worker_thread_does_not_strand_a_persistent_gateway(self):
         (self.home / "listening").write_text("")
@@ -231,7 +231,7 @@ class LifecycleTests(unittest.TestCase):
                         self.launch("-f", "3000")
                 self.assertNotIn("Monitoring", self.errors.getvalue())
                 self.assertEqual(self.container.guest_commands, [])
-                self.assertEqual(list(self.home.glob(".sandbox/state/*.lease")), [])
+                self.assertEqual(list(self.home.glob(".sbx/state/*.lease")), [])
 
     def test_unavailable_worker_never_reports_monitoring(self):
         startup_attempted = threading.Event()
@@ -277,7 +277,7 @@ class LifecycleTests(unittest.TestCase):
                 self.launch()
         self.assertNotRegex(self.errors.getvalue(), "Stopping|Stopped|Detached")
         name, _ = self.container.guest_commands[0]
-        state = self.home / ".sandbox/state"
+        state = self.home / ".sbx/state"
         key = json.loads((state / f"{name}.json").read_text())["key"]
         nonce, = json.loads((state / f"{key}.json").read_text())["sessions"]
         self.assertTrue((state / f"{nonce}.lease").is_file())

@@ -53,7 +53,7 @@ class StartupTests(unittest.TestCase):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.home = self.root / "home"
         self.home.mkdir()
-        self.private = self.home / ".sandbox"
+        self.private = self.home / ".sbx"
         self.state = self.private / "state"
         self.lock = self.state / "startup.lock"
         executable = self.root / "container"
@@ -77,7 +77,7 @@ class StartupTests(unittest.TestCase):
         process = self.launch("project")
         _, error = process.communicate(timeout=5)
         self.assertNotEqual(process.returncode, 0, error)
-        self.assertIn(".sandbox", error)
+        self.assertIn(".sbx", error)
         self.assertNotIn("Traceback", error)
         self.assertFalse((self.root / "called").exists())
         return error

@@ -28,7 +28,7 @@ RECIPES = Path(sbx.__file__).parent / "image/builtin"
 class BuildCase(unittest.TestCase):
     def setUp(self):
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
-        self.state = self.home / ".sandbox/state"
+        self.state = self.home / ".sbx/state"
         (self.home / "kernels").mkdir()
         (self.home / "kernels/default.kernel-arm64").touch()
         self.enterContext(patch.dict(
@@ -144,7 +144,7 @@ class BuildCase(unittest.TestCase):
 
     def write_recipe(self, name, data=USER_RECIPE):
         self.addCleanup(os.umask, os.umask(0o077))
-        path = self.home / ".sandbox/images" / name / "Containerfile"
+        path = self.home / ".sbx/images" / name / "Containerfile"
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
         return path
@@ -367,7 +367,7 @@ class BuildTests(BuildCase):
         self.write_recipe("unbuilt")
         self.assertEqual(self.build("ubuntu"), 0)
         self.assertEqual(self.build("dev"), 0)
-        (self.home / ".sandbox/config.toml").write_text("[invalid")
+        (self.home / ".sbx/config.toml").write_text("[invalid")
         (self.state / "images.lock").unlink()
         del self.images[UBUNTU]
         self.assertEqual(self.inventory(), [

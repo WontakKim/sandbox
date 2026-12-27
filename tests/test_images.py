@@ -158,7 +158,7 @@ class ImageTableTests(unittest.TestCase):
         ])
 
     def test_invalid_inventory_entries_and_directories_are_errors_not_warnings(self):
-        root = self.home / ".sandbox"
+        root = self.home / ".sbx"
         (root / "images/[red]").mkdir(parents=True)
         state = root / "state"
         state.mkdir(mode=0o700)
@@ -209,7 +209,7 @@ class ImageTableTests(unittest.TestCase):
 
     def test_terminal_wraps_a_maximum_length_name_without_losing_its_status(self):
         name = "a" * 63
-        definition = self.home / ".sandbox/images" / name
+        definition = self.home / ".sbx/images" / name
         definition.mkdir(parents=True)
         (definition / "Containerfile").write_text("FROM ubuntu:24.04\n")
         created = datetime.now(UTC) - timedelta(minutes=15, seconds=15)

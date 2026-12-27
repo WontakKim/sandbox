@@ -24,7 +24,7 @@ class TrustCase(BuildCase):
     def setUp(self):
         super().setUp()
         self.addCleanup(os.umask, os.umask(0o022))
-        (self.home / ".sandbox").mkdir()
+        (self.home / ".sbx").mkdir()
         self.host_cas = CA
         self.contexts = []
         self.variant_parent = None

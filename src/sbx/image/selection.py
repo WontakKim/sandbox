@@ -23,8 +23,12 @@ def build_selected_image(
 
 
 def missing_build(name: str, use_config: bool) -> str:
-    flag = "" if use_config else " --no-config"
-    return f"no matching build; run `sbx build {name}{flag}` first"
+    if not use_config:
+        return f"no matching build; run `sbx build {name} --no-config` first"
+    return (
+        "no matching build. If you need a host CA variant, set `trust_host_cas: true` in ~/.sbx/config.yaml first. "
+        f"Run `sbx build {name}`. This command ignores workspace settings."
+    )
 
 
 def resolve_generation(container: Path, state: int, name: str, host_cas: HostCAs | None) -> tuple[dict, dict] | None:

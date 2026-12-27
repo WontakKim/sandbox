@@ -55,12 +55,17 @@ if arguments == ["system", "kernel", "set", "--recommended"]:
         workspace.rename(root / "original")
         workspace.mkdir()
     if "LINK_PRIVATE_ROOT" in os.environ:
-        private = Path.home() / ".sandbox"
+        private = Path.home() / ".sbx"
         if private.exists():
             private.rename(root / "original-private")
         private.symlink_to(os.environ["LINK_PRIVATE_ROOT"])
 calls = [json.loads(line) for line in (root / "calls").read_text().splitlines()]
-launched = any(call[0] == "exec" for call in calls)
+if arguments[0] == "exec" and arguments[1] != "-it" and arguments[-1] == "/proc/self/mountinfo":
+    sys.path.insert(0, tests)
+    from session_runtime import MOUNTINFO
+    sys.stdout.buffer.write(MOUNTINFO)
+    sys.exit()
+launched = any(call[:2] == ["exec", "-it"] for call in calls)
 if launched and arguments[0] == os.environ.get("DISAPPEAR_AFTER"):
     Path(__file__).unlink()
 if arguments[0] == "create":
@@ -83,6 +88,7 @@ if arguments[0] == "inspect":
         "mounts": [{"type": {"virtiofs": {}}, "options": [], "destination": "/workspace",
                     "source": (root / "source").read_text()}],
         "ssh": False, "publishedSockets": [], "publishedPorts": [], "readOnly": False,
+        "readonlyPaths": [run[i + 1] for i, flag in enumerate(run) if flag == "--read-only-path"],
         "networks": [], "capAdd": ["CAP_NET_ADMIN"], "capDrop": [],
         "dns": {"nameservers": ["192.168.127.1"], "options": [], "searchDomains": []},
     }
@@ -242,7 +248,7 @@ class SandboxTests(unittest.TestCase):
         # Extra options can share host data or override the isolated network.
         flags, command = getopt.getopt(run[1:], "", [
             "init", "name=", "label=", "platform=", "mount=", "workdir=", "user=", "entrypoint=",
-            "network=", "dns=", "cap-add=",
+            "network=", "dns=", "cap-add=", "read-only-path=",
         ])
         self.assertRegex(command[0], r"^sbx/ubuntu:[a-f0-9]{32}$")
         self.assertEqual(command[1:], ["infinity"])
@@ -253,6 +259,7 @@ class SandboxTests(unittest.TestCase):
         self.assertEqual(options["--network"], "none")
         self.assertEqual(options["--dns"], "192.168.127.1")
         self.assertEqual(options["--cap-add"], "NET_ADMIN")
+        self.assertEqual(options.get("--read-only-path"), "/workspace/.sbx")
         self.assertIn("--init", options)
         self.assertIn("--mount", options)
         self.assertEqual(options.get("--platform"), "linux/arm64")
@@ -293,13 +300,13 @@ class SandboxTests(unittest.TestCase):
         self.assertEqual(install, INSTALL_KERNEL)
         self.assert_session_cleanup(calls)
 
-    def test_default_ubuntu_ignores_project_and_environment_settings(self):
+    def test_default_ubuntu_ignores_parent_and_environment_settings(self):
         self.install_container()
-        config = self.root / ".sandbox/config.yaml"
+        config = self.root / ".sbx/config.yaml"
         config.parent.mkdir(mode=0o700)
         config.write_text("default_image: codex")
         config.chmod(0o600)
-        result = self.launch("--ephemeral", "-w", ".", SBX_DEFAULT_IMAGE="claude")
+        result = self.launch("--ephemeral", "-w", self.workspace, SBX_DEFAULT_IMAGE="claude")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assert_session_cleanup(self.get_actions_after_status()[1:])
 
@@ -333,19 +340,19 @@ class SandboxTests(unittest.TestCase):
 
     def test_unsafe_private_root_is_not_reported_as_bad_yaml(self):
         self.install_container()
-        private = self.home / ".sandbox"
+        private = self.home / ".sbx"
         private.mkdir()
         private.chmod(0o770)
         result = self.launch("--ephemeral", "-w", ".")
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn(".sandbox", result.stderr)
+        self.assertIn(".sbx", result.stderr)
         self.assertIn("writable", result.stderr)
         self.assertNotIn("syntax", result.stderr)
         self.assertEqual(self.calls(), [])
 
     def test_fifo_in_place_of_config_does_not_block_or_start_container(self):
         self.install_container()
-        private = self.home / ".sandbox"
+        private = self.home / ".sbx"
         private.mkdir(mode=0o700)
         os.mkfifo(private / "config.yaml", mode=0o600)
         result = self.launch("--ephemeral", "-w", ".")
@@ -379,12 +386,12 @@ class SandboxTests(unittest.TestCase):
                 self.assertIn("directory", result.stderr)
                 self.assertNotIn("Traceback", result.stderr)
                 self.assertEqual(self.calls(), [])
-                self.assertFalse((self.home / ".sandbox").exists())
+                self.assertFalse((self.home / ".sbx").exists())
 
     def assert_private_rejection(self, directory):
         result = self.launch("-w", directory)
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn(".sandbox", result.stderr)
+        self.assertIn(".sbx", result.stderr)
         self.assertNotIn("Traceback", result.stderr)
         self.assertEqual(self.calls(), [])
 
@@ -395,11 +402,11 @@ class SandboxTests(unittest.TestCase):
         for directory in (self.home, self.home.parent, alias):
             with self.subTest(directory=directory):
                 self.assert_private_rejection(directory)
-                self.assertFalse((self.home / ".sandbox").exists())
+                self.assertFalse((self.home / ".sbx").exists())
 
     def test_rejects_private_tree_and_aliases(self):
         self.install_container()
-        private = self.home / ".sandbox"
+        private = self.home / ".sbx"
         nested = private / "images" / "local"
         nested.mkdir(parents=True)
         alias = self.root / "private-link"
@@ -410,9 +417,9 @@ class SandboxTests(unittest.TestCase):
 
     def test_private_tree_distinguishes_siblings_from_filesystem_aliases(self):
         self.install_container()
-        private = self.home / ".sandbox"
+        private = self.home / ".sbx"
         private.mkdir(mode=0o755)
-        for name in (".sandbox-examples", ".SANDBOX"):
+        for name in (".sbx-examples", ".SBX"):
             with self.subTest(name=name):
                 sibling = self.home / name
                 sibling.mkdir(exist_ok=True)
@@ -426,7 +433,7 @@ class SandboxTests(unittest.TestCase):
     def test_rejects_dangling_and_live_private_root_links(self):
         self.install_container()
         target = self.root / "other"
-        (self.home / ".sandbox").symlink_to(target)
+        (self.home / ".sbx").symlink_to(target)
         with self.subTest("dangling"):
             self.assert_private_rejection(self.workspace)
         target.mkdir()
@@ -445,9 +452,9 @@ class SandboxTests(unittest.TestCase):
     def test_rechecks_private_root_after_setup(self):
         self.install_container()
         result = self.launch("-w", self.workspace, LINK_PRIVATE_ROOT=str(self.workspace))
-        self.assertTrue((self.home / ".sandbox").samefile(self.workspace))
+        self.assertTrue((self.home / ".sbx").samefile(self.workspace))
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn(".sandbox", result.stderr)
+        self.assertIn(".sbx", result.stderr)
         self.assertNotIn("Traceback", result.stderr)
         self.assertEqual(self.get_actions_after_status(), [INSTALL_KERNEL])
 
@@ -508,6 +515,9 @@ class SandboxTests(unittest.TestCase):
         actions = self.after_inspections(actions, name)
         self.assertEqual(actions[0], ["start", name])
         actions = self.after_inspections(actions[1:], name)
+        probe, *actions = actions
+        self.assertEqual(probe[:5], ["exec", name, "/usr/bin/setpriv", "--no-new-privs", "--"])
+        self.assertEqual(probe[-1], "/proc/self/mountinfo")
         self.assertEqual(actions[0], ["exec", "-it", name, "/usr/bin/setpriv", "--no-new-privs", "--", "/bin/bash"])
         helpers = [json.loads(line) for line in (self.home / "calls").read_text().splitlines()]
         self.assertEqual(helpers[-1], ["network", str(self.root / "container"), name])
@@ -634,7 +644,7 @@ class SandboxTests(unittest.TestCase):
         self.assertIn("container", result.stderr)
         self.assertIn("install", result.stderr.lower())
         self.assertNotIn("Traceback", result.stderr)
-        self.assertFalse((self.home / ".sandbox").exists())
+        self.assertFalse((self.home / ".sbx").exists())
 
     def test_ephemeral_without_a_directory_mounts_the_current_directory(self):
         self.install_container()
@@ -719,7 +729,8 @@ class SandboxTests(unittest.TestCase):
                 result = self.launch("-e", "--", *arguments, GUEST_EXIT="37")
                 self.assertEqual(result.returncode, 37, result.stderr)
                 self.assertEqual(Path(result.stdout.strip()), self.root)
-                command, = [call for call in self.calls() if call[0] == "exec"]
+                probe, command = [call for call in self.calls() if call[0] == "exec"]
+                self.assertEqual(probe[-1], "/proc/self/mountinfo")
                 self.assertEqual(command[command.index("--") + 1:], ["/bin/bash", *arguments])
 
     def test_misplaced_guest_arguments_suggest_the_separator_without_echoing_prompts(self):

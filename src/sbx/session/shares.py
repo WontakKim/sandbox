@@ -11,7 +11,7 @@ from ..diagnostics import write_diagnostic
 from ..image.definitions import FILE_NAME
 from ..runtime.container import BindMount, canonical_path
 from ..settings import get_file_version, open_private_directory, validate_private_permissions
-from ..state import read_state, state_lock, write_state
+from ..state import get_private_root, read_state, state_lock, write_state
 from ..terminal import escape_controls
 from .verification import contains_directory
 
@@ -315,7 +315,7 @@ def _capture_transcripts(
     home = Path.home()
     cwd = str(workspace)
     mount = BindMount(str(source), "/home/sandbox/.claude/projects/-workspace", "transcripts")
-    _get_source(home / ".sandbox/state", "transcripts", identity)
+    _get_source(get_private_root() / "state", "transcripts", identity)
     # Punctuation and path separators collapse to the same key, even before APFS case folding.
     name = "transcripts" + source.name.casefold()
     binding = {"workspace": cwd}
