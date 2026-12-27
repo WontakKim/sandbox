@@ -54,6 +54,6 @@ On your Mac, inspect the disk again:
 sbx ls
 ```
 
-Recovery succeeded if the same disk `ID` now shows `STATE` `stopped` and `SESSIONS` `0`. A successful stop doesn't guarantee that the disk can be reopened: the current CLI can't reopen `legacy` disks or VMs created on Apple's old default network, and changes to trust or shares can still block reuse. [Check how to reopen a retained disk](manage-disks.md#reopen-a-retained-disk) before launching.
+Recovery succeeded if the same disk `ID` now shows `STATE` `stopped` and `SESSIONS` `0`. A successful stop doesn't guarantee that the disk can be reopened: the current CLI can't reopen `legacy` disks or VMs using Apple's default network, and changes to trust or shares can still block reuse. [Check how to reopen a retained disk](manage-disks.md#reopen-a-retained-disk) before launching.
 
 If a live launcher blocks recovery, close that session normally. If `sbx` can't verify VM ownership, request delivery, or the outcome of a pending operation, preserve `~/.sbx/state` and seek operator assistance—don't delete lock files, edit state records, or force removal.

@@ -40,7 +40,7 @@ class SelectionTests(LaunchCase, TrustCase):
                 self.assertNotIn("private-marker", output.getvalue())
         self.assertEqual(self.calls, [])
 
-    def test_legacy_config_requires_manual_migration_even_with_yaml_or_cli_overrides(self):
+    def test_config_toml_blocks_build_and_launch_even_with_yaml_or_cli_overrides(self):
         legacy = self.home / ".sbx/config.toml"
         legacy.write_text('default_image = "private-marker"')
         for has_yaml in (False, True):
@@ -50,8 +50,7 @@ class SelectionTests(LaunchCase, TrustCase):
                 with self.subTest(has_yaml=has_yaml, args=args), redirect_stderr(io.StringIO()) as errors:
                     with self.assertRaises(SystemExit):
                         self.launch(*args)
-                    for term in ("config.toml", "config.yaml", "migrate", "manually"):
-                        self.assertIn(term, errors.getvalue())
+                    self.assertIn("config.toml", errors.getvalue())
                     self.assertNotIn("private-marker", errors.getvalue())
                     self.assertEqual(legacy.read_text(), 'default_image = "private-marker"')
                     if has_yaml:

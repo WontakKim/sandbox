@@ -413,7 +413,7 @@ class SessionTests(unittest.TestCase):
         self.assertFalse((self.workspace / ".sbx").exists())
         self.run_container.assert_not_called()
 
-    def test_legacy_links_are_not_migration_sources(self):
+    def test_conflicting_state_and_config_symlinks_block_launch(self):
         project = self.workspace / ".sbx/config.yml"
         project.parent.mkdir()
         for path in (project, self.home / ".sandbox"):
@@ -424,13 +424,12 @@ class SessionTests(unittest.TestCase):
                 message = self.errors.getvalue() + str(failure.exception)
                 self.assertIn(path.name, message)
                 self.assertIn("link", message)
-                self.assertNotIn("rename", message)
                 self.assertTrue(path.is_symlink())
                 path.unlink()
         self.assertFalse((self.home / ".sbx").exists())
         self.run_container.assert_not_called()
 
-    def test_legacy_root_blocks_new_state_until_the_whole_directory_is_moved(self):
+    def test_conflicting_state_directory_blocks_commands_without_changing_disk_records(self):
         self.assertEqual(self.cli("-w", self.workspace), 0)
         name = self.calls("start")[0][1]
         root = self.home / ".sbx"
@@ -445,20 +444,12 @@ class SessionTests(unittest.TestCase):
                     with self.assertRaises(SystemExit) as failure:
                         self.cli(*args)
                     message = self.errors.getvalue() + str(failure.exception)
-                    for term in ("~/.sandbox", "~/.sbx", "manually"):
-                        self.assertIn(term, message)
+                    self.assertIn("~/.sandbox", message)
                     self.assertFalse(root.exists())
                     self.assertEqual(index.read_bytes(), original)
         self.run_container.assert_not_called()
-        legacy.rename(root)
-        self.assertEqual(self.cli("ls"), 0)
-        self.assert_inventory_row(name, "stopped", 0)
-        self.assertEqual(self.cli("-w", self.workspace), 0)
-        self.assertEqual(self.calls("start"), [["start", name]] * 2)
-        self.assertEqual(len(self.calls("create")), 1)
-        self.assertEqual((root / "state" / index.name).read_bytes(), original)
 
-    def test_legacy_root_with_only_defaults_must_not_be_ignored_or_merged(self):
+    def test_conflicting_defaults_block_setup_without_changing_either_file(self):
         old = self.home / ".sandbox/config.yaml"
         old.parent.mkdir(mode=0o700)
         old.write_text("private-marker: [")
@@ -474,21 +465,16 @@ class SessionTests(unittest.TestCase):
                     self.assertIn("~/.sandbox", message)
                     self.assertIn("~/.sbx", message)
                     self.assertNotIn("private-marker", message)
-                    migration_action = r"\b(?:clos(?:e|ing)|switch(?:ing)?|renam(?:e|ing))\b"
-                    prerequisites = re.split(migration_action, str(failure.exception).lower(), maxsplit=1)[0]
-                    self.assertRegex(prerequisites, r"\bback up\b.*\bguest files\b")
-                    self.assertRegex(prerequisites, r"\b(old|previous) cli\b")
                     self.assertEqual(old.read_text(), "private-marker: [")
                     if both:
                         self.assertIn("both", message)
-                        self.assertNotIn("rename", message)
                         self.assertEqual(current.read_text(), "network: {default: deny}\n")
                         self.assertFalse((current.parent / "state").exists())
                     else:
                         self.assertFalse(current.parent.exists())
         self.run_container.assert_not_called()
 
-    def test_no_config_resumes_its_ubuntu_disk_even_during_migration(self):
+    def test_no_config_resumes_its_ubuntu_disk_despite_conflicting_defaults(self):
         self.assertEqual(self.cli("--no-config", "ubuntu", "-w", self.workspace), 0)
         (self.home / ".sbx/config.toml").write_text('default_image = "codex"')
         self.assertEqual(self.cli("--no-config", "-w", self.workspace), 0)
@@ -2539,7 +2525,7 @@ class SessionTests(unittest.TestCase):
                     self.assertFalse(self.calls("network", "exec"))
                     self.assert_no_leases()
 
-    def test_legacy_project_config_requires_manual_rename_even_alongside_yaml(self):
+    def test_workspace_config_yml_blocks_launch_even_alongside_yaml(self):
         legacy = self.workspace / ".sbx/config.yml"
         legacy.parent.mkdir()
         legacy.write_text("private-marker: [")
@@ -2552,17 +2538,13 @@ class SessionTests(unittest.TestCase):
                     with self.assertRaises(SystemExit):
                         self.cli(*mode, "-w", self.workspace, "-r", 8080)
                     message = self.errors.getvalue()
-                    for term in (".sbx/config.yml", ".sbx/config.yaml", "manually"):
-                        self.assertIn(term, message)
+                    self.assertIn(".sbx/config.yml", message)
                     self.assertNotIn("private-marker", message)
                     self.assertEqual(legacy.read_text(), "private-marker: [")
                     if both:
                         self.assertIn("both", message)
-                        self.assertNotIn("rename", message)
                         self.assertEqual(current.read_text(), "network: {reverse: []}")
                     else:
-                        guidance = next(line for line in message.splitlines() if ".sbx/config.yml" in line)
-                        self.assertRegex(guidance.lower(), r"\breview\b.*\btrust\b.*\brenam(e|ing)\b.*\.sbx/config\.yaml")
                         self.assertFalse(current.exists())
         self.run_container.assert_not_called()
         self.assertFalse((self.home / ".sbx").exists())

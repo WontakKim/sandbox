@@ -4,8 +4,6 @@ Set Mac defaults in `~/.sbx/config.yaml` and override them in the selected works
 
 **Trust the workspace and review its file before each launch, including joins and `-e`.** Without separate approval, contributors can select an image, import exported Mac variables, forward your SSH agent, share Claude settings and writable project history, change host CA trust, or loosen [outbound restrictions](#outbound-network-rules). Mac defaults aren't limits. The [project port prompt](#project-port-requests) covers only additional TCP ports. Check [when changes take effect](setting-lifetimes.md) for a running VM.
 
-**Upgrading?** [Migrate the old paths](#migrate-the-old-paths) before creating `~/.sbx` or running the current [checkout or local Homebrew build](../how-tos/install.md). Older versions ignore the new paths, including network restrictions.
-
 | Key | Default if omitted |
 | --- | --- |
 | [`default_image`](#defaults-and-precedence) | `ubuntu` |
@@ -32,26 +30,6 @@ chmod 600 ~/.sbx/config.yaml
 **Workspace settings.** `sbx` looks only in the directory selected with `-w` or, by default, the current directory. It doesn't search parent directories or locate the Git root. At launch it creates the top-level `.sbx` directory if missing, not the file. The directory must be a real directory, not a symbolic link.
 
 Edit the file on your Mac. The guest can read `/workspace/.sbx` but can't write through this mount, even with `-e` or `--no-config`. If `sbx` can't verify the read-only mount, it refuses the session. Keep the directory in place while the VM runs. Only this path is protected: `.git` and nested directories such as `/workspace/child/.sbx` remain writable. [Review the limits of read-only mounts](../explanations/host-access.md#files-and-credentials).
-
-### Migrate the old paths
-
-Version 0.3.0 reads Mac defaults from `~/.sandbox/config.yaml` and project port requests from `.sbx/config.yml`. The current checkout doesn't move or import either layout. While `~/.sandbox` exists, it refuses launches, builds, image inventory, and disk management. `--no-config` skips settings, not this check: creating a second state directory could separate existing disks from their ownership records.
-
-**If both `~/.sandbox` and `~/.sbx` exist, stop.** Preserve both trees and seek help identifying the correct state. Don't merge, overwrite, or delete either one. If only the workspace file needs migration, go to step 4.
-
-1. **Before switching versions**, [back up important guest files with the old CLI](../how-tos/install.md#before-you-switch). Moving state preserves ownership records, not access to the guest: the new CLI won't start or join disks created without read-only protection for `/workspace/.sbx`. Close all sessions and finish any builds. Use the old CLI to confirm the VMs are stopped and note their full IDs. Resolve uncertain sessions or operations before proceeding.
-2. **Back up the entire `~/.sandbox` directory privately.** Verify that you own it, that it isn't a link, and that `~/.sbx` doesn't exist, even as a dangling link.
-3. **Manually rename `~/.sandbox` to `~/.sbx`.** Keep the configuration, `images/`, and all of `state/` together, including locks, disk IDs, and ownership records. Preserve ownership and permissions. Don't edit the records, move the guest disks, or run an older CLI after the move. If you have `config.toml`, [convert it separately](#migrate-from-toml).
-4. **In each workspace**, review `.sbx/config.yml` before renaming it to `.sbx/config.yaml`. Check that the old file is a regular file without links and the new name is unused. If both exist, preserve both and resolve the conflict manually without overwriting either. Launches refuse the old name even alongside the new one. Builds and `--no-config` launches skip project files.
-5. **With the new CLI**, check `sbx images` and [compare the full IDs from `sbx ls`](../how-tos/manage-disks.md#identify-the-disk) with your previous inventory. If disks are missing, stop before launching and preserve the backup. Renaming the directory doesn't make an incompatible disk reusable.
-
-### Migrate from TOML
-
-Version 0.1.2 used `~/.sandbox/config.toml` and ignored YAML, including network restrictions. [Move the complete directory first](#migrate-the-old-paths). If `~/.sbx/config.toml` exists—even alongside `config.yaml`—the current `sbx` checkout refuses to launch or build unless you pass [`--no-config`](#defaults-and-precedence). Keep in mind that `--no-config` also skips configured network restrictions.
-
-Translate `default_image` into `config.yaml` without overwriting existing settings, then move `config.toml` out of `~/.sbx`. Renaming `config.toml` without converting its syntax isn't enough. Remove `default_profile`, `-p`, `--profile`, and `--no-profile` from your setup. There is no `sbx profiles` command, and `sbx` neither imports nor deletes old profile directories.
-
-Review [host CA trust](#host-ca-trust) before launching, because `sbx` now imports eligible roots from your Mac rather than certificates from a named profile. [Check any legacy disks](../how-tos/manage-disks.md#replace-a-disk-safely) before upgrading.
 
 ## Defaults and precedence
 

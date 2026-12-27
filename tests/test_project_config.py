@@ -169,11 +169,11 @@ class ProjectConfigTests(unittest.TestCase):
                          {"forward": [3000, 8000]})
         self.assertEqual(settings.NetworkRequest(host, [], [], {"reverse": [8001]}).project_grants(), {})
 
-    def test_network_snapshot_checks_project_egress_and_accepts_historic_port_records(self):
+    def test_network_snapshot_checks_project_egress_and_accepts_port_only_settings(self):
         host = {"default": "deny", "rules": [{"allow": "10.1.2.3"}], "forward": [3000], "reverse": []}
-        legacy = {"source": host, "project": {"forward": []}, "effective": {**host, "forward": [], "reverse": [8080]}}
-        self.assertTrue(settings.is_network_snapshot(legacy))
-        self.assertEqual(settings.NetworkRequest(host, [], [], {"forward": []}).snapshot(legacy), legacy)
+        ports_only = {"source": host, "project": {"forward": []}, "effective": {**host, "forward": [], "reverse": [8080]}}
+        self.assertTrue(settings.is_network_snapshot(ports_only))
+        self.assertEqual(settings.NetworkRequest(host, [], [], {"forward": []}).snapshot(ports_only), ports_only)
         project = {"default": "allow", "rules": []}
         current = {"source": host, "project": project, "effective": {**host, **project}}
         self.assertTrue(settings.is_network_snapshot(current))
@@ -186,13 +186,11 @@ class ProjectConfigTests(unittest.TestCase):
             with self.subTest(field=field, value=value):
                 self.assertFalse(settings.is_network_snapshot({**current, field: value}))
 
-    def test_network_snapshot_accepts_historic_ports_that_fit_only_after_cli_override(self):
-        # A 65,529-byte ports-only file could start with -r 8080 despite its 65,550-byte unmasked policy.
+    def test_workspace_rejects_ports_exceeding_the_gateway_limit(self):
         ports = list(range(10000, 20918))
         effective = {"default": "allow", "rules": [], "forward": [], "reverse": [8080]}
-        legacy = {"source": None, "project": {"reverse": ports}, "effective": effective}
-        self.assertTrue(settings.is_network_snapshot(legacy))
-        self.assertFalse(settings.is_network_snapshot({**legacy, "project": {"reverse": ports, "rules": []}}))
+        project = {"reverse": ports, "rules": []}
+        self.assertFalse(settings.is_network_snapshot({"source": None, "project": project, "effective": effective}))
         data = "network: {reverse: [" + ",".join(map(str, ports)) + "]}"
         with self.assertRaisesRegex(ValueError, "64 KiB"):
             settings.parse_defaults(data.encode(), preserve_network_omissions=True)
@@ -213,6 +211,6 @@ class ProjectConfigTests(unittest.TestCase):
         for invalid in (None, {"default": "allow"}, {"reverse": [80]}, {"forward": [True]}, {"reverse": "8080"}):
             with self.subTest(invalid=invalid):
                 self.assertFalse(settings.is_network_snapshot({**running, "project": invalid}))
-        legacy = {"source": host, "effective": host}
-        self.assertTrue(settings.is_network_snapshot(legacy))
-        self.assertEqual(settings.NetworkRequest(host, [], []).snapshot(legacy), legacy)
+        host_only = {"source": host, "effective": host}
+        self.assertTrue(settings.is_network_snapshot(host_only))
+        self.assertEqual(settings.NetworkRequest(host, [], []).snapshot(host_only), host_only)

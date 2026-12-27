@@ -6,23 +6,21 @@ Choose which version of `sbx` you want to run before installing. You need an App
 | --- | --- |
 | Install the CLI and matching helpers from committed local `main` | [Build with Homebrew](../../README.md#installation) |
 | Run local edits without reinstalling the CLI | [Run from a checkout](#run-from-a-checkout) |
-| Install the published version with its own configuration paths | [Install Homebrew stable](#install-homebrew-stable) |
+| Install the published version | [Install Homebrew stable](#install-homebrew-stable) |
 
-The checkout instructions require the current CLI together with matching `sbx-builder`, `sbx-network`, and `sbx-network-guest` helpers. Helpers from v0.1.2 don't understand `host-cas` or `--policy`.
+The checkout instructions require the current CLI together with matching `sbx-builder`, `sbx-network`, and `sbx-network-guest` helpers.
 
 In the procedures below, run each step separately and stop to fix any error before continuing.
 
 ## Before you switch
 
-**Back up important guest files with your old CLI before closing sessions or upgrading.** The current checkout can [manage older disks by ID](manage-disks.md#identify-the-disk), but it can't reopen disks created without read-only protection for `/workspace/.sbx`. This includes disks from v0.1.2 and v0.3.0.
+**Back up important guest files before closing sessions or switching installations.** Check [which disks can be reopened](manage-disks.md#reopen-a-retained-disk).
 
-Check which executables your shell currently resolves. Both versions list the same three packaged images, so `sbx images` alone won't tell you which installation is active:
+Check which executables your shell currently resolves. Both installations list the same three packaged images, so `sbx images` alone won't tell you which installation is active:
 
 - `command -v sbx`
 - `command -v sbx-network`
 - `command -v sbx-builder`
-
-If you're moving to the current checkout, [migrate the old paths](../reference/configuration.md#migrate-the-old-paths) before using the new CLI, even for `sbx images` or `sbx ls`. Preserve the entire state directory, not just your defaults.
 
 After verifying your backups, close all running sessions before replacing any binaries. Both Homebrew installations share the same `sbx` keg, so [remove the old installation](#remove-a-homebrew-installation) before switching taps. Once you've switched, repeat the `command -v` checks above.
 
@@ -117,9 +115,7 @@ If you want a standalone Python command, `uv tool install .` installs **only the
 
 ## Install Homebrew stable
 
-**Check which version you're installing.** The checked-in formula selects v0.3.0, which uses `~/.sandbox/config.yaml` for Mac defaults and `.sbx/config.yml` for workspace port requests only. It ignores the current checkout's paths, including network restrictions. Don't mix versions after [moving your state](../reference/configuration.md#migrate-the-old-paths).
-
-The older v0.1.2 release reads `~/.sandbox/config.toml` and ignores YAML. It lacks `--no-config` and automatic host CA import. Without configured defaults, `sbx -e .` on that release opens a **root shell** in stock Ubuntu.
+**Check the [formula](../../Formula/sbx.rb) in the tap before installing.** `sbx` reads [Mac defaults and workspace settings](../reference/configuration.md) from `~/.sbx/config.yaml` and `.sbx/config.yaml`, respectively.
 
 The bottle targets Apple Silicon on macOS 26 (`arm64_tahoe`), and a source build requires Xcode 26 or later. The repository doubles as the tap:
 
@@ -162,7 +158,7 @@ The bottle targets Apple Silicon on macOS 26 (`arm64_tahoe`), and a source build
    sbx images
    ```
 
-Follow the instructions for your installed release, for example the [v0.3.0 quick start](https://github.com/WontakKim/sandbox/blob/v0.3.0/README.md#quick-start) or the [v0.1.2 run instructions](https://github.com/WontakKim/sandbox/blob/v0.1.2/README.md#run).
+Follow the [quick start](../../README.md#quick-start) to open an Ubuntu shell.
 
 ## Update a Homebrew installation
 
@@ -209,7 +205,7 @@ Before updating, review the new local `main` commit and its formula. In an inter
 
 ## Remove a Homebrew installation
 
-If you're [switching installations](#before-you-switch), back up important guest files before closing sessions. Close all running sessions, then follow **only** the steps for the tap you installed. These commands keep dependencies, `~/.sbx` (or `~/.sandbox` on older versions), images, and guest disks; to [permanently remove a guest disk](manage-disks.md#remove-a-stopped-disk), do that separately before uninstalling the CLI.
+If you're [switching installations](#before-you-switch), back up important guest files before closing sessions. Close all running sessions, then follow **only** the steps for the tap you installed. These commands keep dependencies, `~/.sbx`, images, and guest disks; to [permanently remove a guest disk](manage-disks.md#remove-a-stopped-disk), do that separately before uninstalling the CLI.
 
 **Local build:**
 
