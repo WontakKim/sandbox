@@ -239,7 +239,9 @@ def load_project_defaults(workspace: Path, identity: os.stat_result) -> dict:
                                  "review them manually without overwriting either")
             if not stat.S_ISREG(legacy.st_mode) or legacy.st_nlink != 1:
                 raise ValueError("inspect .sbx/config.yml manually; expected a regular file without links")
-            raise ValueError("manually rename .sbx/config.yml to .sbx/config.yaml without overwriting any file")
+            raise ValueError("review .sbx/config.yml first. Guests could edit it in older versions, and its settings "
+                             "can now grant host access. If you trust its contents, manually rename it to "
+                             ".sbx/config.yaml without overwriting any file.")
         if info is None:
             return {}
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:

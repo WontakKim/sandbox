@@ -24,15 +24,19 @@ def get_private_root() -> Path:
         legacy = get_entry_info(home / ".sandbox")
         if legacy is None:
             return root
+        backup_advice = ("This CLI can't reopen disks created without read-only protection for /workspace/.sbx. "
+                         "Use the previous CLI to back up any guest files you need. "
+                         "Then close all sessions before switching versions.")
         if get_entry_info(root) is not None:
-            raise SystemExit("sbx: both ~/.sandbox and ~/.sbx exist; close all sessions and review both manually. "
-                             "Do not merge or overwrite them.")
+            raise SystemExit("sbx: both ~/.sandbox and ~/.sbx exist. Review both manually. "
+                             f"Do not merge or overwrite them. {backup_advice}")
     except OSError as error:
         raise SystemExit(f"sbx: cannot check ~/.sandbox and ~/.sbx: {error}") from None
     if not stat.S_ISDIR(legacy.st_mode):
         raise SystemExit("sbx: ~/.sandbox is a link or not a directory; inspect it manually before using ~/.sbx")
-    raise SystemExit("sbx: close all sessions and manually rename the entire ~/.sandbox directory to ~/.sbx; "
-                     "do not overwrite an existing directory")
+    raise SystemExit(f"sbx: ~/.sandbox exists. {backup_advice} "
+                     "To migrate, manually rename the entire ~/.sandbox directory to ~/.sbx; "
+                     "do not overwrite an existing directory.")
 
 
 def check_private_file(fd: int) -> None:

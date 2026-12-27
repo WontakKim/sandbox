@@ -474,6 +474,10 @@ class SessionTests(unittest.TestCase):
                     self.assertIn("~/.sandbox", message)
                     self.assertIn("~/.sbx", message)
                     self.assertNotIn("private-marker", message)
+                    migration_action = r"\b(?:clos(?:e|ing)|switch(?:ing)?|renam(?:e|ing))\b"
+                    prerequisites = re.split(migration_action, str(failure.exception).lower(), maxsplit=1)[0]
+                    self.assertRegex(prerequisites, r"\bback up\b.*\bguest files\b")
+                    self.assertRegex(prerequisites, r"\b(old|previous) cli\b")
                     self.assertEqual(old.read_text(), "private-marker: [")
                     if both:
                         self.assertIn("both", message)
@@ -2556,6 +2560,8 @@ class SessionTests(unittest.TestCase):
                         self.assertNotIn("rename", message)
                         self.assertEqual(current.read_text(), "network: {reverse: []}")
                     else:
+                        guidance = next(line for line in message.splitlines() if ".sbx/config.yml" in line)
+                        self.assertRegex(guidance.lower(), r"\breview\b.*\btrust\b.*\brenam(e|ing)\b.*\.sbx/config\.yaml")
                         self.assertFalse(current.exists())
         self.run_container.assert_not_called()
         self.assertFalse((self.home / ".sbx").exists())
