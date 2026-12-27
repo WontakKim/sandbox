@@ -146,7 +146,7 @@ class ShareTests(unittest.TestCase):
         file.touch()
         self.assertNotEqual(self.capture(**settings), shares)
 
-    def test_selected_mounts_are_sorted_after_unchanged_builtin_grants(self):
+    def test_additional_mounts_keep_their_sources_and_identities_in_either_config_order(self):
         self.create_file(".ssh/known_hosts")
         self.create_file(".claude/CLAUDE.md")
         builtins = self.capture("claude", claude={"sessions": True})
@@ -156,16 +156,17 @@ class ShareTests(unittest.TestCase):
         (docs / "external").symlink_to(self.workspace)
         entries = [{"source": str(output), "target": "/mnt/out", "writable": True},
                    {"source": "~/docs", "target": "~/my docs"}]
-        expected = builtins.mounts + (
-            BindMount(str(docs), "/home/sandbox/my docs", "directory", writable=False),
-            BindMount(str(output), "/mnt/out", "directory", writable=True),
-        )
         shares = self.capture("claude", claude={"sessions": True}, share=entries)
-        self.assertEqual(shares.mounts, expected)
-        self.assertEqual(shares.mount_ids, builtins.mount_ids + tuple(
-            (path.stat().st_dev, path.stat().st_ino) for path in (docs, output)
-        ))
-        self.assertEqual(shares.additional_sources, ("~/docs", str(output)))
+        start = len(builtins.mounts)
+        self.assertEqual(shares.mounts[:start], builtins.mounts)
+        self.assertEqual(shares.mount_ids[:start], builtins.mount_ids)
+        grants = zip(shares.additional_sources, shares.mounts[start:], shares.mount_ids[start:], strict=True)
+        self.assertCountEqual(grants, [
+            ("~/docs", BindMount(str(docs), "/home/sandbox/my docs", "directory", writable=False),
+             (docs.stat().st_dev, docs.stat().st_ino)),
+            (str(output), BindMount(str(output), "/mnt/out", "directory", writable=True),
+             (output.stat().st_dev, output.stat().st_ino)),
+        ])
         self.assertEqual(self.capture("claude", claude={"sessions": True}, share=entries[::-1]), shares)
 
     def test_project_list_replaces_only_additional_shares_without_probing_overridden_sources(self):

@@ -222,9 +222,11 @@ class SandboxTests(unittest.TestCase):
 
     def session_actions(self, calls):
         inventory = ["list", "--all", "--format", "json"]
-        if any(call[0] == "start" for call in calls):
-            self.assertEqual([call[0] for call in calls if call[0] in ("list", "create", "start")],
-                             ["list", "create", "list", "start"])
+        previous = 0
+        for index, call in enumerate(calls):
+            if call[0] in ("create", "start"):
+                self.assertIn(inventory, calls[previous:index], f"missing inventory before {call[0]}")
+                previous = index + 1
         return [call for call in calls if call[0] not in ("image", "build") and call != inventory]
 
     def get_actions_after_status(self):

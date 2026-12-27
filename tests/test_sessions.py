@@ -1202,6 +1202,14 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(len(self.calls("create")), 2)
         self.assertEqual(len(self.calls("start")), 3)
 
+    def assert_share_prompt(self, prompt, source, resolved, target, kind, access, *, replaced=False):
+        self.assertEqual(prompt.count(target), 1, prompt)
+        line = next(line for line in prompt.splitlines() if target in line)
+        for detail in (json.dumps(source), json.dumps(str(resolved)), json.dumps(target), kind):
+            self.assertIn(detail, line)
+        self.assertEqual(set(re.findall(r"\bread-(?:only|write)\b", line)), {access}, line)
+        self.assertEqual("replac" in line.lower(), replaced, line)
+
     def test_configured_share_project_combines_escaped_paths_and_ports_without_private_values(self):
         source = self.configure_share_file()
         link = self.home / 'my "link"'
@@ -1219,10 +1227,9 @@ class SessionTests(unittest.TestCase):
             prompt = self.errors.getvalue()
             self.assertIn(str(self.workspace), prompt)
             self.assertIn(".sbx/config.yaml", prompt)
-            self.assertIn(json.dumps("~/" + link.name), prompt)
-            for path in (source, directory, "/mnt/index", "/home/sandbox/output"):
-                self.assertIn(json.dumps(str(path)), prompt)
-            for term in ("file", "read-only", "directory", "read-write", "guest", "Mac", "until the VM stops"):
+            self.assert_share_prompt(prompt, "~/" + link.name, source, "/mnt/index", "file", "read-only")
+            self.assert_share_prompt(prompt, "~/output", directory, "/home/sandbox/output", "directory", "read-write")
+            for term in ("guest", "Mac", "until the VM stops"):
                 self.assertIn(term, prompt)
             self.assertRegex(prompt, "(?i)modify|overwrite|delete")
             self.assertRegex(prompt, "(?i)read.*copy|copy.*read")
@@ -1232,7 +1239,9 @@ class SessionTests(unittest.TestCase):
             self.assertFalse(self.calls("create", "start", "network", "exec"))
             return "y\n"
 
-        self.assertEqual(self.launch_with_answers([approve], is_first_start=True), 0)
+        answer = Mock(side_effect=approve)
+        self.assertEqual(self.launch_with_answers([answer], is_first_start=True), 0)
+        answer.assert_called_once()
         create, = self.calls("create")
         self.assertIn(f"{source}:/mnt/index:ro", create)
         self.assertIn(f"type=bind,source={directory},target=/home/sandbox/output", create)
@@ -1318,14 +1327,21 @@ class SessionTests(unittest.TestCase):
         self.share_settings("share: [{source: ~/mac, target: /mnt/index}]")
         self.write_project_config("share: [{source: ~/index, target: /mnt/index}]")
 
-        def change(args):
-            if args[0] == "inspect" and len(self.calls("list")) == 2:
+        def on_stopped_inspect(args):
+            if args[0] == "inspect":
+                self.assertEqual(json.loads(self.disk().read_text())["status"]["state"], "stopped")
                 alias.unlink()
                 alias.symlink_to("other")
+                self.container.before = lambda args: None
 
-        self.container.before = change
+        def on_inventory(args):
+            if args[0] == "list" and self.calls("create") and self.calls("inspect"):
+                self.container.before = on_stopped_inspect
+
+        self.container.before = on_inventory
         with self.assertRaisesRegex(SystemExit, "share.*changed"):
             self.cli("-e", "-w", self.workspace)
+        self.assertTrue(alias.samefile(self.home / "other"))
         self.assertFalse(self.calls("start", "network", "exec"))
         self.assertEqual(len(self.calls("delete")), 1)
 
@@ -1501,7 +1517,7 @@ class SessionTests(unittest.TestCase):
         source = self.configure_share_file()
         (self.home / "alias").symlink_to(source)
         output = self.share_file("output/log")
-        self.share_file("notes")
+        notes = self.share_file("notes")
         self.container.writable_files.add("/mnt/log")
         self.container.mount_modes.update({"/mnt/log": b"8180", "/references": b"8180"})
         self.container.mountinfo += (b"53 47 0:30 /share/log /mnt/log rw - virtiofs virtiofs rw\n"
@@ -1520,11 +1536,12 @@ class SessionTests(unittest.TestCase):
 
         def approve():
             prompt = self.errors.getvalue()
-            for detail in ("~/alias", str(source), "~/output/log", str(output), "read-only", "read-write",
-                           "modify", "copy", "9000", "until the VM stops", ".sbx/config.yaml"):
+            self.assert_share_prompt(prompt, "~/alias", source, "/mnt/index", "file", "read-only", replaced=True)
+            self.assert_share_prompt(prompt, "~/output/log", output, "/mnt/log", "file", "read-write", replaced=True)
+            self.assert_share_prompt(prompt, "~/notes", notes, "/references", "file", "read-only")
+            for detail in ("modify", "copy", "9000", "until the VM stops", ".sbx/config.yaml"):
                 self.assertIn(detail, prompt)
-            for target in ("/mnt/index", "/mnt/log", "/references", "[y/N]"):
-                self.assertEqual(prompt.count(target), 1, prompt)
+            self.assertEqual(prompt.count("[y/N]"), 1, prompt)
             self.assertNotIn("private-marker", prompt)
             return "y\n"
 
@@ -1948,17 +1965,33 @@ class SessionTests(unittest.TestCase):
         self.container.set_image_layers(archive([("./mnt", tarfile.SYMTYPE, "/private-marker")], mode="w:gz"), archive([]))
         self.assert_unsafe_share_image()
 
-    def test_share_image_cannot_hide_an_implicit_directory_or_existing_file(self):
+    def test_share_image_cannot_hide_an_implicit_directory(self):
         self.grant_writable_file()
         self.container.set_image_layers(archive([]), archive([("mnt/index/private-marker", tarfile.REGTYPE, b"x")]))
         self.assert_unsafe_share_image()
 
-    def test_share_image_checks_the_pinned_manifest_and_all_layers(self):
+    def test_share_image_cannot_hide_an_empty_regular_file_at_the_target(self):
+        self.grant_writable_file()
+        self.container.set_image_layers(archive([("mnt", tarfile.DIRTYPE, "")]),
+                                        archive([("mnt/index", tarfile.REGTYPE, b"")]))
+        self.assert_unsafe_share_image()
+
+    def test_share_image_checks_the_pinned_manifest(self):
         self.grant_writable_file()
         saved = self.container.saved_image
         self.container.set_image_layers(archive([]), archive([]))
         self.container.saved_image = saved
         self.assert_unsafe_share_image()
+
+    def test_share_image_rejects_a_substituted_layer_under_its_original_digest(self):
+        self.grant_writable_file()
+        self.container.set_image_layers(archive([]), archive([("notes", tarfile.REGTYPE, b"first")]))
+        saved = self.container.saved_image
+        # A same-size payload change preserves both tar headers and the manifest.
+        self.container.saved_image = saved.replace(b"first", b"other")
+        self.assert_unsafe_share_image()
+        self.container.saved_image = saved
+        self.assertEqual(self.cli("-e", "-w", self.workspace), 0)
 
     def test_share_image_refuses_invalid_layer_even_after_valid_headers(self):
         self.grant_writable_file()
