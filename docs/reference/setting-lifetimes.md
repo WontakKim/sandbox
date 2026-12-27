@@ -62,9 +62,11 @@ Some settings are bound to a persistent disk when it is created, so changing the
 | Input | What can block a join or restart |
 | --- | --- |
 | [`trust_host_cas`](configuration.md#host-ca-trust) and eligible roots | Turning import on or off, changing the eligible root set, or failing to verify it. Enabled with no eligible roots counts as different from disabled. |
-| [`share`](configuration.md#additional-host-paths) | Adding or removing a mount, changing its source path, link chain, file or directory identity, guest target, or access mode. Reordering entries is fine. |
+| [`share`](configuration.md#additional-host-paths) | Adding or removing a mount, changing its source path, link chain, guest target, or access mode, or replacing a directory. Reordering entries is fine. A replaced file blocks joins and restarts while the VM runs. |
 | [`ssh.known_hosts`, `claude.*`, `codex.*`](configuration.md#ssh-and-tool-sharing) | Changing the set of mounts, replacing a shared source, or having a source fail safety checks. |
 | [`ssh.forward_agent`](configuration.md#ssh-and-tool-sharing) | Changing the forwarding setting, or having a replaced, missing, or inaccessible agent socket. |
+
+For a stopped VM, you can [reapprove a replaced `share` file](../how-tos/manage-disks.md#reapprove-a-replaced-file). The configured source spelling, parent directories, symbolic links, resolved Mac path, guest path, and access mode must stay the same. The file must still pass the ownership and permission checks. `sbx` remembers the new file for that disk only after it verifies the running VM and its mounts. Replacing it again, even with the original file, requires another review.
 
 **A matching disk doesn't grant access by itself.** To join, each additional mount needs a current Mac grant or your [explicit approval](configuration.md#project-share-approval) from this VM start. If you remove a Mac grant that covered the project request at startup, `sbx` refuses new joins. You can't change a running VM's mounts.
 

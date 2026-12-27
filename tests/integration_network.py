@@ -218,7 +218,6 @@ class NetworkIntegrationTests(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, clear=True, HOME=str(self.home), CFFIXED_USER_HOME=str(self.home),
                                      PATH=f"{tools}:/usr/bin:/bin", TMPDIR=str(root), NO_COLOR="1"))
         self.container = Path(container).resolve(strict=True)
-        self.prepare_tools(tools, Path(helper).resolve(strict=True))
         self.assertTrue(run(self.container, "--version").stdout.startswith("container CLI version 1.8.0 "))
         status = json.loads(run(self.container, "system", "status", "--format", "json").stdout)
         self.assertEqual(status["status"], "running", "start Apple Container before testing")
@@ -230,6 +229,7 @@ class NetworkIntegrationTests(unittest.TestCase):
             write_state(state, "image-ubuntu", record)
             self.generation = current_image(self.container, state, "ubuntu")
             self.assertIsNotNone(self.generation)
+        self.prepare_tools(tools, Path(helper).resolve(strict=True))
         self.config = self.home / ".sbx/config.yaml"
         self.config.touch(mode=0o600)
         self.config.write_text(DEFAULTS)
@@ -251,6 +251,12 @@ class NetworkIntegrationTests(unittest.TestCase):
         guard.write_text(f'''#!/bin/sh
 case "$1:$2" in
     system:status|image:inspect|image:list) ;;
+    image:save)
+        [ "$#" = 7 ] && [ "$3:$4:$5" = --platform:linux/arm64:--output ] &&
+        [ "$6" = "$TMPDIR/archive.tar" ] && [ "$7" = {shlex.quote(self.generation['stage'])} ] || exit 1 ;;
+    export:--output)
+        [ "$#" = 4 ] && [ "$3" = "$TMPDIR/archive.tar" ] &&
+        [ -n "$SBX_TEST_DISK" ] && [ "$4" = "$SBX_TEST_DISK" ] || exit 1 ;;
     list:*|inspect:*|create:*|start:*|exec:*|stop:*|delete:*) ;;
     *) exit 1 ;;
 esac
@@ -492,6 +498,59 @@ read -r && exit 37'''
         self.assertEqual(self.verify(1), original)
         first.command('[[ $# == 1 && $1 == first ]]')
         first.exit()
+        self.verify(0)
+
+    def test_additional_shares_and_file_replacement_on_retained_disk(self):
+        script = self.home / ".claude/statusline.sh"
+        script.parent.mkdir()
+        script.write_text(self.token)
+        output = self.home / "output"
+        output.mkdir()
+        project = self.workspace / ".sbx/config.yaml"
+        project.parent.mkdir()
+        project.write_text("share:\n  - ~/.claude/statusline.sh\n"
+                           "  - {source: ~/output, target: /mnt/output, writable: true}\n")
+        shares = capture_shares({"share": ["~/.claude/statusline.sh", {
+            "source": "~/output", "target": "/mnt/output", "writable": True,
+        }]}, ["bash"], self.workspace, use_config=True)
+        self.assertEqual(shares.mounts, (
+            BindMount(str(script), "/home/sandbox/.claude/statusline.sh", "file", writable=False),
+            BindMount(str(output), "/mnt/output", "directory", writable=True),
+        ))
+        self.expected_shares = persistent.share_record(shares)
+
+        first = Terminal(self)
+        prompt = first.expect(rb"\[y/N\]")
+        for detail in ("read-only", str(script), "read-write", str(output), "/mnt/output"):
+            self.assertIn(detail, prompt)
+        first.send("y")
+        first.shell()
+        original = self.verify(1)
+        first.command("cp ~/.claude/statusline.sh ~/saved")
+        first.command(f"{CHECK_READ_ONLY} ~/.claude/statusline.sh")
+        peer = Terminal(self).shell()
+        self.assertEqual(self.verify(2), original)
+        peer.command("cp ~/.claude/statusline.sh /mnt/output/result")
+        self.assertEqual((output / "result").read_text(), self.token)
+        peer.exit()
+        first.exit()
+        self.assertEqual(self.verify(0), original)
+
+        updated = self.home / "updated"
+        updated.write_text("replacement")
+        updated.replace(script)
+        with patch.dict(os.environ, SBX_TEST_DISK=self.disk):
+            resumed = Terminal(self)
+            prompt = resumed.expect(rb"\[y/N\]")
+            for detail in ("replac", str(script), self.disk):
+                self.assertIn(detail, prompt)
+            self.assertEqual(self.verify(0), original)
+            resumed.send("y")
+            resumed.shell()
+        self.assertNotEqual(self.verify(1), original)
+        resumed.command(f'test "$(< ~/saved)" = {self.token} && test "$(< ~/.claude/statusline.sh)" = replacement')
+        resumed.command(f"{CHECK_READ_ONLY} ~/.claude/statusline.sh")
+        resumed.exit()
         self.verify(0)
 
     def test_linked_known_hosts_on_retained_disk(self):

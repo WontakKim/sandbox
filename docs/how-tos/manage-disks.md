@@ -97,6 +97,14 @@ Use the `IMAGE` from `sbx ls` and the full original project path in place of `IM
 
 While the guest shell stays open, run `sbx ls` in a **different Mac terminal** and confirm that the original `ID` now shows `STATE` `running`.
 
+## Reapprove a replaced file
+
+An editor can save by replacing a file rather than changing it in place. If the file is a [regular file listed in `share`](../reference/setting-lifetimes.md#retained-disk) and only its identity changed, you can keep the guest disk. This doesn't apply to directories or built-in shares such as `ssh.known_hosts`.
+
+1. Check the new file on your Mac. The guest can copy its contents and, with `writable: true`, change your Mac data. If you don't trust it, don't approve it.
+2. Close all sessions normally. A replacement blocks joins and network restarts without ending existing sessions. Wait for `sbx ls` to show `stopped` and `0` sessions, then [reopen the same disk](#reopen-a-retained-disk).
+3. In your Mac terminal, check the disk ID, replaced files, resolved paths, guest targets, and access modes. The same prompt covers any extra project shares and ports. Press Enter to cancel or answer `y` to approve everything shown. If verification fails, check `sbx ls` and [resolve any uncertain session](recover-a-session.md) before retrying.
+
 ## Remove a stopped disk
 
 **Copy any guest files you need to another location while the disk is still accessible.** If a missing mount prevents launch, [export the stopped guest filesystem](#export-a-stopped-guest-filesystem) first. Removal permanently deletes the guest disk (your Mac project directory and local images are not deleted).
@@ -127,7 +135,7 @@ Rebuilding an image doesn't upgrade an existing disk, and stopping a VM alone do
 | --- | --- |
 | `update` | Keep the [recorded build](../explanations/image-generations.md) or test the newer build in a disposable VM with `-e`. |
 | `stale-trust` | Check that the recorded workspace still exists and hasn't been replaced. Review both config files, `sbx-builder`, and [host CA trust](../reference/configuration.md#host-ca-trust). The effective trust setting or host roots changed, or `sbx ls` couldn't verify them. |
-| `stale shares` | Check [additional paths and access modes](../reference/configuration.md#additional-host-paths), [built-in shares](../reference/configuration.md#ssh-and-tool-sharing), symbolic links, permissions, and the SSH agent socket. A different resolved path or a replacement file or directory at the original path can block reuse. |
+| `stale shares` | Check [additional paths and access modes](../reference/configuration.md#additional-host-paths), [built-in shares](../reference/configuration.md#ssh-and-tool-sharing), symbolic links, permissions, and the SSH agent socket. If only a `share` file was replaced, [review it on the stopped disk](#reapprove-a-replaced-file) before considering removal. |
 | Cannot verify share approval | Check your current Mac grants. A project can't join on the strength of a removed grant. Wait for all sessions to finish before approving a new run. |
 | `incompatible read-only paths` | Check the disk ID in `sbx ls`. The only read-only path under `/workspace` must be `/workspace/.sbx`. `sbx ls`, `sbx stop` (including [recovery](recover-a-session.md)), and `sbx rm` still work for verified disks. `sbx` never replaces or deletes the incompatible disk automatically. |
 | Network policy changed | Keep the disk. [Review the change in a terminal](../reference/setting-lifetimes.md#review-a-network-change) or wait for all sessions and background jobs to finish before reopening it. Restarting ends all sessions and background jobs. |
