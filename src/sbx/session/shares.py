@@ -1,5 +1,7 @@
 from contextlib import ExitStack, suppress
 from dataclasses import dataclass
+import fcntl
+from itertools import pairwise
 import json
 import os
 from pathlib import Path
@@ -9,12 +11,14 @@ import stat
 
 from ..diagnostics import write_diagnostic
 from ..image.definitions import FILE_NAME
-from ..runtime.container import BindMount, canonical_path
+from ..runtime.container import BindMount, canonical_path, validate_share_destination
 from ..settings import get_file_version, open_private_directory, validate_private_permissions
-from ..state import get_private_root, read_state, state_lock, write_state
+from ..state import get_entry_info, get_private_root, read_state, state_lock, write_state
 from ..terminal import escape_controls
 from .verification import contains_directory
 
+
+FileIdentity = tuple[int, int]
 
 MAX_SOURCE_LINKS = 40
 SOURCES = {
@@ -29,7 +33,51 @@ SOURCES = {
 }
 
 
-def validate_share_settings(defaults: dict) -> None:
+@dataclass(frozen=True)
+class ShareEntry:
+    source: str
+    destination: str
+    writable: bool
+
+    @property
+    def path(self) -> Path:
+        return Path.home() / self.source[2:] if self.source.startswith("~/") else Path(self.source)
+
+
+def parse_shares(entries: object) -> tuple[ShareEntry, ...]:
+    if not isinstance(entries, list):
+        raise ValueError("expected a list for share")
+    shares = []
+    for index, entry in enumerate(entries, 1):
+        if isinstance(entry, str):
+            entry = {"source": entry}
+        if not isinstance(entry, dict) or entry.keys() - {"source", "target", "writable"}:
+            raise ValueError(f"share {index}: expected a path or a mapping with only source, target and writable")
+        source = entry.get("source")
+        target = entry.get("target", source)
+        if not isinstance(source, str) or not isinstance(target, str):
+            raise ValueError(f"share {index}: expected a source path and an optional target path")
+        if (not source.startswith(("/", "~/")) or not source.isprintable() or source != source.rstrip()
+                or any(char in source for char in ":,=\\$*?[]")
+                or any(part in ("", ".", "..") for part in source.split("/")[1:])):
+            raise ValueError(f"share {index}: expected a literal source starting with / or ~/")
+        destination = "/home/sandbox" + target[1:] if target.startswith("~/") else target
+        try:
+            validate_share_destination(destination)
+        except ValueError as error:
+            raise ValueError(f"share {index}: invalid target: {error}") from None
+        writable = entry.get("writable", False)
+        if not isinstance(writable, bool):
+            raise ValueError(f"share {index}: expected a boolean for writable")
+        shares.append(ShareEntry(source, destination, writable))
+    for paths in ([entry.source for entry in shares], [entry.destination for entry in shares]):
+        ordered = sorted(path + "/" for path in paths)
+        if any(child.startswith(parent) for parent, child in pairwise(ordered)):
+            raise ValueError("share sources and targets must not repeat or nest")
+    return tuple(sorted(shares, key=lambda entry: entry.destination))
+
+
+def validate_share_settings(defaults: dict) -> tuple[ShareEntry, ...]:
     if not isinstance(defaults, dict):
         raise ValueError("expected a mapping for share settings")
     for section, sources in SOURCES.items():
@@ -49,6 +97,7 @@ def validate_share_settings(defaults: dict) -> None:
                     raise ValueError(f"expected unique skill names or ['*'] for {section}.skills")
             elif not isinstance(value, bool):
                 raise ValueError(f"expected a boolean for {section}.{key}")
+    return parse_shares(defaults.get("share", []))
 
 
 @dataclass(frozen=True)
@@ -56,8 +105,10 @@ class Shares:
     """Recapture before start or reuse: device/inode pairs identify the live bind roots, not their contents."""
 
     mounts: tuple[BindMount, ...] = ()
-    mount_ids: tuple[tuple[int, int], ...] = ()
+    mount_ids: tuple[FileIdentity, ...] = ()
     agent: tuple[str, int, int] | None = None
+    additional_sources: tuple[str, ...] = ()
+    additional_hops: tuple[tuple[FileIdentity, ...], ...] = ()
 
     @property
     def forward_agent(self) -> bool:
@@ -74,7 +125,7 @@ def _capture_agent(workspace: os.stat_result) -> tuple[str, int, int]:
         source = _get_source(Path(path), "socket", workspace)
         if not source:
             raise ValueError
-        _, info = source
+        info = source.info
         with socket.socket(socket.AF_UNIX) as client:
             client.settimeout(1)
             client.connect(path)
@@ -128,6 +179,19 @@ def _check_directory(
                     _check_transcript(directory, name, info, cwd)
 
 
+@dataclass(frozen=True)
+class ResolvedSource:
+    path: Path
+    info: os.stat_result
+    # Includes links and directories traversed before '..', not just ancestors of the final path.
+    hops: tuple[FileIdentity, ...]
+    parent_id: FileIdentity | None = None
+
+    @property
+    def identity(self) -> FileIdentity:
+        return self.info.st_dev, self.info.st_ino
+
+
 class _BrokenLink(ValueError):
     pass
 
@@ -135,10 +199,11 @@ class _BrokenLink(ValueError):
 def _get_source(
     path: Path, kind: str, workspace: os.stat_result, *,
     follow_links: bool = False, history: os.stat_result | None = None, marker_for: str | None = None,
-) -> tuple[Path, os.stat_result] | None:
+) -> ResolvedSource | None:
     if path.anchor != "/" or ".." in path.parts:
         raise ValueError("HOME must be an absolute directory without traversal")
     home = Path.home()
+    private = get_entry_info(get_private_root()) if kind == "share" else None
     name = escape_controls(path.name)
     link_root = None
     if marker_for is not None:
@@ -146,7 +211,9 @@ def _get_source(
         name = f"{escape_controls(marker_for)}/{name}"
         link_root = path.parent
     parent = Path("/")
+    parent_id = None
     links = 0
+    hops = []
     # Don't normalize away directories before '..': a writable hop can redirect the rest of the path.
     pending = [(part, False) for part in reversed(path.parts)]
     while pending:
@@ -162,6 +229,9 @@ def _get_source(
             return None
         except OSError as error:
             raise ValueError(f"cannot check {name}: {error.strerror}") from None
+        hops.append((info.st_dev, info.st_ino))
+        if private and os.path.samestat(private, info):
+            raise ValueError(f"{name} overlaps private state (~/.sbx)")
         if follow_links and stat.S_ISLNK(info.st_mode) and not home.is_relative_to(source):
             _check_link(name, info)
             links += 1
@@ -184,6 +254,7 @@ def _get_source(
         if not pending:
             break
         parent = source
+        parent_id = hops[-1]
         if not stat.S_ISDIR(info.st_mode):
             if in_target:
                 raise _BrokenLink(f"{name} has a broken symbolic link")
@@ -200,18 +271,62 @@ def _get_source(
     if kind == "socket":
         if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
             raise ValueError("invalid agent socket")
-        return source, info
+        return ResolvedSource(source, info, tuple(hops[:-1]), parent_id)
     validate_private_permissions(name, info)
     if not info.st_mode & stat.S_IRUSR:
         raise ValueError(f"cannot read {name}")
-    if kind in ("directory", "transcripts"):
+    if kind in ("directory", "transcripts") or (kind == "share" and stat.S_ISDIR(info.st_mode)):
         if not stat.S_ISDIR(info.st_mode) or not info.st_mode & stat.S_IXUSR:
             raise ValueError(f"{name} must be a searchable directory")
         if kind == "transcripts" and (not info.st_mode & stat.S_IWUSR or canonical_path(path) != path):
             raise ValueError("claude.sessions requires writable directories without aliases")
     elif not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
         raise ValueError(f"{name} must be a regular file without hard links")
-    return source, info
+    return ResolvedSource(source, info, tuple(hops[:-1]), parent_id)
+
+
+def resolve_share(
+    entry: ShareEntry, workspace: os.stat_result, *, history: os.stat_result | None = None,
+) -> tuple[BindMount, ResolvedSource]:
+    """Resolve one grant's root. Only capture_shares checks the tree and the other selected grants."""
+    resolved = _get_source(entry.path, "share", workspace, follow_links=not entry.writable, history=history)
+    if not resolved:
+        raise ValueError(f"share source for {entry.destination} does not exist")
+    source, info = resolved.path, resolved.info
+    if stat.S_ISDIR(info.st_mode) and contains_directory(info, Path.home()):
+        raise ValueError(f"share at {entry.destination} overlaps private state (~/.sbx)")
+    if entry.writable:
+        if not info.st_mode & stat.S_IWUSR or not os.access(source, os.W_OK):
+            raise ValueError(f"share source for {entry.destination} must be writable by you")
+        # On case-insensitive APFS even a regular file's leaf spelling can alias another name.
+        if hasattr(fcntl, "F_GETPATH"):
+            fd = os.open(source, os.O_NOFOLLOW | os.O_NONBLOCK)
+            try:
+                actual = fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024)).rstrip(b"\0")
+                if not os.path.samestat(info, os.fstat(fd)) or os.fsdecode(actual) != str(source):
+                    raise ValueError(f"writable share at {entry.destination} requires a canonical source")
+            finally:
+                os.close(fd)
+    kind = "directory" if stat.S_ISDIR(info.st_mode) else "file"
+    return BindMount(str(source), entry.destination, kind, writable=entry.writable), resolved
+
+
+def _check_source_conflicts(mounts: dict[BindMount, ResolvedSource]) -> None:
+    roots = {}
+    file_modes = {}
+    for mount, source in mounts.items():
+        # Container exports regular files through their parent directory.
+        if mount.kind == "file" and file_modes.setdefault(source.parent_id, mount.is_writable) != mount.is_writable:
+            raise ValueError("shared files in the same host directory must have the same access")
+        previous = roots.get(source.identity)
+        if previous and (mount.is_additional or previous.is_additional):
+            raise ValueError(f"share at {mount.destination} repeats an existing host source")
+        roots[source.identity] = mount
+    for mount, source in mounts.items():
+        for hop in source.hops:
+            parent = roots.get(hop)
+            if parent and parent != mount and (mount.is_additional or parent.is_additional):
+                raise ValueError(f"share sources for {mount.destination} and {parent.destination} overlap")
 
 
 def _read_only_mount(source: Path, relative: str, kind: str) -> BindMount:
@@ -223,7 +338,7 @@ def _read_only_mount(source: Path, relative: str, kind: str) -> BindMount:
 
 def _skill_mounts(
     home: Path, tool: str, options: dict, workspace: os.stat_result, history: os.stat_result | None,
-) -> dict[BindMount, os.stat_result]:
+) -> dict[BindMount, ResolvedSource]:
     selected = options.get("skills", ["*"])
     if not selected:
         return {}
@@ -232,10 +347,9 @@ def _skill_mounts(
     directory = home / root
     available = set()
     if resolved := _get_source(directory, "directory", workspace, follow_links=True, history=history):
-        directory, identity = resolved
         try:
-            with open_private_directory(directory) as skills:
-                if not os.path.samestat(identity, os.fstat(skills)):
+            with open_private_directory(resolved.path) as skills:
+                if not os.path.samestat(resolved.info, os.fstat(skills)):
                     raise ValueError
                 for name in os.listdir(skills):
                     if should_discover:
@@ -252,11 +366,10 @@ def _skill_mounts(
             raise ValueError(f"{tool}.skills requires ~/{root}/{name}/SKILL.md")
         try:
             skill = _get_source(directory / name, "directory", workspace, follow_links=True, history=history)
-            if not skill:
+            if not skill or skill.hops[:len(resolved.hops) + 1] != (*resolved.hops, resolved.identity):
                 raise ValueError(f"~/{root} changed during capture; retry")
-            source, info = skill
             marker = _get_source(
-                source / "SKILL.md", "file", workspace, follow_links=True, history=history, marker_for=name,
+                skill.path / "SKILL.md", "file", workspace, follow_links=True, history=history, marker_for=name,
             )
         except _BrokenLink as error:
             if not should_discover:
@@ -269,7 +382,7 @@ def _skill_mounts(
             continue
         if not re.fullmatch(FILE_NAME, name):
             raise ValueError(f"unsafe skill directory name under ~/{root}")
-        mounts[_read_only_mount(source, f"{root}/{name}", "directory")] = info
+        mounts[_read_only_mount(skill.path, f"{root}/{name}", "directory")] = skill
     if "skills" in options and not mounts:
         raise ValueError(f"{tool}.skills requires user skills in ~/{root}")
     return mounts
@@ -277,7 +390,7 @@ def _skill_mounts(
 
 def _select_mounts(
     defaults: dict, tool: str, identity: os.stat_result, history: os.stat_result | None,
-) -> dict[BindMount, os.stat_result]:
+) -> dict[BindMount, ResolvedSource]:
     home = Path.home()
     mounts = {}
     for section, sources in SOURCES.items():
@@ -292,8 +405,7 @@ def _select_mounts(
                 if key in options:
                     raise ValueError(f"{section}.{key} requires ~/{relative}")
                 continue
-            source, info = resolved
-            mounts[_read_only_mount(source, relative, kind)] = info
+            mounts[_read_only_mount(resolved.path, relative, kind)] = resolved
         if section != "ssh":
             mounts.update(_skill_mounts(home, tool, options, identity, history))
     return mounts
@@ -343,58 +455,78 @@ def _capture_transcripts(
     return mount, info
 
 
+def _recheck_sources(
+    mounts: dict[BindMount, ResolvedSource], additional: dict[str, ShareEntry], identity: os.stat_result,
+    history: os.stat_result | None, transcripts: Path | None = None,
+) -> None:
+    for mount, original in mounts.items():
+        if mount.kind == "transcripts":
+            resolved = _get_source(Path(mount.source), mount.kind, identity)
+        elif mount.is_additional:
+            _, resolved = resolve_share(additional[mount.destination], identity, history=history)
+        else:
+            logical = Path.home() / Path(mount.destination).relative_to("/home/sandbox")
+            resolved = _get_source(logical, mount.kind, identity, follow_links=True, history=history)
+        if (not resolved or resolved.path != original.path or resolved.identity != original.identity
+                or (additional and mount.kind != "transcripts" and resolved.hops != original.hops)):
+            raise ValueError(f"{mount.destination} changed during capture; retry")
+        if transcripts and mount.kind == "directory" and contains_directory(resolved.info, transcripts):
+            raise ValueError(f"{mount.destination} overlaps writable project history (claude.sessions)")
+        if mount.kind != "file" and get_file_version(resolved.info) != get_file_version(original.info):
+            raise ValueError(f"{mount.destination} changed during capture; retry")
+
+
 def capture_shares(defaults: dict, command: list[str], workspace: Path, *, use_config: bool) -> Shares:
     """Use the verified generation's command and the resolved workspace, not a requested image name."""
     if not use_config:
         return Shares()
-    validate_share_settings(defaults)
+    entries = validate_share_settings(defaults)
     if not os.environ.get("HOME"):
         raise ValueError("set HOME to an absolute directory to share host files")
+    if entries and workspace.resolve(strict=True) != workspace:
+        raise ValueError("additional shares require a resolved workspace path")
     identity = workspace.stat()
     tool = os.path.basename(command[0])
     transcripts = history = history_parent = None
     if tool == "claude" and defaults.get("claude", {}).get("sessions"):
         transcripts = _transcript_source(workspace)
         if existing := _get_source(transcripts, "transcripts", identity):
-            _, history = existing
+            history = existing.info
         # Reject a containing share before creating a missing project directory inside it.
         history_parent = next(parent for parent in transcripts.parents if os.path.lexists(parent))
     mounts = _select_mounts(defaults, tool, identity, history)
-    for mount, info in mounts.items():
+    additional = {entry.destination: entry for entry in entries}
+    selected = dict(resolve_share(entry, identity, history=history) for entry in entries)
+    sources = mounts | selected
+    if selected:
+        _check_source_conflicts(sources)
+    for mount, source in sources.items():
         if mount.kind != "directory":
             continue
+        info = source.info
         if contains_directory(info, workspace):
             raise ValueError(f"{mount.destination} overlaps the writable workspace")
         if history_parent and contains_directory(info, history_parent):
             raise ValueError(f"{mount.destination} overlaps writable project history (claude.sessions)")
         try:
-            _check_directory(mount.source, info, allow_links=True)
+            _check_directory(mount.source, info, allow_links=not mount.is_writable)
         except (OSError, ValueError, RecursionError):
             raise ValueError(
                 f"cannot verify {mount.destination}; check ownership, permissions, hard links, and special files"
             ) from None
     if transcripts:
+        if selected:
+            _recheck_sources(sources, additional, identity, history)
         mount, history = _capture_transcripts(workspace, identity, transcripts)
-        mounts[mount] = history
+        mounts[mount] = ResolvedSource(transcripts, history, ())
+    mounts.update(selected)
     agent = _capture_agent(identity) if defaults.get("ssh", {}).get("forward_agent") else None
-    mount_ids = []
-    for mount, original in mounts.items():
-        if mount.kind == "transcripts":
-            resolved = _get_source(Path(mount.source), mount.kind, identity)
-        else:
-            logical = Path.home() / Path(mount.destination).relative_to("/home/sandbox")
-            resolved = _get_source(logical, mount.kind, identity, follow_links=True, history=history)
-        if not resolved or str(resolved[0]) != mount.source:
-            raise ValueError(f"{mount.destination} changed during capture; retry")
-        _, info = resolved
-        if transcripts and mount.kind == "directory" and contains_directory(info, transcripts):
-            raise ValueError(f"{mount.destination} overlaps writable project history (claude.sessions)")
-        if not os.path.samestat(original, info) or (
-            mount.kind != "file" and get_file_version(info) != get_file_version(original)
-        ):
-            raise ValueError(f"{mount.destination} changed during capture; retry")
-        mount_ids.append((info.st_dev, info.st_ino))
-    return Shares(tuple(mounts), tuple(mount_ids), agent)
+    _recheck_sources(mounts, additional, identity, history, transcripts)
+    return Shares(
+        tuple(mounts), tuple(source.identity for source in mounts.values()), agent,
+        additional_sources=tuple(entry.source for entry in entries),
+        additional_hops=tuple(source.hops for source in selected.values()),
+    )
 
 
 def require_shares(defaults: dict, generation: dict, workspace: Path, *, use_config: bool) -> Shares:
