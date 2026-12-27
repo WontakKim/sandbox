@@ -1,3 +1,4 @@
+from dataclasses import replace
 import json
 from pathlib import Path
 import subprocess
@@ -5,8 +6,8 @@ import unittest
 from unittest.mock import patch
 
 from sbx.runtime.container import BindMount, Instance
-from sbx.session.persistent import fingerprint, make_instance, share_record
-from sbx.session.shares import Shares
+from sbx.session.persistent import make_instance, replaced_files, share_record
+from sbx.session.shares import ShareGrant, Shares
 from sbx.session.verification import verify_session_mounts
 from session_runtime import MOUNTINFO
 
@@ -57,30 +58,42 @@ class RuntimeSharesTests(unittest.TestCase):
         return create.args[0]
 
     def test_retained_mount_records_bind_sources_and_access_without_reopening_files(self):
-        known = BindMount("/missing/hosts", "/home/sandbox/.ssh/known_hosts", "file")
+        known = BindMount("/missing/.ssh/known_hosts", "/home/sandbox/.ssh/known_hosts", "file")
         history = BindMount("/missing/bucket", "/home/sandbox/.claude/projects/-workspace", "transcripts")
+        builtins = Shares((known, history), ((1, 2), (3, 4)))
         for access in (None, False, True):
-            mounts = (known, history)
-            identities = ((1, 2), (3, 4))
+            selected = builtins
             if access is not None:
-                mounts += (BindMount("/missing/data", "/home/sandbox/data", "file", writable=access),)
-                identities += ((5, 6),)
-            selected = Shares(mounts, identities, additional_sources=() if access is None else ("~/link",),
-                              additional_hops=() if access is None else (((7, 8), (9, 10)),))
+                data = BindMount("/missing/data", "/home/sandbox/data", "file", writable=access)
+                selected = Shares((*builtins.mounts, data), (*builtins.mount_ids, (5, 6)),
+                                  additional_sources=("~/data",), additional_hops=(((7, 8), (9, 10)),))
             with self.subTest(access=access):
-                record = share_record(selected)
-                instance = make_instance({"id": "vm", "generation": GENERATION, "project": {"workspace": "/project"},
-                                          "shares": record})
-                self.assertEqual(instance.mounts, mounts)
-                self.assertIs(record["forward_agent"], False)
-                self.assertEqual(record["identity"], fingerprint({"mounts": [(1, 2), (3, 4)], "agent": None}))
-                self.assertNotIn("writable", record["mounts"][0])
-                self.assertNotIn("writable", record["mounts"][1])
+                saved = {"id": "vm", "generation": GENERATION, "project": {"workspace": "/project"},
+                         "shares": share_record(selected)}
+                instance = make_instance(json.loads(json.dumps(saved)))
+                self.assertEqual(instance.mounts, selected.mounts)
+                self.assertFalse(instance.forward_agent)
+                self.assertFalse(instance.mounts[0].is_writable)
+                self.assertTrue(instance.mounts[1].is_writable)
                 if access is not None:
-                    self.assertIs(record["mounts"][2]["writable"], access)
-                    self.assertEqual(record["additional"], [
-                        {"source": "~/link", "identity": [5, 6], "hops": [[7, 8], [9, 10]]},
-                    ])
+                    self.assertIs(instance.mounts[2].is_writable, access)
+
+    def test_retained_grants_allow_only_an_additional_file_leaf_to_be_reapproved(self):
+        known = BindMount("/host/.ssh/known_hosts", "/home/sandbox/.ssh/known_hosts", "file")
+        data = BindMount("/host/data", "/mnt/data", "file", writable=False)
+        hops = ((1, 1), (1, 2), (1, 3))
+        selected = Shares((known, data), ((1, 4), (1, 5)), additional_sources=("~/link",), additional_hops=(hops,))
+        record = {"instance": {"id": "vm", "shares": share_record(selected)}}
+        self.assertEqual(replaced_files(record, selected), ())
+        changed = replace(selected, mount_ids=((1, 4), (1, 6)))
+        self.assertEqual(replaced_files(record, changed), (ShareGrant("~/link", data, (1, 6), hops),))
+        for stale in (
+            replace(selected, mount_ids=((1, 7), (1, 5))),
+            replace(selected, additional_sources=("/host/link",)),
+            replace(selected, additional_hops=(((1, 1), (1, 2), (1, 8)),)),
+        ):
+            with self.subTest(stale=stale), self.assertRaisesRegex(SystemExit, "stale shares"):
+                replaced_files(record, stale)
 
     def test_workspace_settings_use_read_only_path_inside_writable_mount(self):
         instance = Instance("vm", "token", Path("/project,readonly"), GENERATION)
@@ -211,7 +224,8 @@ class RuntimeSharesTests(unittest.TestCase):
         for target in (".claude/scripts", ".claude/statusline.sh", ".config/starship.toml", "Documents/output"):
             BindMount("/source", f"/home/sandbox/{target}", "file", writable=False)
         for target in ("/", "/mnt", "/mnt2/data", "/workspace", "/workspace/.sbx", "/tmp/foo", "/usr/bin",
-                       "/proc/self", "/var/host-services", "/home/sandbox", "/home/sandbox2/data", "/datasets-old"):
+                       "/proc/self", "/var/host-services", "/home/sandbox", "/home/sandbox2/data", "/datasets-old",
+                       "/datasets/child", "/references/child"):
             with self.subTest(target=target), self.assertRaises(ValueError):
                 BindMount("/source", target, "directory", writable=False)
 
