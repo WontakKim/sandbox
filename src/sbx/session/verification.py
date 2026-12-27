@@ -2,13 +2,14 @@ from collections.abc import Callable
 from contextlib import ExitStack, suppress
 import os
 from pathlib import Path
+import re
 import stat
 from typing import Never
 
 from ..host_cas import HostCAs
 from ..image.generations import verify_generation
 from ..image.trust import current_variant
-from ..runtime.container import WORKSPACE_SETTINGS, canonical_path
+from ..runtime.container import WORKSPACE_SETTINGS, BindMount, canonical_path
 from ..state import get_entry_info, get_private_root
 from .client import observe
 
@@ -74,17 +75,41 @@ def ensure_workspace_settings_directory(
         raise SystemExit(f"sbx: cannot prepare workspace .sbx directory: {error.strerror}") from None
 
 
-def verify_workspace_mount(container: Path, name: str) -> None:
+def _matches_live_mount(rows: list[list[bytes]], target: bytes, expected: bytes) -> bool:
+    matches = [row for row in rows if len(row) >= 5 and (row[4] == target or row[4].startswith(target + b"/"))]
+    if len(matches) != 1:
+        return False
+    row = matches[0]
+    if len(row) < 10 or row[4] != target or row[-4:-2] != [b"-", b"virtiofs"]:
+        return False
+    return [mode for mode in row[5].split(b",") if mode in (b"ro", b"rw")] == [expected]
+
+
+def verify_session_mounts(container: Path, name: str, mounts: tuple[BindMount, ...]) -> None:
     data = observe(container, name, 'exec /usr/bin/cat -- "$1"', ".sbx mount", "/proc/self/mountinfo")
     # Field 6 describes this mount; the shared virtiofs superblock can still be writable.
-    mounts = []
-    for line in data.splitlines():
-        fields = line.split()
-        if len(fields) >= 10 and fields[4] == WORKSPACE_SETTINGS.encode():
-            mounts.append(fields[5].split(b","))
-    if len(mounts) != 1 or b"ro" not in mounts[0] or b"rw" in mounts[0]:
+    rows = [line.split() for line in data.splitlines()]
+    settings = [row[5].split(b",") for row in rows if len(row) >= 10 and row[4] == WORKSPACE_SETTINGS.encode()]
+    if len(settings) != 1 or b"ro" not in settings[0] or b"rw" in settings[0]:
         raise SystemExit(f"sbx: cannot verify a read-only {WORKSPACE_SETTINGS} mount on {name}; "
                          "check the workspace directory and Apple Container version")
+    if not any(mount.is_additional for mount in mounts):
+        return
+    # Spaces are the only mountinfo-escaped bytes allowed in these destinations.
+    targets = {mount.destination.encode().replace(b" ", br"\040"): mount for mount in mounts}
+    allowed = targets.keys() | {b"/workspace", WORKSPACE_SETTINGS.encode()}
+    if any(len(row) >= 10 and row[-3] == b"virtiofs" and row[4] not in allowed for row in rows):
+        raise SystemExit(f"sbx: unexpected host mount on {name}")
+    for target, mount in targets.items():
+        if not mount.is_additional:
+            continue
+        expected = b"rw" if mount.is_writable else b"ro"
+        if not _matches_live_mount(rows, target, expected):
+            raise SystemExit(f"sbx: cannot verify {expected.decode()} mount at {mount.destination} on {name}")
+        mode = observe(container, name, 'exec /usr/bin/stat --printf=%f -- "$1"', "mount type", mount.destination)
+        check_type = stat.S_ISREG if mount.kind == "file" else stat.S_ISDIR
+        if not re.fullmatch(rb"[0-9a-f]{4}", mode) or not check_type(int(mode, 16)):
+            raise SystemExit(f"sbx: expected a {mount.kind} mount at {mount.destination} on {name}")
 
 
 def verify_created_generation(

@@ -28,7 +28,7 @@ from ..terminal import print_table
 from .client import ClientNotStarted, remove_receipt, run_guest, verify_started
 from .publish import report_conflicts, start_monitor
 from .shares import Shares, require_shares
-from .verification import verify_created_generation, verify_workspace_mount
+from .verification import verify_created_generation, verify_session_mounts
 
 
 FULL_ID = re.compile(r"sbx-p-(?P<short>[0-9a-f]{12})[0-9a-f]{20}")
@@ -374,7 +374,9 @@ def share_record(shares: Shares) -> dict:
     if not shares.mounts and not shares.forward_agent:
         return {}
     return {
-        "mounts": [asdict(mount) for mount in shares.mounts],
+        # Built-in grants must retain the exact schema used in existing disk fingerprints.
+        "mounts": [{key: value for key, value in asdict(mount).items() if value is not None}
+                   for mount in shares.mounts],
         "forward_agent": shares.forward_agent,
         "identity": fingerprint({"mounts": shares.mount_ids, "agent": shares.agent}),
     }
@@ -732,7 +734,7 @@ def launch(
                 raise stale_trust(instance)
             check_shares("running")
             check_gateway(state, instance["id"], ports)
-            verify_workspace_mount(container, instance["id"])
+            verify_session_mounts(container, instance["id"], shares.mounts)
             checked_workspace()
             check_gateway(state, instance["id"], ports)
             reports = resources.enter_context(ExitStack())

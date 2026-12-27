@@ -12,7 +12,7 @@ from ..runtime.process import prepare_guest_exec, read_terminal, run_interactive
 from ..state import state_lock
 from .publish import forward_ports
 from .shares import require_shares
-from .verification import verify_created_generation, verify_workspace_mount
+from .verification import verify_created_generation, verify_session_mounts
 
 
 def launch(
@@ -65,7 +65,7 @@ def launch(
             progress.operation("Network  gateway", "Starting", "Ready")
             helper = start_network(network, container, instance.name, policy=policy)
             check_admission("running")
-            verify_workspace_mount(container, instance.name)
+            verify_session_mounts(container, instance.name, shares.mounts)
             checked_workspace()
             if helper.poll() is not None:
                 raise SystemExit(f"sbx: network unavailable for {instance.name}")

@@ -5,10 +5,14 @@ import unittest
 from unittest.mock import patch
 
 from sbx.runtime.container import BindMount, Instance
+from sbx.session.persistent import fingerprint, make_instance, share_record
+from sbx.session.shares import Shares
+from sbx.session.verification import verify_session_mounts
+from session_runtime import MOUNTINFO
 
 
 CONTAINER = Path("/fake/container")
-GENERATION = {"stage": "sbx/ubuntu:test", "identity": {"index": "sha256:" + "a" * 64}}
+GENERATION = {"stage": "sbx/ubuntu:test", "identity": {"index": "sha256:" + "a" * 64, "command": ["/bin/bash"]}}
 WORKSPACE = {"type": {"virtiofs": {}}, "source": "/project,readonly", "destination": "/workspace", "options": []}
 HOSTS = {"type": {"virtiofs": {}}, "source": "/private/test data/known_hosts",
          "destination": "/home/sandbox/.ssh/known_hosts", "options": ["ro"]}
@@ -51,6 +55,24 @@ class RuntimeSharesTests(unittest.TestCase):
         self.assertEqual(create.kwargs["cwd"], Path("/project,readonly"))
         self.assertEqual(inspect.args[0], [CONTAINER, "inspect", "vm"])
         return create.args[0]
+
+    def test_retained_mount_records_preserve_builtin_layout_and_distinguish_explicit_access(self):
+        known = {"source": "/missing/hosts", "destination": "/home/sandbox/.ssh/known_hosts", "kind": "file"}
+        history = {"source": "/missing/bucket", "destination": "/home/sandbox/.claude/projects/-workspace",
+                   "kind": "transcripts"}
+        for access in (None, False, True):
+            mounts = [known, history]
+            identities = [(1, 2), (3, 4)]
+            if access is not None:
+                mounts.append({"source": "/missing/data", "destination": "/home/sandbox/data", "kind": "file",
+                               "writable": access})
+                identities.append((5, 6))
+            record = {"mounts": mounts, "forward_agent": False,
+                      "identity": fingerprint({"mounts": identities, "agent": None})}
+            with self.subTest(access=access):
+                instance = make_instance({"id": "vm", "generation": GENERATION, "project": {"workspace": "/project"},
+                                          "shares": record})
+                self.assertEqual(share_record(Shares(instance.mounts, tuple(identities))), record)
 
     def test_workspace_settings_use_read_only_path_inside_writable_mount(self):
         instance = Instance("vm", "token", Path("/project,readonly"), GENERATION)
@@ -100,7 +122,38 @@ class RuntimeSharesTests(unittest.TestCase):
             "type=bind,source=/skill,target=/home/sandbox/.claude/skills/example,readonly",
         ])
 
-    def test_only_the_explicit_transcript_bucket_can_be_writable(self):
+    def test_additional_file_and_directory_modes_match_create_and_inspect(self):
+        instance = Instance("vm", "token", Path("/project,readonly"), GENERATION, mounts=(
+            BindMount("/out", "/home/sandbox/output", "directory", writable=True),
+            BindMount("/cache/index", "/home/sandbox/index", "file", writable=True),
+            BindMount("/docs", "/home/sandbox/docs", "directory", writable=False),
+            BindMount("/scripts/status", "/home/sandbox/.claude/statusline.sh", "file", writable=False),
+        ))
+        entries = [
+            {"type": {"virtiofs": {}}, "source": "/cache/index", "destination": "/home/sandbox/index", "options": []},
+            {"type": {"virtiofs": {}}, "source": "/scripts/status", "destination": "/home/sandbox/.claude/statusline.sh",
+             "options": ["ro"]},
+            WORKSPACE,
+            {"type": {"virtiofs": {}}, "source": "/out", "destination": "/home/sandbox/output", "options": []},
+            {"type": {"virtiofs": {}}, "source": "/docs", "destination": "/home/sandbox/docs", "options": ["ro"]},
+        ]
+        args = self.create(instance, inspection(entries))
+        self.assertEqual([args[i + 1] for i, flag in enumerate(args) if flag == "--volume"], [
+            "/cache/index:/home/sandbox/index", "/scripts/status:/home/sandbox/.claude/statusline.sh:ro",
+        ])
+        self.assertEqual([args[i + 1] for i, flag in enumerate(args) if flag == "--mount"], [
+            "type=bind,source=.,target=/workspace", "type=bind,source=/out,target=/home/sandbox/output",
+            "type=bind,source=/docs,target=/home/sandbox/docs,readonly",
+        ])
+        self.run_command.side_effect = None
+        for index in (0, 1, 3, 4):
+            drift = entries.copy()
+            drift[index] = entries[index] | {"options": [] if entries[index]["options"] else ["ro"]}
+            self.run_command.return_value = inspected(inspection(drift))
+            with self.subTest(index=index), self.assertRaisesRegex(SystemExit, "cannot verify"):
+                instance.inspect(CONTAINER, for_launch=True)
+
+    def test_only_the_explicit_transcript_bucket_can_be_writable_among_builtins(self):
         bucket = "/home/sandbox/.claude/projects/-workspace"
         instance = Instance("vm", "token", Path("/project,readonly"), GENERATION, mounts=(
             BindMount("/bucket", bucket, "transcripts"),
@@ -111,6 +164,14 @@ class RuntimeSharesTests(unittest.TestCase):
             "type=bind,source=.,target=/workspace",
             "type=bind,source=/bucket,target=/home/sandbox/.claude/projects/-workspace",
         ])
+
+    def test_additional_access_requires_a_boolean_and_cannot_override_history(self):
+        for access in (0, 1, "false", "rw", []):
+            with self.subTest(access=access), self.assertRaises(ValueError):
+                BindMount("/source", "/home/sandbox/data", "file", writable=access)
+        for access in (False, True):
+            with self.subTest(access=access), self.assertRaises(ValueError):
+                BindMount("/bucket", "/home/sandbox/.claude/projects/-workspace", "transcripts", writable=access)
 
     def test_rejects_other_writable_destinations_and_unknown_kinds(self):
         for destination, kind in [
@@ -132,6 +193,44 @@ class RuntimeSharesTests(unittest.TestCase):
                 with self.subTest(destination=path, kind=kind), self.assertRaises(ValueError):
                     BindMount("/source", path, kind)
 
+    def test_only_explicit_additional_grants_can_use_selected_non_home_destinations(self):
+        for target in ("/datasets", "/references", "/mnt/my data", "/mnt/name/reports/one"):
+            with self.subTest(target=target):
+                for access in (False, True):
+                    BindMount("/source", target, "directory", writable=access)
+                with self.assertRaises(ValueError):
+                    BindMount("/source", target, "directory")
+        for target in (".claude/scripts", ".claude/statusline.sh", ".config/starship.toml", "Documents/output"):
+            BindMount("/source", f"/home/sandbox/{target}", "file", writable=False)
+        for target in ("/", "/mnt", "/mnt2/data", "/workspace", "/workspace/.sbx", "/tmp/foo", "/usr/bin",
+                       "/proc/self", "/var/host-services", "/home/sandbox", "/home/sandbox2/data", "/datasets-old"):
+            with self.subTest(target=target), self.assertRaises(ValueError):
+                BindMount("/source", target, "directory", writable=False)
+
+    def test_additional_destinations_require_literal_unambiguous_paths(self):
+        for suffix in ("", ".", "..", "/name", "a/../name", "a/./name", "a/", "name ", "bad\x00name", "bad\nname",
+                       "name:rw", "name,readonly", "name=x", "*.txt", "?", "[abc]", "$HOME", "${var}", r"a\b"):
+            with self.subTest(suffix=suffix), self.assertRaises(ValueError):
+                BindMount("/source", f"/mnt/{suffix}", "file", writable=False)
+
+    def test_additional_grants_cannot_cover_managed_files_profiles_or_credentials(self):
+        for target in (".config/nvim", ".config/custom-agent", ".claude/hooks", ".codex/scripts", ".pi/agent/skills",
+                       ".private", "bin-backup", ".claude/skills-backup", ".config/gh-extra"):
+            BindMount("/source", f"/home/sandbox/{target}", "directory", writable=True)
+        for target in (
+            ".sbx/state", ".ssh", ".ssh/known_hosts", ".ssh/id_ed25519", ".agents", ".agents/skills/custom",
+            ".claude", ".claude/CLAUDE.md", ".claude/settings.json", ".claude/rules/x", ".claude/agents",
+            ".claude/skills", ".claude/projects/-workspace", ".claude/projects/other", ".claude/.credentials.json",
+            ".codex", ".codex/AGENTS.md", ".codex/auth.json", ".codex/sessions", ".config", ".config/gh/hosts.yml",
+            ".gitconfig", ".git-credentials", ".gnupg", ".aws/credentials", ".netrc", ".bashrc", ".profile",
+            ".bash_profile", ".bash_login", ".bash_logout", "bin/tool", ".local", ".local/bin", ".local/lib/module",
+            ".claude.json", ".claude/settings.local.json", ".codex/history.jsonl", ".config/git/config", ".npmrc",
+            ".config/gcloud", ".kube/config", ".docker/config.json", ".config/environment.d", ".cargo/bin/tool",
+        ):
+            for access in (False, True):
+                with self.subTest(target=target, access=access), self.assertRaises(ValueError):
+                    BindMount("/source", f"/home/sandbox/{target}", "directory", writable=access)
+
     def test_read_only_grants_cannot_target_whole_parent_trees(self):
         BindMount("/skill", "/home/sandbox/.agents/skills/example", "directory")
         for directory in [".ssh", ".codex", ".claude", ".agents", ".claude/skills", ".agents/skills", ".claude/projects"]:
@@ -139,13 +238,17 @@ class RuntimeSharesTests(unittest.TestCase):
                 BindMount("/source", f"/home/sandbox/{directory}", "directory")
 
     def test_disallows_unmanaged_or_overlapping_mounts(self):
-        parent = BindMount("/skill", "/home/sandbox/.claude/skills/demo", "directory")
-        child = BindMount("/other", "/home/sandbox/.claude/skills/demo/SKILL.md", "file")
-        for mounts in [(parent, parent), (child, parent), (parent, child)]:
-            with self.subTest(mounts=mounts), self.assertRaises(ValueError):
-                Instance("vm", "token", Path("/project"), GENERATION, mounts=mounts)
-        with self.assertRaises(ValueError):
-            Instance("vm", "token", Path("/project"), None, mounts=(parent,))
+        for parent, child in (
+            (BindMount("/skill", "/home/sandbox/.claude/skills/demo", "directory"),
+             BindMount("/other", "/home/sandbox/.claude/skills/demo/SKILL.md", "file")),
+            (BindMount("/host", "/mnt/data", "directory", writable=False),
+             BindMount("/other", "/mnt/data/index", "file", writable=True)),
+        ):
+            for mounts in ((parent, parent), (child, parent), (parent, child)):
+                with self.subTest(mounts=mounts), self.assertRaises(ValueError):
+                    Instance("vm", "token", Path("/project"), GENERATION, mounts=mounts)
+            with self.subTest(unmanaged=parent), self.assertRaises(ValueError):
+                Instance("vm", "token", Path("/project"), None, mounts=(parent,))
         self.run_command.assert_not_called()
 
     def test_grants_cannot_change_after_admission(self):
@@ -170,6 +273,99 @@ class RuntimeSharesTests(unittest.TestCase):
             self.run_command.return_value = inspected(inspection(mounts))
             with self.subTest(mounts=mounts), self.assertRaisesRegex(SystemExit, "cannot verify"):
                 instance.inspect(CONTAINER)
+
+    def test_launch_rejects_shadows_of_the_image_command_and_runtime_search_paths(self):
+        for executable, variable, target in (
+            ("/mnt/tools/agent", "PATH=/usr/bin", "/mnt/tools"),
+            ("/mnt/agent", "PATH=/usr/bin", "/mnt/agent"),
+            ("agent", "PATH=/usr/bin:/mnt/tools/bin", "/mnt/tools"),
+            ("agent", "PATH=/mnt/tools/:/bin", "/mnt/tools/agent"),
+            ("agent", "PATH=/mnt/tools:/bin", "/mnt/tools"),
+            ("agent", "LD_LIBRARY_PATH=/usr/lib:/mnt/lib", "/mnt/lib"),
+            ("agent", "LD_PRELOAD=/mnt/lib/override.so", "/mnt/lib"),
+            ("agent", "LD_PRELOAD=/lib/first.so /mnt/lib/override.so", "/mnt/lib"),
+            ("agent", "LD_LIBRARY_PATH=/lib;/mnt/other/../lib", "/mnt/lib"),
+            ("agent", "PYTHONPATH=/mnt/lib", "/mnt/lib"),
+            ("agent", "NODE_PATH=/mnt/lib", "/mnt/lib"),
+        ):
+            generation = GENERATION | {"identity": GENERATION["identity"] | {"command": [executable]}}
+            for destination in (target, "/mnt/tools-backup"):
+                mount = BindMount("/host", destination, "file", writable=False)
+                instance = Instance("vm", "token", Path("/project,readonly"), generation, mounts=(mount,))
+                row = inspection([mount.configuration(), WORKSPACE])
+                env = ["HOME=/home/sandbox", variable]
+                if not variable.startswith("PATH="):
+                    env.append("PATH=/bin")
+                row["configuration"]["initProcess"]["environment"] = env
+                self.run_command.return_value = inspected(row)
+                with self.subTest(executable=executable, variable=variable, destination=destination):
+                    self.assertEqual(instance.inspect(CONTAINER), "stopped")
+                    if destination == target:
+                        with self.assertRaises(SystemExit):
+                            instance.inspect(CONTAINER, for_launch=True)
+                    else:
+                        self.assertEqual(instance.inspect(CONTAINER, for_launch=True), "stopped")
+
+    def observe_mounts(self, evidence, *modes):
+        # stat %f is the raw Linux mode in hex; do not infer it from the intended mount.
+        self.run_command.side_effect = [
+            subprocess.CompletedProcess([], 0, MOUNTINFO + evidence, b""),
+            *(subprocess.CompletedProcess([], int(mode is None), mode, b"") for mode in modes),
+        ]
+
+    def test_additional_live_mount_requires_exact_target_and_unambiguous_field_six_mode(self):
+        line = b"52 47 0:29 /share /mnt/data ro,relatime shared:2 - virtiofs virtiofs rw\n"
+        for access, options in ((False, b"ro"), (True, b"rw")):
+            mount = BindMount("/source", "/mnt/data", "directory", writable=access)
+            expected = line.replace(b"ro,", options + b",")
+            wrong = b"rw" if options == b"ro" else b"ro"
+            for evidence in (
+                b"", expected.replace(b"/mnt/data", b"/mnt/data-old"), expected * 2,
+                expected.replace(b"virtiofs", b"tmpfs"), expected.replace(b" - ", b" "),
+                expected.replace(options + b",", b"ro,rw,"), expected.replace(options + b",", b""),
+                expected.replace(options + b",", wrong + b",").replace(b"fs rw", b"fs " + options),
+                expected + expected.replace(b"/mnt/data", b"/mnt/data/child"),
+            ):
+                with self.subTest(access=access, evidence=evidence), self.assertRaisesRegex(SystemExit, "mount"):
+                    self.observe_mounts(evidence, b"41ed")
+                    verify_session_mounts(CONTAINER, "vm", (mount,))
+            with self.subTest(access=access, evidence=expected):
+                self.observe_mounts(expected, b"41ed")
+                verify_session_mounts(CONTAINER, "vm", (mount,))
+
+    def test_live_additional_mounts_distinguish_builtin_shares_from_unapproved_virtiofs(self):
+        mounts = (BindMount("/hosts", "/home/sandbox/.ssh/known_hosts", "file"),
+                  BindMount("/data", "/references", "directory", writable=False))
+        entries = (b"52 47 0:29 /share/hosts /home/sandbox/.ssh/known_hosts ro - virtiofs virtiofs rw\n"
+                   b"53 47 0:29 /other /references ro - virtiofs virtiofs rw\n")
+        self.observe_mounts(entries, b"41ed")
+        verify_session_mounts(CONTAINER, "vm", mounts)
+        self.observe_mounts(entries + b"54 47 0:29 /data /mnt/unapproved rw - virtiofs virtiofs rw\n", b"41ed")
+        with self.assertRaisesRegex(SystemExit, "mount"):
+            verify_session_mounts(CONTAINER, "vm", mounts)
+
+    def test_live_mount_paths_match_linux_escaping_and_utf8_exactly(self):
+        mount = BindMount("/host", "/mnt/report 'α';true", "file", writable=False)
+        line = "52 47 0:29 /share/file /mnt/report\\040'α';true ro,relatime - virtiofs virtiofs rw\n".encode()
+        self.observe_mounts(line, b"81a4")
+        verify_session_mounts(CONTAINER, "vm", (mount,))
+        probe = self.run_command.call_args.args[0]
+        self.assertEqual(probe[-1], mount.destination)
+        self.assertNotIn(mount.destination, " ".join(map(str, probe[:-1])))
+        self.assertNotIn(mount.source, " ".join(map(str, probe)))
+
+    def test_every_live_mount_requires_the_expected_guest_type_without_following_links(self):
+        mounts = (BindMount("/source", "/mnt/data", "directory", writable=True),
+                  BindMount("/other", "/mnt/index", "file", writable=False))
+        data = (b"52 47 0:29 /share /mnt/data rw,relatime - virtiofs virtiofs rw\n"
+                b"53 47 0:29 /share/index /mnt/index ro,relatime - virtiofs virtiofs rw\n")
+        self.observe_mounts(data, b"41ed", b"8180")
+        verify_session_mounts(CONTAINER, "vm", mounts)
+        for directory, file in ((b"81a4", b"81a4"), (b"41ed", b"41ed"), (b"41ed", b"a1ff"), (b"a1ff", b"81a4"),
+                                (b"41ed", b""), (b"41ed", b"junk"), (b"41ed", b"81a4\n41ed"), (b"41ed", None)):
+            self.observe_mounts(data, directory, file)
+            with self.subTest(directory=directory, file=file), self.assertRaises(SystemExit):
+                verify_session_mounts(CONTAINER, "vm", mounts)
 
     def test_agent_requires_an_explicit_managed_grant(self):
         for generation, flag in [(None, True), (GENERATION, 1), (GENERATION, "false")]:
