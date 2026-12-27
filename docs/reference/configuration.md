@@ -95,7 +95,9 @@ Use a new path below `/mnt` or `/home/sandbox`, or exactly `/datasets` or `/refe
 
 At each VM start, including `-e` and restarts, review the requested files and directories alongside [project ports](#project-port-requests) in your Mac terminal. Check the resolved Mac source, file type, guest path, and access before answering `y`. Pressing Enter cancels. If approval is required, both standard input and standard error must be terminals.
 
-A project request needs no prompt if a Mac entry grants the same verified file or directory at the same guest path with equal or greater access. A read-only Mac entry never authorizes writes. A different target requires approval even for the same file. Approval lasts only until this VM stops. Check [disk and join restrictions](setting-lifetimes.md#retained-disk) before changing shares.
+A Mac entry covers a project request for the same verified file or directory at the same guest path with equal or greater access. A read-only Mac entry never authorizes writes. A different target requires approval even for the same file. Project approval lasts only until this VM stops.
+
+Even with a Mac grant, replacing a `share` file at the same path requires [explicit approval when reopening the disk](../how-tos/manage-disks.md#reapprove-a-replaced-file). Check [disk and join restrictions](setting-lifetimes.md#retained-disk) before changing shares.
 
 ## SSH and tool sharing
 

@@ -165,6 +165,8 @@ def _run() -> int:
                 "their instructions and skills, plus rules and agents for Claude, when present.\n"
                 "In YAML, share: [~/notes] mounts a Mac file or directory read-only.\n"
                 "With writable: true, guest edits change your Mac files even with -e.\n"
+                "If you replace a file listed in share at the same path, stop the VM\n"
+                "and reopen its disk to review and approve the file in a Mac terminal.\n"
                 "Use --no-config to skip both files, extra mounts, home directory shares,\n"
                 "Git defaults and host trust, not the writable checkout.\n\n"
                 "Network settings apply to every session until the VM stops. Omitted fields\n"

@@ -177,18 +177,24 @@ def trust_mode(instance: dict) -> str:
     return "host" if instance["trust"] is not None else "off"
 
 
-def project_access(workspace: Path, grants: dict[str, list[int]], shares: tuple[ShareGrant, ...]) -> str:
-    if not grants and not shares:
-        return ""
-    prompt = f"Project access requests from .sbx/config.yaml in {json.dumps(str(workspace))}:\n"
-    for grant in shares:
+def project_access(
+    workspace: Path, grants: dict[str, list[int]], shares: tuple[ShareGrant, ...],
+    *, replacements: tuple[ShareGrant, ...] = (),
+) -> str:
+    def describe(grant: ShareGrant) -> str:
         mount = grant.mount
         mode = "read-write" if mount.is_writable else "read-only"
-        prompt += (f"Mac {mount.kind} ({mode}): {json.dumps(grant.source)} resolves to {json.dumps(mount.source)}"
-                   f" -> guest {json.dumps(mount.destination)}\n")
-    if shares:
+        label = "Replaced Mac" if grant in replacements else "Mac"
+        return (f"{label} {mount.kind} ({mode}): {json.dumps(grant.source)} resolves to {json.dumps(mount.source)}"
+                f" -> guest {json.dumps(mount.destination)}\n")
+
+    prompt = "".join(describe(grant) for grant in replacements if grant not in shares)
+    if grants or shares:
+        prompt += f"Project access requests from .sbx/config.yaml in {json.dumps(str(workspace))}:\n"
+        prompt += "".join(map(describe, shares))
+    if shares or replacements:
         prompt += "Guest processes can read and copy shared data.\n"
-        if any(grant.mount.is_writable for grant in shares):
+        if any(grant.mount.is_writable for grant in shares + replacements):
             prompt += "They can also modify or delete data on your Mac through read-write shares.\n"
     if ports := grants.get("forward"):
         prompt += (f"Forward TCP {', '.join(map(str, ports))}: any local Mac client can reach guest services "
@@ -209,10 +215,14 @@ def read_confirmation(prompt: str) -> str:
         raise SystemExit("sbx: cannot confirm; retry in a terminal") from None
 
 
-def confirm_project_start(access: str) -> None:
+def confirm_project_start(access: str, *, replacing: bool = False) -> None:
     if not is_terminal_stream(sys.stdin) or not is_terminal_stream(sys.stderr):
+        if replacing:
+            raise SystemExit("sbx: replacement files require approval in a terminal")
         raise SystemExit("sbx: project access requests require approval in a terminal")
-    prompt = access + "Allow this access until the VM stops? [y/N] "
+    question = ("Accept the replacement files for this disk and allow this access until the VM stops?"
+                if replacing else "Allow this access until the VM stops?")
+    prompt = access + question + " [y/N] "
     if read_confirmation(prompt).lower() not in ("y\n", "yes\n"):
         raise SystemExit("sbx: cancelled")
 
@@ -400,6 +410,23 @@ def share_record(shares: Shares) -> dict:
     return record
 
 
+def replaced_files(record: dict, shares: Shares) -> tuple[ShareGrant, ...]:
+    instance = record["instance"]
+    original = instance.get("shares", {})
+    current = share_record(shares)
+    accepted = record.get("accepted_files", {})
+    replacements = []
+    # Only a file's leaf identity can differ from the immutable container label.
+    for grant, saved, observed in zip(shares.additional, original.get("additional", ()), current.get("additional", ())):
+        if grant.mount.kind == "file":
+            if observed["identity"] != accepted.get(grant.mount.destination, saved["identity"]):
+                replacements.append(grant)
+            observed["identity"] = saved["identity"]
+    if current != original:
+        raise SystemExit(f"sbx: stale shares on {instance['id']}; review host shares and recreate the sandbox")
+    return tuple(replacements)
+
+
 def share_approvals(run_id: str, grants: tuple[ShareGrant, ...]) -> dict[str, str]:
     return {grant.mount.destination: fingerprint({"run": run_id, "grant": asdict(grant)}) for grant in grants}
 
@@ -428,7 +455,7 @@ def transition(container: Path, state: int, key: str, record: dict, action: str)
 
 
 def complete_transition(
-    container: Path, state: int, key: str, record: dict, *, agent_socket: str | None = None,
+    container: Path, state: int, key: str, record: dict, *, agent_socket: str | None = None, replacing: bool = False,
 ) -> None:
     instance = record["instance"]
     action = record["intent"]["operation"]
@@ -441,6 +468,8 @@ def complete_transition(
     if inspect(container, instance) != expected:
         raise SystemExit(f"sbx: cannot confirm {action} for {instance['id']}")
     if action == "start":
+        if replacing and read_project(state, key) != record:
+            raise SystemExit(f"sbx: sandbox changed during start: {instance['id']}")
         # Consent belongs to one execution, even if the same disk returns to zero sessions.
         record["run_id"] = record["intent"]["id"]
     if action == "stop":
@@ -653,14 +682,27 @@ def launch(
                 instance["base"] = base
             record = {"instance": instance, "sessions": []}
 
+        replacements = ()
+        if not is_new and instance.get("shares", {}).get("additional"):
+            selected = checked_shares(instance["generation"])
+            checked_workspace()
+            replacements = replaced_files(record, selected)
+            if replacements:
+                if is_running:
+                    raise SystemExit(f"sbx: stale shares on {instance['id']}; a shared file was replaced. "
+                                     "Close all sessions to stop the VM, then reopen it to review the replacement.")
+                access = (f"Mac files were replaced. sbx will keep guest disk {instance['id']} and remember the "
+                          "new files after verification.\n")
+                access += project_access(workspace, request.project_grants(), grants, replacements=replacements)
+
         def check_shares(expected: str | None = None) -> Shares:
             if expected and inspect(container, instance, for_launch=True) != expected:
                 raise SystemExit(f"sbx: expected a {expected} container {instance['id']}")
             current = checked_shares(instance["generation"])
             if expected is None or current.additional_sources:
                 checked_workspace()
-            if share_record(current) != instance.get("shares", {}):
-                raise SystemExit(f"sbx: stale shares on {instance['id']}; review host shares and recreate the sandbox")
+            if replaced_files(record, current) != replacements:
+                raise SystemExit("sbx: host shares changed during admission; retry")
             if is_running and grants:
                 approvals = record.get("share_approvals")
                 required = share_approvals(record["run_id"], grants)
@@ -668,6 +710,14 @@ def launch(
                     raise SystemExit(f"sbx: cannot verify share approval for {instance['id']}; "
                                      "review Mac grants or close all sessions and retry")
             return current
+
+        def check_admission(expected: str) -> None:
+            if replacements and not has_current_host_cas(host_cas):
+                raise stale_trust(instance)
+            if check_shares(expected) != shares:
+                raise SystemExit("sbx: host shares changed during admission; retry")
+            if replacements and read_project(state, key) != record:
+                raise SystemExit(f"sbx: sandbox changed during admission: {instance['id']}")
 
         has_network_change = is_running and request.snapshot(snapshot) != snapshot
 
@@ -700,7 +750,7 @@ def launch(
             if grants:
                 check_shares("stopped")
             locks.close()
-            confirm_project_start(access)
+            confirm_project_start(access, replacing=bool(replacements))
             checked_workspace()
             state = locks.enter_context(state_lock(key))
             if read_project(state, key) != record:
@@ -758,16 +808,16 @@ def launch(
                 progress.operation(sandbox, "Starting", "Started")
                 with admit_mounts(container, make_instance(instance), shares, action="start"):
                     checked_workspace()
-                    if check_shares("stopped") != shares:
-                        raise SystemExit("sbx: host shares changed during admission; retry")
+                    check_admission("stopped")
                     record["sessions"].append(nonce)
                     # The policy belongs to this gateway, not the retained disk's ownership labels.
                     record.pop("network_policy", None)
                     record["network"] = snapshot
                     begin(state, key, record, "start")
-                    if grants:
+                    if grants and not replacements:
                         record["share_approvals"] = share_approvals(record["intent"]["id"], grants)
-                    complete_transition(container, state, key, record, agent_socket=shares.agent_socket)
+                    complete_transition(container, state, key, record, agent_socket=shares.agent_socket,
+                                        replacing=bool(replacements))
         except (OSError, SystemExit):
             if is_restart:
                 write_diagnostic(f"sbx: previous sessions ended, but restart of {instance['id']} was not confirmed; "
@@ -803,6 +853,16 @@ def launch(
                 reports.callback(os.close, lease)
                 check_private_file(lease)
                 reports.enter_context(report_conflicts(lease, ports))
+            if replacements:
+                check_admission("running")
+                check_gateway(state, instance["id"], ports)
+                # Admit the replacement and its per-run permissions in the same project record.
+                record.setdefault("accepted_files", {}).update(
+                    (grant.mount.destination, list(grant.identity)) for grant in replacements
+                )
+                if grants:
+                    record["share_approvals"] = share_approvals(record["run_id"], grants)
+                save_project(state, key, record)
         except (SystemExit, OSError):
             progress.has_failed = True
             locks.close()
