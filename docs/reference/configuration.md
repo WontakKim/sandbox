@@ -2,7 +2,9 @@
 
 Set Mac defaults in `~/.sbx/config.yaml` and override them in the selected workspace's `.sbx/config.yaml`. Both files are optional and accept the **same keys and values**. The built-in defaults below allow some [host access](../explanations/host-access.md) even without either file.
 
-**Trust the workspace and review its file before each launch, including joins and `-e`.** Without separate approval, contributors can select an image, import exported Mac variables, forward your SSH agent, share Claude settings and writable project history, change host CA trust, or loosen [outbound restrictions](#outbound-network-rules). Mac defaults aren't limits. The Mac terminal prompt covers only additional project [shares](#additional-host-paths) and [ports](#project-port-requests). Check [when changes take effect](setting-lifetimes.md) for a running VM.
+**Trust the workspace and review its file before each launch, including joins and `-e`.** Without separate approval, contributors can select an image, import exported Mac variables, forward your SSH agent, share Claude settings and writable project history, change host CA trust, or loosen [outbound restrictions](#outbound-network-rules). Mac defaults aren't limits. Check [when changes take effect](setting-lifetimes.md) for a running VM.
+
+In your Mac terminal, `sbx` asks you to approve additional project [shares](#additional-host-paths) and [ports](#project-port-requests) for one VM run. If you replace a file listed individually in `share` at the same path, the prompt also asks you to [reapprove it when you reopen the disk](../how-tos/manage-disks.md#reapprove-a-replaced-file), even with a Mac grant. `sbx` remembers the replacement for that disk only after it verifies the running VM and its mounts.
 
 | Key | Default if omitted |
 | --- | --- |

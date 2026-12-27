@@ -423,7 +423,9 @@ def replaced_files(record: dict, shares: Shares) -> tuple[ShareGrant, ...]:
                 replacements.append(grant)
             observed["identity"] = saved["identity"]
     if current != original:
-        raise SystemExit(f"sbx: stale shares on {instance['id']}; review host shares and recreate the sandbox")
+        raise SystemExit(f"sbx: stale shares on {instance['id']}; review the original host shares. "
+                         "If you still trust them, restore them and retry. "
+                         "Back up guest files before replacing the disk.")
     return tuple(replacements)
 
 
