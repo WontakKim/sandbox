@@ -73,13 +73,9 @@ class Sbx < Formula
 
     cd "src/builder" do
       system "swift", "build", *std_swift_args, "--force-resolved-versions"
-      libexec.install ".build/release/sbx-builder"
-      if build.head? || version > "0.5.0"
-        libexec.install ".build/release/sbx-runtime"
-        bin.install_symlink libexec/"sbx-runtime"
-      end
+      libexec.install ".build/release/sbx-builder", ".build/release/sbx-runtime"
     end
-    bin.install_symlink libexec/"sbx-network", libexec/"sbx-builder"
+    bin.install_symlink libexec/"sbx-network", libexec/"sbx-builder", libexec/"sbx-runtime"
   end
 
   test do
@@ -108,9 +104,7 @@ class Sbx < Formula
 
     assert_match "usage: sbx-network", shell_output("#{bin}/sbx-network 2>&1", 1)
     assert_match "expected a private builder invocation", shell_output("#{bin}/sbx-builder 2>&1", 1)
-    if build.head? || version > "0.5.0"
-      assert_match "expected a private runtime invocation", shell_output("#{bin}/sbx-runtime 2>&1", 1)
-    end
+    assert_match "expected a private runtime invocation", shell_output("#{bin}/sbx-runtime 2>&1", 1)
     guest = (bin/"sbx-network").realpath.dirname/"sbx-network-guest"
     assert_predicate guest, :executable?
     refute_path_exists bin/"sbx-network-guest"
