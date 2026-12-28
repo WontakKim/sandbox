@@ -108,6 +108,14 @@ private let startup = ImageConfig(user: "sandbox", env: ["HOME=/home/sandbox", "
     #expect(throws: (any Error).self) { try verify([snapshot]) }
     try realized.setContainerRootFs(fs: block)
     #expect(try verify([snapshot]) == "running")
+    for mismatch in [
+        Run(id: run.id, token: String(repeating: "a", count: 64), project: run.project),
+        Run(id: run.id, token: run.token, project: String(repeating: "b", count: 64)),
+    ] {
+        try mismatch.validate()
+        let expected = Owner(generation: generation, run: mismatch)
+        #expect(throws: RuntimeError.self) { try verify([snapshot], as: expected) }
+    }
     var foreign = snapshot
     foreign.status = .stopped
     foreign.configuration.labels = [:]
