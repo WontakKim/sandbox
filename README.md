@@ -86,7 +86,7 @@ Before launching, review [what the guest can access](docs/explanations/host-acce
 
 **Launch only projects you trust. Review `.sbx/config.yaml` in the selected workspace before each launch, including joins and `-e`.** It accepts the [same settings](docs/reference/configuration.md#defaults-and-precedence) as `~/.sbx/config.yaml` and can override them without separate approval. Contributors can choose the image, import exported Mac variables, forward your SSH agent, share Claude settings and writable history, change host CA trust, or loosen [outbound restrictions](docs/reference/configuration.md#outbound-network-rules).
 
-Only the selected workspace's top-level `.sbx` gets read-only protection. Nested copies and `.git` remain writable. [Additional project ports](docs/reference/configuration.md#project-port-requests) still require approval in a Mac terminal each time the VM starts. Press Enter at `[y/N]` to cancel.
+Only the selected workspace's top-level `.sbx` gets read-only protection. Nested copies and `.git` remain writable. Additional project [host paths](docs/reference/configuration.md#additional-host-paths) (`share`) and [ports](docs/reference/configuration.md#project-port-requests) beyond your Mac grants require approval in a Mac terminal each time the VM starts. Writable shares let the guest change your Mac files even with `-e`. Press Enter at `[y/N]` to cancel.
 
 1. **On the Mac**, open an Ubuntu shell. The first launch may start Container services, install a kernel, and build images; [session network rules](docs/reference/configuration.md#outbound-network-rules) don't restrict image builds.
 
@@ -119,7 +119,7 @@ sbx [OPTIONS] [IMAGE] [-- ARGS...]
 
 Both launch modes use `IMAGE` first, then [`default_image`](docs/reference/configuration.md#defaults-and-precedence) in the selected workspace, then your Mac default, then managed Ubuntu. `sbx` doesn't search parent directories or the Git root. If a packaged image isn't built yet, `sbx` can build it on first use. [Custom images](docs/how-tos/build-an-image.md) must be built explicitly. `sbx build IMAGE` ignores workspace settings.
 
-**`--no-config` skips both files, including configured network restrictions and port lists**, as well as files shared from your Mac home directory, Git defaults, and host CA trust. Explicit `-f` and `-r` flags and [built-in network exclusions](docs/reference/configuration.md#built-in-exclusions) still apply, and neither `--no-config` nor `-e` makes the workspace read-only.
+**`--no-config` skips both files, including configured network restrictions and port lists**, as well as built-in and additional host shares, Git defaults, and host CA trust. Explicit `-f` and `-r` flags and [built-in network exclusions](docs/reference/configuration.md#built-in-exclusions) still apply, and neither `--no-config` nor `-e` makes the workspace read-only.
 
 | Command | Result |
 | --- | --- |

@@ -11,6 +11,7 @@ import select
 import socket
 import subprocess
 import sys
+import tarfile
 import tempfile
 import termios
 import threading
@@ -27,7 +28,7 @@ import sbx
 from sbx.session import persistent
 from fixtures import CA, OTHER_CA
 from image_fixture import image
-from session_runtime import MOUNTINFO, Container, spawn
+from session_runtime import MOUNTINFO, Container, archive, spawn
 from test_launch import redirect_descriptor
 
 
@@ -965,6 +966,12 @@ class SessionTests(unittest.TestCase):
             self.assertIn(phrase, help_text)
         self.assertRegex(help_text, r"(?<!~/)\.sbx/config\.yaml")
         self.assertRegex(help_text, r"(?i)loosen outbound .*without separate approval")
+        self.assertRegex(help_text, r"\bshare:.*read-only.*writable: true")
+        self.assertRegex(help_text, r"(?i)share:.*replac.*file.*stop.*reopen.*approv")
+        replacement_help = [sentence for sentence in help_text.lower().split(".")
+                            if "replac" in sentence and "file" in sentence]
+        self.assertIn("persistent", " ".join(replacement_help))
+        self.assertRegex(help_text, r"(?i)project.*shares.*approval.*each VM start")
         self.assertIn("/workspace/.sbx", help_text)
         self.assertNotIn("guest can edit this file", help_text)
         self.assertRegex(help_text, r"(?i)workspace.*override.*Mac defaults")
@@ -1115,6 +1122,1232 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(self.cli("-e", "codex", "-w", self.workspace), 0)
         self.assert_share_flags(self.calls("create")[0])
 
+    def configure_share_file(self):
+        source = self.share_file("index")
+        self.container.set_image_layers(archive([]), archive([]))
+        self.container.exported_disk = archive([("mnt", tarfile.DIRTYPE, ""), ("mnt/index", tarfile.REGTYPE, b"")])
+        self.container.mount_modes["/mnt/index"] = b"8180"
+        self.container.mountinfo = MOUNTINFO + b"52 47 0:29 /share/index /mnt/index ro,relatime - virtiofs virtiofs rw\n"
+        return source
+
+    def test_configured_share_yaml_inherits_replaces_and_clears_only_additional_mounts(self):
+        source = self.configure_share_file()
+        known = self.share_file(".ssh/known_hosts")
+        entry = "{source: ~/index, target: /mnt/index}"
+        host = self.share_settings(f"share: [{entry}]")
+        self.write_project_config("env: []")
+        self.assertEqual(self.cli("-e", "-w", self.workspace), 0)
+        for volume in (f"{source}:/mnt/index:ro", f"{known}:/home/sandbox/.ssh/known_hosts:ro"):
+            self.assertIn(volume, self.calls("create")[-1])
+        host.write_text(f"share: [~/missing, {entry}]")
+        self.write_project_config(f"share: [{entry}]")
+        self.assertEqual(self.cli("-w", self.workspace), 0)
+        self.assertIn(f"{source}:/mnt/index:ro", self.calls("create")[-1])
+        self.write_project_config("share: []")
+        self.container.mountinfo = MOUNTINFO
+        self.assertEqual(self.cli("-e", "-w", self.workspace), 0)
+        self.assert_share_flags(self.calls("create")[-1], files=[".ssh/known_hosts"])
+
+    def test_configured_share_yaml_shorthand_matches_expanded_mac_grant_on_ubuntu(self):
+        source = self.share_file(".claude/statusline.sh")
+        destination = "/home/sandbox/.claude/statusline.sh"
+        self.container.set_image_layers(archive([]), archive([]))
+        self.container.mount_modes[destination] = b"81c0"
+        self.container.mountinfo += f"52 47 0:29 /share/script {destination} ro - virtiofs virtiofs rw\n".encode()
+        self.share_settings(f"share: [{{source: {source}, target: {destination}}}]")
+        self.write_project_config("share: [~/.claude/statusline.sh]")
+        self.assertEqual(self.cli("-e", "ubuntu", "-w", self.workspace), 0)
+        self.assertIn(f"{source}:{destination}:ro", self.calls("create")[-1])
+
+    def test_configured_share_yaml_validates_both_files_but_builds_and_bare_launch_skip_sources(self):
+        host = self.share_settings("share: [~/missing]")
+        self.write_project_config("share: [relative]")
+        with patch("os.stat", wraps=os.stat) as lookup:
+            self.assertEqual(self.cli("build", "ubuntu"), 0)
+        self.assertFalse(any(str(call.args[0]) in ("missing", str(self.home / "missing"))
+                             for call in lookup.call_args_list if call.args))
+        self.assertFalse(self.calls("create", "start"))
+        self.assertNotIn("missing", str(self.calls("build")))
+        for mac, project, diagnostic in (
+            ("[~/missing]", "[relative]", ".sbx/config.yaml"),
+            ("[{source: ~/x, writable: 1}]", "[]", "~/.sbx/config.yaml"),
+        ):
+            host.write_text(f"share: {mac}")
+            self.write_project_config(f"share: {project}")
+            with self.assertRaises(SystemExit):
+                self.cli("-w", self.workspace)
+            self.assertIn(diagnostic, self.errors.getvalue())
+            self.assertIn("share 1", self.errors.getvalue())
+        with self.assertRaises(SystemExit):
+            self.cli("build", "ubuntu")
+        self.write_project_config("share: null")
+        for mode in ((), ("-e",)):
+            self.assertEqual(self.cli(*mode, "--no-config", "-w", self.workspace), 0)
+            self.assert_share_flags(self.calls("create")[-1])
+
+    def test_configured_share_project_requires_approval_for_each_start(self):
+        self.configure_share_file()
+        self.write_project_config("share: [{source: ~/index, target: /mnt/index}]")
+        for mode in (("-e",), (), ()):
+            for input_tty, error_tty in ((True, False), (False, True)):
+                answer = io.StringIO("yes\n")
+                answer.isatty = lambda: input_tty
+                with patch("sys.stdin", answer), self.assertRaisesRegex(SystemExit, "project.*terminal"):
+                    self.cli(*mode, "-w", self.workspace, is_terminal=error_tty)
+                self.assertEqual(answer.tell(), 0)
+            before = self.calls("create", "start", "network", "exec")
+            for answer in ("", "\n", "n\n", "y"):
+                with self.assertRaisesRegex(SystemExit, "cancelled"):
+                    self.launch_with_answers([answer], *mode, is_first_start=True)
+                self.assertIn("[y/N]", self.errors.getvalue())
+            self.assertEqual(self.calls("create", "start", "network", "exec"), before)
+            self.assertEqual(self.launch_with_answers(["yes\n"], *mode, is_first_start=True), 0)
+        self.assertEqual(len(self.calls("create")), 2)
+        self.assertEqual(len(self.calls("start")), 3)
+
+    def assert_share_prompt(self, prompt, source, resolved, target, kind, access, *, replaced=False):
+        self.assertEqual(prompt.count(target), 1, prompt)
+        line = next(line for line in prompt.splitlines() if target in line)
+        for detail in (json.dumps(source), json.dumps(str(resolved)), json.dumps(target), kind):
+            self.assertIn(detail, line)
+        self.assertEqual(set(re.findall(r"\bread-(?:only|write)\b", line)), {access}, line)
+        self.assertEqual("replac" in line.lower(), replaced, line)
+
+    def test_configured_share_project_combines_escaped_paths_and_ports_without_private_values(self):
+        source = self.configure_share_file()
+        link = self.home / 'my "link"'
+        link.symlink_to(source)
+        directory = self.share_file("output/data").parent
+        self.container.mountinfo += b"53 47 0:30 /share /home/sandbox/output rw - virtiofs virtiofs rw\n"
+        self.container.mount_modes["/home/sandbox/output"] = b"41ed"
+        self.container.on_guest = lambda *args: 0
+        self.write_project_config(
+            'share:\n  - source: ~/' + link.name + '\n    target: /mnt/index\n'
+            '  - source: ~/output\n    writable: true\nnetwork: {reverse: [9000]}\nenv: [MODE=private-marker]'
+        )
+
+        def approve():
+            prompt = self.errors.getvalue()
+            self.assertIn(str(self.workspace), prompt)
+            self.assertIn(".sbx/config.yaml", prompt)
+            self.assert_share_prompt(prompt, "~/" + link.name, source, "/mnt/index", "file", "read-only")
+            self.assert_share_prompt(prompt, "~/output", directory, "/home/sandbox/output", "directory", "read-write")
+            for term in ("guest", "Mac", "until the VM stops"):
+                self.assertIn(term, prompt)
+            self.assertRegex(prompt, "(?i)modify|overwrite|delete")
+            self.assertRegex(prompt, "(?i)read.*copy|copy.*read")
+            self.assertRegex(prompt, "(?i)reverse.*9000.*127.0.0.1")
+            self.assertEqual(prompt.count("[y/N]"), 1)
+            self.assertNotIn("private-marker", prompt)
+            self.assertFalse(self.calls("create", "start", "network", "exec"))
+            return "y\n"
+
+        answer = Mock(side_effect=approve)
+        self.assertEqual(self.launch_with_answers([answer], is_first_start=True), 0)
+        answer.assert_called_once()
+        create, = self.calls("create")
+        self.assertIn(f"{source}:/mnt/index:ro", create)
+        self.assertIn(f"type=bind,source={directory},target=/home/sandbox/output", create)
+
+    def test_configured_share_project_mac_approval_compares_verified_root_target_and_access(self):
+        source = self.configure_share_file()
+        (self.home / "alias").symlink_to(source)
+        self.share_file("other")
+        self.write_project_config("share: [{source: ~/alias, target: /mnt/index}]")
+        for mac in ("{source: ~/index, target: /mnt/index, writable: true}", "{source: ~/index, target: /mnt/index}"):
+            self.share_settings(f"share: [{mac}]")
+            self.assertEqual(self.cli("-e", "-w", self.workspace), 0)
+            self.assertIn(f"{source}:/mnt/index:ro", self.calls("create")[-1])
+        for mac in ("{source: ~/other, target: /mnt/index}", "{source: ~/index, target: /mnt/other}",
+                    "{source: ~/missing, target: /mnt/index}"):
+            self.share_settings(f"share: [{mac}]")
+            with self.subTest(mac=mac), self.assertRaisesRegex(SystemExit, "cancelled"):
+                self.launch_with_answers(["\n"], "-e", is_first_start=True)
+        self.share_settings("share: [{source: ~/index, target: /mnt/index}]")
+        self.write_project_config("share: [{source: ~/index, target: /mnt/index, writable: true}]")
+        self.container.writable_files.add("/mnt/index")
+        self.container.mountinfo = self.container.mountinfo.replace(b"/mnt/index ro", b"/mnt/index rw")
+        with self.assertRaisesRegex(SystemExit, "cancelled"):
+            self.launch_with_answers(["\n"], is_first_start=True)
+        self.assertIn("read-write", self.errors.getvalue())
+        self.assertEqual(len(self.calls("create")), 2)
+        self.assertEqual(self.launch_with_answers(["y\n"], is_first_start=True), 0)
+        self.assertIn(f"{source}:/mnt/index", self.calls("create")[-1])
+
+    def test_configured_share_confirmation_pins_source_and_link_routes(self):
+        source = self.configure_share_file()
+        selected = self.home / "selected"
+        selected.symlink_to(source)
+        self.write_project_config("share: [{source: ~/selected, target: /mnt/index}]")
+        for mode in (("-e",), ()):
+            for path in (source, selected):
+                def approve():
+                    path.rename(self.home / "old")
+                    if path == source:
+                        path.touch()
+                    else:
+                        path.symlink_to(source)
+                    return "yes\n"
+
+                with self.subTest(mode=mode, path=path), self.assertRaisesRegex(SystemExit, "share.*changed"):
+                    self.launch_with_answers([approve], *mode, is_first_start=True)
+                (self.home / "old").replace(path)
+                self.assertFalse(self.calls("create", "start", "network", "exec"))
+
+    def test_configured_share_mac_authority_rechecked_during_prompt_and_admission(self):
+        source = self.configure_share_file()
+        alias = self.home / "mac"
+        alias.symlink_to(source)
+        self.share_file("other")
+        self.share_settings("share: [{source: ~/mac, target: /mnt/index}]")
+        self.write_project_config("share: [{source: ~/index, target: /mnt/index}]\nnetwork: {reverse: [9000]}")
+        for mode in (("-e",), ()):
+            for phase in ("confirm", "list", "mountinfo"):
+                def change(args):
+                    if args[0] == phase or phase == "mountinfo" and args[-1] == "/proc/self/mountinfo":
+                        alias.rename(self.home / "previous")
+                        alias.symlink_to(source if phase == "confirm" else "other")
+
+                def approve():
+                    self.assertNotIn("/mnt/index", self.errors.getvalue())
+                    change(["confirm"])
+                    return "yes\n"
+
+                self.container.before = change
+                with self.subTest(mode=mode, phase=phase), self.assertRaisesRegex(SystemExit, "share.*changed"):
+                    self.launch_with_answers([approve], *mode, is_first_start=True)
+                (self.home / "previous").replace(alias)
+                self.assertFalse([call for call in self.calls("exec") if call[1] == "-it"])
+                self.assertEqual(len(self.calls("start")), len(self.calls("stop", "delete")))
+                self.assert_no_leases()
+        self.assertEqual(len(self.calls("create")), 2)
+
+    def test_configured_share_disposable_rechecks_mac_authority_after_final_stopped_inspect(self):
+        source = self.configure_share_file()
+        alias = self.home / "mac"
+        alias.symlink_to(source)
+        self.share_file("other")
+        self.share_settings("share: [{source: ~/mac, target: /mnt/index}]")
+        self.write_project_config("share: [{source: ~/index, target: /mnt/index}]")
+
+        def on_stopped_inspect(args):
+            if args[0] == "inspect":
+                self.assertEqual(json.loads(self.disk().read_text())["status"]["state"], "stopped")
+                alias.unlink()
+                alias.symlink_to("other")
+                self.container.before = lambda args: None
+
+        def on_inventory(args):
+            if args[0] == "list" and self.calls("create") and self.calls("inspect"):
+                self.container.before = on_stopped_inspect
+
+        self.container.before = on_inventory
+        with self.assertRaisesRegex(SystemExit, "share.*changed"):
+            self.cli("-e", "-w", self.workspace)
+        self.assertTrue(alias.samefile(self.home / "other"))
+        self.assertFalse(self.calls("start", "network", "exec"))
+        self.assertEqual(len(self.calls("delete")), 1)
+
+    def test_configured_share_mac_approval_cannot_depend_on_a_writable_peer_workspace(self):
+        source = self.configure_share_file()
+        links = self.home / "links"
+        links.mkdir()
+        (links / "mac").symlink_to(source)
+        self.share_settings("share: [{source: ~/links/mac, target: /mnt/index}]")
+        self.write_project_config("share: [{source: ~/index, target: /mnt/index}]")
+
+        def shared():
+            return self.cli("-w", self.workspace)
+
+        def workspace():
+            return self.cli("--no-config", "-w", links)
+
+        self.launch_with_peer(workspace, shared)
+        self.launch_with_peer(shared, workspace)
+
+    def test_configured_share_join_checks_new_mac_link_routes_against_live_peers(self):
+        source = self.configure_share_file()
+        links = self.home / "links"
+        links.mkdir()
+        (links / "mac").symlink_to(source)
+        (self.home / "safe").symlink_to(source)
+        config = "share: [{source: ~/index, target: /mnt/index}]"
+        host = self.share_settings(config)
+        self.write_project_config(config)
+
+        def join(*args):
+            self.container.on_guest = None
+            host.write_text(config.replace("~/index", "~/links/mac"))
+            state = self.home / ".sbx/state"
+            original = {path: path.read_bytes() for path in state.glob("*.json")}
+            before = self.calls("create", "start", "exec", "stop", "delete")
+            with self.assertRaisesRegex(SystemExit, "overlap"):
+                self.cli("-w", self.workspace)
+            self.assertEqual({path: path.read_bytes() for path in state.glob("*.json")}, original)
+            self.assertEqual(self.calls("create", "start", "exec", "stop", "delete"), before)
+            host.write_text(config.replace("~/index", "~/safe"))
+            self.assertEqual(self.cli("-w", self.workspace), 0)
+            return 0
+
+        def start_peer(*args):
+            self.container.on_guest = join
+            return self.cli("--no-config", "-w", links)
+
+        self.container.on_guest = start_peer
+        self.assertEqual(self.cli("-w", self.workspace), 0)
+        self.assertEqual(len(self.container.guest_commands), 3)
+        self.assert_no_leases()
+
+    def test_configured_share_mac_approval_cannot_cross_another_writable_source(self):
+        self.configure_share_file()
+        (self.home / "out").mkdir()
+        (self.home / "mac").symlink_to("out/../index")
+        self.container.mount_modes["/datasets"] = b"41ed"
+        self.container.mountinfo += b"53 47 0:30 /share /datasets rw - virtiofs virtiofs rw\n"
+        folder = "{source: ~/out, target: /datasets, writable: true}"
+        self.share_settings(f"share: [{{source: ~/mac, target: /mnt/index}}, {folder}]")
+        self.write_project_config(f"share: [{{source: ~/index, target: /mnt/index}}, {folder}]")
+        with self.assertRaisesRegex(SystemExit, "overlap"):
+            self.cli("-w", self.workspace)
+        self.assertFalse(self.calls("create", "start", "exec"))
+
+    def test_configured_share_disk_preserves_verified_route_and_layout_but_ignores_order(self):
+        source = self.configure_share_file()
+        alias = self.home / "alias"
+        alias.symlink_to(source)
+        folder = self.home / "data"
+        folder.mkdir()
+        self.container.mountinfo += b"53 47 0:30 /share /datasets ro - virtiofs virtiofs rw\n"
+        self.container.mount_modes["/datasets"] = b"41ed"
+        self.container.exported_disk = archive([
+            ("mnt", tarfile.DIRTYPE, ""), ("mnt/index", tarfile.REGTYPE, b""), ("datasets", tarfile.DIRTYPE, ""),
+        ])
+        file = "{source: ~/alias, target: /mnt/index}"
+        directory = "{source: ~/data, target: /datasets}"
+        config = self.share_settings(f"share: [{file}, {directory}]")
+        self.assertEqual(self.cli("-w", self.workspace), 0)
+        name = self.calls("start")[0][1]
+        config.write_text(f"share: [{directory}, {file}]")
+        self.assertEqual(self.cli("-w", self.workspace), 0)
+        self.assertEqual(self.calls("start"), [["start", name]] * 2)
+        before = self.calls("create", "start", "exec", "stop", "delete")
+        for entry, other in (
+            (file.replace("alias", "index"), directory), (file.replace("/mnt/index", "/mnt/new"), directory),
+            (file, directory.replace("}", ", writable: true}")),
+        ):
+            with self.subTest(entry=entry, other=other), self.assertRaisesRegex(SystemExit, "stale shares"):
+                config.write_text(f"share: [{other}, {entry}]")
+                self.cli("-w", self.workspace)
+        config.write_text(f"share: [{directory}, {file}]")
+        alias.rename(self.home / "original")
+        alias.symlink_to(source)
+        with self.assertRaisesRegex(SystemExit, "stale shares"):
+            self.cli("-w", self.workspace)
+        (self.home / "original").replace(alias)
+        folder.rename(self.home / "backup")
+        folder.mkdir()
+        with self.assertRaisesRegex(SystemExit, "stale shares"):
+            self.cli("-w", self.workspace)
+        source.unlink()
+        with self.assertRaisesRegex(SystemExit, "share"):
+            self.cli("-w", self.workspace)
+        self.assertEqual(self.calls("create", "start", "exec", "stop", "delete"), before)
+        self.assertEqual(self.cli("ls"), 0)
+        self.assert_inventory_row(name, "stopped", 0)
+        self.assertEqual(self.cli("stop", name), 0)
+        self.confirm("rm", name)
+        self.assertEqual(self.calls("delete"), [["delete", name]])
+
+    def replace_shared_file(self):
+        source = self.configure_share_file()
+        self.share_settings("share: [{source: ~/index, target: /mnt/index}]")
+        self.assertEqual(self.cli("-w", self.workspace), 0)
+        source.rename(self.home / "original")
+        source.write_text("private-replacement")
+        return source
+
+    def test_share_replacement_mac_requires_visible_explicit_approval_even_on_reversal(self):
+        source = self.replace_shared_file()
+        project, = (self.home / ".sbx/state").glob("project-*.json")
+        original = project.read_bytes()
+        instance = json.loads(original)["instance"]
+        before = self.calls("create", "start", "exec", "stop", "delete")
+        with self.assertRaisesRegex(SystemExit, "terminal"):
+            self.cli("-w", self.workspace)
+        for answer in ("", "\n", "no\n", "yes"):
+            with self.subTest(answer=answer), self.assertRaisesRegex(SystemExit, "cancelled"):
+                self.launch_with_answers([answer], is_first_start=True)
+        self.assertEqual(project.read_bytes(), original)
+        self.assertEqual(self.calls("create", "start", "exec", "stop", "delete"), before)
+        self.assert_no_leases()
+
+        def approve():
+            prompt = self.errors.getvalue()
+            for detail in (instance["id"], "replac", "disk", "~/index", str(source), "read-only", "/mnt/index", "[y/N]"):
+                self.assertIn(detail, prompt)
+            self.assertNotIn("private-replacement", prompt)
+            return "yes\n"
+
+        def join(*args):
+            self.container.on_guest = None
+            self.assertEqual(self.cli("-w", self.workspace), 0)
+            return 0
+
+        self.container.on_guest = join
+        for next_file in ("second", "original", None):
+            answer = Mock(side_effect=approve)
+            self.assertEqual(self.launch_with_answers([answer], is_first_start=True), 0)
+            answer.assert_called_once()
+            self.assertEqual(json.loads(project.read_bytes())["instance"], instance)
+            self.assertEqual(self.cli("-w", self.workspace), 0)
+            if next_file:
+                if next_file == "second":
+                    self.share_file(next_file)
+                (self.home / next_file).replace(source)
+        self.assertEqual(len(self.calls("create")), 1)
+        self.assertEqual(self.calls("start"), [["start", instance["id"]]] * 7)
+        self.assertFalse(self.calls("delete"))
+        self.assert_no_leases()
+
+    def test_share_replacement_mac_is_not_a_project_request(self):
+        self.replace_shared_file()
+        with self.assertRaisesRegex(SystemExit, "terminal") as refused:
+            self.cli("-w", self.workspace)
+        self.assertNotIn("project", str(refused.exception))
+        self.assertIn("replac", str(refused.exception))
+
+    def test_share_replacement_batches_mac_and_project_files_with_ports_for_one_run(self):
+        source = self.configure_share_file()
+        (self.home / "alias").symlink_to(source)
+        output = self.share_file("output/log")
+        notes = self.share_file("notes")
+        self.container.writable_files.add("/mnt/log")
+        self.container.mount_modes.update({"/mnt/log": b"8180", "/references": b"8180"})
+        self.container.mountinfo += (b"53 47 0:30 /share/log /mnt/log rw - virtiofs virtiofs rw\n"
+                                     b"54 47 0:31 /share/notes /references ro - virtiofs virtiofs rw\n")
+        self.container.exported_disk = archive([
+            ("mnt", tarfile.DIRTYPE, ""), ("mnt/index", tarfile.REGTYPE, b""),
+            ("mnt/log", tarfile.REGTYPE, b""), ("references", tarfile.REGTYPE, b""),
+        ])
+        host = self.share_settings("share: [{source: ~/index, target: /mnt/index}]")
+        self.write_project_config("share: [{source: ~/alias, target: /mnt/index}, "
+                                  "{source: ~/output/log, target: /mnt/log, writable: true}, "
+                                  "{source: ~/notes, target: /references}]\nnetwork: {reverse: [9000]}")
+        self.assertEqual(self.launch_with_answers(["y\n"], is_first_start=True), 0)
+        for path in (source, output):
+            self.share_file("new").replace(path)
+
+        def approve():
+            prompt = self.errors.getvalue()
+            self.assert_share_prompt(prompt, "~/alias", source, "/mnt/index", "file", "read-only", replaced=True)
+            self.assert_share_prompt(prompt, "~/output/log", output, "/mnt/log", "file", "read-write", replaced=True)
+            self.assert_share_prompt(prompt, "~/notes", notes, "/references", "file", "read-only")
+            for detail in ("modify", "copy", "9000", "until the VM stops", ".sbx/config.yaml"):
+                self.assertIn(detail, prompt)
+            self.assertEqual(prompt.count("[y/N]"), 1, prompt)
+            self.assertNotIn("private-marker", prompt)
+            return "y\n"
+
+        def join(*args):
+            self.container.on_guest = None
+            self.assertEqual(self.cli("-w", self.workspace), 0)
+            host.unlink()
+            with self.assertRaisesRegex(SystemExit, "share approval"):
+                self.cli("-w", self.workspace)
+            return 0
+
+        self.container.on_guest = join
+        answer = Mock(side_effect=approve)
+        self.assertEqual(self.launch_with_answers([answer], is_first_start=True), 0)
+        answer.assert_called_once()
+        with self.assertRaisesRegex(SystemExit, "cancelled"):
+            self.launch_with_answers(["\n"])
+        self.assertIn("/mnt/log", self.errors.getvalue())
+        self.assertNotIn("replac", self.errors.getvalue())
+        self.assertEqual(len(self.calls("start")), 2)
+        self.assert_no_leases()
+
+    def test_share_replacement_cannot_cover_other_changes(self):
+        self.configure_share_file()
+        source = self.share_file("folder/data")
+        alias = self.home / "link"
+        alias.symlink_to(source)
+        known = self.share_file(".ssh/known_hosts")
+        config = self.share_settings("share: [{source: ~/link, target: /mnt/index}]")
+        self.assertEqual(self.cli("-w", self.workspace), 0)
+        before = self.calls("create", "start", "exec", "stop", "delete")
+
+        def refuse():
+            with self.assertRaisesRegex(SystemExit, "share"):
+                self.launch_with_answers([])
+            self.assertNotIn("[y/N]", self.errors.getvalue())
+
+        self.share_file("new").replace(source)
+        source.chmod(0o666)
+        refuse()
+        source.chmod(0o600)
+        config.write_text(f"share: [{{source: {alias}, target: /mnt/index}}]")
+        refuse()
+        config.write_text("share: [{source: ~/link, target: /references}]")
+        refuse()
+        config.write_text("share: [{source: ~/link, target: /mnt/index}]")
+        alias.rename(self.home / "saved-link")
+        alias.symlink_to(source)
+        refuse()
+        alias.unlink()
+        alias.symlink_to(self.home / "index")
+        refuse()
+        (self.home / "saved-link").replace(alias)
+        source.parent.rename(self.home / "saved-folder")
+        self.share_file("folder/data")
+        refuse()
+        source.unlink()
+        source.parent.rmdir()
+        (self.home / "saved-folder").rename(source.parent)
+        source.unlink()
+        source.mkdir()
+        refuse()
+        source.rmdir()
+        self.share_file("folder/data")
+        self.share_file("new").replace(known)
+        refuse()
+        self.assertEqual(self.calls("create", "start", "exec", "stop", "delete"), before)
+        self.assert_no_leases()
+
+    def test_share_replacement_pins_reviewed_file_through_live_proof(self):
+        source = self.replace_shared_file()
+        reviewed = self.home / "reviewed"
+
+        def change():
+            source.rename(reviewed)
+            source.touch()
+            return "y\n"
+
+        for phase in ("prompt", "export", "mount type"):
+            def swap(args):
+                if phase in args:
+                    change()
+
+            self.container.before = swap
+            with self.subTest(phase=phase), self.assertRaisesRegex(SystemExit, "share.*changed"):
+                self.launch_with_answers([change if phase == "prompt" else "y\n"])
+            reviewed.replace(source)
+            with self.assertRaisesRegex(SystemExit, "terminal"):
+                self.cli("-w", self.workspace)
+            self.assert_no_leases()
+        self.assertEqual(len(self.calls("start")), 2)
+        self.assertEqual(len(self.calls("stop")), 2)
+        self.assertEqual(len(self.container.guest_commands), 1)
+
+    def test_share_replacement_denied_on_failed_checks_still_needs_approval(self):
+        self.replace_shared_file()
+        config = self.home / ".sbx/config.yaml"
+        original = config.read_text()
+
+        def edit():
+            config.write_text("share: []")
+            return "y\n"
+
+        with self.assertRaisesRegex(SystemExit, "settings changed"):
+            self.launch_with_answers([edit])
+        config.write_text(original)
+        with patch.object(self.container, "exported_disk", None), self.assertRaisesRegex(SystemExit, "share targets"):
+            self.launch_with_answers(["y\n"])
+        self.assertEqual(len(self.calls("start")), 1)
+        with patch.dict(os.environ, NETWORK_REPLY="ERROR\n"), self.assertRaisesRegex(SystemExit, "network"):
+            self.launch_with_answers(["y\n"])
+        with patch.dict(self.container.mount_modes, {"/mnt/index": b"41ed"}), self.assertRaisesRegex(SystemExit, "mount"):
+            self.launch_with_answers(["y\n"])
+        self.assertEqual(len(self.calls("stop")), 3)
+        self.assertEqual(len(self.container.guest_commands), 1)
+        self.assert_no_leases()
+        with self.assertRaisesRegex(SystemExit, "terminal"):
+            self.cli("-w", self.workspace)
+
+    def test_share_replacement_checks_record_after_input_export_and_live_proof(self):
+        self.replace_shared_file()
+        project, = (self.home / ".sbx/state").glob("project-*.json")
+
+        def compete():
+            state = os.open(project.parent, os.O_DIRECTORY)
+            try:
+                record = persistent.read_project(state, project.stem)
+                record["run_id"] = change_last_hex_digit(record["run_id"])
+                persistent.save_project(state, project.stem, record)
+            finally:
+                os.close(state)
+            return "yes\n"
+
+        for phase in ("prompt", "export", "mount type"):
+            def drift(args):
+                if phase in args:
+                    compete()
+
+            self.container.before = drift
+            with self.subTest(phase=phase), self.assertRaisesRegex(SystemExit, "changed"):
+                self.launch_with_answers([compete if phase == "prompt" else "yes\n"])
+            with self.assertRaisesRegex(SystemExit, "terminal"):
+                self.cli("-w", self.workspace)
+        self.assertEqual(len(self.calls("start")), 2)
+        self.assertEqual(len(self.container.guest_commands), 1)
+        self.assert_no_leases()
+
+        def race_start(args):
+            if args[0] == "start":
+                compete()
+
+        self.container.before = race_start
+        with self.assertRaisesRegex(SystemExit, "changed"):
+            self.launch_with_answers(["y\n"])
+        self.assertEqual(self.cli("ls"), 0)
+        self.assert_inventory_row(self.calls("start")[0][1], "unresolved-start", "unknown")
+        self.assertEqual(len(self.container.guest_commands), 1)
+
+    def test_share_replacement_interrupted_proof_cannot_persist_project_approval(self):
+        self.replace_shared_file()
+        (self.home / ".sbx/config.yaml").unlink()
+        self.write_project_config("share: [{source: ~/index, target: /mnt/index}]")
+
+        def interrupt(args):
+            if "mount type" in args:
+                raise KeyboardInterrupt
+
+        self.container.before = interrupt
+        with self.assertRaises(KeyboardInterrupt):
+            self.launch_with_answers(["y\n"])
+        project, = (self.home / ".sbx/state").glob("project-*.json")
+        self.assertFalse(json.loads(project.read_bytes()).get("share_approvals"))
+        with self.assertRaisesRegex(SystemExit, "uncertain session"):
+            self.launch_with_answers([])
+        self.assertEqual(len(self.container.guest_commands), 1)
+
+    def test_share_replacement_trust_drift_before_start_or_during_proof_blocks_approval(self):
+        self.replace_shared_file()
+        anchor = self.home / "host-cas"
+        for phase in ("export", "mount type"):
+            def change(args):
+                if phase in args:
+                    anchor.write_bytes(CA)
+
+            self.container.before = change
+            with self.subTest(phase=phase), self.assertRaisesRegex(SystemExit, "stale trust"):
+                self.launch_with_answers(["y\n"])
+            anchor.unlink()
+            with self.assertRaisesRegex(SystemExit, "terminal"):
+                self.cli("-w", self.workspace)
+        self.assertEqual(len(self.calls("start")), 2)
+        self.assertEqual(len(self.calls("stop")), 2)
+        self.assertEqual(len(self.container.guest_commands), 1)
+        self.assert_no_leases()
+
+    def test_share_replacement_rechecks_builtin_identity_after_live_proof(self):
+        known = self.share_file(".ssh/known_hosts")
+        self.replace_shared_file()
+
+        def drift(args):
+            if "mount type" in args:
+                known.rename(self.home / "saved")
+                known.touch()
+
+        self.container.before = drift
+        with self.assertRaisesRegex(SystemExit, "stale shares"):
+            self.launch_with_answers(["y\n"])
+        self.assertEqual(len(self.container.guest_commands), 1)
+        self.assertEqual(len(self.calls("stop")), 2)
+        self.assert_no_leases()
+        (self.home / "saved").replace(known)
+        with self.assertRaisesRegex(SystemExit, "terminal"):
+            self.cli("-w", self.workspace)
+
+    def test_share_replacement_unconfirmed_start_stays_unresolved(self):
+        self.replace_shared_file()
+        name = self.calls("start")[0][1]
+
+        def fail_start(args):
+            if args[0] == "start":
+                raise SystemExit(9)
+
+        self.container.before = fail_start
+        with self.assertRaises(SystemExit) as failure:
+            self.launch_with_answers(["y\n"])
+        self.assertEqual(failure.exception.code, 9)
+        self.assertEqual(self.cli("ls"), 0)
+        self.assert_inventory_row(name, "unresolved-start", "unknown")
+        with self.assertRaisesRegex(SystemExit, "unresolved start"):
+            self.launch_with_answers([])
+        self.assertEqual(self.calls("start", "stop", "delete"), [["start", name], ["stop", name], ["start", name]])
+        self.assertEqual(len(self.container.guest_commands), 1)
+
+    def test_configured_share_disk_stale_layout_does_not_ask_for_unusable_access(self):
+        self.configure_share_file()
+        self.share_settings("share: [{source: ~/index, target: /mnt/index}]")
+        self.assertEqual(self.cli("-w", self.workspace), 0)
+        name = self.calls("start")[0][1]
+        self.write_project_config("share: [~/index]")
+        with self.assertRaisesRegex(SystemExit, f"stale shares on {name}") as refused:
+            self.launch_with_answers(["\n"])
+        message = str(refused.exception).lower()
+        for detail in ("review", "original", "restore", "trust", "back up", "guest files"):
+            self.assertIn(detail, message)
+        self.assertNotIn("[y/N]", self.errors.getvalue())
+        self.assertEqual(len(self.calls("start")), 1)
+
+    def test_configured_share_join_only_explicit_grants_survive_loss_of_mac_authority(self):
+        source = self.configure_share_file()
+        alias = self.home / "mac"
+        alias.symlink_to(source)
+        self.share_file("other")
+        self.share_file("extra")
+        self.container.mount_modes["/references"] = b"8180"
+        self.container.mountinfo += b"53 47 0:30 /share/extra /references ro - virtiofs virtiofs rw\n"
+        host = self.share_settings("share: [{source: ~/mac, target: /mnt/index}]")
+        self.write_project_config("share: [{source: ~/index, target: /mnt/index}, {source: ~/extra, target: /references}]")
+
+        def approve():
+            self.assertIn("/references", self.errors.getvalue())
+            self.assertNotIn("/mnt/index", self.errors.getvalue())
+            return "y\n"
+
+        def join(*args):
+            self.container.on_guest = None
+            self.assertEqual(self.cli("-w", self.workspace), 0)
+            project, = (self.home / ".sbx/state").glob("project-*.json")
+            original = project.read_bytes()
+            before = self.calls("create", "start", "exec", "stop", "delete")
+            alias.unlink()
+            alias.symlink_to("other")
+            with self.assertRaisesRegex(SystemExit, "share"):
+                self.cli("-w", self.workspace)
+            host.unlink()
+            with self.assertRaisesRegex(SystemExit, "share"):
+                self.launch_with_answers(["2\n"], "-r", 8080)
+            self.assertEqual(project.read_bytes(), original)
+            self.assertEqual(self.calls("create", "start", "exec", "stop", "delete"), before)
+            self.share_settings("share: [{source: ~/index, target: /mnt/index}]")
+            self.assertEqual(self.cli("-w", self.workspace), 0)
+            return 0
+
+        self.container.on_guest = join
+        self.assertEqual(self.launch_with_answers([approve], is_first_start=True), 0)
+        self.assertEqual(len(self.container.guest_commands), 3)
+        self.assert_no_leases()
+
+    def test_configured_share_join_refuses_stale_run_or_replaced_file_without_harming_peer(self):
+        source = self.configure_share_file()
+        self.write_project_config("share: [{source: ~/index, target: /mnt/index}]")
+
+        def join(*args):
+            self.container.on_guest = None
+            project, = (self.home / ".sbx/state").glob("project-*.json")
+            original = project.read_bytes()
+            before = self.calls("create", "start", "exec", "stop", "delete")
+            record = json.loads(original)
+            del record["checksum"]
+            record["run_id"] = change_last_hex_digit(record["run_id"])
+            record["checksum"] = sha256(json.dumps({project.stem: record}, sort_keys=True).encode()).hexdigest()
+            project.write_text(json.dumps(record))
+            with self.assertRaisesRegex(SystemExit, "share"):
+                self.cli("-w", self.workspace)
+            project.write_bytes(original)
+            source.rename(self.home / "original")
+            source.touch()
+            with self.assertRaisesRegex(SystemExit, "stale shares"):
+                self.cli("-w", self.workspace)
+            for args in ((), ("-r", 8080)):
+                with self.subTest(args=args), self.assertRaisesRegex(SystemExit, "stale shares") as refused:
+                    self.launch_with_answers([], *args)
+                self.assertRegex(str(refused.exception), "stop.*reopen")
+                self.assertNotRegex(str(refused.exception), "recreate|delete|sbx rm")
+            self.assertEqual(project.read_bytes(), original)
+            self.assertEqual(self.calls("create", "start", "exec", "stop", "delete"), before)
+            (self.home / "original").replace(source)
+            self.assertEqual(self.cli("-w", self.workspace), 0)
+            return 0
+
+        self.container.on_guest = join
+        self.assertEqual(self.launch_with_answers(["yes\n"], is_first_start=True), 0)
+        self.assertEqual(len(self.container.guest_commands), 2)
+        with self.assertRaisesRegex(SystemExit, "terminal"):
+            self.cli("-w", self.workspace)
+        self.assertEqual(len(self.calls("start")), 1)
+        self.assert_no_leases()
+
+    def test_configured_share_restart_requires_combined_destructive_confirmation_and_revalidation(self):
+        source = self.configure_share_file()
+        alias = self.home / "selected"
+        alias.symlink_to(source)
+        config = "share: [{source: ~/selected, target: /mnt/index}]"
+        project = self.write_project_config(config)
+
+        def restart():
+            self.container.after_guest = lambda: None
+            project.write_text(config + "\nnetwork: {reverse: [9000]}")
+            self.assertEqual(self.launch_with_answers(["2\n"]), 0)
+            self.assertNotIn("[y/N]", self.errors.getvalue())
+
+            def check_prompt(prompt):
+                self.assertIn("unsaved", prompt)
+                self.assertIn("/mnt/index", prompt)
+                self.assertIn(str(source), prompt)
+                self.assertIn("read-only", prompt)
+                self.assertRegex(prompt, "(?i)reverse.*9000")
+                self.assertFalse(self.calls("stop", "delete"))
+
+            with self.assertRaisesRegex(SystemExit, "cancelled"):
+                self.launch_with_answers(self.restart_answers("\n", check_prompt))
+
+            def replace_link():
+                alias.rename(self.home / "original")
+                alias.symlink_to(source)
+                return "y\n"
+
+            with self.assertRaisesRegex(SystemExit, "share"):
+                self.launch_with_answers(["1\n", replace_link])
+            (self.home / "original").replace(alias)
+
+            def replace_during_proof(args):
+                if args[0] == "exec" and args[-2] == "start":
+                    replace_link()
+
+            self.container.before = replace_during_proof
+            with self.assertRaisesRegex(SystemExit, "share"):
+                self.launch_with_answers(["1\n", "yes\n"])
+            (self.home / "original").replace(alias)
+            self.container.before = lambda args: None
+            self.assertFalse(self.calls("stop", "delete"))
+            self.assertEqual(self.launch_with_answers(self.restart_answers("y\n", check_prompt)), 0)
+            self.assertEqual(self.calls("network")[-1][-1]["reverse"], [9000])
+
+        self.container.after_guest = restart
+        with self.assertRaisesRegex(SystemExit, "session ended"):
+            self.launch_with_answers(["y\n"], is_first_start=True)
+        name = self.calls("start")[0][1]
+        self.assertEqual(self.calls("start", "stop"), [["start", name], ["stop", name]] * 2)
+        self.assertEqual(len(self.calls("create")), 1)
+        self.assert_no_leases()
+
+    def test_configured_share_restart_requires_live_mount_proof_before_ending_peer(self):
+        self.configure_share_file()
+        self.write_project_config("share: [{source: ~/index, target: /mnt/index}]")
+
+        def restart():
+            self.container.after_guest = lambda: None
+
+            def change_live_mode(args):
+                if args[0] == "exec" and args[-2] == "start":
+                    self.container.mountinfo = self.container.mountinfo.replace(b"/mnt/index ro", b"/mnt/index rw")
+
+            self.container.before = change_live_mode
+            with self.assertRaisesRegex(SystemExit, "mount"):
+                self.launch_with_answers(["1\n", "yes\n"], "-r", 8080)
+            self.assertFalse(self.calls("stop", "delete"))
+
+        self.container.after_guest = restart
+        self.assertEqual(self.launch_with_answers(["y\n"], is_first_start=True), 0)
+        self.assertEqual(len(self.calls("start")), 1)
+        self.assert_no_leases()
+
+    def grant_writable_file(self):
+        source = self.share_file("output/index")
+        self.defaults = {"share": [{"source": str(source), "target": "/mnt/index", "writable": True}]}
+        self.enterContext(patch("sbx.session.launch.load_defaults", return_value=self.defaults))
+        self.container.set_image_layers(archive([("mnt", tarfile.DIRTYPE, "")], mode="w:gz"), archive([]))
+        self.container.exported_disk = archive([("mnt", tarfile.DIRTYPE, ""), ("mnt/index", tarfile.REGTYPE, b"")])
+        self.container.writable_files.add("/mnt/index")
+        self.container.mount_modes["/mnt/index"] = b"8180"
+        self.container.mountinfo = MOUNTINFO + b"52 47 0:29 /share/index /mnt/index rw,relatime - virtiofs virtiofs rw\n"
+
+    def assert_unsafe_share_image(self):
+        for mode in (("-e",), ()):
+            with self.subTest(mode=mode):
+                with self.assertRaisesRegex(SystemExit, "share") as refused:
+                    self.cli(*mode, "-w", self.workspace)
+                self.assertNotIn("private-marker", str(refused.exception))
+                self.assertFalse(self.calls("create", "start", "exec", "delete"))
+        self.assertFalse(list((self.home / ".sbx/state").glob("project-*.json")))
+        self.assert_no_leases()
+
+    def test_share_image_refuses_link_in_lower_layer_before_mount_preparation(self):
+        self.grant_writable_file()
+        self.container.set_image_layers(archive([("./mnt", tarfile.SYMTYPE, "/private-marker")], mode="w:gz"), archive([]))
+        self.assert_unsafe_share_image()
+
+    def test_share_image_cannot_hide_an_implicit_directory(self):
+        self.grant_writable_file()
+        self.container.set_image_layers(archive([]), archive([("mnt/index/private-marker", tarfile.REGTYPE, b"x")]))
+        self.assert_unsafe_share_image()
+
+    def test_share_image_cannot_hide_an_empty_regular_file_at_the_target(self):
+        self.grant_writable_file()
+        self.container.set_image_layers(archive([("mnt", tarfile.DIRTYPE, "")]),
+                                        archive([("mnt/index", tarfile.REGTYPE, b"")]))
+        self.assert_unsafe_share_image()
+
+    def test_share_image_checks_the_pinned_manifest(self):
+        self.grant_writable_file()
+        saved = self.container.saved_image
+        self.container.set_image_layers(archive([]), archive([]))
+        self.container.saved_image = saved
+        self.assert_unsafe_share_image()
+
+    def test_share_image_rejects_a_substituted_layer_under_its_original_digest(self):
+        self.grant_writable_file()
+        self.container.set_image_layers(archive([]), archive([("notes", tarfile.REGTYPE, b"first")]))
+        saved = self.container.saved_image
+        # A same-size payload change preserves both tar headers and the manifest.
+        self.container.saved_image = saved.replace(b"first", b"other")
+        self.assert_unsafe_share_image()
+        self.container.saved_image = saved
+        self.assertEqual(self.cli("-e", "-w", self.workspace), 0)
+
+    def test_share_image_refuses_invalid_layer_even_after_valid_headers(self):
+        self.grant_writable_file()
+        invalid = archive([("mnt", tarfile.DIRTYPE, "")])[:512] + b"x" * 1024
+        self.container.set_image_layers(archive([]), invalid)
+        self.assert_unsafe_share_image()
+
+    def test_share_disk_rechecks_real_stopped_parents_and_empty_file_before_restart(self):
+        self.grant_writable_file()
+        self.assertEqual(self.cli("-w", self.workspace), 0)
+        self.assertFalse(self.calls("export"))
+        valid = self.container.exported_disk
+        parent = ("mnt", tarfile.DIRTYPE, "")
+        file = ("mnt/index", tarfile.REGTYPE, b"")
+        original = self.calls("start", "stop", "create", "delete", "exec")
+        for disk in (
+            None, b"", valid[:1024], archive([]), archive([parent]), archive([file]),
+            archive([("mnt", tarfile.SYMTYPE, "/workspace"), file]),
+            archive([parent, ("mnt/index", tarfile.SYMTYPE, "/private-marker")]),
+            archive([parent, ("mnt/index", tarfile.LNKTYPE, "private-marker")]),
+            archive([parent, file, ("another", tarfile.LNKTYPE, "mnt/index")]),
+            archive([parent, ("mnt/index", tarfile.DIRTYPE, "")]),
+            archive([parent, ("mnt/index", tarfile.REGTYPE, b"private-marker")]),
+        ):
+            self.container.exported_disk = disk
+            with self.assertRaisesRegex(SystemExit, "share") as refused:
+                self.cli("-w", self.workspace)
+            self.assertNotIn("private-marker", str(refused.exception))
+            self.assertEqual(self.calls("start", "stop", "create", "delete", "exec"), original)
+            self.assert_no_leases()
+        self.container.exported_disk = valid
+        self.assertEqual(self.cli("-w", self.workspace), 0)
+        self.assertEqual(len(self.calls("start")), 2)
+        self.assertTrue(all(not Path(call[call.index("--output") + 1]).exists() for call in self.calls("export")))
+
+    def test_share_disk_denies_indirect_aliases_and_redirected_companion_mounts(self):
+        self.grant_writable_file()
+        self.share_file(".ssh/known_hosts")
+        self.assertEqual(self.cli("-w", self.workspace), 0)
+        for path, target in (("workspace", "mnt"), ("home/sandbox/.ssh", "/mnt"),
+                             ("home/sandbox/.bashrc", "../../mnt/index"), ("usr/bin/tool", "/mnt/index")):
+            with self.subTest(path=path):
+                self.container.exported_disk = archive([
+                    ("mnt", tarfile.DIRTYPE, ""), ("mnt/index", tarfile.REGTYPE, b""),
+                    (path, tarfile.SYMTYPE, target),
+                ])
+                with self.assertRaisesRegex(SystemExit, "share"):
+                    self.cli("-w", self.workspace)
+                self.assertEqual(len(self.calls("start")), 1)
+
+    def test_share_disk_requires_an_empty_directory_not_just_a_directory_header(self):
+        self.grant_writable_file()
+        self.defaults["share"][0]["source"] = str(self.home / "output")
+        self.container.mount_modes["/mnt/index"] = b"41ed"
+        self.assertEqual(self.cli("-w", self.workspace), 0)
+        directories = [("mnt", tarfile.DIRTYPE, ""), ("mnt/index", tarfile.DIRTYPE, "")]
+        self.container.exported_disk = archive([*directories, ("mnt/index/data", tarfile.REGTYPE, b"private-marker")])
+        with self.assertRaisesRegex(SystemExit, "share"):
+            self.cli("-w", self.workspace)
+        self.assertEqual(len(self.calls("start")), 1)
+        self.container.exported_disk = archive([*directories, ("mnt/index-other", tarfile.REGTYPE, b"sibling")])
+        self.assertEqual(self.cli("-w", self.workspace), 0)
+
+    def test_share_rechecks_image_paths_after_slow_fresh_preflight(self):
+        self.grant_writable_file()
+
+        def change_path(args):
+            if args[:2] == ["image", "save"]:
+                tag = self.home / ("tag-" + args[-1].replace("/", "-"))
+                row = json.loads(tag.read_text())
+                row["variants"][0]["config"]["config"]["Env"] = ["HOME=/home/sandbox", "PATH=/mnt:/bin"]
+                tag.write_text(json.dumps(row))
+
+        self.container.before = change_path
+        self.assert_unsafe_share_image()
+
+    def test_share_runtime_refusal_on_an_owned_stopped_disk_keeps_management_available(self):
+        self.grant_writable_file()
+
+        def change_environment(args):
+            if args[0] == "inspect":
+                row = json.loads(self.disk().read_text())
+                row["configuration"]["initProcess"]["environment"] = ["HOME=/home/sandbox", "PATH=/mnt:/bin"]
+                self.disk().write_text(json.dumps(row))
+
+        self.container.before = change_environment
+        with self.assertRaisesRegex(SystemExit, "overlap"):
+            self.cli("-w", self.workspace)
+        self.assertFalse(self.calls("start", "exec"))
+        self.assert_no_leases()
+        self.assertEqual(self.cli("ls"), 0)
+        self.assert_inventory_row(json.loads(self.disk().read_text())["id"], "stopped", 0)
+
+    def test_share_rechecks_same_file_link_hops_between_create_and_start(self):
+        self.grant_writable_file()
+        link = self.home / "selected"
+        link.symlink_to("output/index")
+        self.defaults["share"] = [{"source": "~/selected", "target": "/mnt/index"}]
+        self.container.writable_files.clear()
+        self.container.mountinfo = self.container.mountinfo.replace(b"/mnt/index rw", b"/mnt/index ro")
+
+        def replace_link(args):
+            if args[0] == "create":
+                link.rename(self.home / "previous")
+                link.symlink_to("output/index")
+
+        self.container.before = replace_link
+        with self.assertRaisesRegex(SystemExit, "share"):
+            self.cli("-w", self.workspace)
+        self.assertFalse(self.calls("start", "exec"))
+        self.assert_no_leases()
+        self.assertEqual(self.cli("ls"), 0)
+        self.assert_inventory_row(json.loads(self.disk().read_text())["id"], "stopped", 0)
+
+    def test_share_rechecks_source_after_slow_image_and_disk_checks(self):
+        self.grant_writable_file()
+        source = self.home / "output/index"
+        original = self.home / "moved"
+
+        def replace(args):
+            if args[:2] == ["image", "save"] or args[0] == "export":
+                source.rename(original)
+                source.write_text("replacement")
+
+        for mode in (("-e",), ()):
+            self.container.before = replace
+            with self.assertRaisesRegex(SystemExit, "share"):
+                self.cli(*mode, "-w", self.workspace)
+            original.replace(source)
+            self.assertFalse(self.calls("create", "start"))
+        self.container.before = lambda args: None
+        self.assertEqual(self.cli("-w", self.workspace), 0)
+        self.container.before = replace
+        with self.assertRaisesRegex(SystemExit, "share"):
+            self.cli("-w", self.workspace)
+        self.assertEqual(len(self.calls("start")), 1)
+        original.replace(source)
+        self.container.before = lambda args: None
+        self.assertEqual(self.cli("-w", self.workspace), 0)
+        self.assert_no_leases()
+
+    def launch_with_peer(self, first, second, *, allow=False):
+        def on_guest(*args):
+            self.container.on_guest = None
+            before = self.calls("create", "start", "stop", "delete")
+            if allow:
+                self.assertEqual(second(), 0)
+            else:
+                with self.assertRaisesRegex(SystemExit, "overlap"):
+                    second()
+                self.assertEqual(self.calls("create", "start", "stop", "delete"), before)
+            return 0
+
+        self.container.on_guest = on_guest
+        self.assertEqual(first(), 0)
+        self.assertIsNone(self.container.on_guest)
+        self.assert_no_leases()
+
+    def test_share_active_workspace_and_extra_exclude_each_other_in_both_orders(self):
+        self.grant_writable_file()
+        for mode in (("-e",), ()):
+            def shared():
+                return self.cli(*mode, "-w", self.workspace)
+
+            def workspace():
+                return self.cli("--no-config", "-w", self.home / "output")
+
+            self.launch_with_peer(workspace, shared)
+            self.launch_with_peer(shared, workspace)
+
+    def test_share_active_builtin_and_writable_parent_exclude_each_other_in_both_orders(self):
+        self.grant_writable_file()
+        self.share_file(".ssh/known_hosts")
+        self.container.mount_modes["/mnt/index"] = b"41ed"
+        other = self.home / "other"
+        other.mkdir()
+
+        def builtin():
+            with patch.dict(self.defaults, {"share": [], "ssh": {"known_hosts": True}}):
+                return self.cli("-w", other)
+
+        def shared():
+            with patch.dict(self.defaults, {"ssh": {"known_hosts": False}, "share": [
+                {"source": "~/.ssh", "target": "/mnt/index", "writable": True},
+            ]}):
+                return self.cli("-e", "-w", self.workspace)
+
+        self.launch_with_peer(builtin, shared)
+        self.launch_with_peer(shared, builtin)
+
+    def test_share_active_link_route_is_protected_in_both_orders(self):
+        self.grant_writable_file()
+        links = self.home / "links"
+        links.mkdir()
+        (links / "index").symlink_to(self.home / "output/index")
+        self.defaults["share"] = [{"source": "~/links/index", "target": "/mnt/index"}]
+        self.container.writable_files.clear()
+        self.container.mountinfo = self.container.mountinfo.replace(b"/mnt/index rw", b"/mnt/index ro")
+
+        def shared():
+            return self.cli("-e", "-w", self.workspace)
+
+        def workspace():
+            return self.cli("--no-config", "-w", links)
+
+        self.launch_with_peer(shared, workspace)
+        self.launch_with_peer(workspace, shared)
+
+    def test_share_active_workspace_cannot_be_hidden_by_replacing_its_path(self):
+        self.grant_writable_file()
+        other = self.home / "output"
+        moved = self.home / "moved"
+
+        def after_rename():
+            other.rename(moved)
+            other.mkdir()
+            self.defaults["share"][0]["source"] = "~/moved/index"
+            return self.cli("-e", "-w", self.workspace)
+
+        self.launch_with_peer(lambda: self.cli("--no-config", "-w", other), after_rename)
+
+    def test_share_active_concurrent_starts_serialize_even_on_distinct_retained_disks(self):
+        self.grant_writable_file()
+        other = self.home / "output"
+        self.assertEqual(self.cli("-w", self.workspace), 0)
+        self.assertEqual(self.cli("--no-config", "-w", other), 0)
+        child = self.process("--no-config", "-w", other, WAIT="start exec")
+        starting = self.wait_for(child, "start")
+        flock = fcntl.flock
+
+        def on_lock(fd, operation):
+            try:
+                return flock(fd, operation | fcntl.LOCK_NB)
+            except BlockingIOError:
+                if operation & fcntl.LOCK_NB:
+                    raise
+                # Let the first VM finish starting when the second actually contends.
+                starting.unlink()
+                return flock(fd, operation)
+
+        with patch("fcntl.flock", on_lock), self.assertRaisesRegex(SystemExit, "overlap"):
+            self.cli("-w", self.workspace)
+        self.wait_for(child, "exec").unlink()
+        self.finish(child, 0)
+        self.assertEqual(len(self.calls("start")), 3)
+        self.assert_no_leases()
+
+    def test_share_active_independently_approved_same_directory_is_allowed(self):
+        self.grant_writable_file()
+        self.defaults["share"][0]["source"] = "~/output"
+        self.container.mount_modes["/mnt/index"] = b"41ed"
+        other = self.home / "other"
+        other.mkdir()
+
+        def read_only():
+            self.defaults["share"][0]["writable"] = False
+            self.container.mountinfo = self.container.mountinfo.replace(b"/mnt/index rw", b"/mnt/index ro")
+            return self.cli("-e", "-w", other)
+
+        self.launch_with_peer(lambda: self.cli("-w", self.workspace), read_only, allow=True)
+
+    def test_share_runtime_shadow_denied_before_reservation_and_create(self):
+        self.grant_writable_file()
+        self.build_studio(["/mnt/index"])
+        for tag in self.home.glob("tag-sbx-studio:*"):
+            row = json.loads(tag.read_text())
+            row["variants"][0]["config"]["config"]["Env"] = ["PATH=/mnt/tools:/bin", "HOME=/home/sandbox"]
+            tag.write_text(json.dumps(row))
+        self.container.writable_files.add("/mnt/tools/library")
+        for mode in (("-e",), ()):
+            for target in ("/mnt/index", "/mnt/tools/library"):
+                self.defaults["share"][0]["target"] = target
+                with self.subTest(mode=mode, target=target), self.assertRaisesRegex(SystemExit, "overlap"):
+                    self.cli(*mode, "studio", "-w", self.workspace)
+        self.assertFalse(self.calls("create", "start", "exec", "delete"))
+        state = self.home / ".sbx/state"
+        self.assertFalse(list(state.glob("sbx-p-*.json")) + list(state.glob("project-*.json")))
+        self.assert_no_leases()
+
+    def test_share_runtime_session_paths_checked_on_create_join_and_restart(self):
+        self.grant_writable_file()
+        self.container.on_guest = lambda *args: 0
+
+        def check_denied(*mode):
+            before = self.calls("create", "start", "exec", "stop")
+            for path in ("/mnt/index", "//mnt/index", "../mnt/index"):
+                self.defaults["env"] = {"PYTHONPATH": f"/private-marker:{path}"}
+                with self.subTest(path=path, mode=mode):
+                    with self.assertRaisesRegex(SystemExit, "overlap") as denied:
+                        self.cli(*mode, "-w", self.workspace)
+                    self.assertNotIn("private-marker", str(denied.exception))
+            self.assertEqual(self.calls("create", "start", "exec", "stop"), before)
+            self.defaults.pop("env")
+
+        self.assertEqual(self.cli("build", "ubuntu", "--no-config"), 0)
+        check_denied("-e")
+        check_denied()
+
+        def on_guest(*args):
+            self.container.on_guest = lambda *args: 0
+            check_denied()
+            return 0
+
+        self.container.on_guest = on_guest
+        self.assertEqual(self.cli("-w", self.workspace), 0)
+        check_denied()
+        self.assert_no_leases()
+
+    def test_share_live_mode_mismatch_prevents_guest_access_and_releases_new_starts(self):
+        self.grant_writable_file()
+        valid = self.container.mountinfo
+        for mode in ((), ("-e",)):
+            with self.subTest(mode=mode):
+                self.container.mountinfo = valid.replace(b"/mnt/index rw", b"/mnt/index ro")
+                with self.assertRaisesRegex(SystemExit, "mount"):
+                    self.cli(*mode, "-w", self.workspace)
+                self.assertFalse([call for call in self.calls("exec") if call[1] == "-it"])
+                name = self.calls("start")[-1][1]
+                expected = ["delete", "--force", name] if mode else ["stop", name]
+                self.assertEqual(self.calls("stop", "delete")[-1], expected)
+                self.assert_no_leases()
+        self.container.mountinfo = valid
+        for mode in ((), ("-e",)):
+            self.assertEqual(self.cli(*mode, "-w", self.workspace), 0)
+        self.assertEqual(len([call for call in self.calls("exec") if call[1] == "-it"]), 2)
+
+    def test_share_live_type_mismatch_refuses_join_without_stopping_peer(self):
+        self.grant_writable_file()
+
+        failures = []
+
+        def on_guest(command, environment):
+            self.container.on_guest = None
+            self.container.mount_modes["/mnt/index"] = b"41ed"
+            try:
+                self.cli("-w", self.workspace)
+            except SystemExit as error:
+                failures.append(str(error))
+            self.assertFalse(self.calls("stop", "delete"))
+            self.assertEqual(self.cli("ls"), 0)
+            self.assert_inventory_row(self.calls("start")[0][1], "running", 1)
+            return 0
+
+        self.container.on_guest = on_guest
+        self.assertEqual(self.cli("-w", self.workspace), 0)
+        self.assertIn("mount", "".join(failures))
+        self.assertEqual(len([call for call in self.calls("exec") if call[1] == "-it"]), 1)
+        self.assert_no_leases()
+
     def test_share_disposable_rechecks_sources_before_start_and_command(self):
         known = self.share_file(".ssh/known_hosts")
         for phase in ("create", "start"):
@@ -1215,8 +2448,9 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(self.cli("claude", "-w", self.workspace), 0)
         before = self.calls("create", "start", "exec", "stop", "delete")
         config = self.share_settings("ssh: {known_hosts: false}")
-        with self.assertRaisesRegex(SystemExit, f"{name}.*recreate"):
+        with self.assertRaisesRegex(SystemExit, f"stale shares on {name}") as refused:
             self.cli("claude", "-w", self.workspace)
+        self.assertIn("restore", str(refused.exception).lower())
         config.unlink()
         skill = self.share_file(".claude/skills/new/SKILL.md")
         with self.assertRaisesRegex(SystemExit, name):
@@ -2815,6 +4049,15 @@ class SessionTests(unittest.TestCase):
             self.assertIn(f"127.0.0.1:{port}", self.errors.getvalue())
         self.assertEqual(len(self.calls("create")), 2)
         self.assertEqual(len(self.calls("start")), 3)
+
+    def test_project_port_denial_on_stopped_disk_does_not_create_project_history(self):
+        self.assertEqual(self.cli("claude", "-w", self.workspace), 0)
+        self.write_project_config("claude: {sessions: true}\nnetwork: {reverse: [9000]}")
+        with self.assertRaises(SystemExit) as refusal:
+            self.launch_with_answers(["\n"], "claude")
+        self.assertFalse((self.home / ".claude/projects").exists())
+        self.assertIn("cancelled", str(refusal.exception))
+        self.assertEqual(len(self.calls("start")), 1)
 
     def test_project_approval_display_fails_without_consuming_consent(self):
         self.write_project_config("network: {reverse: [9000]}")

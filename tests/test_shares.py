@@ -8,7 +8,8 @@ import unittest
 from unittest.mock import Mock, patch
 
 from sbx.runtime.container import BindMount, Instance
-from sbx.session.shares import capture_shares, validate_share_settings
+from sbx.session.shares import capture_shares, require_shares, validate_share_settings
+from sbx.settings import merge_launch_defaults, parse_yaml
 from fixtures import simulate_owner
 
 
@@ -35,6 +36,40 @@ class ShareSettingsTests(unittest.TestCase):
         for section, key in (("ssh", "skills"), ("claude", "known_hosts"), ("codex", "settings")):
             with self.subTest(section=section, key=key), self.assertRaisesRegex(ValueError, section):
                 validate_share_settings({section: {key: True}})
+
+    def test_share_requires_a_list_of_paths_or_closed_mappings(self):
+        for entries in ([], ["~/a"], [{"source": "~/a"}], [{"source": "~/a", "target": "/mnt/b", "writable": True}]):
+            validate_share_settings({"share": entries})
+        for entries in (None, False, "~/a", {}, [None], [False], [[]], [{}], [{"target": "~/a"}],
+                        [{"source": 1}], [{"source": "~/a", "target": None}], [{"source": "~/a", "mode": "rw"}],
+                        *([{"source": "~/a", "writable": value}] for value in (None, 0, 1, "false"))):
+            with self.subTest(entries=entries), self.assertRaisesRegex(ValueError, "share"):
+                validate_share_settings({"share": entries})
+
+    def test_share_paths_are_literal_before_home_expansion_or_normalization(self):
+        with patch.object(Path, "home", side_effect=AssertionError("host lookup")):
+            validate_share_settings({"share": ["~/.tool/scripts/α file", "/references",
+                                               {"source": "/outside", "target": "~/docs"}]})
+            for path in ("", "/", "~", "~/", "relative", "~name/file", "~/a/", "~//a", "~/./a", "~/../a",
+                         "//mnt/a", "/mnt/./a", "/mnt/a/../b", "~/a:rw", "~/a,ro", "~/a=b", r"~/a\b", "~/x ",
+                         "~/a\x00b", "~/a\nb", "~/$USER", "~/a*", "~/a?", "~/[ab]"):
+                for field in ("source", "target"):
+                    entry = {"source": "~/file", "target": "/mnt/name", field: path}
+                    with self.subTest(entry=entry), self.assertRaisesRegex(ValueError, "share"):
+                        validate_share_settings({"share": [entry]})
+            for target in ("/workspace/file", "/etc/a", "~/.sbx/state", "~/.claude", "~/.claude/skills/item"):
+                for entry in (target, {"source": "~/other", "target": target}):
+                    with self.subTest(entry=entry), self.assertRaisesRegex(ValueError, "share"):
+                        validate_share_settings({"share": [entry]})
+
+    def test_share_paths_cannot_repeat_or_nest_in_either_order_even_before_selection(self):
+        validate_share_settings({"share": ["~/docs", "~/docs-old"]})
+        for source, target in (("~/docs", "~/other"), ("~/docs/a", "~/other"),
+                               ("~/other", "/home/sandbox/docs"), ("~/other", "~/docs/a")):
+            other = {"source": source, "target": target}
+            for entries in (["~/docs", other], [other, "~/docs"]):
+                with self.subTest(entries=entries), self.assertRaisesRegex(ValueError, "share"):
+                    validate_share_settings({"share": entries})
 
     def test_skills_are_unique_direct_names_or_a_single_wildcard(self):
         for section in ("claude", "codex"):
@@ -91,6 +126,270 @@ class ShareTests(unittest.TestCase):
         listener.listen(8)
         listener.settimeout(1)
         return listener
+
+    def test_additional_file_keeps_its_logical_name_and_tracks_the_verified_link_target(self):
+        file = self.create_file("scripts/status")
+        (self.home / ".tool").symlink_to("scripts")
+        (file.parent / "status line").symlink_to("status")
+        settings = parse_yaml(b"share: ['~/.tool/status line']")
+        for command in ("bash", "claude", "codex"):
+            with self.subTest(command=command):
+                shares = require_shares(settings, {"identity": {"command": [command]}}, self.workspace, use_config=True)
+                self.assertEqual(shares.mounts, (
+                    BindMount(str(file), "/home/sandbox/.tool/status line", "file", writable=False),
+                ))
+                self.assertEqual(shares.mount_ids, ((file.stat().st_dev, file.stat().st_ino),))
+                self.assertEqual(shares.additional_sources, ("~/.tool/status line",))
+        file.rename(self.home / "old")
+        with self.assertRaisesRegex(SystemExit, "cannot verify host shares"):
+            require_shares(settings, {"identity": {"command": ["bash"]}}, self.workspace, use_config=True)
+        file.touch()
+        self.assertNotEqual(self.capture(**settings), shares)
+
+    def test_additional_mounts_keep_their_sources_and_identities_in_either_config_order(self):
+        self.create_file(".ssh/known_hosts")
+        self.create_file(".claude/CLAUDE.md")
+        builtins = self.capture("claude", claude={"sessions": True})
+        output = self.home.parent / "output"
+        output.mkdir()
+        docs = self.create_file("docs/file").parent
+        (docs / "external").symlink_to(self.workspace)
+        entries = [{"source": str(output), "target": "/mnt/out", "writable": True},
+                   {"source": "~/docs", "target": "~/my docs"}]
+        shares = self.capture("claude", claude={"sessions": True}, share=entries)
+        start = len(builtins.mounts)
+        self.assertEqual(shares.mounts[:start], builtins.mounts)
+        self.assertEqual(shares.mount_ids[:start], builtins.mount_ids)
+        grants = zip(shares.additional_sources, shares.mounts[start:], shares.mount_ids[start:], strict=True)
+        self.assertCountEqual(grants, [
+            ("~/docs", BindMount(str(docs), "/home/sandbox/my docs", "directory", writable=False),
+             (docs.stat().st_dev, docs.stat().st_ino)),
+            (str(output), BindMount(str(output), "/mnt/out", "directory", writable=True),
+             (output.stat().st_dev, output.stat().st_ino)),
+        ])
+        self.assertEqual(self.capture("claude", claude={"sessions": True}, share=entries[::-1]), shares)
+
+    def test_project_list_replaces_only_additional_shares_without_probing_overridden_sources(self):
+        self.create_file(".ssh/known_hosts")
+        file = self.create_file("file")
+        host = parse_yaml(b"share: ['~/absent']")
+        read_stat = os.stat
+
+        def guard(path, *args, **kwargs):
+            self.assertNotIn("absent", str(path))
+            return read_stat(path, *args, **kwargs)
+
+        with patch("os.stat", guard):
+            validate_share_settings(host)
+            self.assertEqual(self.capture(**merge_launch_defaults(host, {"share": []})), self.capture())
+            project = {"share": [{"source": "~/file", "target": "/references"}]}
+            self.assertEqual(self.capture(**merge_launch_defaults(host, project)).mounts, (
+                self.mount(".ssh/known_hosts"), BindMount(str(file), "/references", "file", writable=False),
+            ))
+        with self.assertRaisesRegex(ValueError, "share"):
+            self.capture(**merge_launch_defaults(host, {}))
+
+    def test_additional_shares_require_safe_regular_files_and_trusted_trees(self):
+        file = self.create_file("tree/group/file")
+        folder = file.parent
+        for writable in (False, True):
+            for source in ("~/tree", "~/tree/group/file"):
+                settings = [{"source": source, "writable": writable}]
+                self.capture(share=settings)
+                for path in (folder, file):
+                    with self.subTest(source=source, owner=path), simulate_owner(path, os.getuid() + 1):
+                        with self.assertRaises(ValueError):
+                            self.capture(share=settings)
+                    mode = path.stat().st_mode
+                    path.chmod(mode | 0o020)
+                    with self.subTest(source=source, writable=path), self.assertRaises(ValueError):
+                        self.capture(share=settings)
+                    path.chmod(mode)
+                copy = self.home / "copy"
+                copy.hardlink_to(file)
+                with self.subTest(source=source, hardlink=True), self.assertRaises(ValueError):
+                    self.capture(share=settings)
+                copy.unlink()
+                file.unlink()
+                os.mkfifo(file)
+                with self.subTest(source=source, fifo=True), self.assertRaises(ValueError):
+                    self.capture(share=settings)
+                file.unlink()
+                file.touch()
+
+    def test_writable_sources_require_writable_canonical_roots_and_link_free_paths_and_trees(self):
+        file = self.create_file("data/group/index")
+        for source in (file, file.parent):
+            entry = {"source": str(source), "target": "/mnt/data", "writable": True}
+            self.assertTrue(self.capture(share=[entry]).mounts[0].is_writable)
+            mode = source.stat().st_mode
+            source.chmod(mode & ~0o200)
+            self.capture(share=[entry | {"writable": False}])
+            with self.subTest(readonly=source), self.assertRaises(ValueError):
+                self.capture(share=[entry])
+            source.chmod(mode)
+            alias = source.with_name(source.name.upper())
+            if alias.exists():
+                with self.subTest(alias=alias), self.assertRaises(ValueError):
+                    self.capture(share=[entry | {"source": str(alias)}])
+        (self.home / "link").symlink_to("data")
+        (file.parent / "copy").symlink_to("index")
+        for source in ("~/link/group/index", "~/data/group/copy", "~/data", "~/link"):
+            self.capture(share=[source])
+            with self.subTest(source=source), self.assertRaises(ValueError):
+                self.capture(share=[{"source": source, "writable": True}])
+
+    def test_shares_must_not_enter_or_surround_protected_host_paths(self):
+        self.create_file("safe")
+        (self.home / "home").symlink_to(".")
+        self.workspace = self.workspace / "nested"
+        self.workspace.mkdir()
+        (self.workspace / ".sbx").mkdir()
+        (self.workspace / ".sbx/config.yaml").touch()
+        private = self.home / ".sbx"
+        history = self.home / ".claude/projects"
+        history.mkdir(parents=True)
+        with self.subTest("missing private root"), self.forbid_listing(self.home), self.assertRaises(ValueError):
+            self.capture(share=["~/home"])
+        for source in (history, self.workspace.parent, self.workspace / ".sbx/config.yaml"):
+            entry = {"source": str(source), "target": "/mnt/x"}
+            with self.subTest(source=source), self.forbid_listing(source.parent if source.is_file() else source):
+                with self.assertRaises(ValueError):
+                    self.capture("claude", claude={"sessions": True}, share=[entry])
+            self.assertFalse(private.exists())
+            self.assertEqual(list(history.iterdir()), [])
+        alias = self.home / "project"
+        alias.symlink_to(self.workspace)
+        entry = {"source": str(self.workspace.parent), "target": "/mnt/data"}
+        with self.forbid_listing(self.workspace.parent), self.assertRaises(ValueError):
+            capture_shares({"share": [entry]}, ["bash"], alias, use_config=True)
+        key = "".join(char if char.isalnum() else "-" for char in str(self.workspace))
+        bucket = history / key
+        for protected in (private, bucket, self.workspace):
+            protected.mkdir(exist_ok=True)
+            (protected / "file").touch()
+            alias = self.home / "alias"
+            through = protected / os.path.relpath(self.home / "safe", protected)
+            for target in (protected, protected / "file", through):
+                alias.symlink_to(target)
+                with self.subTest(target=target), self.forbid_listing(protected), self.assertRaises(ValueError):
+                    self.capture("claude", claude={"sessions": True}, share=["~/alias"])
+                alias.unlink()
+        self.assertFalse((private / "state").exists())
+
+    def test_physical_conflicts_include_links_and_intermediate_directories_in_both_orders(self):
+        file = self.create_file("group/file")
+        folder = file.parent
+        self.create_file("safe")
+        (self.home / "alias").symlink_to(folder)
+        (self.home / "through").symlink_to("group/../safe")
+        (folder / "outside").symlink_to("../safe")
+        for first, second in (("~/group/file", "~/alias/file"), ("~/alias", "~/group"), ("~/alias", "~/group/file"),
+                              ("~/group", "~/alias/file"), ("~/alias", "~/group/outside"), ("~/group", "~/through")):
+            for sources in ((first, second), (second, first)):
+                entries = [{"source": source, "target": dest} for source, dest in zip(sources, ("~/a", "~/b"))]
+                with self.subTest(sources=sources), self.forbid_listing(folder), self.assertRaises(ValueError):
+                    self.capture("claude", claude={"sessions": True}, share=entries)
+        self.assertFalse((self.home / ".claude").exists())
+        self.assertFalse((self.home / ".sbx").exists())
+
+    def test_physical_conflicts_include_selected_managed_grants_in_either_direction(self):
+        rules = self.create_file(".claude/rules/rule").parent
+        hosts = self.create_file(".ssh/known_hosts")
+        other = self.create_file("other")
+        bridge = self.create_file("bridge/marker").parent
+        hosts.unlink()
+        hosts.symlink_to("../bridge/../other")
+        for source in (rules, rules / "rule", rules.parent, hosts, other, hosts.parent, bridge):
+            entry = {"source": str(source), "target": "/mnt/x"}
+            with self.subTest(source=source), self.assertRaises(ValueError):
+                self.capture("claude", share=[entry])
+            self.capture("bash", ssh={"known_hosts": False}, share=[entry])
+
+    def test_file_access_must_agree_with_all_grants_from_the_same_physical_parent(self):
+        first = self.create_file("data/one")
+        self.create_file("data/two")
+        self.create_file("other/file")
+        (self.home / "alias").symlink_to("data")
+        (first.parent / "link").symlink_to("one")
+        (first.parent / "sub").mkdir()
+        (first.parent / "sub/back").symlink_to("../one")
+        (self.home / "other/absolute").symlink_to(first)
+        writable = {"source": "~/data/two", "writable": True}
+        self.capture(share=["~/data/one", "~/alias/two"])
+        self.capture(share=[writable, {"source": "~/data/one", "writable": True}])
+        self.capture(share=[writable, "~/other/file"])
+        for source in ("~/data/one", "~/alias/one", "~/data/link", "~/data/sub/back", "~/other/absolute"):
+            for target in ("~/a", "~/z"):
+                readonly = {"source": source, "target": target}
+                with self.subTest(source=source, target=target), self.assertRaises(ValueError):
+                    self.capture("claude", claude={"sessions": True}, share=[writable, readonly])
+        with self.subTest("no history created"):
+            self.assertFalse((self.home / ".claude").exists())
+        known = self.home / ".ssh/known_hosts"
+        known.parent.mkdir()
+        known.symlink_to(first)
+        self.capture(share=["~/data/two"])
+        with self.assertRaises(ValueError):
+            self.capture(share=[writable])
+
+    def test_recapture_distinguishes_replaced_hops_even_with_the_same_physical_file(self):
+        file = self.create_file("data/file")
+        link = self.home / "link"
+        link.symlink_to(file)
+        before = self.capture(share=["~/link"])
+        link.rename(self.home / "old-link")
+        link.symlink_to(file)
+        after = self.capture(share=["~/link"])
+        self.assertNotEqual(before, after)
+        old = file.parent.rename(self.home / "old-data")
+        file.parent.mkdir()
+        (old / "file").rename(file)
+        self.assertNotEqual(after, self.capture(share=["~/link"]))
+
+    def test_recheck_uses_the_logical_source_and_original_access_after_scanning_trees(self):
+        file = self.create_file("data/file")
+        link = self.home / "link"
+        link.symlink_to(file)
+        (self.home / "scan").mkdir()
+        list_directory = os.listdir
+        for change in ("link", "write permission", "parent"):
+            def substitute(directory):
+                if change == "link":
+                    link.rename(self.home / "old-link")
+                    link.symlink_to(file)
+                elif change == "parent":
+                    old = file.parent.rename(self.home / "old-data")
+                    file.parent.mkdir()
+                    (old / "file").rename(file)
+                else:
+                    file.chmod(0o400)
+                return list_directory(directory)
+
+            writable = change != "link"
+            entry = {"source": "~/data/file" if writable else "~/link", "target": "/mnt/item", "writable": writable}
+            with self.subTest(change=change), patch("os.listdir", substitute), self.assertRaises(ValueError):
+                self.capture(share=[entry, "~/scan"])
+            file.chmod(0o600)
+
+    def test_recheck_rejects_a_new_route_through_a_writable_grant_to_the_same_file(self):
+        file = self.create_file("file")
+        link = self.home / "alias"
+        link.symlink_to(file)
+        (self.home / "output").mkdir()
+        list_directory = os.listdir
+
+        def redirect(directory):
+            if os.readlink(link) == str(file):
+                link.rename(self.home / "old")
+                link.symlink_to("output/../file")
+            return list_directory(directory)
+
+        entries = ["~/alias", {"source": "~/output", "writable": True}]
+        with patch("os.listdir", redirect), self.assertRaises(ValueError):
+            self.capture("claude", claude={"sessions": True}, share=entries)
+        self.assertFalse((self.home / ".claude").exists())
+        self.assertFalse((self.home / ".sbx").exists())
 
     def test_agent_requires_opt_in_and_a_live_socket_without_protocol_data(self):
         path = self.home / "agent"
@@ -664,6 +963,24 @@ class ShareTests(unittest.TestCase):
         with patch("os.readlink", remove), self.assertRaisesRegex(ValueError, "known_hosts"):
             self.capture()
 
+    def test_linked_skill_root_cannot_redirect_selection_after_discovery(self):
+        for directory in ("original", "other"):
+            self.create_file(f"{directory}/demo/SKILL.md")
+        root = self.home / ".agents/skills"
+        root.parent.mkdir()
+        root.symlink_to("../original")
+        list_directory = os.listdir
+
+        def redirect(directory):
+            names = list_directory(directory)
+            if os.readlink(root) == "../original":
+                root.unlink()
+                root.symlink_to("../other")
+            return names
+
+        with patch("os.listdir", redirect), self.assertRaises(ValueError):
+            self.capture("codex")
+
     def test_symlink_cannot_redirect_skill_discovery_after_lookup(self):
         directory = self.create_file(".agents/skills/demo/SKILL.md").parents[1]
         target = self.home / ".ssh"
@@ -764,7 +1081,7 @@ class ShareTests(unittest.TestCase):
 
     def test_no_config_bypasses_host_lookups_and_grants(self):
         self.create_file(".ssh/known_hosts")
-        defaults = {"ssh": {"forward_agent": True}, "claude": {"settings": True}}
+        defaults = {"ssh": {"forward_agent": True}, "claude": {"settings": True}, "share": ["~/missing"]}
         with patch.object(Path, "home", side_effect=AssertionError("host lookup")):
             shares = capture_shares(defaults, ["claude"], self.workspace, use_config=False)
         self.assertEqual(shares.mounts, ())
