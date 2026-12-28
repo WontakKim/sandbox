@@ -36,6 +36,24 @@ def change_last_hex_digit(value):
     return value[:-1] + ("1" if value[-1] == "0" else "0")
 
 
+class LiveRunnerTests(unittest.TestCase):
+    def test_live_runner_blocks_and_reports_vm_mutations_during_exclusion_checks(self):
+        from integration_network import NetworkIntegrationTests, run
+
+        runner = NetworkIntegrationTests()
+        with tempfile.TemporaryDirectory() as tools, patch.dict(os.environ, PATH=tools):
+            for name in ("container", "sbx-runtime"):
+                (Path(tools) / name).symlink_to("/bin/echo")
+            with runner.prevent_vm_changes():
+                self.assertEqual(run("container", "system", "status").stdout.strip(), "system status")
+                self.assertEqual(run("sbx-runtime", "verify").stdout.strip(), "verify")
+            for tool, action in (("sbx-runtime", "create"), ("container", "start"), ("container", "delete")):
+                with self.subTest(action=action), self.assertRaisesRegex(AssertionError, "mutation"):
+                    with runner.prevent_vm_changes():
+                        self.assertNotEqual(run(tool, action, check=False).returncode, 0)
+                self.assertEqual(run(tool, action).stdout.strip(), action)
+
+
 class SessionTests(unittest.TestCase):
     def setUp(self):
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
