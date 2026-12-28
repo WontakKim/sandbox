@@ -8,7 +8,7 @@ Choose which version of `sbx` you want to run before installing. You need an App
 | Run local edits without reinstalling the CLI | [Run from a checkout](#run-from-a-checkout) |
 | Install the published version | [Install Homebrew stable](#install-homebrew-stable) |
 
-The checkout instructions require the current CLI together with matching `sbx-builder`, `sbx-network`, and `sbx-network-guest` helpers.
+Use matching `sbx-builder`, `sbx-runtime`, `sbx-network`, and `sbx-network-guest` helpers with the checkout. The `sbx-runtime` helper requires Apple Container 1.8.0 and creates new persistent disks by cloning local image snapshots. Keep `~/.sbx/state` on the same APFS volume as those snapshots.
 
 In the procedures below, run each step separately and stop to fix any error before continuing.
 
@@ -21,6 +21,7 @@ Check which executables your shell currently resolves. Both installations list t
 - `command -v sbx`
 - `command -v sbx-network`
 - `command -v sbx-builder`
+- `command -v sbx-runtime` (not included in version 0.5.0)
 
 After verifying your backups, close all running sessions before replacing any binaries. Both Homebrew installations share the same `sbx` keg, so [remove the old installation](#remove-a-homebrew-installation) before switching taps. Once you've switched, repeat the `command -v` checks above.
 
@@ -42,23 +43,23 @@ The steps below install or replace binaries under `~/.local/bin`. **Run each ste
    mkdir -p "$HOME/.local/bin"
    ```
 
-2. **Build `sbx-builder`:**
+2. **Build both Swift helpers:**
 
    ```sh
    swift build \
      --package-path src/builder \
      --scratch-path dist/builder \
      --force-resolved-versions \
-     -c release \
-     --product sbx-builder
+     -c release
    ```
 
-3. **Install `sbx-builder`** only after the build above succeeds:
+3. **Install `sbx-builder` and `sbx-runtime`** only after the build above succeeds:
 
    ```sh
    install -m 755 \
      dist/builder/release/sbx-builder \
-     "$HOME/.local/bin/sbx-builder"
+     dist/builder/release/sbx-runtime \
+     "$HOME/.local/bin/"
    ```
 
 4. **Build and install `sbx-network`:**
@@ -100,6 +101,7 @@ Keep `container` on `PATH` as well. Run these checks to verify your setup (none 
 
    - `command -v sbx-network`
    - `command -v sbx-builder`
+   - `command -v sbx-runtime`
 
 3. **List the packaged image definitions.** Expect `ubuntu`, `claude`, and `codex` with source `packaged`:
 

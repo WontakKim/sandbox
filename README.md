@@ -12,7 +12,8 @@ Run Bash, Claude Code, or Codex inside a Linux ARM64 VM while you edit the same 
 ## Requirements
 
 - An Apple Silicon Mac running macOS 26 or later.
-- [Apple Container](https://github.com/apple/container/releases) **1.8.0**, which is required for image builds (including automatic first-use builds).
+- [Apple Container](https://github.com/apple/container/releases) **1.8.0** for image builds and the `sbx-runtime` disk helper.
+- For new persistent disks, keep `~/.sbx/state` on the same APFS volume as Apple Container's image snapshots.
 - Internet access for initial image downloads.
 
 ## Installation
