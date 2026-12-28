@@ -155,7 +155,9 @@ Depending on what happens when a session starts or exits, your terminal may show
 - `Stopped`: The VM **and its background jobs** stopped, for example after the last confirmed exit. Guest files remain on disk.
 - `Removed`: The disposable VM was removed, though Container services and caches can remain on the Mac.
 
-Each boot creates a new VM on the same private guest disk. When the VM stops, `sbx` removes it. You can then change [shares and network settings](docs/reference/setting-lifetimes.md) without losing guest files or installed tools. A changed source may require approval; a mount must not hide existing guest data. Back up older container-based disks with the previous CLI before switching. This version doesn’t migrate them.
+Each boot creates a new VM on the same private guest disk. When the VM stops, `sbx` removes it. The next start can use different shares and network settings without losing guest files or installed tools. Back up older container-based disks with the previous CLI before switching. This version doesn’t migrate them.
+
+If the VM is running, [review mount and network changes together](docs/reference/setting-lifetimes.md#review-changes-to-a-running-vm) in a Mac terminal. Cancel by default, or continue without applying changes if the current host access is still valid and authorized. **Confirming a restart ends all sessions and background jobs.** Save your work first. A replacement source needs approval, and the new VM won’t start if a mount would hide guest data.
 
 Run `sbx ls` on the Mac to [inspect or manage a disk](docs/how-tos/manage-disks.md). Use `sbx stop ID` for an idle VM. To [end all active sessions and background jobs](docs/how-tos/manage-disks.md#stop-an-active-vm), save your work first, then use `sbx stop ID --force` and confirm the full ID in a terminal. Both commands keep the guest disk.
 
@@ -232,7 +234,7 @@ Use TCP ports `1024`–`65535`. You can combine and repeat the flags, for exampl
 
 A new terminal inherits running ports for directions it omits.
 
-If you request different ports or change outbound rules, [review the changes in a terminal](docs/reference/setting-lifetimes.md#review-a-network-change). You can cancel (the default), continue with the running settings, or confirm a restart on the same disk. **Restarting ends all sessions and background jobs.** Save your work first and repeat any port flags you still need.
+If you request different ports or change outbound rules, [review the changes in a terminal](docs/reference/setting-lifetimes.md#review-a-network-change). **Restarting ends all sessions and background jobs.** Save your work first and repeat any port flags you still need, even if you’re restarting only to change a mount.
 
 ## Documentation
 

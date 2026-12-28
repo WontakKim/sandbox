@@ -119,6 +119,7 @@ class Shares:
     additional_hops: tuple[tuple[FileIdentity, ...], ...] = ()
     builtin_hops: tuple[tuple[FileIdentity, ...], ...] = ()
     mac_grants: tuple[ShareGrant, ...] = ()
+    pending_history: BindMount | None = None
 
     @property
     def additional(self) -> tuple[ShareGrant, ...]:
@@ -474,11 +475,11 @@ def _transcript_source(workspace: Path) -> Path:
 
 
 def _capture_transcripts(
-    workspace: Path, identity: os.stat_result, source: Path,
-) -> tuple[BindMount, os.stat_result]:
+    workspace: Path, identity: os.stat_result, mount: BindMount, *, should_create: bool,
+) -> os.stat_result:
     home = Path.home()
     cwd = str(workspace)
-    mount = BindMount(str(source), "/home/sandbox/.claude/projects/-workspace", "transcripts")
+    source = Path(mount.source)
     _get_source(get_private_root() / "state", "transcripts", identity)
     # Punctuation and path separators collapse to the same key, even before APFS case folding.
     name = "transcripts" + source.name.casefold()
@@ -487,7 +488,8 @@ def _capture_transcripts(
         existing = read_state(state, name)
         if existing is not None and existing != binding:
             raise ValueError("claude.sessions project directory already belongs to another workspace")
-        should_create = not _get_source(source, mount.kind, identity)
+        if (_get_source(source, mount.kind, identity) is None) != should_create:
+            raise ValueError("claude.sessions project directory changed during capture; retry")
         with ExitStack() as stack:
             directory = stack.enter_context(open_private_directory(home, check_entries=False))
             for part in source.relative_to(home).parts:
@@ -504,7 +506,7 @@ def _capture_transcripts(
                 raise ValueError("claude.sessions: unsafe project history or conflicting cwd metadata") from None
         if existing is None:
             write_state(state, name, binding)
-    return mount, info
+    return info
 
 
 def _recheck_sources(
@@ -568,11 +570,16 @@ def capture_shares(
             raise ValueError(
                 f"cannot verify {mount.destination}; check ownership, permissions, hard links, and special files"
             ) from None
-    if transcripts and (history or prepare_history):
-        if selected:
-            _recheck_sources(sources, additional, identity, history)
-        mount, history = _capture_transcripts(workspace, identity, transcripts)
-        mounts[mount] = ResolvedSource(transcripts, history, ())
+    pending_history = None
+    if transcripts:
+        mount = BindMount(str(transcripts), "/home/sandbox/.claude/projects/-workspace", "transcripts")
+        if history or prepare_history:
+            if selected:
+                _recheck_sources(sources, additional, identity, history)
+            history = _capture_transcripts(workspace, identity, mount, should_create=history is None)
+            mounts[mount] = ResolvedSource(transcripts, history, ())
+        else:
+            pending_history = mount
     mounts.update(selected)
     agent = _capture_agent(identity) if defaults.get("ssh", {}).get("forward_agent") else None
     _recheck_sources(mounts, additional, identity, history, transcripts)
@@ -581,6 +588,7 @@ def capture_shares(
         additional_sources=tuple(entry.source for entry in entries),
         additional_hops=tuple(source.hops for source in selected.values()),
         builtin_hops=tuple(source.hops for mount, source in mounts.items() if not mount.is_additional),
+        pending_history=pending_history,
     )
 
 

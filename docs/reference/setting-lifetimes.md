@@ -38,28 +38,32 @@ For example, with no configured ports, `sbx -f 3000` followed by `sbx` in a seco
 
 When you request different ports or change configured ports or [outbound rules](configuration.md#outbound-network-rules), `sbx` shows the active session count and compares the running settings (`-`) with a fresh start (`+`). It also reports changes to Mac settings overridden by the workspace or flags, and to workspace settings overridden by flags. For example, clearing the workspace rules with `rules: []` instead of inheriting an empty list triggers review even though access stays the same. Reordering rules also counts as a change.
 
-**Current access remains in effect until the VM stops**, even if the new settings would restrict it. **Restarting ends all sessions and background processes.** Save your work first; you can lose unsaved changes.
+### Review changes to a running VM
+
+On your next persistent launch, `sbx` reviews changes to [built-in shares](configuration.md#ssh-and-tool-sharing), project history, additional shares, and SSH agent forwarding together with any network changes. Check which mounts would disappear (`-`) or appear (`+`), including their resolved Mac paths, guest targets, and access modes. A replaced file or link can trigger review even when the path looks the same. Repeat any port flags you need on restart, even for a mount-only change.
+
+**Current access remains in effect until the VM stops**, even if the new settings would restrict it. **Restarting ends all sessions and background processes.** Save your work first; you can lose unsaved changes. `sbx` can check for conflicts with retained guest data only after stopping the VM.
 
 With standard input and standard error on a terminal, choose:
 
 - **Cancel** (default): Leave the VM alone and exit without opening a session.
-- **Continue with current settings**: Join with all the running ports and outbound rules. `sbx` doesn't apply or queue your request.
-- **Restart sandbox and apply changes**: Check the disk ID, image, workspace, session count, and any additional project ports and [shares](configuration.md#project-share-approval). Answering `y` at the separate `[y/N]` prompt **also grants the displayed access** for the new VM run. `sbx` stops the VM and opens only the requested session on the same disk. A restart doesn't restore previous sessions, even if the new launch fails.
+- **Continue with current settings**: Join with the running mounts, agent access, ports, and outbound rules. `sbx` doesn’t apply or queue changes or approve new grants. For example, you can join without a newly requested share. This choice isn’t available if an existing mount or agent changed, was removed, or is no longer authorized.
+- **Restart sandbox and apply changes**: Check the disk ID, image, workspace, session count, and any [replacement sources](../how-tos/manage-disks.md#reapprove-a-replaced-file), extra project ports, and [shares](configuration.md#project-share-approval). Answering `y` at the separate `[y/N]` prompt **also accepts replacements for this disk and grants the displayed project access for the new VM run**. A successful restart opens only the requested session on the same disk. Press Enter to cancel instead.
 
-Without a terminal, a mismatch fails instead of choosing for you. If the VM, sessions, or settings change during confirmation, review `sbx ls` and retry. You can't use either choice to bypass [disk checks](#retained-disk) or join a VM started by an older launcher without a full network record.
+Without a terminal, a mismatch fails instead of choosing for you. If verification fails before the stop, `sbx` won’t restart the VM. If [disk checks](#retained-disk) fail after the stop, `sbx` keeps the disk but doesn’t restore previous sessions or old access. Check `sbx ls`, resolve the conflict, and retry.
 
-To apply the changes without interrupting anyone or to stop an older VM first:
+To apply the changes without interrupting anyone:
 
 1. Wait for background jobs to finish and exit all sessions normally.
 2. Run `sbx ls` on your Mac.
 3. If the VM still shows `running` with `0` sessions, [stop the idle VM](../how-tos/manage-disks.md#stop-an-idle-vm).
-4. Once `sbx ls` shows `stopped` and `0`, [reopen the same disk](../how-tos/manage-disks.md#reopen-a-retained-disk) to start a gateway with the updated policy.
+4. Once `sbx ls` shows `stopped` and `0`, [reopen the same disk](../how-tos/manage-disks.md#reopen-a-retained-disk). The next start uses the updated settings without a restart prompt. Any required access approvals still apply.
 
 ## Retained disk
 
 The disk keeps its original image generation, workspace identity, and host trust. Changing [`trust_host_cas`](configuration.md#host-ca-trust), changing the eligible root set, or failing to verify it can block reuse. Enabled with no eligible roots is distinct from disabled. A [rebuild](../explanations/image-generations.md) doesn’t update the disk.
 
-**Host mounts and SSH agent forwarding last for one VM run.** While the VM runs, changing the selected mounts, their access modes, or the agent can block new joins without revoking existing access. Each additional mount needs a current Mac grant or your [explicit approval](configuration.md#project-share-approval) from this VM start.
+**Host mounts and SSH agent forwarding last for one VM run.** Each additional mount needs a current Mac grant or your [explicit approval](configuration.md#project-share-approval) from this VM start. Approval for one run doesn’t carry over to the next.
 
 After the VM stops, you can add, change, or remove shares and network settings without replacing the disk. A new mount needs an absent guest target. A previously verified mount needs its original empty placeholder of the same type, even after an intervening run without that mount. If the guest stored data there or redirected the path, choose a different target. `sbx` won’t delete the data to make room.
 
