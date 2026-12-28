@@ -33,13 +33,15 @@ Read `STATE` before `SESSIONS`. The session count tracks only recorded `sbx` ses
 | What you see | Next action |
 | --- | --- |
 | `unknown` or `missing` under `STATE` | Check Apple Container and the diagnostic. If a run stopped unexpectedly, check [recovery](recover-a-session.md); never substitute a disk or guess a VM ID. |
-| `unresolved-create`, `unresolved-start`, `unresolved-admit`, `unresolved-stop`, or `unresolved-delete` | A VM operation was interrupted. A pending request may still take effect. [Check recovery](recover-a-session.md) before retrying. |
+| `unresolved-create`, `unresolved-start`, `unresolved-admit`, `unresolved-stop`, or `unresolved-delete` | `sbx` couldn't confirm a VM operation. A pending request may still take effect. [Check whether recovery is possible](recover-a-session.md#1-identify-the-disk). |
 | `unresolved-provision` | Disk creation is uncertain. Preserve `~/.sbx/state` and seek operator assistance. |
 | `unresolved-remove` | Disk removal was interrupted. If you still intend permanent deletion, repeat `sbx rm ID` and confirm the same full ID. |
 | `running` with one or more sessions | Exit the guest shells normally. The last confirmed exit stops the VM, including background jobs. If you need to end all sessions at once, [stop the active VM](#stop-an-active-vm). |
 | `running` with `0` sessions | [Stop the VM](#stop-an-idle-vm) if any background jobs can safely end. |
 | `?` under `SESSIONS` (`unknown` in redirected output) | Don't assume the VM is idle. [Check whether session recovery is safe](recover-a-session.md). |
 | `stopped` with `0` sessions | [Check whether you can reopen the disk](#reopen-a-retained-disk), or [remove it](#remove-a-stopped-disk) if you no longer need its guest files. |
+
+If `sbx ls` reports unsupported or invalid sandbox state, it skips that record and exits with a nonzero status even if it lists other disks. Preserve `~/.sbx/state` in place and seek operator assistance.
 
 If VM ownership or request delivery is uncertain, don't edit state records, delete lock files, or force removal. See [why an exit can be uncertain](../explanations/session-lifecycle.md#why-an-exit-can-be-uncertain).
 
@@ -84,7 +86,7 @@ If the VM or session list changes during confirmation, check `sbx ls` again befo
 
 A `stopped` sandbox with `0` sessions has a detached disk. To reopen it, keep its original workspace, [image generation](../explanations/image-generations.md), and host trust. Review your next VM’s [shares and network settings](../reference/setting-lifetimes.md); they can change without replacing the disk.
 
-**Older formats aren’t supported.** Before switching versions, use the matching older CLI to back up any files you need. The current CLI cannot adopt, migrate, or remove those disks. `sbx ls` reports unsupported records, returns a nonzero status, and still lists verified current disks. Don’t rename old metadata to match the new layout.
+Before reopening a disk or confirming a restart, [check the VM init image](install.md#check-the-vm-init-image). Apple Container needs the configured `vminit` image cached locally for `linux/arm64`, even when the guest disk already exists.
 
 Use the `IMAGE` from `sbx ls` and the full original project path in place of `IMAGE` and `DIRECTORY` below, quoting any path that contains spaces (don't copy a truncated or escaped `WORKSPACE` display directly). Naming the image explicitly avoids selecting a different disk if `default_image` has changed, and omitting `-e` avoids creating a separate disposable VM.
 
@@ -147,7 +149,7 @@ Rebuilding an image doesn’t upgrade an existing disk. Stopping a VM releases i
 
 `update` and `stale-trust` appear as notices in `sbx ls` (under `NOTES` on a terminal); `stale shares` and network policy errors appear when you launch.
 
-1. **Resolve configuration or permission issues first.** If your original settings and share sources are still appropriate, restore them and retry before replacing the disk.
+1. **Resolve configuration or permission issues first.** If your original settings and share sources are still appropriate, restore them. [Check the disk state](#decide-what-to-do) before retrying.
 
 2. **Test the replacement before deleting the old disk.** A disposable test VM (`-e`) still mounts your workspace read-write and can modify your original project files. Use a separate project copy as `TEST_DIRECTORY` if you need independent edits, and quote the path if it contains spaces. If you're replacing a custom image, [build it](build-an-image.md) first; pass `--no-config` to `sbx build` when replacing a `bare` disk.
 

@@ -532,7 +532,7 @@ def all_grants(shares: Shares) -> tuple[ShareGrant, ...]:
 
 
 def running_subset(shares: Shares, destinations: set[str], forward_agent: bool) -> Shares:
-    """Project the freshly validated request onto existing targets, never onto new grants."""
+    """Select candidate shares by running mount target for later grant and identity checks."""
     current = [grant for grant in all_grants(shares) if grant.mount.destination in destinations]
     return Shares(
         tuple(grant.mount for grant in current), tuple(grant.identity for grant in current),
