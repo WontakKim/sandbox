@@ -19,7 +19,8 @@ Note that both `sbx stop` and `sbx stop --recover` may start Apple Container ser
 | `STATE` | `SESSIONS` | Next step |
 | --- | --- | --- |
 | `unknown` or `missing` | Any | Check the diagnostic. For an unexpected VM stop, continue only when no launcher is live. If the disk or ownership cannot be verified, stop here and seek operator assistance. |
-| `unresolved-create`, `unresolved-start`, `unresolved-admit`, `unresolved-stop`, or `unresolved-delete` | Any | If the launcher has exited, continue below. `sbx` checks the recorded run and refuses to guess the outcome of a pending request. `delete` here means VM retirement, not guest disk removal. |
+| `unresolved-create` | Any | If the launcher has exited, continue below. Recovery requires `sbx` to verify that the recorded VM exists and is stopped. |
+| `unresolved-start`, `unresolved-admit`, `unresolved-stop`, or `unresolved-delete` | Any | If the launcher has exited, continue below. `sbx` checks the recorded run and refuses to guess the outcome of a pending request. `delete` here means VM retirement, not guest disk removal. |
 | `unresolved-provision` or `unresolved-remove` | Any | See [disk management](manage-disks.md#decide-what-to-do). Session recovery cannot resolve disk creation or removal. |
 | `running` | One or more | Exit the live sessions normally, then check `sbx ls` again. |
 | `running` | `0` | Recovery isn't needed. [Stop the idle VM](manage-disks.md#stop-an-idle-vm) only if its background jobs can safely end. |
@@ -27,7 +28,9 @@ Note that both `sbx stop` and `sbx stop --recover` may start Apple Container ser
 | `stopped` | `0` | Recovery isn't needed. [Check whether you can reopen the disk](manage-disks.md#reopen-a-retained-disk). |
 | `stopped` | Any other count | Don't attempt recovery. Preserve `~/.sbx/state` and seek operator assistance. |
 
-If the launch error concerns trust, shares, or a changed network policy, [check when settings take effect](../reference/setting-lifetimes.md) instead—recovery doesn't change those settings.
+**If the recorded VM is absent, `sbx stop --recover` can't clear `unresolved-create`.** `sbx` can't rule out a pending request. It won't retry creation or let you remove that disk even after you restore a missing [init image](install.md#check-the-vm-init-image) or share. Preserve `~/.sbx/state` and seek operator assistance.
+
+If the launch error concerns trust, shares, or a changed network policy and no operation is pending, [check when settings take effect](../reference/setting-lifetimes.md) instead—recovery doesn't change those settings.
 
 ## 2. Confirm the stop
 

@@ -944,6 +944,7 @@ class SessionTests(unittest.TestCase):
                     message = self.errors.getvalue() + str(failure.exception)
                     self.assertIn("~/.sandbox", message)
                     self.assertIn("~/.sbx", message)
+                    self.assertRegex(message.lower(), r"preserve|leave .* (?:intact|unchanged|in place)")
                     self.assertNotIn("private-marker", message)
                     self.assertEqual(old.read_text(), "private-marker: [")
                     if both:
