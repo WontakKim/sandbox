@@ -2061,7 +2061,7 @@ class SessionTests(unittest.TestCase):
         self.assert_no_leases()
 
     def test_share_replacement_never_silently_approves_other_changes(self):
-        self.configure_share_file()
+        index = self.configure_share_file()
         source = self.share_file("folder/data")
         alias = self.home / "link"
         alias.symlink_to(source)
@@ -2070,10 +2070,10 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(self.cli("-w", self.workspace), 0)
         before = self.calls("create", "start", "exec", "stop", "delete")
 
-        def refuse():
+        def refuse(*, requested="~/link", resolved=source, target="/mnt/index", kind="file"):
             with self.assertRaisesRegex(SystemExit, "cancelled"):
                 self.launch_with_answers(["\n"])
-            self.assertIn("Replaced", self.errors.getvalue())
+            self.assert_share_prompt(self.errors.getvalue(), requested, resolved, target, kind, "read-only", replaced=True)
 
         self.share_file("new").replace(source)
         source.chmod(0o666)
@@ -2081,16 +2081,16 @@ class SessionTests(unittest.TestCase):
             self.cli("-w", self.workspace)
         source.chmod(0o600)
         config.write_text(f"share: [{{source: {alias}, target: /mnt/index}}]")
-        refuse()
+        refuse(requested=str(alias))
         config.write_text("share: [{source: ~/link, target: /references}]")
-        refuse()
+        refuse(target="/references")
         config.write_text("share: [{source: ~/link, target: /mnt/index}]")
         alias.rename(self.home / "saved-link")
         alias.symlink_to(source)
         refuse()
         alias.unlink()
-        alias.symlink_to(self.home / "index")
-        refuse()
+        alias.symlink_to(index)
+        refuse(resolved=index)
         (self.home / "saved-link").replace(alias)
         source.parent.rename(self.home / "saved-folder")
         self.share_file("folder/data")
@@ -2100,11 +2100,13 @@ class SessionTests(unittest.TestCase):
         (self.home / "saved-folder").rename(source.parent)
         source.unlink()
         source.mkdir()
-        refuse()
+        refuse(kind="directory")
         source.rmdir()
         self.share_file("folder/data")
         self.share_file("new").replace(known)
         refuse()
+        self.assert_share_prompt(self.errors.getvalue(), "~/.ssh/known_hosts", known,
+                                 "/home/sandbox/.ssh/known_hosts", "file", "read-only", replaced=True)
         self.assertEqual(self.calls("create", "start", "exec", "stop", "delete"), before)
         self.assert_no_leases()
 
@@ -2166,7 +2168,8 @@ class SessionTests(unittest.TestCase):
             state = os.open(project.parent, os.O_DIRECTORY)
             try:
                 record = persistent.read_project(state, project.stem)
-                record["accepted"]["race"] = str(time.monotonic_ns())
+                accepted = record["accepted"]
+                accepted["/mnt/index"] = change_last_hex_digit(accepted["/mnt/index"])
                 persistent.save_project(state, project.stem, record)
             finally:
                 os.close(state)
@@ -2725,16 +2728,23 @@ class SessionTests(unittest.TestCase):
         self.grant_writable_file()
         self.share_file(".ssh/known_hosts")
         self.assertEqual(self.cli("-w", self.workspace), 0)
+        valid = [
+            ("mnt", tarfile.DIRTYPE, ""), ("mnt/index", tarfile.REGTYPE, b""),
+            ("home", tarfile.DIRTYPE, ""), ("home/sandbox", tarfile.DIRTYPE, ""),
+            ("home/sandbox/.ssh", tarfile.DIRTYPE, ""), ("home/sandbox/.ssh/known_hosts", tarfile.REGTYPE, b""),
+            ("workspace", tarfile.DIRTYPE, ""), ("usr", tarfile.DIRTYPE, ""), ("usr/bin", tarfile.DIRTYPE, ""),
+        ]
+        self.container.exported_disk = archive(valid)
+        self.assertEqual(self.cli("-w", self.workspace), 0)
+        self.assertCountEqual(self.calls("export")[-1][1]["targets"], ["/mnt/index", "/home/sandbox/.ssh/known_hosts"])
         for path, target in (("workspace", "mnt"), ("home/sandbox/.ssh", "/mnt"),
                              ("home/sandbox/.bashrc", "../../mnt/index"), ("usr/bin/tool", "/mnt/index")):
             with self.subTest(path=path):
-                self.container.exported_disk = archive([
-                    ("mnt", tarfile.DIRTYPE, ""), ("mnt/index", tarfile.REGTYPE, b""),
-                    (path, tarfile.SYMTYPE, target),
-                ])
-                with self.assertRaisesRegex(SystemExit, "share"):
+                entries = [entry for entry in valid if entry[0] != path and not entry[0].startswith(path + "/")]
+                self.container.exported_disk = archive([*entries, (path, tarfile.SYMTYPE, target)])
+                with self.assertRaisesRegex(SystemExit, "guest link"):
                     self.cli("-w", self.workspace)
-                self.assertEqual(len(self.calls("start")), 1)
+                self.assert_boots(2)
 
     def test_share_disk_requires_an_empty_directory_not_just_a_directory_header(self):
         self.grant_writable_file()
@@ -3172,18 +3182,56 @@ class SessionTests(unittest.TestCase):
         self.confirm("rm", name)
         self.assertFalse(self.root(-1).exists())
 
-    def test_share_loss_during_create_or_start_keeps_an_idle_manageable_disk(self):
+    def test_synchronous_create_rejection_without_a_vm_keeps_the_disk_unresolved(self):
+        known = self.share_file(".ssh/known_hosts")
+        attempted_runs = []
+
+        def reject_create(command, **options):
+            if command[1] != "create":
+                return self.container(command, **options)
+            self.assertEqual(Path(command[0]).name, "sbx-runtime")
+            request = json.loads(options["input"])
+            attempted_runs.append(request["run"])
+            mount, = request["mounts"]
+            self.assertEqual(mount["source"], str(known))
+            known.unlink()
+            return subprocess.CompletedProcess(command, 1, b"")
+
+        self.run_container.side_effect = reject_create
+        with self.assertRaisesRegex(SystemExit, "cannot confirm sbx-runtime create"):
+            self.cli("-w", self.workspace)
+        name = self.sandbox()
+        disk = self.root().stat()
+        self.assertEqual(self.cli("ls"), 0)
+        self.assert_inventory_row(name, "unresolved-create", "unknown")
+        self.share_file(".ssh/known_hosts")
+        for args in (("stop", "--recover", name), ("rm", name), ("-w", self.workspace)):
+            with self.subTest(args=args), self.assertRaisesRegex(SystemExit, "unresolved create"):
+                self.cli(*args)
+        run, = attempted_runs
+        self.assertIn(run, [request["run"] for _, request in self.calls("verify")])
+        self.assertEqual(len(self.calls("provision")), 1)
+        self.assertFalse(self.calls("start", "exec", "stop", "delete"))
+        self.assertTrue(os.path.samestat(disk, self.root().stat()))
+        self.assert_no_leases()
+
+    def test_share_loss_after_create_or_during_start_keeps_an_idle_manageable_disk(self):
         for phase, message in (("create", "share"), ("start", "known_hosts")):
             with self.subTest(phase=phase):
                 known = self.share_file(".ssh/known_hosts")
                 if phase == "start":
                     self.share_settings("ssh: {known_hosts: true}")
 
-                def remove(args):
-                    if args[0] == phase:
+                def dispatch(command, **options):
+                    if phase == command[1] == "start":
                         known.unlink()
+                    result = self.container(command, **options)
+                    if phase == command[1] == "create":
+                        self.assertEqual(result.returncode, 0)
+                        known.unlink()
+                    return result
 
-                self.container.before = remove
+                self.run_container.side_effect = dispatch
                 self.run_container.reset_mock()
                 with self.assertRaisesRegex(SystemExit, message):
                     self.cli("-w", self.workspace)
@@ -5779,7 +5827,7 @@ class SessionTests(unittest.TestCase):
             self.launch_with_answers(["1\n", "yes\n"], "-r", 8080)
         diagnostic = self.errors.getvalue() if failure.exception.code == 2 else str(failure.exception)
         self.assertIn(message, diagnostic)
-        self.assert_retired(1)
+        self.assert_boots(1)
         self.assert_no_leases()
 
     def test_network_change_race_during_stop_does_not_start_with_stale_consent(self):
