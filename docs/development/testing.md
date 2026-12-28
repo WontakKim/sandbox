@@ -1,6 +1,6 @@
 # Test the checkout
 
-Run the standard checks to verify the CLI, network helper, and builder without launching VMs. Use the optional integration suites only when you need to exercise Apple Container itself.
+Run the standard checks to verify the CLI, network helper, builder, and disk helper without launching VMs. Use the optional integration suites only when you need to exercise Apple Container itself.
 
 ## Run the standard checks
 
@@ -27,7 +27,7 @@ The steps below match the [pull request workflow](../../.github/workflows/test.y
    go -C src/network vet -mod=readonly ./...
    ```
 
-4. **Run the Swift builder tests:**
+4. **Run the Swift tests for `sbx-builder` and `sbx-runtime`:**
 
    ```sh
    swift test \
