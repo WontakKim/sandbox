@@ -528,7 +528,9 @@ def _recheck_sources(
             raise ValueError(f"{mount.destination} changed during capture; retry")
 
 
-def capture_shares(defaults: dict, command: list[str], workspace: Path, *, use_config: bool) -> Shares:
+def capture_shares(
+    defaults: dict, command: list[str], workspace: Path, *, use_config: bool, prepare_history: bool = True,
+) -> Shares:
     """Use the verified generation's command and the resolved workspace, not a requested image name."""
     if not use_config:
         return Shares()
@@ -566,7 +568,7 @@ def capture_shares(defaults: dict, command: list[str], workspace: Path, *, use_c
             raise ValueError(
                 f"cannot verify {mount.destination}; check ownership, permissions, hard links, and special files"
             ) from None
-    if transcripts:
+    if transcripts and (history or prepare_history):
         if selected:
             _recheck_sources(sources, additional, identity, history)
         mount, history = _capture_transcripts(workspace, identity, transcripts)
@@ -582,10 +584,12 @@ def capture_shares(defaults: dict, command: list[str], workspace: Path, *, use_c
     )
 
 
-def require_shares(defaults: dict, generation: dict, workspace: Path, *, use_config: bool) -> Shares:
+def require_shares(
+    defaults: dict, generation: dict, workspace: Path, *, use_config: bool, prepare_history: bool = True,
+) -> Shares:
     try:
         command = generation["identity"]["command"]
-        shares = capture_shares(defaults, command, workspace, use_config=use_config)
+        shares = capture_shares(defaults, command, workspace, use_config=use_config, prepare_history=prepare_history)
         if shares.additional_sources:
             environment = [f"{key}={value}" for key, value in defaults.get("env", {}).items()]
             validate_share_runtime(shares.mounts, command, environment)

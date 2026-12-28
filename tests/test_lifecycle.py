@@ -2,6 +2,7 @@ from contextlib import redirect_stderr, redirect_stdout
 import io
 import json
 import os
+import re
 from pathlib import Path
 import tempfile
 import threading
@@ -78,7 +79,8 @@ class LifecycleTests(unittest.TestCase):
         self.assertIn("[+] Running 2/2", resumed)
         self.assertNotRegex(resumed, "Created|Reused")
         for receipt in at_guest:
-            self.assertRegex(receipt, r"✔ Sandbox +ubuntu +Started +0\.7s")
+            duration = "0.7" if receipt == first else "1.1"
+            self.assertRegex(receipt, rf"✔ Sandbox +ubuntu +Started +{re.escape(duration)}s")
             self.assertRegex(receipt, r"✔ Network +gateway +Ready +\d+\.\ds *\n\Z")
             self.assertNotRegex(receipt, "Stopping|READY|\x1b")
         self.assertEqual(self.output.getvalue(), "")
@@ -128,8 +130,8 @@ class LifecycleTests(unittest.TestCase):
             self.assertEqual(self.launch(), 37)
         with redirect_stderr(None):
             self.assertEqual(self.launch("-e"), 37)
-        disk, = self.home.glob("vm-*")
-        self.assertEqual(json.loads(disk.read_text())["status"]["state"], "stopped")
+        self.assertFalse(list(self.home.glob("vm-*")))
+        self.assertEqual(len(list(self.home.glob(".sbx/state/*.ext4"))), 1)
         self.assertEqual(self.output.getvalue(), "")
 
     def test_last_exit_reports_stop_only_after_confirmation_and_preserves_guest_status(self):
@@ -276,7 +278,7 @@ class LifecycleTests(unittest.TestCase):
             with self.assertRaisesRegex(SystemExit, "uncertain"):
                 self.launch()
         self.assertNotRegex(self.errors.getvalue(), "Stopping|Stopped|Detached")
-        name, _ = self.container.guest_commands[0]
+        name, = (disk.stem for disk in self.home.glob(".sbx/state/*.ext4"))
         state = self.home / ".sbx/state"
         key = json.loads((state / f"{name}.json").read_text())["key"]
         nonce, = json.loads((state / f"{key}.json").read_text())["sessions"]
@@ -294,7 +296,7 @@ class LifecycleTests(unittest.TestCase):
         self.container.transport = 1
         with tempfile.TemporaryFile() as error, redirect_descriptor(2, error.fileno()), self.assertRaises(SystemExit):
             self.launch()
-        name, _ = self.container.guest_commands[0]
+        name, = (disk.stem for disk in self.home.glob(".sbx/state/*.ext4"))
         self.assertEqual(self.manage("stop", "--recover", name, answer=name), 0)
         self.assertRegex(self.errors.getvalue(), r"(?s)\[\+\] Stopping 1/1.*✔ Sandbox +ubuntu +Stopped")
         self.assertEqual(self.manage("stop", name), 0)
@@ -302,7 +304,7 @@ class LifecycleTests(unittest.TestCase):
 
     def test_management_removal_requires_confirmation(self):
         self.assertEqual(self.launch(), 37)
-        name, _ = self.container.guest_commands[0]
+        name, = (disk.stem for disk in self.home.glob(".sbx/state/*.ext4"))
         with self.assertRaisesRegex(SystemExit, "cancelled"):
             self.manage("rm", name, answer="no")
         self.assertNotRegex(self.errors.getvalue(), "Removing|Removed")
@@ -310,14 +312,13 @@ class LifecycleTests(unittest.TestCase):
         self.assertRegex(self.errors.getvalue(), r"(?s)\[\+\] Removing 1/1.*✔ Sandbox +ubuntu +Removed")
 
     def test_management_stop_failure_is_not_reported_as_stopped(self):
-        self.assertEqual(self.launch(), 37)
-        disk, = self.home.glob("vm-*")
-        row = json.loads(disk.read_text())
-        row["status"]["state"] = "running"
-        disk.write_text(json.dumps(row))
+        self.container.transport = 1
+        with self.assertRaises(SystemExit):
+            self.launch()
+        name, = (disk.stem for disk in self.home.glob(".sbx/state/*.ext4"))
         self.container.failed_stop_state = "stopped"
         with self.assertRaises(SystemExit) as failure:
-            self.manage("stop", row["id"])
+            self.manage("stop", "--recover", name, answer=name)
         self.assertEqual(failure.exception.code, 9)
         self.assertRegex(self.errors.getvalue(), r"(?s)\[\+\] Stopping 0/1.*✘ Sandbox +ubuntu +Failed")
         self.assertNotIn("Stopped", self.errors.getvalue())
@@ -338,7 +339,7 @@ class LifecycleTests(unittest.TestCase):
             self.errors.seek(0)
             self.errors.truncate()
             with self.subTest(phase=phase):
-                with self.assertRaisesRegex(SystemExit, "inspection unavailable"):
+                with self.assertRaisesRegex(SystemExit, "cannot verify container"):
                     self.launch()
                 text = self.errors.getvalue()
                 self.assertIn(f"[+] Running {count}", text)

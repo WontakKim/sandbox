@@ -163,7 +163,7 @@ class Container:
         self.writable_files = set()
         self.mount_modes = {}
         self.manifest = None
-        self.exported_disk = None
+        self.exported_disk = ...
 
     def set_image_layers(self, *layers):
         blobs = []
@@ -198,8 +198,89 @@ class Container:
         result = self(command, **options)
         return nullcontext(SimpleNamespace(wait=lambda: result.returncode))
 
+    def runtime(self, command, options):
+        operation = command[1]
+        request = json.loads(options["input"])
+        with (self.root / "calls").open("a") as log:
+            print(json.dumps([operation, request]), file=log)
+        self.before([operation, request])
+
+        def reply(value):
+            return subprocess.CompletedProcess(command, 0, json.dumps(value).encode(), b"")
+
+        def failure():
+            return subprocess.CompletedProcess(command, 1, b"", b"private-marker")
+
+        path = self.root / ".sbx/state" / (request["sandbox"] + ".ext4")
+        if operation == "provision":
+            with path.open("xb") as root:
+                path.chmod(0o600)
+                root.write(b"private root")
+        info = path.stat()
+        identity = {"device": info.st_dev, "inode": info.st_ino}
+        if operation == "provision":
+            return reply(identity)
+        if request["disk"] != identity:
+            return failure()
+        rows = [json.loads(vm.read_text()) for vm in self.root.glob("vm-*")]
+        owners = [row for row in rows if row.get("disk") == identity]
+        if operation == "detached":
+            return failure() if owners else reply({"state": "absent"})
+        if operation == "export":
+            if owners or self.exported_disk is None:
+                return failure()
+            data = self.exported_disk
+            if data is ...:
+                paths = json.loads((self.root / ("targets-" + request["sandbox"])).read_text())
+                data = archive((target, tarfile.REGTYPE, b"") if kind == "file" else (target, tarfile.DIRTYPE, "")
+                               for target, kind in paths.items())
+            options["stdout"].write(data)
+            return reply(None)
+        run = request["run"]
+        name = run["id"]
+        labels = {"sbx.instance": run["token"], "sbx.project": run["project"]}
+        matches = [row for row in rows if row["id"] == name
+                   or row["configuration"]["labels"].get("sbx.project") == run["project"]]
+        if operation == "verify":
+            if not owners and not matches:
+                return reply({"state": "absent"})
+            if (len(owners) != 1 or owners != matches or owners[0]["id"] != name
+                    or owners[0]["configuration"]["labels"] != labels):
+                return failure()
+            return reply({"state": owners[0]["status"]["state"]})
+        assert operation == "create"
+        if owners or matches:
+            return failure()
+        stage = request["generation"]["stage"]
+        image_row = json.loads((self.root / ("tag-" + stage.replace("/", "-"))).read_text())
+        source = image_row["configuration"]
+        files, directories = [], []
+        for mount in request["mounts"]:
+            entries = files if mount["kind"] == "file" else directories
+            entries.append({"type": {"virtiofs": {}}, "source": mount["source"], "destination": mount["destination"],
+                            "options": [] if mount["writable"] else ["ro"]})
+        workspace = {"type": {"virtiofs": {}}, "source": request["workspace"], "destination": "/workspace", "options": []}
+        config = {
+            "id": name, "labels": labels, "useInit": True,
+            "initProcess": {"executable": "/usr/bin/sleep", "arguments": ["infinity"], "terminal": False,
+                            "workingDirectory": "/workspace", "user": {"raw": {"userString": "sandbox"}},
+                            "environment": image_row["variants"][0]["config"]["config"]["Env"]},
+            "platform": {"os": "linux", "architecture": "arm64"}, "readOnly": False,
+            "ssh": request["ssh"], "publishedSockets": [], "publishedPorts": [],
+            "networks": [], "capAdd": ["CAP_NET_ADMIN"], "capDrop": [],
+            "dns": {"nameservers": ["192.168.127.1"], "options": [], "searchDomains": []},
+            "image": {"reference": source["name"], "descriptor": source["descriptor"]},
+            "mounts": [*files, workspace, *directories], "readonlyPaths": ["/workspace/.sbx"],
+        }
+        with (self.root / ("vm-" + name)).open("x") as file:
+            json.dump({"id": name, "configuration": config, "disk": identity, "sandbox": request["sandbox"],
+                       "status": {"state": "stopped", "networks": []}}, file)
+        return reply({"state": "stopped"})
+
     def __call__(self, command, **options):
         executable, *args = map(str, command)
+        if executable == "/fake/sbx-runtime":
+            return self.runtime(command, options)
         if executable == "git":
             value = self.git_user.get(args[-1].removeprefix("user."))
             if value is None:
@@ -236,7 +317,13 @@ class Container:
             return result([json.loads(p.read_text()) for p in self.root.glob("tag-*")])
         if args[:2] == ["image", "save"]:
             assert option("--platform") == "linux/arm64"
-            assert json.loads(tag(args[-1]).read_text())["variants"][0]["digest"] == self.manifest
+            variant = json.loads(tag(args[-1]).read_text())["variants"][0]
+            if self.manifest is None:
+                self.set_image_layers(*(archive([]) for _ in variant["config"]["rootfs"]["diff_ids"]))
+                assert variant["digest"] == self.manifest
+                self.manifest = None
+            else:
+                assert variant["digest"] == self.manifest
             Path(option("--output")).write_bytes(self.saved_image)
             return result(None)
         if args[0] == "build":
@@ -259,6 +346,11 @@ class Container:
                 startup = row["variants"][0]["config"]["config"]
                 startup["Cmd"] = self.studio_command
                 startup["Env"] = ["HOME=/home/sandbox", "PATH=/opt/tools:/bin", "MODE=image", "KEEP=original"]
+            if self.manifest is None:
+                variant = row["variants"][0]
+                self.set_image_layers(*(archive([]) for _ in variant["config"]["rootfs"]["diff_ids"]))
+                variant["digest"] = self.manifest
+                self.manifest = None
             tag(stage).write_text(json.dumps(row))
             return result(None)
         if args[:2] == ["image", "tag"]:
@@ -271,13 +363,6 @@ class Container:
         if args[0] == "inspect":
             path = self.root / ("vm-" + args[1])
             return result([json.loads(path.read_text())]) if path.exists() else missing("container", args[1])
-        if args[0] == "export":
-            row = json.loads((self.root / ("vm-" + args[-1])).read_text())
-            assert row["status"]["state"] == "stopped"
-            if self.exported_disk is None:
-                return subprocess.CompletedProcess(command, 1, b"", b"private-marker")
-            Path(option("--output")).write_bytes(self.exported_disk)
-            return result(None)
         if args[0] == "create":
             flags, target = getopt.getopt(args[1:], "", [
                 "name=", "label=", "platform=", "init", "entrypoint=", "mount=", "workdir=",
@@ -308,8 +393,8 @@ class Container:
                                "destination": target.removeprefix("target="), "options": ["ro"] if mode else []})
             assert len({mount["destination"] for mount in mounts}) == len(mounts)
             name = fields["--name"]
-            if not name.startswith("sbx-p-"):
-                assert fields["--user"] == "sandbox"
+            assert not name.startswith(("sbx-p-", "sbx-r-"))
+            assert fields["--user"] == "sandbox"
             image_row = json.loads(tag(stage).read_text())
             source = image_row["configuration"]
             process = {
@@ -332,7 +417,7 @@ class Container:
             return result(name)
         if args[:2] == ["delete", "--force"]:
             name = args[2]
-            assert not name.startswith("sbx-p-")
+            assert not name.startswith(("sbx-p-", "sbx-r-"))
             (self.root / ("vm-" + name)).unlink()
             (self.root / ("network-" + name)).unlink(missing_ok=True)
             return result(name)
@@ -341,6 +426,16 @@ class Container:
             path = self.root / ("vm-" + name)
             row = json.loads(path.read_text())
             assert row["status"]["state"] == ("running" if action == "stop" else "stopped")
+            if action == "start" and "sandbox" in row:
+                targets = self.root / ("targets-" + row["sandbox"])
+                paths = json.loads(targets.read_text()) if targets.exists() else {}
+                for mount in row["configuration"]["mounts"]:
+                    target = Path(mount["destination"][1:])
+                    for parent in target.parents:
+                        if parent.parts:
+                            paths[str(parent)] = "directory"
+                    paths[str(target)] = "file" if Path(mount["source"]).is_file() else "directory"
+                targets.write_text(json.dumps(paths))
             if action == "stop" and self.failed_stop_state is not None:
                 row["status"]["state"] = self.failed_stop_state
                 path.write_text(json.dumps(row))
@@ -365,7 +460,7 @@ class Container:
             assert row["status"]["state"] == "running"
             assert target[:3] == ["/usr/bin/setpriv", "--no-new-privs", "--"]
             guest_command = target[3:]
-            is_persistent = name.startswith("sbx-p-")
+            is_persistent = name.startswith("sbx-r-")
             if is_persistent:
                 nonce, *guest_command = target[target.index("-c") + 3:]
                 assert nonce.isalnum()
@@ -394,10 +489,19 @@ class Container:
             assert row["status"]["state"] == "running"
             if self.mountinfo is None:
                 return subprocess.CompletedProcess(command, 1, b"", b"failed")
-            return subprocess.CompletedProcess(command, 0, self.mountinfo, b"")
+            data = self.mountinfo
+            for mount in row["configuration"]["mounts"]:
+                target = mount["destination"]
+                if target != "/workspace" and target not in self.mount_modes:
+                    access = "ro" if mount["options"] else "rw"
+                    data += f"54 47 0:29 /share {target} {access} - virtiofs virtiofs rw\n".encode()
+            return subprocess.CompletedProcess(command, 0, data, b"")
         if args[0] == "exec" and args[-2] == "mount type":
             assert args[-3] == 'exec /usr/bin/stat --printf=%f -- "$1"'
-            return subprocess.CompletedProcess(command, 0, self.mount_modes[args[-1]], b"")
+            row = json.loads((self.root / ("vm-" + args[1])).read_text())
+            source, = [Path(m["source"]) for m in row["configuration"]["mounts"] if m["destination"] == args[-1]]
+            mode = self.mount_modes.get(args[-1], b"8180" if source.is_file() else b"41ed")
+            return subprocess.CompletedProcess(command, 0, mode, b"")
         if args[0] == "exec" and args[-2] == "receipt":
             nonce = Path(args[-1]).parent.name.removeprefix("result-")
             data = (self.root / nonce).read_bytes() if self.receipt is None else self.receipt

@@ -93,19 +93,31 @@ def _validate_sandbox(sandbox: str) -> None:
         raise SystemExit("sbx: invalid sandbox disk ID")
 
 
-def _invoke(operation: str, sandbox: str, *, output: BinaryIO | None = None, **fields) -> dict:
-    if "generation" in fields:
-        generation = fields["generation"]
-        if (not isinstance(generation, dict) or generation.keys() != {"stage", "identity"}
-                or not isinstance(generation["identity"], dict)
-                or generation["identity"].keys() != {"index", "manifest", "layers", "command"}):
-            raise SystemExit("sbx: invalid sandbox image generation")
+class ProvisionRejected(SystemExit):
+    """No helper is in flight. The caller still has to check whether it left a disk."""
+
+
+def runtime_executable(*, provisioning: bool = False) -> Path:
     runtime = shutil.which("sbx-runtime")
     if not runtime:
-        raise SystemExit("sbx: install sbx-runtime on PATH to use persistent disks")
+        error = ProvisionRejected if provisioning else SystemExit
+        raise error("sbx: install sbx-runtime on PATH to use persistent disks")
+    return Path(runtime).absolute()
+
+
+def is_generation(generation: dict) -> bool:
+    return (isinstance(generation, dict) and generation.keys() == {"stage", "identity"}
+            and isinstance(generation["identity"], dict)
+            and generation["identity"].keys() == {"index", "manifest", "layers", "command"})
+
+
+def _invoke(operation: str, sandbox: str, *, output: BinaryIO | None = None, **fields) -> dict:
+    if "generation" in fields and not is_generation(fields["generation"]):
+        raise SystemExit("sbx: invalid sandbox image generation")
+    runtime = runtime_executable(provisioning=operation == "provision")
     try:
         result = subprocess.run(
-            [Path(runtime).absolute(), operation], input=json.dumps({"sandbox": sandbox, **fields}).encode(),
+            [runtime, operation], input=json.dumps({"sandbox": sandbox, **fields}).encode(),
             env={"HOME": str(Path.home())}, stdout=output or subprocess.PIPE, stderr=subprocess.DEVNULL,
         )
     except OSError:
@@ -114,7 +126,8 @@ def _invoke(operation: str, sandbox: str, *, output: BinaryIO | None = None, **f
         if operation == "export":
             raise SystemExit("sbx: cannot verify the stopped disk; check for occupied share targets, "
                              "available disk space and Apple Container 1.8.0")
-        raise SystemExit(f"sbx: cannot confirm sbx-runtime {operation}; check Apple Container 1.8.0 and disk access")
+        error = ProvisionRejected if operation == "provision" and result.returncode > 0 else SystemExit
+        raise error(f"sbx: cannot confirm sbx-runtime {operation}; check Apple Container 1.8.0 and disk access")
     if output is not None:
         return {}
     try:

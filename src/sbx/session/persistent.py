@@ -19,17 +19,18 @@ from ..image.generations import has_image_update, verify_generation
 from ..image.selection import missing_build, resolve_generation
 from ..image.trust import has_variant_update, verify_variant
 from ..progress import Lifecycle
-from ..runtime.container import BindMount, Instance, run_transition
+from ..runtime.container import BindMount, Instance, active_peers, run_transition
+from ..runtime.disk import Disk, ProvisionRejected, is_generation, provision, runtime_executable
 from ..runtime.network import network_executable, start_network
 from ..runtime.process import read_terminal
 from ..settings import NetworkRequest, is_network_snapshot, load_defaults, load_project_defaults, merge_launch_defaults
-from ..state import check_private_file, get_private_root, read_state, state_lock, write_state
+from ..state import check_private_file, get_entry_info, get_private_root, read_state, state_lock, write_state
 from ..terminal import print_table
 from .admission import admit_mounts
 from .client import ClientNotStarted, remove_receipt, run_guest, verify_started
 from .publish import report_conflicts, start_monitor
 from .shares import ShareGrant, Shares
-from .targets import verify_stopped_targets
+from .targets import target_kinds, verify_retained_targets
 from .verification import verify_created_generation, verify_session_mounts, verify_share_image
 
 
@@ -50,7 +51,7 @@ def is_live(state: int, nonce: str) -> bool:
 
 
 @contextmanager
-def network_lease(state: int, key: str) -> Iterator[int]:
+def open_lease(state: int, key: str) -> Iterator[int]:
     fd = os.open(key + ".lease", os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=state)
     try:
         check_private_file(fd)
@@ -65,10 +66,10 @@ def start_gateway(
 ) -> None:
     def on_ready(gateway: int) -> None:
         if ports:
-            with network_lease(state, "forward-" + name) as lease:
+            with open_lease(state, "forward-" + name) as lease:
                 start_monitor(container, name, ports, gateway, lease)
 
-    with network_lease(state, "network-" + name) as lease:
+    with open_lease(state, "network-" + name) as lease:
         start_network(network, container, name, policy=policy, errors=lease, on_ready=on_ready)
 
 
@@ -109,10 +110,77 @@ def read_project(state: int, key: str) -> dict | None:
     # record must not turn a lost lease into an apparently idle disk.
     if record.pop("checksum", None) != fingerprint({key: record}):
         raise SystemExit(f"sbx: corrupt sandbox state for {key}")
-    instance = record["instance"]
-    if read_state(state, instance["id"]) != {"key": key, "token": instance["token"]}:
-        raise SystemExit(f"sbx: inconsistent ownership index for {instance['id']}")
+    try:
+        instance = record["instance"]
+        name = instance["id"]
+        project = instance["project"]
+        run = record["run_id"]
+        if "last_run" in record and not re.fullmatch(r"sbx-r-[0-9a-f]{32}", record["last_run"]):
+            raise ValueError
+        sessions = record["sessions"]
+        intent = record["intent"]
+        operation = None if intent is None else intent["operation"]
+        fields = {"instance", "disk", "history", "accepted", "sessions", "run_id", "intent", "last_run"}
+        if run is not None:
+            fields.update(("shares", "network", "share_approvals"))
+        if record.keys() - fields or instance.keys() - {
+            "id", "token", "project", "generation", "device", "inode", "base", "trust",
+        }:
+            raise ValueError
+        if intent is not None and (
+            not isinstance(operation, str) or intent.keys() != {"id", "operation"}
+            or not re.fullmatch(r"[0-9a-f]{32}", intent["id"])
+        ):
+            raise ValueError
+        if (not FULL_ID.fullmatch(name) or not re.fullmatch(r"[0-9a-f]{32}", instance["token"])
+                or project_identity(project["image"], Path(project["workspace"]), project["use_config"]) != (key, project)
+                or not isinstance(project["use_config"], bool) or not Path(project["workspace"]).is_absolute()
+                or not all(type(instance[field]) is int for field in ("device", "inode"))
+                or not is_generation(instance["generation"]) or "trust" not in instance
+                or ("base" in instance and not is_generation(instance["base"]))
+                or not isinstance(record.get("share_approvals", {}), dict)
+                or not isinstance(record["accepted"], dict) or not isinstance(record["history"], dict)
+                or any(not path.startswith("/") or kind not in ("file", "directory")
+                       for path, kind in record["history"].items())
+                or not isinstance(sessions, list) or len(sessions) != len(set(sessions))
+                or not all(re.fullmatch(r"[0-9a-f]{32}", nonce) for nonce in sessions)):
+            raise ValueError
+        if run is None:
+            if sessions or operation not in (None, "provision", "remove") or "shares" in record:
+                raise ValueError
+        elif (not re.fullmatch(r"sbx-r-[0-9a-f]{32}", run)
+              or operation not in (None, "create", "start", "admit", "stop", "delete")):
+            raise ValueError
+        else:
+            make_instance(record)
+        if operation != "provision":
+            disk = get_disk(record)
+            if type(disk.device) is not int or type(disk.inode) is not int:
+                raise ValueError
+    except (AttributeError, KeyError, ValueError, TypeError):
+        raise SystemExit(f"sbx: unsupported or invalid sandbox state for {key}; "
+                         "preserve the disk and check the CLI version") from None
+    index = {"key": key, "token": instance["token"]}
+    saved = read_state(state, name)
+    if saved != index and not (operation == "remove" and saved == {**index, "removed": True}
+                               and get_entry_info(name + ".ext4", dir_fd=state) is None):
+        raise SystemExit(f"sbx: inconsistent ownership index for {name}")
     return record
+
+
+def reject_orphan(state: int, key: str) -> None:
+    # A lost project record must not authorize a new disk for an existing reservation.
+    for path in os.listdir(state):
+        if not FULL_ID.fullmatch(path[:-5]):
+            continue
+        if path.endswith(".json"):
+            index = read_state(state, path[:-5])
+            if index and index.get("key") == key and index.get("removed") is not True:
+                raise SystemExit("sbx: cannot verify disk ownership; preserve ~/.sbx/state and check sbx ls")
+        elif path.endswith(".ext4"):
+            index = read_state(state, path[:-5])
+            if not index or index.get("removed"):
+                raise SystemExit("sbx: cannot verify disk ownership; preserve ~/.sbx/state and check sbx ls")
 
 
 def save_project(state: int, key: str, record: dict) -> None:
@@ -170,8 +238,6 @@ def display_workspace(value: str) -> str:
 
 def trust_mode(instance: dict) -> str:
     project = instance["project"]
-    if "profile" in project:
-        return f"legacy={project['profile']}" if project["profile"] else "legacy"
     if not project["use_config"]:
         return "bare"
     return "host" if instance["trust"] is not None else "off"
@@ -218,9 +284,9 @@ def read_confirmation(prompt: str) -> str:
 def confirm_project_start(access: str, *, replacing: bool = False) -> None:
     if not is_terminal_stream(sys.stdin) or not is_terminal_stream(sys.stderr):
         if replacing:
-            raise SystemExit("sbx: replacement files require approval in a terminal")
+            raise SystemExit("sbx: replacement sources require approval in a terminal")
         raise SystemExit("sbx: project access requests require approval in a terminal")
-    question = ("Accept the replacement files for this disk and allow this access until the VM stops?"
+    question = ("Accept the replacement sources for this disk and allow this access until the VM stops?"
                 if replacing else "Allow this access until the VM stops?")
     prompt = access + question + " [y/N] "
     if read_confirmation(prompt).lower() not in ("y\n", "yes\n"):
@@ -322,48 +388,80 @@ def manage(container: Path, action: str, requested: str) -> int:
         raise SystemExit(f"sbx: unknown persistent ID {name}")
     key = index["key"]
 
-    def target(state: int) -> tuple[dict, str]:
-        record = read_project(state, key)
-        if not record or record["instance"]["id"] != name or record["instance"]["token"] != index.get("token"):
-            raise SystemExit(f"sbx: stale persistent ID {name}")
-        if record["intent"]:
-            raise SystemExit(f"sbx: unresolved {record['intent']['operation']} for {name}")
-        status = inspect(container, record["instance"])
-        sessions = record["sessions"]
-        if action == "recover":
-            if any(is_live(state, nonce) for nonce in sessions):
-                raise SystemExit(f"sbx: active sessions on {name}")
-            if not sessions or status != "running":
-                raise SystemExit(f"sbx: no recoverable sessions on {name}")
-        elif sessions:
-            if action == "rm" or status != "running" or not all(is_live(state, peer) for peer in sessions):
-                raise SystemExit(f"sbx: active or uncertain sessions on {name}")
-            if action == "stop":
-                raise SystemExit(f"sbx: active sessions on {name}; exit them normally or use sbx stop {name} --force")
-        if action == "rm" and status != "stopped":
-            raise SystemExit(f"sbx: stop {name} before removing it")
-        # Another project can reserve this prefix while we wait for the lock or confirmation.
-        if requested != name and resolve_id(state, requested) != name:
-            raise SystemExit(f"sbx: stale persistent ID {name}")
-        return record, status
+    @contextmanager
+    def target():
+        with ExitStack() as locks:
+            state = locks.enter_context(state_lock(key))
+            record = read_project(state, key)
+            if not record or record["instance"]["id"] != name or record["instance"]["token"] != index.get("token"):
+                raise SystemExit(f"sbx: stale persistent ID {name}")
+            operation = record["intent"] and record["intent"]["operation"]
+            if operation == "provision" or (operation and action != "recover" and not (
+                operation == "remove" and action == "rm"
+            )):
+                raise SystemExit(f"sbx: unresolved {operation} for {name}")
+            fd = None
+            if operation == "remove" and get_entry_info(name + ".ext4", dir_fd=state) is None:
+                require_idle_project(container, record)
+                status = "removed"
+            else:
+                fd = locks.enter_context(lock_disk(state, record))
+                status = inspect(container, record)
+            sessions = record["sessions"]
+            if action == "recover":
+                # Status alone cannot rule out a request still in flight. Only reconcile its observed effect.
+                completed = {"create": "stopped", "start": "running", "stop": "stopped", "delete": None}
+                if operation and operation != "admit" and (operation not in completed or completed[operation] != status):
+                    raise SystemExit(f"sbx: unresolved {operation} for {name}")
+                for nonce in sessions:
+                    # VM retirement removes session leases only after verifying deletion and detachment.
+                    if operation == "delete" and get_entry_info(nonce + ".lease", dir_fd=state) is None:
+                        continue
+                    if is_live(state, nonce):
+                        raise SystemExit(f"sbx: active sessions on {name}")
+                if not operation and not sessions and (not record["run_id"] or status == "running"):
+                    raise SystemExit(f"sbx: no recoverable sessions on {name}")
+            elif sessions:
+                if action == "rm" or status != "running" or not all(is_live(state, peer) for peer in sessions):
+                    raise SystemExit(f"sbx: active or uncertain sessions on {name}")
+                if action == "stop":
+                    raise SystemExit(f"sbx: active sessions on {name}; exit them normally or use sbx stop {name} --force")
+            if action == "rm" and record["run_id"]:
+                raise SystemExit(f"sbx: stop {name} before removing it")
+            if requested != name and resolve_id(state, requested) != name:
+                raise SystemExit(f"sbx: stale persistent ID {name}")
+            check_record(state, key, record)
+            yield state, record, status, fd
 
-    with state_lock(key) as state:
-        record, status = target(state)
-        if action == "force" and status == "stopped":
-            check_stopped_gateway(state, name)
+    with target() as (state, record, status, _):
+        if action in ("force", "stop") and not record["run_id"]:
             return 0
         if action == "stop":
-            if status == "running":
-                transition(container, state, key, record, "stop")
+            if status != "running":
+                raise SystemExit(f"sbx: unexpected VM state; check sbx stop --recover {name}")
+            stop_running(container, state, key, record)
             return 0
-    confirm(record, status, action)
-    with state_lock(key) as state:
-        if target(state) != (record, status):
+    confirm(record, status or "absent", action)
+    with target() as (state, current, observed, fd):
+        if (current, observed) != (record, status):
             raise SystemExit(f"sbx: sandbox changed during confirmation: {name}")
         if action == "rm":
-            transition(container, state, key, record, "delete")
-        else:
+            with Lifecycle("Removing") as progress:
+                progress.operation(f"Sandbox  {record['instance']['project']['image']}", "Removing", "Removed")
+                if fd is not None:
+                    begin(state, key, record, "remove")
+                    inspect(container, record)
+                    check_record(state, key, record)
+                    check_disk_entry(state, get_disk(record), fd)
+                    os.unlink(name + ".ext4", dir_fd=state)
+                    os.fsync(state)
+                write_state(state, name, {**index, "removed": True})
+                os.unlink(key + ".json", dir_fd=state)
+                os.fsync(state)
+        elif status == "running":
             stop_running(container, state, key, record, recover=action == "recover")
+        else:
+            retire(container, state, key, record, expected=status)
     return 0
 
 
@@ -371,24 +469,55 @@ def stop_running(
     container: Path, state: int, key: str, record: dict, *, recover: bool = False,
     before_stop: Callable[[], object] | None = None,
 ) -> None:
-    """Caller holds the project lock and has revalidated the confirmed running snapshot."""
+    """Caller holds the project and disk locks and has revalidated the confirmed running snapshot."""
     name = record["instance"]["id"]
     sessions = record["sessions"]
     if sessions:
         # A launcher can exit while we wait for the guest to prove delivery of every exec.
-        verify_started(container, name, sessions)
-        if read_project(state, key) != record or inspect(container, record["instance"]) != "running":
+        verify_started(container, record["run_id"], sessions)
+        if read_project(state, key) != record or inspect(container, record) != "running":
             raise SystemExit(f"sbx: sandbox changed while checking sessions: {name}")
     if before_stop:
         before_stop()
     if not recover and not all(is_live(state, peer) for peer in sessions):
         raise SystemExit(f"sbx: uncertain session on {name}")
-    transition(container, state, key, record, "stop")
+    with Lifecycle("Stopping") as progress:
+        progress.operation(f"Sandbox  {record['instance']['project']['image']}", "Stopping", "Stopped")
+        retire(container, state, key, record)
 
 
 def begin(state: int, key: str, record: dict, operation: str) -> None:
     record["intent"] = {"operation": operation, "id": uuid4().hex}
     save_project(state, key, record)
+
+
+def all_grants(shares: Shares) -> tuple[ShareGrant, ...]:
+    count = len(shares.mounts) - len(shares.additional_sources)
+    builtins = tuple(
+        ShareGrant(mount.source if mount.kind == "transcripts" else mount.destination.replace("/home/sandbox/", "~/", 1),
+                   mount, root, hops)
+        for mount, root, hops in zip(shares.mounts[:count], shares.mount_ids[:count], shares.builtin_hops, strict=True)
+    )
+    return builtins + shares.additional
+
+
+def source_identities(shares: Shares) -> dict[str, str]:
+    # Modes are run settings. Retain physical grants across omissions and moves to a different target.
+    accepted = {}
+    for grant in all_grants(shares):
+        identity = fingerprint({"source": grant.source, "resolved": grant.mount.source,
+                                "root": grant.identity, "hops": grant.hops})
+        accepted[grant.mount.destination] = accepted["source:" + grant.source] = identity
+    if shares.agent:
+        accepted["agent"] = fingerprint({"agent": shares.agent})
+    return accepted
+
+
+def replacement_grants(accepted: dict, shares: Shares) -> tuple[ShareGrant, ...]:
+    current = source_identities(shares)
+    return tuple(grant for grant in all_grants(shares) if any(
+        key in accepted and current[key] != accepted[key] for key in (grant.mount.destination, "source:" + grant.source)
+    ))
 
 
 def share_record(shares: Shares) -> dict:
@@ -400,7 +529,8 @@ def share_record(shares: Shares) -> dict:
         "mounts": [{key: value for key, value in asdict(mount).items() if value is not None}
                    for mount in shares.mounts],
         "forward_agent": shares.forward_agent,
-        "identity": fingerprint({"mounts": shares.mount_ids[:builtin_count], "agent": shares.agent}),
+        "identity": fingerprint({"mounts": shares.mount_ids[:builtin_count], "hops": shares.builtin_hops,
+                                 "agent": shares.agent}),
     }
     if shares.additional_sources:
         record["additional"] = [
@@ -410,77 +540,101 @@ def share_record(shares: Shares) -> dict:
     return record
 
 
-def replaced_files(record: dict, shares: Shares) -> tuple[ShareGrant, ...]:
-    instance = record["instance"]
-    original = instance.get("shares", {})
-    current = share_record(shares)
-    accepted = record.get("accepted_files", {})
-    replacements = []
-    # Only a file's leaf identity can differ from the immutable container label.
-    for grant, saved, observed in zip(shares.additional, original.get("additional", ()), current.get("additional", ())):
-        if grant.mount.kind == "file":
-            if observed["identity"] != accepted.get(grant.mount.destination, saved["identity"]):
-                replacements.append(grant)
-            observed["identity"] = saved["identity"]
-    if current != original:
-        raise SystemExit(f"sbx: stale shares on {instance['id']}; review the original host shares. "
-                         "If you still trust them, restore them and retry. "
-                         "Back up guest files before replacing the disk.")
-    return tuple(replacements)
-
-
 def share_approvals(run_id: str, grants: tuple[ShareGrant, ...]) -> dict[str, str]:
     return {grant.mount.destination: fingerprint({"run": run_id, "grant": asdict(grant)}) for grant in grants}
 
 
-def make_instance(instance: dict) -> Instance:
+def make_instance(record: dict) -> Instance:
+    instance = record["instance"]
     project = instance["project"]
-    shares = instance.get("shares", {})
-    return Instance(instance["id"], fingerprint(instance), Path(project["workspace"]), instance["generation"],
+    shares = record["shares"]
+    owner = {key: record[key] for key in ("instance", "disk", "run_id", "shares")}
+    return Instance(record["run_id"], fingerprint(owner), Path(project["workspace"]), instance["generation"],
                     fingerprint(project), mounts=tuple(BindMount(**mount) for mount in shares.get("mounts", ())),
                     forward_agent=shares.get("forward_agent", False))
 
 
-def inspect(container: Path, instance: dict, *, for_launch: bool = False) -> str:
-    status = make_instance(instance).inspect(container, for_launch=for_launch)
-    if status is None:
-        raise SystemExit(f"sbx: missing sandbox {instance['id']}")
-    return status
+def get_disk(record: dict) -> Disk:
+    return Disk(record["instance"]["id"], **record["disk"])
 
 
-def transition(container: Path, state: int, key: str, record: dict, action: str) -> None:
-    begin(state, key, record, action)
-    title, result = ("Stopping", "Stopped") if action == "stop" else ("Removing", "Removed")
-    with Lifecycle(title) as progress:
-        progress.operation(f"Sandbox  {record['instance']['project']['image']}", title, result)
-        complete_transition(container, state, key, record)
+def check_disk_entry(state: int, disk: Disk, fd: int) -> None:
+    disk.verify_file()
+    check_private_file(fd)
+    opened = os.fstat(fd)
+    entry = os.stat(disk.sandbox + ".ext4", dir_fd=state, follow_symlinks=False)
+    if not os.path.samestat(opened, entry) or (opened.st_dev, opened.st_ino) != (disk.device, disk.inode):
+        raise SystemExit(f"sbx: disk changed for {disk.sandbox}")
 
 
-def complete_transition(
-    container: Path, state: int, key: str, record: dict, *, agent_socket: str | None = None, replacing: bool = False,
-) -> None:
+@contextmanager
+def lock_disk(state: int, record: dict) -> Iterator[int]:
+    if not record["run_id"] and "last_run" in record:
+        check_stopped_gateway(state, record["last_run"])
+    disk = get_disk(record)
+    disk.verify_file()
+    # Apple Container needs exclusive access to the block file during boot.
+    with state_lock(f"disk-{disk.device}-{disk.inode}", wait=False) as directory:
+        if not os.path.samestat(os.fstat(state), os.fstat(directory)):
+            raise SystemExit("sbx: sandbox state directory changed")
+        fd = os.open(disk.sandbox + ".ext4", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=state)
+        try:
+            check_disk_entry(state, disk, fd)
+            yield fd
+        finally:
+            os.close(fd)
+
+
+def require_idle_project(container: Path, record: dict) -> None:
     instance = record["instance"]
-    action = record["intent"]["operation"]
-    run_transition(container, action, instance["id"], agent_socket=agent_socket)
-    if action == "delete":
-        os.unlink(key + ".json", dir_fd=state)
-        os.fsync(state)
-        return
-    expected = "running" if action == "start" else "stopped"
-    if inspect(container, instance) != expected:
-        raise SystemExit(f"sbx: cannot confirm {action} for {instance['id']}")
-    if action == "start":
-        if replacing and read_project(state, key) != record:
-            raise SystemExit(f"sbx: sandbox changed during start: {instance['id']}")
-        # Consent belongs to one execution, even if the same disk returns to zero sessions.
-        record["run_id"] = record["intent"]["id"]
-    if action == "stop":
-        release_gateway(state, instance["id"])
-        for nonce in record["sessions"]:
+    active_peers(container, instance["id"], fingerprint(instance["project"]), creating=True)
+
+
+def inspect(container: Path, record: dict, *, for_launch: bool = False) -> str | None:
+    disk = get_disk(record)
+    if record["run_id"]:
+        return disk.inspect(container, make_instance(record), for_launch=for_launch)
+    disk.require_detached()
+    require_idle_project(container, record)
+    return "stopped"
+
+
+def check_record(state: int, key: str, record: dict) -> None:
+    if read_project(state, key) != record:
+        raise SystemExit(f"sbx: sandbox changed during admission: {record['instance']['id']}")
+
+
+def retire(container: Path, state: int, key: str, record: dict, *, expected: str | None = "running") -> None:
+    run = record["run_id"]
+    check_record(state, key, record)
+    status = inspect(container, record)
+    if status != expected:
+        raise SystemExit(f"sbx: VM changed before stopping {run}")
+    check_record(state, key, record)
+    if status == "running":
+        begin(state, key, record, "stop")
+        run_transition(container, "stop", run)
+        status = inspect(container, record)
+        if status != "stopped":
+            raise SystemExit(f"sbx: cannot confirm stop for {run}")
+    release_gateway(state, run)
+    if status == "stopped":
+        check_record(state, key, record)
+        if inspect(container, record) != "stopped":
+            raise SystemExit(f"sbx: cannot confirm stop for {run}")
+        check_record(state, key, record)
+        begin(state, key, record, "delete")
+        run_transition(container, "delete", run)
+        if inspect(container, record) is not None:
+            raise SystemExit(f"sbx: cannot confirm deletion of {run}")
+    get_disk(record).require_detached()
+    check_record(state, key, record)
+    for nonce in record["sessions"]:
+        with suppress(FileNotFoundError):
             os.unlink(nonce + ".lease", dir_fd=state)
-        record["sessions"] = []
-        record.pop("share_approvals", None)
-    record["intent"] = None
+    record.update(last_run=run, run_id=None, sessions=[], intent=None)
+    for field in ("network", "shares", "share_approvals"):
+        record.pop(field, None)
     save_project(state, key, record)
 
 
@@ -514,7 +668,14 @@ def list_projects(container: Path) -> int:
     result = 0
     for key in keys:
         with state_lock(key) as state:
-            record = read_project(state, key)
+            try:
+                record = read_project(state, key)
+            except (SystemExit, OSError) as error:
+                if isinstance(error, SystemExit) and isinstance(error.code, int):
+                    raise
+                write_diagnostic(str(error))
+                result = 1
+                continue
             if record is None:
                 continue
             instance = record["instance"]
@@ -529,10 +690,14 @@ def list_projects(container: Path) -> int:
                 notices.append("stale-trust")
             try:
                 if not intent:
-                    status = make_instance(instance).inspect(container)
-                    if status is None:
+                    if get_entry_info(instance["id"] + ".ext4", dir_fd=state) is None:
                         status = "missing" if is_terminal else "unknown"
-                        raise SystemExit(f"sbx: missing sandbox {instance['id']}")
+                        raise SystemExit(f"sbx: missing sandbox disk {instance['id']}")
+                    with lock_disk(state, record):
+                        status = inspect(container, record)
+                    if status is None or (status == "stopped" and record["run_id"]):
+                        status = "missing" if is_terminal else "unknown"
+                        raise SystemExit(f"sbx: unexpected VM state; check sbx stop --recover {instance['id']}")
                     if all(is_live(state, nonce) for nonce in record["sessions"]):
                         count = str(len(record["sessions"]))
                 base = instance.get("base", instance["generation"])
@@ -575,20 +740,6 @@ def list_projects(container: Path) -> int:
     return result
 
 
-def create(
-    container: Path, state: int, key: str, record: dict, shares: Shares, check_shares: Callable[[], Shares],
-) -> None:
-    instance = record["instance"]
-    runtime = make_instance(instance)
-    verify_share_image(container, instance["project"]["image"], runtime)
-    with admit_mounts(container, runtime, shares, action="create"):
-        if check_shares() != shares:
-            raise SystemExit("sbx: host shares changed during admission; retry")
-        reserve_id(state, key, instance)
-        begin(state, key, record, "create")
-        runtime.create(container)
-
-
 def project_identity(image: str, workspace: Path, use_config: bool) -> tuple[str, dict]:
     project = {"image": image, "workspace": str(workspace), "access": "rw", "use_config": use_config}
     return "project-" + fingerprint(project), project
@@ -609,9 +760,10 @@ def retained_instance(image: str, workspace: Path, use_config: bool) -> dict | N
 def launch(
     container: Path, image: str, host_cas: HostCAs | None, identity: os.stat_result,
     checked_workspace: Callable[[], Path], request: NetworkRequest, policy: bytes | None, grants: tuple[ShareGrant, ...],
-    *, guest_args: tuple[str, ...], defaults: dict, use_config: bool, checked_shares: Callable[[dict], Shares],
+    *, guest_args: tuple[str, ...], defaults: dict, use_config: bool, checked_shares: Callable[[dict, bool], Shares],
 ) -> int:
     workspace = checked_workspace()
+    runtime_executable()
     network = network_executable()
     fresh = request.snapshot()
     access = project_access(workspace, request.project_grants(), grants)
@@ -649,8 +801,15 @@ def launch(
         if checked_workspace() != workspace:
             raise SystemExit("sbx: workspace path changed during setup")
         is_new = record is None
-        is_running = False
-        if not is_new:
+        if is_new:
+            instance = {
+                "id": "sbx-p-" + uuid4().hex, "token": uuid4().hex, "project": project,
+                "device": identity.st_dev, "inode": identity.st_ino, "generation": generation, "trust": trust,
+            }
+            if host_cas and host_cas.certificates:
+                instance["base"] = base
+            record = {"instance": instance, "sessions": [], "run_id": None, "history": {}, "accepted": {}}
+        else:
             instance = record["instance"]
             if (instance["project"] != project or instance["device"] != identity.st_dev
                     or instance["inode"] != identity.st_ino):
@@ -661,259 +820,275 @@ def launch(
                 raise SystemExit(f"sbx: unresolved {record['intent']['operation']} for {instance['id']}")
             if not all(is_live(state, peer) for peer in record["sessions"]):
                 raise SystemExit(f"sbx: uncertain session; check sbx stop --recover {instance['id']}")
-            is_running = inspect(container, instance, for_launch=True) == "running"
-            if is_running:
-                snapshot = record.get("network")
-                if not record.get("run_id") or not is_network_snapshot(snapshot):
-                    raise SystemExit(f"sbx: cannot verify network settings for {instance['id']}; "
-                                     "close all sessions and retry")
-                check_gateway(state, instance["id"], snapshot["effective"]["forward"])
-            else:
-                if record["sessions"]:
-                    raise SystemExit(f"sbx: sessions on stopped sandbox {instance['id']}")
-                check_stopped_gateway(state, instance["id"])
-        else:
-            instance = {
-                "id": "sbx-p-" + uuid4().hex, "token": uuid4().hex, "project": project,
-                "device": identity.st_dev, "inode": identity.st_ino, "generation": generation, "trust": trust,
-            }
-            shares = checked_shares(generation)
-            if metadata := share_record(shares):
-                instance["shares"] = metadata
-            if host_cas and host_cas.certificates:
-                instance["base"] = base
-            record = {"instance": instance, "sessions": []}
+            generation = instance["generation"]
+            locks.enter_context(lock_disk(state, record))
+        name = instance["id"]
+        is_running = record["run_id"] is not None
+        # Don't create a missing writable history directory before consent to a new run.
+        prepare_history = is_new or is_running or not defaults.get("claude", {}).get("sessions")
+        shares = checked_shares(generation, prepare_history)
+        selected = share_record(shares)
+        if is_running:
+            snapshot = record.get("network")
+            if not is_network_snapshot(snapshot):
+                raise SystemExit(f"sbx: cannot verify network settings for {name}; close all sessions and retry")
+            if selected != record["shares"]:
+                raise SystemExit(f"sbx: stale shares on {name}; close all sessions to stop the VM, then reopen to review")
+            required = share_approvals(record["run_id"], grants)
+            if not required.items() <= record.get("share_approvals", {}).items():
+                raise SystemExit(f"sbx: cannot verify share approval for {name}; close all sessions and retry")
 
-        replacements = ()
-        if not is_new and instance.get("shares", {}).get("additional"):
-            selected = checked_shares(instance["generation"])
-            checked_workspace()
-            replacements = replaced_files(record, selected)
-            if replacements:
-                if is_running:
-                    raise SystemExit(f"sbx: stale shares on {instance['id']}; a shared file was replaced. "
-                                     "Close all sessions to stop the VM, then reopen it to review the replacement.")
-                access = (f"Mac files were replaced. sbx will keep guest disk {instance['id']} and remember the "
-                          "new files after verification.\n")
-                access += project_access(workspace, request.project_grants(), grants, replacements=replacements)
-
-        def check_shares(expected: str | None = None) -> Shares:
-            if expected and inspect(container, instance, for_launch=True) != expected:
-                raise SystemExit(f"sbx: expected a {expected} container {instance['id']}")
-            current = checked_shares(instance["generation"])
-            if expected is None or current.additional_sources:
-                checked_workspace()
-            if replaced_files(record, current) != replacements:
-                raise SystemExit("sbx: host shares changed during admission; retry")
-            if is_running and grants:
-                approvals = record.get("share_approvals")
-                required = share_approvals(record["run_id"], grants)
-                if not isinstance(approvals, dict) or not required.items() <= approvals.items():
-                    raise SystemExit(f"sbx: cannot verify share approval for {instance['id']}; "
-                                     "review Mac grants or close all sessions and retry")
-            return current
-
-        def check_admission(expected: str) -> None:
-            if replacements and not has_current_host_cas(host_cas):
-                raise stale_trust(instance)
-            if check_shares(expected) != shares:
-                raise SystemExit("sbx: host shares changed during admission; retry")
-            if replacements and read_project(state, key) != record:
-                raise SystemExit(f"sbx: sandbox changed during admission: {instance['id']}")
-
-        has_network_change = is_running and request.snapshot(snapshot) != snapshot
-
-        def check_retained() -> Shares:
-            if "base" not in instance:
-                verify_generation(container, image, instance["generation"])
-            else:
-                verify_variant(container, image, instance["base"], instance["generation"])
-            current = check_shares("running" if is_running else "stopped")
-            if is_running and current.additional_sources:
-                with admit_mounts(container, make_instance(instance), current, action="join"):
-                    checked_workspace()
-                if has_network_change:
-                    verify_session_mounts(container, instance["id"], current.mounts)
-            if not has_network_change:
-                return current
+        def check_settings() -> None:
             if not has_current_host_cas(host_cas):
                 raise stale_trust(instance)
             if checked_workspace() != workspace:
-                raise SystemExit("sbx: workspace path changed during confirmation")
-            if read_project(state, key) != record:
-                raise SystemExit(f"sbx: sandbox changed during confirmation: {instance['id']}")
-            if is_running:
-                check_gateway(state, instance["id"], snapshot["effective"]["forward"])
-                if not all(is_live(state, peer) for peer in record["sessions"]):
-                    raise SystemExit(f"sbx: uncertain session; check sbx stop --recover {instance['id']}")
-            return current
+                raise SystemExit("sbx: workspace path changed during setup")
+            if checked_shares(generation, prepare_history) != shares:
+                raise SystemExit("sbx: host shares changed during admission; retry")
 
-        if access and not is_new and not is_running:
-            if grants:
-                check_shares("stopped")
-            locks.close()
-            confirm_project_start(access, replacing=bool(replacements))
-            checked_workspace()
-            state = locks.enter_context(state_lock(key))
-            if read_project(state, key) != record:
-                raise SystemExit(f"sbx: sandbox changed during confirmation: {instance['id']}")
+        def check_generation() -> None:
+            if is_new:
+                verify_created_generation(container, state, image, base, generation, host_cas)
+            elif "base" in instance:
+                verify_variant(container, image, instance["base"], generation)
+            else:
+                verify_generation(container, image, generation)
+
+        def check_running() -> None:
+            check_record(state, key, record)
+            check_generation()
+            if inspect(container, record, for_launch=True) != "running":
+                raise SystemExit(f"sbx: unexpected stop for {name}; check sbx stop --recover {name}")
+            run = record["run_id"]
+            check_gateway(state, run, snapshot["effective"]["forward"])
+            check_settings()
+            check_record(state, key, record)
+            if not all(is_live(state, peer) for peer in record["sessions"]):
+                raise SystemExit(f"sbx: uncertain session; check sbx stop --recover {name}")
+
+        def check_change() -> None:
+            check_running()
+            with admit_mounts(container, make_instance(record), shares, action="join"):
+                check_settings()
+            if shares.mounts:
+                verify_session_mounts(container, record["run_id"], shares.mounts)
+            check_running()
+
         is_restart = False
-        if has_network_change:
-            check_retained()
+        replacing = False
+        if not is_new and not is_running:
+            replacements = replacement_grants(record["accepted"], shares)
+            agent_changed = (shares.forward_agent and "agent" in record["accepted"]
+                             and source_identities(shares)["agent"] != record["accepted"]["agent"])
+            if replacements or agent_changed:
+                replacing = True
+                access = f"Mac sources were replaced. sbx will keep guest disk {name}.\n"
+                if agent_changed:
+                    access += (f"Replaced SSH agent at {json.dumps(shares.agent_socket)}: "
+                               "guest processes can request signatures with your keys.\n")
+                access += project_access(workspace, request.project_grants(), grants, replacements=replacements)
+        if not is_new and not is_running and access:
+            inspect(container, record)
+            check_settings()
+            locks.close()
+            confirm_project_start(access, replacing=replacing)
+            state = locks.enter_context(state_lock(key))
+            locks.enter_context(lock_disk(state, record))
+            check_record(state, key, record)
+            check_settings()
+        if not prepare_history:
+            prepare_history = True
+            current = checked_shares(generation, prepare_history)
+            if current != shares:
+                if (replacement_grants(record["accepted"], current) != replacements
+                        or current.agent != shares.agent
+                        or tuple(g for g in all_grants(current) if g.mount.kind != "transcripts") != all_grants(shares)):
+                    raise SystemExit("sbx: host shares changed during approval; review the changes and retry")
+                shares = current
+                selected = share_record(shares)
+        if is_running and request.snapshot(snapshot) != snapshot:
+            check_change()
             locks.close()
             is_restart = should_restart(record, fresh, access)
-            # Keep the lock from approval validation through admission on the retained disk.
             state = locks.enter_context(state_lock(key))
-            shares = check_retained()
+            locks.enter_context(lock_disk(state, record))
+            check_change()
             if is_restart:
-                stop_running(container, state, key, record, before_stop=check_retained)
+                stop_running(container, state, key, record, before_stop=check_change)
                 is_running = False
                 snapshot = fresh
 
-        fd = os.open(nonce + ".lease", os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=state)
-        resources.callback(os.close, fd)
+        def register_session() -> None:
+            resources.enter_context(open_lease(state, nonce))
+            record["sessions"].append(nonce)
+            try:
+                save_project(state, key, record)
+            except (OSError, SystemExit):
+                committed = read_project(state, key)
+                if committed is None or nonce not in committed["sessions"]:
+                    os.unlink(nonce + ".lease", dir_fd=state)
+                raise
+
         try:
-            check_private_file(fd)
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             sandbox = f"Sandbox  {image}"
             effective = snapshot["effective"]
             ports = effective["forward"]
             progress = locks.enter_context(Lifecycle("Running", has_ports=bool(ports), reverse=effective["reverse"]))
             if is_running:
                 progress.operation(sandbox, "Reusing", "Reused")
-            if is_new:
-                progress.operation(sandbox, "Creating", "Created")
-                try:
-                    create(container, state, key, record, shares, check_shares)
-                    verify_created_generation(
-                        container, state, image, instance.get("base", instance["generation"]), generation, host_cas,
-                    )
-                except SystemExit as error:
-                    # Launch policy can fail on a verifiably owned disk. Never clear an interrupted create.
-                    if (shares.additional_sources and record.get("intent") and not isinstance(error.code, int)
-                            and make_instance(instance).inspect(container) == "stopped"):
-                        record["intent"] = None
-                        save_project(state, key, record)
-                    raise
-                # A confirmed creation is an idle disk even if admission subsequently fails.
-                record["intent"] = None
-                save_project(state, key, record)
-            elif is_restart or not has_network_change:
-                shares = check_retained()
-                if not is_running and shares.additional_sources:
-                    verify_stopped_targets(container, make_instance(instance))
-            if is_running:
-                checked_workspace()
-                record["sessions"].append(nonce)
-                save_project(state, key, record)
+                check_running()
+                with admit_mounts(container, make_instance(record), shares, action="join"):
+                    check_settings()
+                register_session()
             else:
-                progress.operation(sandbox, "Starting", "Started")
-                with admit_mounts(container, make_instance(instance), shares, action="start"):
-                    checked_workspace()
-                    check_admission("stopped")
-                    record["sessions"].append(nonce)
-                    # The policy belongs to this gateway, not the retained disk's ownership labels.
-                    record.pop("network_policy", None)
-                    record["network"] = snapshot
-                    begin(state, key, record, "start")
-                    if grants and not replacements:
-                        record["share_approvals"] = share_approvals(record["intent"]["id"], grants)
-                    complete_transition(container, state, key, record, agent_socket=shares.agent_socket,
-                                        replacing=bool(replacements))
+                check_generation()
+                candidate = {**record, "run_id": "sbx-r-" + uuid4().hex, "shares": selected, "network": snapshot}
+                if is_new:
+                    progress.operation(sandbox, "Creating", "Created")
+                    plan = Instance(candidate["run_id"], "", workspace, generation, fingerprint(project),
+                                    shares.mounts, shares.forward_agent)
+                    verify_share_image(container, image, plan)
+                    with admit_mounts(container, plan, shares, action="create"):
+                        check_settings()
+                        reject_orphan(state, key)
+                        reserve_id(state, key, instance)
+                        begin(state, key, record, "provision")
+                        try:
+                            disk = provision(name, generation)
+                        except ProvisionRejected:
+                            check_record(state, key, record)
+                            if get_entry_info(name + ".ext4", dir_fd=state) is None:
+                                write_state(state, name, {"key": key, "token": instance["token"], "removed": True})
+                                os.unlink(key + ".json", dir_fd=state)
+                                os.fsync(state)
+                            raise
+                        check_record(state, key, record)
+                        record.update(disk=disk.identity, intent=None)
+                        save_project(state, key, record)
+                        locks.enter_context(lock_disk(state, record))
+                        candidate["disk"] = disk.identity
+                else:
+                    progress.operation(sandbox, "Starting", "Started")
+                    inspect(container, record)
+                    verify_retained_targets(get_disk(record), make_instance(candidate), record["history"])
+                runtime = make_instance(candidate)
+                with admit_mounts(container, runtime, shares, action="create"):
+                    check_generation()
+                    get_disk(record).require_detached()
+                    check_settings()
+                    check_record(state, key, record)
+                    record = candidate
+                    begin(state, key, record, "create")
+                    get_disk(record).create(container, runtime)
+                if is_new:
+                    progress.operation(sandbox, "Starting", "Started")
+                try:
+                    with admit_mounts(container, runtime, shares, action="start"):
+                        check_generation()
+                        if inspect(container, record, for_launch=True) != "stopped":
+                            raise SystemExit(f"sbx: expected a stopped container for {name}")
+                        check_settings()
+                        check_record(state, key, record)
+                        begin(state, key, record, "start")
+                        run_transition(container, "start", runtime.name, agent_socket=shares.agent_socket)
+                        if inspect(container, record) != "running":
+                            raise SystemExit(f"sbx: cannot confirm start for {name}")
+                        check_record(state, key, record)
+                        begin(state, key, record, "admit")
+                    if inspect(container, record, for_launch=True) != "running":
+                        raise SystemExit(f"sbx: unexpected stop for {name}")
+                    check_settings()
+                    if shares.forward_agent:
+                        runtime.prepare_ssh_agent(container)
+                    progress.operation("Network  gateway", "Starting", "Ready")
+                    start_gateway(network, container, state, runtime.name, policy, ports)
+                except (SystemExit, OSError):
+                    if record["intent"]["operation"] != "start":
+                        expected = "stopped" if record["intent"]["operation"] == "create" else "running"
+                        retire(container, state, key, record, expected=expected)
+                    raise
         except (OSError, SystemExit):
             if is_restart:
-                write_diagnostic(f"sbx: previous sessions ended, but restart of {instance['id']} was not confirmed; "
+                write_diagnostic(f"sbx: previous sessions ended, but restart of {name} was not confirmed; "
                                  "check sbx ls before retrying", is_warning=True)
-            committed = read_project(state, key)
-            if committed is None or nonce not in committed["sessions"]:
-                os.unlink(nonce + ".lease", dir_fd=state)
             raise
+        run = record["run_id"]
         try:
-            if inspect(container, instance, for_launch=True) != "running":
-                raise SystemExit(f"sbx: unexpected stop for {instance['id']}")
-            if checked_workspace() != workspace:
-                raise SystemExit("sbx: workspace path changed during setup")
-            if not is_running:
-                if shares.forward_agent:
-                    check_shares()
-                    make_instance(instance).prepare_ssh_agent(container)
-                progress.operation("Network  gateway", "Starting", "Ready")
-                start_gateway(network, container, state, instance["id"], policy, ports)
-                if checked_workspace() != workspace:
-                    raise SystemExit("sbx: workspace path changed during setup")
-            if not has_current_host_cas(host_cas):
-                raise stale_trust(instance)
-            check_shares("running")
-            check_gateway(state, instance["id"], ports)
-            verify_session_mounts(container, instance["id"], shares.mounts)
-            checked_workspace()
-            check_gateway(state, instance["id"], ports)
+            check_running()
+            verify_session_mounts(container, run, shares.mounts)
+            check_running()
             reports = resources.enter_context(ExitStack())
             if ports:
                 flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-                lease = os.open(f"forward-{instance['id']}.lease", flags, dir_fd=state)
+                lease = os.open(f"forward-{run}.lease", flags, dir_fd=state)
                 reports.callback(os.close, lease)
                 check_private_file(lease)
                 reports.enter_context(report_conflicts(lease, ports))
-            if replacements:
-                check_admission("running")
-                check_gateway(state, instance["id"], ports)
-                # Admit the replacement and its per-run permissions in the same project record.
-                record.setdefault("accepted_files", {}).update(
-                    (grant.mount.destination, list(grant.identity)) for grant in replacements
-                )
+            if not is_running:
+                record["intent"] = None
+                record["history"].update(target_kinds(runtime))
+                record["accepted"].update(source_identities(shares))
                 if grants:
-                    record["share_approvals"] = share_approvals(record["run_id"], grants)
-                save_project(state, key, record)
+                    record["share_approvals"] = share_approvals(run, grants)
+                register_session()
         except (SystemExit, OSError):
             progress.has_failed = True
-            locks.close()
-            finish(container, key, instance, nonce)
+            if is_running:
+                locks.close()
+                finish(container, key, instance, run, nonce)
+            else:
+                retire(container, state, key, record)
             raise
         locks.close()
 
-        def is_session_active(state: int) -> bool:
+        def active_session(state: int) -> dict | None:
             current = read_project(state, key)
-            return current is not None and not current["intent"] and nonce in current["sessions"]
+            if current and current["run_id"] == run and not current["intent"] and nonce in current["sessions"]:
+                return current
+            return None
 
         @contextmanager
         def receipt_lock() -> Iterator[None]:
-            # The receipt probe is another exec by disk ID. Keep it on the original run.
             with state_lock(key) as state:
-                if not is_session_active(state):
-                    raise SystemExit(f"sbx: session ended before reading the exit status for {instance['id']}")
-                yield
+                current = active_session(state)
+                if current is None:
+                    raise SystemExit(f"sbx: session ended before reading the exit status for {name}")
+                with lock_disk(state, current):
+                    if inspect(container, current) != "running":
+                        raise SystemExit(f"sbx: session ended before reading the exit status for {name}")
+                    check_record(state, key, current)
+                    yield
 
         try:
             with reports:
                 if ports:
                     progress.monitoring(ports)
                 status = run_guest(
-                    container, instance, nonce, terminal, guest_args=guest_args,
+                    container, {"id": run, "generation": generation}, nonce, terminal, guest_args=guest_args,
                     environment=defaults.get("env"), git_user=defaults["git_user"], receipt_lock=receipt_lock(),
                 )
         except ClientNotStarted:
-            finish(container, key, instance, nonce)
+            finish(container, key, instance, run, nonce)
             raise
         except (SystemExit, OSError):
             try:
                 with state_lock(key) as state:
-                    if is_session_active(state):
+                    if active_session(state):
                         warning = f"sbx: uncertain session; check sbx stop --recover {instance['id']}"
                         write_diagnostic(warning, is_warning=True)
             except (SystemExit, OSError) as error:
                 write_diagnostic(f"sbx: cannot check session for {instance['id']}: {error}", is_warning=True)
             raise
         try:
-            finish(container, key, instance, nonce, has_receipt=True)
+            finish(container, key, instance, run, nonce, has_receipt=True)
         except (SystemExit, OSError) as error:
             write_diagnostic(f"sbx: cleanup failed for {instance['id']}: {error}", is_warning=True)
             return status or (error.code if isinstance(error, SystemExit) and isinstance(error.code, int) else 1)
         return status
 
 
-def finish(container: Path, key: str, instance: dict, nonce: str, *, has_receipt: bool = False) -> None:
-    with state_lock(key) as state:
+def finish(container: Path, key: str, instance: dict, run: str, nonce: str, *, has_receipt: bool = False) -> None:
+    with state_lock(key) as state, ExitStack() as locks:
         record = read_project(state, key)
         if not record or nonce not in record["sessions"]:
             # A confirmed stop can retire both the session and its lease after the receipt read.
@@ -922,11 +1097,12 @@ def finish(container: Path, key: str, instance: dict, nonce: str, *, has_receipt
             except FileNotFoundError:
                 return
             raise SystemExit(f"sbx: session record changed for {instance['id']}")
-        if record["instance"] != instance or record["intent"]:
+        if record["instance"] != instance or record["run_id"] != run or record["intent"]:
             raise SystemExit(f"sbx: session record changed for {instance['id']}")
+        locks.enter_context(lock_disk(state, record))
         record["sessions"].remove(nonce)
         try:
-            if inspect(container, instance) != "running":
+            if inspect(container, record) != "running":
                 raise SystemExit(f"sbx: unexpected stop for {instance['id']}")
         except (OSError, SystemExit):
             if not has_receipt:
@@ -950,7 +1126,7 @@ def finish(container: Path, key: str, instance: dict, nonce: str, *, has_receipt
             try:
                 os.unlink(nonce + ".lease", dir_fd=state)
                 if has_receipt:
-                    remove_receipt(container, instance["id"], nonce)
+                    remove_receipt(container, run, nonce)
             finally:
                 if not remaining:
-                    complete_transition(container, state, key, record)
+                    retire(container, state, key, record)

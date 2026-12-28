@@ -155,6 +155,8 @@ Depending on what happens when a session starts or exits, your terminal may show
 - `Stopped`: The VM **and its background jobs** stopped, for example after the last confirmed exit. Guest files remain on disk.
 - `Removed`: The disposable VM was removed, though Container services and caches can remain on the Mac.
 
+Each boot creates a new VM on the same private guest disk. When the VM stops, `sbx` removes it. You can then change [shares and network settings](docs/reference/setting-lifetimes.md) without losing guest files or installed tools. A changed source may require approval; a mount must not hide existing guest data. Back up older container-based disks with the previous CLI before switching. This version doesn’t migrate them.
+
 Run `sbx ls` on the Mac to [inspect or manage a disk](docs/how-tos/manage-disks.md). Use `sbx stop ID` for an idle VM. To [end all active sessions and background jobs](docs/how-tos/manage-disks.md#stop-an-active-vm), save your work first, then use `sbx stop ID --force` and confirm the full ID in a terminal. Both commands keep the guest disk.
 
 If `SESSIONS` shows `?`, don't assume the VM is idle or try to force a stop. [Check whether recovery is safe](docs/how-tos/recover-a-session.md) first.
@@ -181,7 +183,7 @@ Seeing `Monitoring` next to a forwarded port only means `sbx` is watching for a 
    lsof -nP -iTCP:3000 -sTCP:LISTEN
    ```
 
-4. **On the Mac**, verify that the `127.0.0.1:3000` listener belongs to your `sbx` launch by substituting its PID. For a persistent VM, look for the detached Python monitor with the full sandbox ID, not a particular terminal:
+4. **On the Mac**, verify that the `127.0.0.1:3000` listener belongs to your `sbx` launch by substituting its PID. For a persistent VM, look for the detached Python monitor with the current `sbx-r-…` VM ID, not the persistent disk ID or a particular terminal:
 
    ```sh
    ps -ww -p PID -o tty,command

@@ -92,7 +92,7 @@ The suite also checks host mounts with synthetic files. Opening a read-only shar
 
 - **[Additional host paths](../reference/configuration.md#additional-host-paths):** Approve a workspace `share` list, join the VM, and write through to a Mac directory. After the VM stops, replace the read-only file and approve it again. The guest must see the new contents and retain a guest-only copy of the original on the same disk.
 - **Workspace settings:** A disposable `--no-config` launch starts with no `.sbx` directory. A persistent launch reads Git-tracked settings through a join, restart, and reopen. The guest must be able to write source files but not create, edit, delete, rename, or replace settings. After a Mac edit, a second shell in the same VM must receive the new merged environment and Git identity without changing the first shell's defaults or dirtying the tracked file.
-- **Linked `known_hosts` file:** The CLI can reopen a retained disk after switching from a relative link to an absolute link to the same file at the same path. A different target triggers `stale shares` even with identical contents.
+- **Linked `known_hosts` file:** Retargeting the link requires explicit review, even if the new file has identical contents. Replacing a link to reach the same file also requires review.
 - **Linked skill:** A separate disposable Ubuntu VM mounts a skill selected by `sbx` without running Claude. Links inside the skill resolve in the guest: they can reach the writable workspace but not an unshared Mac file.
 
 **Use a trusted Mac and image.** Other local clients can reach the test listeners on Mac loopback. Guest processes can reach the granted Mac ports. Each test uses a private home and a new writable workspace. Configured CLI launches deny outbound traffic by default. The `--no-config` test skips that policy and only checks local files. The skill test runs without a network gateway. The suite doesn't mount the checkout or use your Mac `sbx` defaults.
@@ -101,11 +101,13 @@ Before running the suite:
 
 - Run the standard Python and Go checks above. Use a regular user account with Apple Container 1.8.0 running, its default kernel installed, and `ghcr.io/apple/containerization/vminit:0.60.1` selected and cached.
 - Have a trusted [managed Ubuntu build](../how-tos/build-an-image.md#check-the-image-inventory) available. The suite reads only `~/.sbx/state/image-ubuntu.json` from your `sbx` state, then verifies `sbx/ubuntu:latest` and its recorded generation in isolation. A `built` status alone isn't enough. Don't rebuild, retag, prune images, or change Container services during the run.
-- Allow disk space for temporary archives of the managed image and the stopped test guest filesystem.
-- Build both network helpers from the same trusted checkout you're testing. Don't reuse older binaries from `PATH`. Run each command separately from the checkout root and stop on error. These commands put the two helpers in a fresh directory instead of replacing installed binaries:
+- Keep the temporary home on the same APFS volume as Apple Container’s image snapshots. Allow disk space for the private test root and temporary archives of the image and stopped filesystem.
+- Build `sbx-runtime` and both network helpers from the trusted checkout. Don’t reuse older binaries from `PATH`. Run each command separately from the checkout root and stop on error:
 
 ```sh
 helpers=$(mktemp -d)
+swift build --package-path src/builder --force-resolved-versions -c release --product sbx-runtime
+cp src/builder/.build/release/sbx-runtime "$helpers/"
 go -C src/network build -mod=readonly -o "$helpers/sbx-network" .
 CGO_ENABLED=0 GOOS=linux GOARCH=arm64 \
   go -C src/network build -mod=readonly -o "$helpers/sbx-network-guest" ./guest

@@ -18,13 +18,13 @@ _ARCHIVE_ERRORS = (OSError, ValueError, EOFError, KeyError, TypeError, Recursion
 
 
 @contextmanager
-def _archive(container: Path, command: list[str], reference: str) -> Iterator[tarfile.TarFile]:
+def _archive(container: Path, reference: str) -> Iterator[tarfile.TarFile]:
     try:
-        # Both commands stage archives on disk. Keep their temporary files inside private state.
         with TemporaryDirectory(dir=get_private_root() / "state") as directory:
             output = Path(directory) / "archive.tar"
             result = subprocess.run(
-                [container, *command, "--output", output, reference], env={**os.environ, "TMPDIR": directory},
+                [container, "image", "save", "--platform", "linux/arm64", "--output", output, reference],
+                env={**os.environ, "TMPDIR": directory},
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, umask=0o077,
             )
             if result.returncode:
@@ -105,7 +105,7 @@ def _check_targets(
 
 def verify_image_targets(container: Path, instance: Instance) -> None:
     generation = instance.generation
-    with _archive(container, ["image", "save", "--platform", "linux/arm64"], generation["stage"]) as image:
+    with _archive(container, generation["stage"]) as image:
         def blob(digest: str):
             if not isinstance(digest, str):
                 raise ValueError
@@ -141,11 +141,3 @@ def verify_retained_targets(disk: Disk, instance: Instance, previous: dict[str, 
             _check_targets(archive, instance, targets, previous)
     except _ARCHIVE_ERRORS:
         raise SystemExit("sbx: cannot verify share targets on the stopped disk; check available disk space") from None
-
-
-def verify_stopped_targets(container: Path, instance: Instance) -> None:
-    targets = {mount.destination: mount.kind for mount in instance.mounts if mount.is_additional}
-    if not targets:
-        return
-    with _archive(container, ["export"], instance.name) as archive:
-        _check_targets(archive, instance, targets, previous=targets)
