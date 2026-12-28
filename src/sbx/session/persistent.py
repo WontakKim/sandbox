@@ -311,6 +311,9 @@ def confirm(record: dict, status: str, action: str, *, access: str = "") -> None
                 f"Active sessions: {len(record['sessions'])}. Stopping will end all sessions and background processes. "
                 "You may lose unsaved work. sbx will keep the guest disk."
             )
+            if action == "restart":
+                warning += (" A successful restart opens one new session with the new settings. "
+                            "Checks can fail after stopping the VM. Previous sessions won't be restored.")
         elif action == "recover":
             warning = "Stopping may kill unseen jobs."
         else:
@@ -360,19 +363,48 @@ def network_diff(running: dict, fresh: dict) -> str:
     return "".join(diff)
 
 
-def should_restart(record: dict, fresh: dict, access: str) -> bool:
+def mount_diff(
+    running: Instance, shares: Shares, replacements: tuple[ShareGrant, ...], *, agent_changed: bool,
+) -> str:
+    def describe(mount: BindMount) -> str:
+        mode = "read-write" if mount.is_writable else "read-only"
+        kind = "project history" if mount.kind == "transcripts" else mount.kind
+        return (f"Mac {kind} ({mode}): {json.dumps(mount.source)} "
+                f"-> guest {json.dumps(mount.destination)}\n")
+
+    removed = (mount for mount in running.mounts if mount not in shares.mounts)
+    added = (mount for mount in shares.mounts if mount not in running.mounts)
+    changes = "".join("-" + describe(mount) for mount in removed) + "".join("+" + describe(mount) for mount in added)
+    if shares.pending_history:
+        changes += "+" + describe(shares.pending_history)
+    for grant in replacements:
+        changes += (f"Replaced Mac source or route: {json.dumps(grant.mount.source)} "
+                    f"-> guest {json.dumps(grant.mount.destination)}.\n")
+    if agent_changed:
+        changes += "Replaced SSH agent socket.\n"
+    if running.forward_agent != shares.forward_agent:
+        changes += ("+SSH agent forwarding: guest processes can request signatures with your keys.\n"
+                    if shares.forward_agent else "-SSH agent forwarding\n")
+    return changes
+
+
+def should_restart(record: dict, fresh: dict, access: str, changes: str, *, can_continue: bool) -> bool:
     name = record["instance"]["id"]
-    if not is_terminal_stream(sys.stdin) or not is_terminal_stream(sys.stderr):
-        raise SystemExit(f"sbx: network policy changed for {name}; "
-                         "retry in a terminal or close all sessions and retry")
+    subject = "Sandbox" if changes else "Network"
+    if changes:
+        changes = "Host access (- running, + after restart):\n" + changes
+    options = "2. Continue with current settings\n" if can_continue else ""
+    if not can_continue:
+        changes += "Joining is unavailable because current host access changed.\n"
+    network = network_diff(record["network"], fresh) if record["network"] != fresh else ""
     prompt = (
-        f"Network settings changed for {name}. Active sessions: {len(record['sessions'])}.\n"
+        f"{subject} settings changed for {name}. Active sessions: {len(record['sessions'])}.\n"
         "Current access remains in effect until the VM stops.\n"
-        f"{network_diff(record['network'], fresh)}"
-        "1. Restart sandbox and apply changes\n2. Continue with current settings\n3. Cancel\nChoice [3]: "
+        f"{changes}{network}"
+        f"1. Restart sandbox and apply changes\n{options}3. Cancel\nChoice [3]: "
     )
     choice = read_confirmation(prompt)
-    if choice == "2\n":
+    if choice == "2\n" and can_continue:
         return False
     if choice != "1\n":
         raise SystemExit("sbx: cancelled")
@@ -477,13 +509,11 @@ def stop_running(
         verify_started(container, record["run_id"], sessions)
         if read_project(state, key) != record or inspect(container, record) != "running":
             raise SystemExit(f"sbx: sandbox changed while checking sessions: {name}")
-    if before_stop:
-        before_stop()
     if not recover and not all(is_live(state, peer) for peer in sessions):
         raise SystemExit(f"sbx: uncertain session on {name}")
     with Lifecycle("Stopping") as progress:
         progress.operation(f"Sandbox  {record['instance']['project']['image']}", "Stopping", "Stopped")
-        retire(container, state, key, record)
+        retire(container, state, key, record, before_stop=before_stop)
 
 
 def begin(state: int, key: str, record: dict, operation: str) -> None:
@@ -499,6 +529,19 @@ def all_grants(shares: Shares) -> tuple[ShareGrant, ...]:
         for mount, root, hops in zip(shares.mounts[:count], shares.mount_ids[:count], shares.builtin_hops, strict=True)
     )
     return builtins + shares.additional
+
+
+def running_subset(shares: Shares, destinations: set[str], forward_agent: bool) -> Shares:
+    """Project the freshly validated request onto existing targets, never onto new grants."""
+    current = [grant for grant in all_grants(shares) if grant.mount.destination in destinations]
+    return Shares(
+        tuple(grant.mount for grant in current), tuple(grant.identity for grant in current),
+        shares.agent if forward_agent else None,
+        additional_sources=tuple(grant.source for grant in current if grant.mount.is_additional),
+        additional_hops=tuple(grant.hops for grant in current if grant.mount.is_additional),
+        builtin_hops=tuple(grant.hops for grant in current if not grant.mount.is_additional),
+        mac_grants=tuple(grant for grant in shares.mac_grants if grant.mount.destination in destinations),
+    )
 
 
 def source_identities(shares: Shares) -> dict[str, str]:
@@ -604,12 +647,17 @@ def check_record(state: int, key: str, record: dict) -> None:
         raise SystemExit(f"sbx: sandbox changed during admission: {record['instance']['id']}")
 
 
-def retire(container: Path, state: int, key: str, record: dict, *, expected: str | None = "running") -> None:
+def retire(
+    container: Path, state: int, key: str, record: dict, *, expected: str | None = "running",
+    before_stop: Callable[[], object] | None = None,
+) -> None:
     run = record["run_id"]
     check_record(state, key, record)
     status = inspect(container, record)
     if status != expected:
         raise SystemExit(f"sbx: VM changed before stopping {run}")
+    if before_stop:
+        before_stop()
     check_record(state, key, record)
     if status == "running":
         begin(state, key, record, "stop")
@@ -825,25 +873,14 @@ def launch(
         name = instance["id"]
         is_running = record["run_id"] is not None
         # Don't create a missing writable history directory before consent to a new run.
-        prepare_history = is_new or is_running or not defaults.get("claude", {}).get("sessions")
-        shares = checked_shares(generation, prepare_history)
-        selected = share_record(shares)
-        if is_running:
-            snapshot = record.get("network")
-            if not is_network_snapshot(snapshot):
-                raise SystemExit(f"sbx: cannot verify network settings for {name}; close all sessions and retry")
-            if selected != record["shares"]:
-                raise SystemExit(f"sbx: stale shares on {name}; close all sessions to stop the VM, then reopen to review")
-            required = share_approvals(record["run_id"], grants)
-            if not required.items() <= record.get("share_approvals", {}).items():
-                raise SystemExit(f"sbx: cannot verify share approval for {name}; close all sessions and retry")
+        shares = checked_shares(generation, is_new)
 
         def check_settings() -> None:
             if not has_current_host_cas(host_cas):
                 raise stale_trust(instance)
             if checked_workspace() != workspace:
                 raise SystemExit("sbx: workspace path changed during setup")
-            if checked_shares(generation, prepare_history) != shares:
+            if checked_shares(generation, is_new) != shares:
                 raise SystemExit("sbx: host shares changed during admission; retry")
 
         def check_generation() -> None:
@@ -868,25 +905,30 @@ def launch(
 
         def check_change() -> None:
             check_running()
-            with admit_mounts(container, make_instance(record), shares, action="join"):
+            with admit_mounts(container, running, shares, action="join"):
                 check_settings()
-            if shares.mounts:
-                verify_session_mounts(container, record["run_id"], shares.mounts)
+            if running.mounts or changes or is_restart:
+                verify_session_mounts(container, running.name, running.mounts)
             check_running()
 
         is_restart = False
-        replacing = False
-        if not is_new and not is_running:
-            replacements = replacement_grants(record["accepted"], shares)
-            agent_changed = (shares.forward_agent and "agent" in record["accepted"]
-                             and source_identities(shares)["agent"] != record["accepted"]["agent"])
-            if replacements or agent_changed:
-                replacing = True
-                access = f"Mac sources were replaced. sbx will keep guest disk {name}.\n"
-                if agent_changed:
-                    access += (f"Replaced SSH agent at {json.dumps(shares.agent_socket)}: "
-                               "guest processes can request signatures with your keys.\n")
-                access += project_access(workspace, request.project_grants(), grants, replacements=replacements)
+        accepted = record["accepted"]
+        replacements = replacement_grants(accepted, shares) if accepted else ()
+        agent_changed = (shares.forward_agent and "agent" in accepted
+                         and source_identities(shares)["agent"] != accepted["agent"])
+        history = shares.pending_history
+        replaces_history = history is not None and history.destination in accepted
+        replacing = bool(replacements) or agent_changed or replaces_history
+        if replacing:
+            access = ("Restarting also accepts the replacement sources for this disk.\n" if is_running else
+                      f"Mac sources were replaced. sbx will keep guest disk {name}.\n")
+            if replaces_history:
+                access += (f"Create replacement project history at {json.dumps(history.source)} "
+                           f"for {json.dumps(history.destination)}. The guest can read, change or delete it.\n")
+            if agent_changed:
+                access += (f"Replaced SSH agent at {json.dumps(shares.agent_socket)}: "
+                           "guest processes can request signatures with your keys.\n")
+            access += project_access(workspace, request.project_grants(), grants, replacements=replacements)
         if not is_new and not is_running and access:
             inspect(container, record)
             check_settings()
@@ -896,27 +938,50 @@ def launch(
             locks.enter_context(lock_disk(state, record))
             check_record(state, key, record)
             check_settings()
-        if not prepare_history:
-            prepare_history = True
-            current = checked_shares(generation, prepare_history)
-            if current != shares:
-                if (replacement_grants(record["accepted"], current) != replacements
-                        or current.agent != shares.agent
-                        or tuple(g for g in all_grants(current) if g.mount.kind != "transcripts") != all_grants(shares)):
-                    raise SystemExit("sbx: host shares changed during approval; review the changes and retry")
-                shares = current
-                selected = share_record(shares)
-        if is_running and request.snapshot(snapshot) != snapshot:
+        if is_running:
+            snapshot = record.get("network")
+            if not is_network_snapshot(snapshot):
+                raise SystemExit(f"sbx: cannot verify network settings for {name}; close all sessions and retry")
+            running = make_instance(record)
+            destinations = {mount.destination for mount in running.mounts}
+            current = running_subset(shares, destinations, running.forward_agent)
+            can_continue = share_record(current) == record["shares"]
+            changes = mount_diff(running, shares, replacements, agent_changed=agent_changed)
+            has_mount_changes = share_record(shares) != record["shares"] or history is not None
+            if has_mount_changes and not changes:
+                raise SystemExit(f"sbx: cannot verify host shares on {name}; close all sessions and retry")
+            for target, approval in share_approvals(running.name, grants).items():
+                if target in destinations and record.get("share_approvals", {}).get(target) != approval:
+                    can_continue = False
+                    changes += f"Project share approval required for {json.dumps(target)}.\n"
+        if is_running and (changes or request.snapshot(snapshot) != snapshot):
+            if not is_terminal_stream(sys.stdin) or not is_terminal_stream(sys.stderr):
+                reason = "network policy changed for"
+                if changes:
+                    reason = "stale shares on" if has_mount_changes else "cannot verify share approval for"
+                raise SystemExit(f"sbx: {reason} {name}; retry in a terminal or close all sessions to stop the VM, "
+                                 "then reopen to review")
             check_change()
             locks.close()
-            is_restart = should_restart(record, fresh, access)
+            is_restart = should_restart(record, fresh, access, changes, can_continue=can_continue)
             state = locks.enter_context(state_lock(key))
             locks.enter_context(lock_disk(state, record))
             check_change()
+        if history and (not is_running or is_restart):
+            prepared = checked_shares(generation, True)
+            if (prepared.agent != shares.agent or history not in prepared.mounts
+                    or tuple(g for g in all_grants(prepared) if g.mount.kind != "transcripts") != all_grants(shares)):
+                raise SystemExit("sbx: host shares changed during approval; review the changes and retry")
+            shares = prepared
+        if is_restart:
+            stop_running(container, state, key, record, before_stop=check_change)
+            is_running = False
+            snapshot = fresh
+
+        def report_restart_failure() -> None:
             if is_restart:
-                stop_running(container, state, key, record, before_stop=check_change)
-                is_running = False
-                snapshot = fresh
+                write_diagnostic(f"sbx: previous sessions ended, but restart of {name} was not confirmed. "
+                                 "sbx kept the guest disk. Check sbx ls before retrying.", is_warning=True)
 
         def register_session() -> None:
             resources.enter_context(open_lease(state, nonce))
@@ -937,12 +1002,13 @@ def launch(
             if is_running:
                 progress.operation(sandbox, "Reusing", "Reused")
                 check_running()
-                with admit_mounts(container, make_instance(record), shares, action="join"):
+                with admit_mounts(container, running, current, action="join"):
                     check_settings()
                 register_session()
             else:
                 check_generation()
-                candidate = {**record, "run_id": "sbx-r-" + uuid4().hex, "shares": selected, "network": snapshot}
+                candidate = {**record, "run_id": "sbx-r-" + uuid4().hex, "shares": share_record(shares),
+                             "network": snapshot}
                 if is_new:
                     progress.operation(sandbox, "Creating", "Created")
                     plan = Instance(candidate["run_id"], "", workspace, generation, fingerprint(project),
@@ -1008,14 +1074,12 @@ def launch(
                         retire(container, state, key, record, expected=expected)
                     raise
         except (OSError, SystemExit):
-            if is_restart:
-                write_diagnostic(f"sbx: previous sessions ended, but restart of {name} was not confirmed; "
-                                 "check sbx ls before retrying", is_warning=True)
+            report_restart_failure()
             raise
         run = record["run_id"]
         try:
             check_running()
-            verify_session_mounts(container, run, shares.mounts)
+            verify_session_mounts(container, run, current.mounts if is_running else shares.mounts)
             check_running()
             reports = resources.enter_context(ExitStack())
             if ports:
@@ -1033,6 +1097,7 @@ def launch(
                 register_session()
         except (SystemExit, OSError):
             progress.has_failed = True
+            report_restart_failure()
             if is_running:
                 locks.close()
                 finish(container, key, instance, run, nonce)

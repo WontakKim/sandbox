@@ -107,8 +107,8 @@ While the guest shell stays open, run `sbx ls` in a **different Mac terminal** a
 An editor may replace a file rather than edit it in place. The same review applies to changed directories, links, built-in share sources, and the forwarded SSH agent.
 
 1. Check the replacement on your Mac. The guest can copy shared data, change writable sources, and request signatures from a forwarded agent. If you don’t trust the replacement, decline or disable that grant.
-2. Close all sessions normally. A replacement blocks joins and network restarts without ending existing sessions. Wait for `sbx ls` to show `stopped` and `0` sessions, then [reopen the same disk](#reopen-a-retained-disk).
-3. In your Mac terminal, check the disk ID, replacement sources, resolved paths, guest targets, and access modes. The same prompt covers any extra project shares and ports. Press Enter to cancel or answer `y` to approve everything shown. If verification fails, check `sbx ls` and [resolve any uncertain session](recover-a-session.md) before retrying.
+2. To avoid interrupting others, wait for all sessions to end and [reopen the stopped disk](#reopen-a-retained-disk). To apply the replacement while the VM is running, save everyone’s work first. **Restarting ends all sessions and background jobs, even if the new VM fails to start.** Run the same launch command, repeat any port flags you still need, and [review the changes](../reference/setting-lifetimes.md#review-changes-to-a-running-vm). Choose **Restart sandbox and apply changes** to see the confirmation prompt.
+3. In your Mac terminal, check the disk ID, replacement sources, resolved paths, guest targets, and access modes. The same prompt covers any extra project shares and ports. Press Enter to cancel or answer `y` to accept the replacements for this disk and grant project access for this VM run. If verification fails, check `sbx ls` and [resolve any uncertain session](recover-a-session.md) before retrying.
 
 ## Remove a stopped disk
 
@@ -140,8 +140,8 @@ Rebuilding an image doesn’t upgrade an existing disk. Stopping a VM releases i
 | --- | --- |
 | `update` | Keep the [recorded build](../explanations/image-generations.md) or test the newer build in a disposable VM with `-e`. |
 | `stale-trust` | Check that the recorded workspace still exists and hasn't been replaced. Review both config files, `sbx-builder`, and [host CA trust](../reference/configuration.md#host-ca-trust). The effective trust setting or host roots changed, or `sbx ls` couldn't verify them. |
-| `stale shares` | Check [additional paths and access modes](../reference/configuration.md#additional-host-paths), [built-in shares](../reference/configuration.md#ssh-and-tool-sharing), symbolic links, permissions, and the SSH agent. Close sessions before applying changes or [reviewing a replacement](#reapprove-a-replaced-file). |
-| Cannot verify share approval | Check your current Mac grants. A project can't join on the strength of a removed grant. Wait for all sessions to finish before approving a new run. |
+| `stale shares` | Check [additional paths and access modes](../reference/configuration.md#additional-host-paths), [built-in shares](../reference/configuration.md#ssh-and-tool-sharing), symbolic links, permissions, and the SSH agent. [Review the changes in a terminal](../reference/setting-lifetimes.md#review-changes-to-a-running-vm) or wait for the VM to stop. |
+| Cannot verify share approval | Check your current Mac grants. A project can’t join on the strength of a removed grant. Review the request before confirming a restart or reopening the stopped disk. |
 | Cannot verify container | Check Apple Container 1.8.0 and the sandbox settings. Unexpected mounts, missing read-only protection, or incompatible networking can prevent launch. Preserve the disk if ownership cannot be verified. |
 | Network policy changed | Keep the disk. [Review the change in a terminal](../reference/setting-lifetimes.md#review-a-network-change) or wait for all sessions and background jobs to finish before reopening it. Restarting ends all sessions and background jobs. |
 

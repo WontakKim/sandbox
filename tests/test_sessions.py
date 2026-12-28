@@ -1427,7 +1427,8 @@ class SessionTests(unittest.TestCase):
         self.assertRegex(help_text, r"(?<!~/)\.sbx/config\.yaml")
         self.assertRegex(help_text, r"(?i)loosen outbound .*without separate approval")
         self.assertRegex(help_text, r"\bshare:.*read-only.*writable: true")
-        self.assertRegex(help_text, r"(?i)share:.*replac.*file.*stop.*reopen.*approv")
+        self.assertRegex(help_text, r"(?i)share:.*replac.*file.*approv.*restart.*reopen")
+        self.assertRegex(help_text, r"(?i)mount and network changes.*continue.*only.*access")
         self.assertRegex(help_text, r"(?i)stopped.*change.*shares.*same disk")
         replacement_help = [sentence for sentence in help_text.lower().split(".")
                             if "replac" in sentence and "file" in sentence]
@@ -2267,6 +2268,43 @@ class SessionTests(unittest.TestCase):
         self.assertTrue(self.root().exists())
         self.assertEqual(len(self.calls("start")), 1)
 
+    def test_mount_review_removing_a_missing_directory_and_changing_ports_with_two_peers(self):
+        source = self.home / "data"
+        source.mkdir()
+        self.share_settings("share: [{source: ~/data, target: /datasets, writable: true}]")
+        self.hold_guest("first")
+        self.hold_guest("second")
+        root = self.root().stat()
+        project, = (self.home / ".sbx/state").glob("project-*.json")
+        original = project.read_bytes()
+        source.rmdir()
+        self.write_project_config("share: []\nnetwork: {reverse: [9000]}")
+        with self.assertRaisesRegex(SystemExit, "share.*terminal"):
+            self.cli("-w", self.workspace)
+        for answers in (["\n"], ["2\n"], ["1\n", "\n"]):
+            with self.assertRaisesRegex(SystemExit, "cancelled"):
+                self.launch_with_answers(answers)
+            preview = self.errors.getvalue()
+            self.assertIn("Active sessions: 2", preview)
+            self.assertRegex(preview, r"(?m)^-.*directory.*read-write.*data.*?/datasets")
+            self.assertIn("+Reverse TCP 9000", preview)
+            self.assertIn("Restart sandbox and apply changes", preview)
+            self.assertIn("Cancel", preview)
+            self.assertNotIn("Continue", preview)
+            self.assertEqual(preview.count("[y/N]"), len(answers) - 1)
+            self.assertEqual(project.read_bytes(), original)
+            self.assertFalse(self.calls("stop", "delete"))
+        self.assertEqual(self.launch_with_answers(["1\n", "yes\n"]), 0)
+        self.assert_boots(2)
+        first, second = (request for _, request in self.calls("create"))
+        self.assertNotEqual(first["run"]["id"], second["run"]["id"])
+        self.assertEqual(first["disk"], second["disk"])
+        self.assertTrue(os.path.samestat(root, self.root().stat()))
+        self.assertEqual(second["mounts"], [])
+        self.assertEqual(self.calls("network")[-1][-1]["reverse"], [9000])
+        self.assertEqual(len([call for call in self.calls("exec") if call[1] == "-it"]), 3)
+        self.assert_no_leases()
+
     def test_configured_share_join_only_explicit_grants_survive_loss_of_mac_authority(self):
         source = self.configure_share_file()
         alias = self.home / "mac"
@@ -2294,10 +2332,21 @@ class SessionTests(unittest.TestCase):
             with self.assertRaisesRegex(SystemExit, "share"):
                 self.cli("-w", self.workspace)
             host.unlink()
-            with self.assertRaisesRegex(SystemExit, "share"):
-                self.launch_with_answers(["2\n"], "-r", 8080)
-            self.assertEqual(project.read_bytes(), original)
             self.assertEqual(self.calls("create", "start", "exec", "stop", "delete"), before)
+            for args in ((), ("-r", 8080)):
+                with self.assertRaisesRegex(SystemExit, "cancelled"):
+                    self.launch_with_answers(["2\n"], *args)
+                preview = self.errors.getvalue()
+                self.assertNotIn("Continue", preview)
+                self.assertRegex(preview, r"(?i)approval.*?/mnt/index")
+            with self.assertRaisesRegex(SystemExit, "cancelled"):
+                self.launch_with_answers(["1\n", "\n"])
+            self.assertIn("/references", self.errors.getvalue())
+            self.assertIn("/mnt/index", self.errors.getvalue())
+            self.assertEqual(project.read_bytes(), original)
+            self.assertFalse(self.calls("stop", "delete"))
+            self.assertEqual(len(self.calls("create", "start")), 2)
+            self.assertEqual(len(self.container.guest_commands), 2)
             self.share_settings("share: [{source: ~/index, target: /mnt/index}]")
             self.assertEqual(self.cli("-w", self.workspace), 0)
             return 0
@@ -2326,15 +2375,29 @@ class SessionTests(unittest.TestCase):
             project.write_bytes(original)
             source.rename(self.home / "original")
             source.touch()
-            with self.assertRaisesRegex(SystemExit, "stale shares"):
+            with self.assertRaisesRegex(SystemExit, "stale shares") as refused:
                 self.cli("-w", self.workspace)
-            for args in ((), ("-r", 8080)):
-                with self.subTest(args=args), self.assertRaisesRegex(SystemExit, "stale shares") as refused:
-                    self.launch_with_answers([], *args)
-                self.assertRegex(str(refused.exception), "stop.*reopen")
-                self.assertNotRegex(str(refused.exception), "recreate|delete|sbx rm")
-            self.assertEqual(project.read_bytes(), original)
+            self.assertRegex(str(refused.exception), "stop.*reopen")
+            self.assertNotRegex(str(refused.exception), "recreate|delete|sbx rm")
             self.assertEqual(self.calls("create", "start", "exec", "stop", "delete"), before)
+            for args in ((), ("-r", 8080)):
+                with self.subTest(args=args), self.assertRaisesRegex(SystemExit, "cancelled"):
+                    self.launch_with_answers(["2\n"], *args)
+                self.assertNotIn("Continue", self.errors.getvalue())
+                self.assertRegex(self.errors.getvalue(), r"(?i)replac.*?/mnt/index")
+
+            def check_replacement(confirmation):
+                self.assert_share_prompt(confirmation, "~/index", source, "/mnt/index", "file", "read-only",
+                                         replaced=True)
+                self.assertIn(".sbx/config.yaml", confirmation)
+                self.assertIn("for this disk", confirmation)
+
+            with self.assertRaisesRegex(SystemExit, "cancelled"):
+                self.launch_with_answers(self.restart_answers("\n", check_replacement))
+            self.assertEqual(project.read_bytes(), original)
+            self.assertFalse(self.calls("stop", "delete"))
+            self.assertEqual(len(self.calls("create", "start")), 2)
+            self.assertEqual(len(self.container.guest_commands), 1)
             (self.home / "original").replace(source)
             self.assertEqual(self.cli("-w", self.workspace), 0)
             return 0
@@ -2399,6 +2462,136 @@ class SessionTests(unittest.TestCase):
         self.assert_boots(2)
         self.assertEqual(len(self.calls("provision")), 1)
         self.assert_no_leases()
+
+    def test_mount_review_replaced_builtin_link_describes_the_source_even_with_an_addition(self):
+        source = self.share_file("hosts")
+        link = self.home / ".ssh/known_hosts"
+        link.parent.mkdir()
+        link.symlink_to(source)
+        self.hold_guest()
+        link.rename(self.home / "saved-link")
+        link.symlink_to(source)
+        self.share_file("notes")
+        self.share_settings("share: [~/notes]")
+        with self.assertRaisesRegex(SystemExit, "cancelled"):
+            self.launch_with_answers(["2\n"])
+        preview = self.errors.getvalue()
+        self.assertNotIn("Continue", preview)
+        self.assertIn("running", preview.lower())
+        self.assertIn("after restart", preview.lower())
+        self.assertIn(str(source), preview)
+        self.assertRegex(preview, "(?i)replac.*known_hosts")
+        self.assertIn("/home/sandbox/notes", preview)
+        self.assertFalse(self.calls("stop", "delete"))
+        self.assertEqual(self.launch_with_answers(["1\n", "y\n"]), 0)
+        self.assertIn("for this disk", self.errors.getvalue())
+        self.assertEqual(self.cli("-w", self.workspace), 0)
+        self.assert_boots(3)
+
+    def test_mount_review_rechecks_new_sources_at_input_and_after_peer_proof(self):
+        self.hold_guest()
+        source = self.share_file("notes")
+        self.write_project_config("share: [~/notes]")
+
+        def replace():
+            self.share_file("replacement").replace(source)
+            return answer
+
+        def during_proof(args):
+            if args[0] == "exec" and args[-2] == "start":
+                replace()
+
+        for answer, replies in (("2\n", [replace]), ("yes\n", ["1\n", replace]), ("yes\n", ["1\n", "yes\n"])):
+            self.container.before = during_proof
+            with self.subTest(replies=replies), self.assertRaisesRegex(SystemExit, "share.*changed"):
+                self.launch_with_answers(replies)
+            self.assertFalse(self.calls("stop", "delete"))
+            self.assertEqual(len([call for call in self.calls("exec") if call[1] == "-it"]), 1)
+
+    def test_mount_review_policy_drift_during_stop_preflight_preserves_peer(self):
+        self.hold_guest()
+        self.share_file("notes")
+        config = self.share_settings("share: [~/notes]")
+
+        def revoke(args):
+            if args[0] == "inspect" and "[+] Stopping" in self.errors.getvalue():
+                config.write_text("share: []")
+
+        self.container.before = revoke
+        with self.assertRaisesRegex(SystemExit, "settings changed"):
+            self.launch_with_answers(["1\n", "yes\n"])
+        self.assertFalse(self.calls("stop", "delete"))
+        self.assertEqual(self.cli("ls"), 0)
+        self.assert_inventory_row(self.sandbox(), "running", 1)
+
+    def test_mount_review_collision_after_stop_keeps_disk_without_fallback_or_new_grants(self):
+        self.hold_guest()
+        root = self.root().stat()
+        self.share_file("notes")
+        self.write_project_config("share: [~/notes]\nnetwork: {reverse: [9000]}")
+        self.container.exported_disk = archive([("home/sandbox/notes", tarfile.REGTYPE, b"saved")])
+        with self.assertRaisesRegex(SystemExit, "guest data"):
+            self.launch_with_answers(["1\n", "yes\n"])
+        warning = self.errors.getvalue().split("[y/N]")[-1]
+        self.assertIn("sessions ended", warning)
+        self.assertIn("disk", warning)
+        self.assertIn("sbx ls", warning)
+        self.assert_boots(1)
+        self.assertTrue(os.path.samestat(root, self.root().stat()))
+        self.assertEqual(self.cli("ls"), 0)
+        self.assert_inventory_row(self.sandbox(), "stopped", 0)
+        with self.assertRaisesRegex(SystemExit, "approval"):
+            self.cli("-w", self.workspace)
+        self.assertEqual(len(self.calls("create")), 1)
+        self.assert_no_leases()
+
+    def test_mount_review_mode_change_requires_fresh_approval_and_live_proof(self):
+        source = self.share_file("notes")
+        self.share_settings("share: [~/notes]")
+        self.hold_guest()
+        self.write_project_config("share: [{source: ~/notes, writable: true}]\nnetwork: {reverse: [9000]}")
+        with self.assertRaisesRegex(SystemExit, "cancelled"):
+            self.launch_with_answers(["2\n"])
+        preview = self.errors.getvalue()
+        self.assertNotIn("Continue", preview)
+        self.assertRegex(preview, r"(?m)^-.*read-only.*notes")
+        self.assertRegex(preview, r"(?m)^\+.*read-write.*notes")
+
+        def check_grant(prompt):
+            self.assert_share_prompt(prompt, "~/notes", source, "/home/sandbox/notes", "file", "read-write")
+            self.assertIn("9000", prompt)
+            self.assertIn("delete", prompt)
+            self.assertEqual(prompt.count("[y/N]"), 1)
+            self.assertFalse(self.calls("stop", "delete"))
+
+        def wrong_mode(args):
+            if args[0] == "start":
+                self.container.mount_modes["/home/sandbox/notes"] = b"8180"
+                self.container.mountinfo += b"54 47 0:29 /share /home/sandbox/notes ro - virtiofs virtiofs rw\n"
+
+        self.container.before = wrong_mode
+        with self.assertRaisesRegex(SystemExit, "mount"):
+            self.launch_with_answers(self.restart_answers("yes\n", check_grant))
+        self.assertIn("sessions ended", self.errors.getvalue())
+        self.assert_boots(2)
+        self.assertEqual(len([call for call in self.calls("exec") if call[1] == "-it"]), 1)
+        with self.assertRaisesRegex(SystemExit, "approval"):
+            self.cli("-w", self.workspace)
+
+    def test_mount_review_requires_live_proof_even_when_only_the_workspace_was_mounted(self):
+        self.hold_guest()
+        self.share_file("notes")
+        self.share_settings("share: [~/notes]")
+
+        def add_unexpected_mount(args):
+            if args[0] == "exec" and args[-2] == "start":
+                self.container.mountinfo += b"54 47 0:29 /share /unexpected ro - virtiofs virtiofs rw\n"
+
+        self.container.before = add_unexpected_mount
+        with self.assertRaisesRegex(SystemExit, "unexpected host mount"):
+            self.launch_with_answers(["1\n", "yes\n"])
+        self.assertFalse(self.calls("stop", "delete"))
+        self.assertEqual(len(self.calls("start")), 1)
 
     def test_configured_share_restart_requires_live_mount_proof_before_ending_peer(self):
         self.configure_share_file()
@@ -3016,6 +3209,75 @@ class SessionTests(unittest.TestCase):
             self.finish(first, 0)
         self.assert_no_leases()
 
+    def test_mount_review_history_stays_absent_until_restart_is_confirmed(self):
+        peer = self.process("claude", "-w", self.workspace, "-r", "8080", WAIT="guest")
+        self.wait_for(peer, "guest")
+        history = self.home / ".claude/projects"
+        self.write_project_config("claude: {sessions: true}")
+        with self.assertRaisesRegex(SystemExit, "terminal"):
+            self.cli("claude", "-w", self.workspace)
+        self.assertFalse(history.exists())
+        self.assertEqual(self.launch_with_answers(["2\n"], "claude"), 0)
+        self.assertFalse(history.exists())
+        self.assertIn("-Reverse TCP 8080", self.errors.getvalue())
+        self.assertIn("host.sbx:8080", self.errors.getvalue())
+        self.write_project_config("claude: {sessions: true}\nnetwork: {reverse: [9000]}")
+        with self.assertRaisesRegex(SystemExit, "cancelled"):
+            self.launch_with_answers(["1\n", "\n"], "claude")
+        preview = self.errors.getvalue()
+        self.assertRegex(preview, r"(?im)^\+.*history.*read-write.*projects/-workspace")
+        self.assertIn("9000", preview)
+        self.assertFalse(history.exists())
+        self.assertFalse(self.calls("stop", "delete"))
+        self.assertEqual(self.launch_with_answers(["1\n", "y\n"], "claude"), 0)
+        mount, = self.calls("create")[-1][1]["mounts"]
+        self.assertEqual(mount["destination"], "/home/sandbox/.claude/projects/-workspace")
+        self.assertTrue(mount["writable"])
+        self.assertTrue(Path(mount["source"]).is_dir())
+        self.assertEqual(self.calls("network")[-1][-1]["reverse"], [9000])
+        self.assert_boots(2)
+
+    def test_mount_review_history_lost_during_preview_is_not_recreated(self):
+        peer = self.process("claude", "-w", self.workspace, WAIT="guest")
+        self.wait_for(peer, "guest")
+        history = self.home / ".claude/projects" / re.sub("[^a-zA-Z0-9]", "-", str(self.workspace))
+        history.mkdir(parents=True)
+        self.write_project_config("claude: {sessions: true}")
+        moved = self.home / "saved-history"
+        known = self.share_file(".ssh/known_hosts")
+        stat = os.stat
+
+        def move_after_check(path, *args, **kwargs):
+            info = stat(path, *args, **kwargs)
+            if path == known and not moved.exists():
+                history.rename(moved)
+            return info
+
+        with patch("os.stat", move_after_check), self.assertRaises(SystemExit):
+            self.launch_with_answers(["\n"], "claude")
+        self.assertTrue(moved.is_dir())
+        self.assertFalse(history.exists())
+        self.assertFalse(self.calls("stop", "delete"))
+        self.assertEqual(len([call for call in self.calls("exec") if call[1] == "-it"]), 1)
+
+    def test_mount_review_missing_previous_history_requires_replacement_consent_before_creation(self):
+        self.share_settings("claude: {sessions: true}")
+        peer = self.process("claude", "-w", self.workspace, WAIT="guest")
+        self.wait_for(peer, "guest")
+        history = Path(self.calls("create")[0][1]["mounts"][0]["source"])
+        history.rename(self.home / "old-history")
+        with self.assertRaisesRegex(SystemExit, "cancelled"):
+            self.launch_with_answers(["1\n", "\n"], "claude")
+        preview, _, confirmation = self.errors.getvalue().partition("Choice [3]:")
+        self.assertNotIn("Continue", preview)
+        self.assertRegex(confirmation, "(?i)replac.*history")
+        self.assertIn(str(history), confirmation)
+        self.assertFalse(history.exists())
+        self.assertFalse(self.calls("stop", "delete"))
+        self.assertEqual(self.launch_with_answers(["1\n", "yes\n"], "claude"), 0)
+        self.assertTrue(history.is_dir())
+        self.assert_boots(2)
+
     def test_share_sessions_only_binds_one_writable_project_and_checks_inspected_options(self):
         self.share_settings("claude: {sessions: true}")
         source = self.share_file(".claude/CLAUDE.md")
@@ -3121,6 +3383,17 @@ class SessionTests(unittest.TestCase):
             marker.unlink()
             self.finish(first, 0)
 
+    def test_mount_review_new_agent_is_not_forwarded_on_continue(self):
+        self.hold_guest()
+        self.listen_agent()
+        self.share_settings("ssh: {forward_agent: true}")
+        self.assertEqual(self.launch_with_answers(["2\n"]), 0)
+        preview = self.errors.getvalue()
+        self.assertRegex(preview, r"(?im)^\+.*SSH agent.*signatures")
+        self.assertNotIn("[y/N]", preview)
+        self.assertEqual(self.agent_events(self.calls("start")[0][1]), ["start", "guest", "guest"])
+        self.assertFalse(self.calls("stop", "delete"))
+
     def test_share_agent_replacement_denies_join_and_requires_review_after_stop(self):
         path = self.listen_agent()
         config = self.share_settings("ssh: {forward_agent: true}")
@@ -3134,6 +3407,19 @@ class SessionTests(unittest.TestCase):
             self.listen_agent()
             with self.assertRaisesRegex(SystemExit, name):
                 self.cli("-w", self.workspace)
+            with self.assertRaisesRegex(SystemExit, "cancelled"):
+                self.launch_with_answers(["1\n", "\n"])
+            preview, _, confirmation = self.errors.getvalue().partition("Choice [3]:")
+            self.assertNotIn("Continue", preview)
+            self.assertRegex(preview, "(?i)replac.*SSH agent")
+            self.assertIn("signatures", confirmation)
+            self.assertIn(path, confirmation)
+            config.write_text("ssh: {forward_agent: false}")
+            with self.assertRaisesRegex(SystemExit, "cancelled"):
+                self.launch_with_answers(["2\n"])
+            self.assertRegex(self.errors.getvalue(), r"(?m)^-.*SSH agent")
+            self.assertNotIn("Continue", self.errors.getvalue())
+            config.write_text("ssh: {forward_agent: true}")
             self.assertFalse(self.calls("stop", "delete"))
         finally:
             marker.unlink()
@@ -5067,8 +5353,9 @@ class SessionTests(unittest.TestCase):
 
         def check_warning(prompt):
             for detail in (name, "ubuntu", self.workspace.name, "active sessions: 1", "end all sessions",
-                           "background processes", "unsaved", "keep the guest disk"):
+                           "background processes", "unsaved", "keep the guest disk", "new settings", "one new session"):
                 self.assertIn(detail.lower(), prompt.lower())
+            self.assertRegex(prompt.lower(), r"after stopping.*fail|fail.*after stopping")
 
         def interrupt():
             raise SystemExit(130)
@@ -5122,13 +5409,37 @@ class SessionTests(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "network"):
             self.cli("-w", self.workspace)
 
-    def test_network_change_unsafe_share_has_no_continue_or_restart_offer(self):
-        self.hold_guest()
-        self.share_file(".ssh/known_hosts")
-        with self.assertRaisesRegex(SystemExit, "stale shares"):
-            self.launch_with_answers(["2\n"], "-r", 8080)
-        self.assertNotIn("Continue", self.errors.getvalue())
-        self.assert_no_network_action()
+    def test_mount_review_continue_with_additions_uses_only_current_access_and_new_session_inputs(self):
+        self.share_file("notes")
+        self.share_settings("share: [~/notes]")
+        peer = self.process("-w", self.workspace, "-r", "8080", WAIT="guest")
+        self.wait_for(peer, "guest")
+        project, = (self.home / ".sbx/state").glob("project-*.json")
+        original = project.read_bytes()
+        known = self.share_file(".ssh/known_hosts")
+        self.share_file("extra")
+        self.write_project_config("share: [~/extra, ~/notes]\nenv: [MODE=next]\nnetwork: {reverse: [9000]}")
+
+        def on_guest(command, env):
+            with spawn(command, env=env, cwd=self.workspace) as child:
+                return child.wait(timeout=5)
+
+        self.container.on_guest = on_guest
+        script = '[[ $MODE == next && $1 == "two words" ]] && exit 37'
+        self.assertEqual(self.launch_with_answers(["2\n"], "--", "-c", script, "probe", "two words"), 37)
+        preview = self.errors.getvalue()
+        self.assertIn("Continue with current settings", preview)
+        self.assertIn("+Reverse TCP 9000", preview)
+        self.assertIn(str(known), preview)
+        self.assertRegex(preview, r"(?m)^\+.*file.*read-only.*extra.*/home/sandbox/extra")
+        self.assertNotIn("[y/N]", preview)
+        self.assertNotIn("private-marker", preview)
+        self.assertIn("host.sbx:8080", preview)
+        self.assertNotIn("host.sbx:9000", preview)
+        self.assertEqual(project.read_bytes(), original)
+        self.assertFalse(self.calls("stop", "delete"))
+        self.assertEqual(len(self.calls("create")), 1)
+        self.assertEqual(len(self.calls("network")), 1)
 
     def test_network_change_unsafe_trust_has_no_continue_or_restart_offer(self):
         anchor = self.enable_roots()

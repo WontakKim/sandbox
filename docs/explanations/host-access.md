@@ -6,7 +6,7 @@ The VM separates guest Linux processes from macOS, but it doesn't isolate the pr
 
 **Review the selected workspace's `.sbx/config.yaml` before launching or joining.** It can [override your Mac defaults](../reference/configuration.md#defaults-and-precedence) without separate approval. Contributors can choose the image, import exported variables, enable SSH agent forwarding, share Claude settings and writable project history, change host CA trust, and loosen outbound rules.
 
-The Mac terminal prompt covers additional project ports and [shares](../reference/configuration.md#additional-host-paths) for one VM run. When you reopen a stopped disk, the same prompt can also ask you to [reapprove a replacement source](../how-tos/manage-disks.md#reapprove-a-replaced-file), even if your Mac settings grant access.
+The Mac terminal prompt covers additional project ports and [shares](../reference/configuration.md#additional-host-paths) for one VM run. When you restart the VM or reopen a stopped disk, the same prompt can also ask you to [reapprove a replacement source](../how-tos/manage-disks.md#reapprove-a-replaced-file), even if your Mac settings grant access.
 
 ## Files and credentials
 
@@ -27,7 +27,7 @@ By default, `sbx` mounts your Mac's `~/.ssh/known_hosts` and [selected tool file
 
 **Review link targets, not just filenames.** `sbx` follows symbolic links in read-only Mac share paths, including parent directories. The guest sees the target under the selected name. A linked `known_hosts` can expose an unrelated file, and a linked skill exposes the whole target directory, even outside your Mac home directory. Disable any share whose target you don't want the guest to read.
 
-Read-only mounts prevent writes through the mount, not copying or disclosure. In-place edits on your Mac can reach a running guest. Retargeting a link in the selected Mac source path doesn't redirect a running mount and can [block the next launch](../reference/setting-lifetimes.md#retained-disk).
+Read-only mounts prevent writes through the mount, not copying or disclosure. In-place edits on your Mac can reach a running guest. Retargeting a link in the selected Mac source path doesn't redirect a running mount. It can block joins until you [review and apply the change](../reference/setting-lifetimes.md#review-changes-to-a-running-vm).
 
 **Links inside a read-only directory stay links.** The guest can read the link text, but the link doesn't share an additional Mac file or directory. Linux resolves relative paths from the link's directory in the guest and absolute paths from the guest root. A link that works on your Mac can point elsewhere or be broken in Linux. A link to `/workspace/notes.txt` reaches the writable workspace, so editing that file through the link still changes your Mac project.
 

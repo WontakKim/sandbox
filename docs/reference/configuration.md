@@ -99,7 +99,7 @@ At each VM start, including `-e` and restarts, review the requested files and di
 
 A Mac entry covers a project request for the same verified file or directory at the same guest path with equal or greater access. A read-only Mac entry never authorizes writes. A different target requires approval even for the same file. Project approval lasts only until this VM stops.
 
-Even with a Mac grant, replacing a file, directory, or link in a share path requires [explicit approval when reopening the disk](../how-tos/manage-disks.md#reapprove-a-replaced-file). Check [disk and join restrictions](setting-lifetimes.md#retained-disk) before changing shares.
+Even with a Mac grant, replacing a file, directory, or link in a share path requires [explicit approval](../how-tos/manage-disks.md#reapprove-a-replaced-file) when restarting the VM or reopening the disk. For a running VM, [review share and network changes together](setting-lifetimes.md#review-changes-to-a-running-vm).
 
 ## SSH and tool sharing
 
