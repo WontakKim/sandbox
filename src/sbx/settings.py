@@ -268,7 +268,7 @@ def parse_defaults(data: bytes, *, preserve_network_omissions: bool = False) -> 
     from .session.shares import validate_share_settings
 
     defaults = parse_yaml(data)
-    fields = ("default_image", "trust_host_cas", "network", "env", "git", "ssh", "claude", "codex")
+    fields = ("default_image", "trust_host_cas", "network", "env", "git", "ssh", "claude", "codex", "share")
     if not isinstance(defaults, dict) or defaults.keys() - set(fields):
         raise ValueError(f"expected a mapping with only {', '.join(fields)}")
     validate_share_settings(defaults)

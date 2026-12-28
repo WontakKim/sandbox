@@ -4,7 +4,9 @@ The VM separates guest Linux processes from macOS, but it doesn't isolate the pr
 
 **Choose a trusted project directory without secrets.** Keep the `sbx` checkout, its `.venv`, and helper binaries outside the writable workspace; otherwise, a guest could modify code that your Mac runs later.
 
-**Review the selected workspace's `.sbx/config.yaml` before launching or joining.** It can [override your Mac defaults](../reference/configuration.md#defaults-and-precedence) without separate approval. Contributors can choose the image, import exported variables, enable SSH agent forwarding, share Claude settings and writable project history, change host CA trust, and loosen outbound rules. The project port prompt covers only additional ports.
+**Review the selected workspace's `.sbx/config.yaml` before launching or joining.** It can [override your Mac defaults](../reference/configuration.md#defaults-and-precedence) without separate approval. Contributors can choose the image, import exported variables, enable SSH agent forwarding, share Claude settings and writable project history, change host CA trust, and loosen outbound rules.
+
+The Mac terminal prompt covers additional project ports and [shares](../reference/configuration.md#additional-host-paths) for one VM run. When you reopen a stopped disk, the same prompt can also ask you to [reapprove a replaced file listed in `share`](../how-tos/manage-disks.md#reapprove-a-replaced-file), even if your Mac settings grant access.
 
 ## Files and credentials
 
@@ -15,13 +17,15 @@ Where a file lives determines which guest changes reach your Mac and what surviv
 | `/workspace/notes.txt` | Edits and deletions affect your Mac immediately, even with `-e`. |
 | `/workspace/.sbx/` | The guest can read [workspace settings](../reference/configuration.md#configuration-file), not edit or replace them through this mount. This applies even with `--no-config`. |
 | `/home/sandbox/notes.txt` | Ordinary guest files survive a persistent VM stop, and removing the guest disk deletes that copy. |
-| A shared home file or directory | Live host mount, not a copy. Discarding a guest doesn't roll back changes made through writable mounts. |
+| Any shared Mac file or directory | Live host mount, not a copy. Discarding a guest doesn't roll back changes made through writable mounts. |
 
 By default, `sbx` mounts your Mac's `~/.ssh/known_hosts` and [selected tool files](../reference/configuration.md#ssh-and-tool-sharing) read-only when present. Tool selection follows the verified executable rather than the image name—for example, a custom image running `/opt/tools/claude` uses the Claude defaults regardless of what you name the image.
 
+[Additional shares](../reference/configuration.md#additional-host-paths) can expose files and entire directories outside your home. All guest processes with sufficient permissions can use these mounts, not just the tool you intended. Review every file, even for a read-only share. Don't share credentials or let a guest write to scripts or configuration your Mac will run later.
+
 **Choose the workspace root carefully.** Only its top-level `.sbx` directory gets read-only protection. If you share a parent folder, `/workspace/project/.sbx` remains writable. Git can read tracked settings, but operations that need to update them in the working tree must run on your Mac. The guest can still modify `.git`, including the index.
 
-**Review link targets, not just filenames.** `sbx` follows symbolic links in read-only Mac home share paths, including parent directories. The guest sees the target under the selected name. A linked `known_hosts` can expose an unrelated file, and a linked skill exposes the whole target directory, even outside your Mac home directory. Disable any share whose target you don't want the guest to read.
+**Review link targets, not just filenames.** `sbx` follows symbolic links in read-only Mac share paths, including parent directories. The guest sees the target under the selected name. A linked `known_hosts` can expose an unrelated file, and a linked skill exposes the whole target directory, even outside your Mac home directory. Disable any share whose target you don't want the guest to read.
 
 Read-only mounts prevent writes through the mount, not copying or disclosure. In-place edits on your Mac can reach a running guest. Retargeting a link in the selected Mac source path doesn't redirect a running mount and can [block the next launch](../reference/setting-lifetimes.md#retained-disk).
 
@@ -56,6 +60,6 @@ Session network policies don't restrict image builds, including automatic first-
 
 ## Disposable guests and host defaults
 
-`-e` (or `--ephemeral`) starts a fresh VM and tries to discard it on exit, rather than reusing a persistent disk. It doesn't disable shared Mac files or configured settings. By contrast, `--no-config` skips shared Mac home files, Git defaults, host CA trust, and configured settings—**including outbound network rules**—while the gateway's [built-in exclusions](../reference/configuration.md#built-in-exclusions) still apply. Neither option makes `/workspace` read-only.
+`-e` (or `--ephemeral`) starts a fresh VM and tries to discard it on exit, rather than reusing a persistent disk. It doesn't disable shared Mac files or configured settings. By contrast, `--no-config` skips additional and built-in host shares, Git defaults, host CA trust, and configured settings—**including outbound network rules**—while the gateway's [built-in exclusions](../reference/configuration.md#built-in-exclusions) still apply. Neither option makes `/workspace` read-only.
 
 Before changing a running project, check [when each setting takes effect](../reference/setting-lifetimes.md).

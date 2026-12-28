@@ -2,11 +2,14 @@
 
 Set Mac defaults in `~/.sbx/config.yaml` and override them in the selected workspace's `.sbx/config.yaml`. Both files are optional and accept the **same keys and values**. The built-in defaults below allow some [host access](../explanations/host-access.md) even without either file.
 
-**Trust the workspace and review its file before each launch, including joins and `-e`.** Without separate approval, contributors can select an image, import exported Mac variables, forward your SSH agent, share Claude settings and writable project history, change host CA trust, or loosen [outbound restrictions](#outbound-network-rules). Mac defaults aren't limits. The [project port prompt](#project-port-requests) covers only additional TCP ports. Check [when changes take effect](setting-lifetimes.md) for a running VM.
+**Trust the workspace and review its file before each launch, including joins and `-e`.** Without separate approval, contributors can select an image, import exported Mac variables, forward your SSH agent, share Claude settings and writable project history, change host CA trust, or loosen [outbound restrictions](#outbound-network-rules). Mac defaults aren't limits. Check [when changes take effect](setting-lifetimes.md) for a running VM.
+
+In your Mac terminal, `sbx` asks you to approve additional project [shares](#additional-host-paths) and [ports](#project-port-requests) for one VM run. If you replace a file listed individually in `share` at the same path, the prompt also asks you to [reapprove it when you reopen the disk](../how-tos/manage-disks.md#reapprove-a-replaced-file), even with a Mac grant. `sbx` remembers the replacement for that disk only after it verifies the running VM and its mounts.
 
 | Key | Default if omitted |
 | --- | --- |
 | [`default_image`](#defaults-and-precedence) | `ubuntu` |
+| [`share`](#additional-host-paths) | No additional Mac files or directories. |
 | [`ssh`](#ssh-and-tool-sharing) | Share `~/.ssh/known_hosts` when present; don't forward the SSH agent. |
 | [`claude`](#ssh-and-tool-sharing) | Share available instructions, rules, agents, and skills; don't share settings or [project history](#claude-project-history). |
 | [`codex`](#ssh-and-tool-sharing) | Share available instructions and skills. |
@@ -37,7 +40,7 @@ For both persistent and disposable launches, the first applicable value wins: **
 
 - The image name selects the persistent disk. For a [custom image](../how-tos/build-an-image.md), specify its local name and build it before first use.
 - `ssh`, `claude`, `codex`, `git`, and `network` inherit each omitted field. An empty mapping (`{}`) inherits everything. Explicit `false` overrides `true`, including for `trust_host_cas`. Keep [Git name and email](#git-identity) together.
-- Each list of skills, outbound rules, or ports replaces its inherited list. Use `[]` to clear it. At VM start, [port flags](#tcp-ports) override only their direction. [Session variables](#session-variables) merge by name instead.
+- Each list of shares, skills, outbound rules, or ports replaces its inherited list. Use `[]` to clear it. At VM start, [port flags](#tcp-ports) override only their direction. [Session variables](#session-variables) merge by name instead.
 
 For example, suppose `~/.sbx/config.yaml` specifies these defaults, including a [required skill](#ssh-and-tool-sharing) named `review`:
 
@@ -58,9 +61,45 @@ env: [MODE=test]
 
 From this workspace, `sbx` and `sbx -e` open Bash with `MODE=test` and `REGION=local`, without sharing `known_hosts`. `sbx codex` selects Codex without sharing instructions or skills.
 
-- `sbx build IMAGE` validates only the Mac file. It always builds the image you name and doesn't import session variables, Git identity, or shared Mac home files.
-- **`--no-config` skips configured network restrictions too.** It bypasses Mac and project configuration, shared Mac home files, Git defaults, and host CA import. A persistent launch with `--no-config` selects a separate disk, while `/workspace` remains writable and [built-in network exclusions](#built-in-exclusions) still apply.
+- `sbx build IMAGE` validates only the Mac file. It builds the image you name without looking up or mounting share sources or importing session variables or Git identity.
+- **`--no-config` skips configured network restrictions too.** It bypasses Mac and project configuration, additional and built-in host shares, Git defaults, and host CA import. A persistent launch with `--no-config` selects a separate disk, while `/workspace` remains writable and [built-in network exclusions](#built-in-exclusions) still apply.
 - Help, inventory, and disk management don't require valid launch defaults. `sbx ls` checks trust for each configured disk against its recorded workspace without importing session variables or creating a workspace `.sbx` directory. If verification fails, it marks that disk [`stale-trust`](../how-tos/manage-disks.md#replace-a-disk-safely).
+
+## Additional host paths
+
+**Mac `share` entries grant access by default to every configured launch, including `-e`.** Share only data the guest may copy. With `writable: true`, guest edits and deletions affect your Mac directly. Back up the data and avoid concurrent writers.
+
+Use a top-level list in either file. Every image uses it, regardless of the tool you run. The workspace list replaces the entire Mac list. Omit `share` to inherit it, or set `share: []` to clear only these extra mounts, not [SSH or tool shares](#ssh-and-tool-sharing).
+
+```yaml
+share:
+  - ~/.claude/statusline.sh
+  - source: ~/Research/papers
+    target: /references
+  - source: ~/Exports
+    target: /mnt/output
+    writable: true
+```
+
+- A string means `source` with read-only access. A mapping requires `source`; `writable` defaults to `false`. `target` defaults to the original `source` spelling, **not** a symbolic link's destination.
+- `~/` starts at your Mac home for `source` and `/home/sandbox` for `target`. Absolute paths stay absolute, so a Mac path under `/Users` needs an explicit guest target. The first example mounts the script at `/home/sandbox/.claude/statusline.sh`. It doesn't enable Claude's `statusLine` setting or install dependencies. Sharing Claude settings alone doesn't mount the script.
+- Use literal paths. Don't use relative paths, empty components, `.` or `..` components, trailing spaces or slashes, control characters, variables, globs, or the characters `: , = \ $ * ? [ ]`.
+
+### Source and target checks
+
+Each selected Mac source must exist and be a regular file or directory. Follow the [ownership, permission, and link rules](#ssh-and-tool-sharing) below. Writable sources must also be writable by you, use their canonical paths, and contain no symbolic links anywhere in the path or directory tree.
+
+Keep sources and targets distinct. Don't repeat or nest them, including through aliases or across built-in shares. Keep sources separate from the workspace, `~/.sbx`, and shared project history. Files from the same Mac directory must use the same access mode. If a path overlaps a writable mount on another sandbox, close the conflicting sessions and retry. Two VMs can share the same additional directory.
+
+Use a new path below `/mnt` or `/home/sandbox`, or exactly `/datasets` or `/references`. Avoid protected locations such as `~/.ssh`, tool credentials and managed settings, shell startup files, the image command, and runtime search paths. `sbx` checks for redirects and refuses to hide guest data. Even an entry removed in a later image layer can block the target. These checks need time and temporary disk space for an image archive on creation or a guest filesystem archive on a stopped disk.
+
+### Project share approval
+
+At each VM start, including `-e` and restarts, review the requested files and directories alongside [project ports](#project-port-requests) in your Mac terminal. Check the resolved Mac source, file type, guest path, and access before answering `y`. Pressing Enter cancels. If approval is required, both standard input and standard error must be terminals.
+
+A Mac entry covers a project request for the same verified file or directory at the same guest path with equal or greater access. A read-only Mac entry never authorizes writes. A different target requires approval even for the same file. Project approval lasts only until this VM stops.
+
+Even with a Mac grant, replacing a `share` file at the same path requires [explicit approval when reopening the disk](../how-tos/manage-disks.md#reapprove-a-replaced-file). Check [disk and join restrictions](setting-lifetimes.md#retained-disk) before changing shares.
 
 ## SSH and tool sharing
 
@@ -191,7 +230,7 @@ At VM start, `sbx` chooses **one complete list per direction**: `--forward` (`-f
 
 ### Project port requests
 
-**Review requests even if you track `.sbx/config.yaml` in Git.** Other contributors can change the file. Check the workspace, direction, and ports in the Mac terminal before granting access. At each VM start, including a restart or disposable launch, `sbx` asks you to approve any additional ports requested by the project. Ports you specify with flags or authorize in the same direction in your Mac config don't require this approval.
+**Review requests even if you track `.sbx/config.yaml` in Git.** Other contributors can change the file. Check the workspace, direction, ports, and any [additional shares](#project-share-approval) in the Mac terminal before granting access. At each VM start, including a restart or disposable launch, `sbx` asks you to approve any additional ports requested by the project. Ports you specify with flags or authorize in the same direction in your Mac config don't require this approval.
 
 Answer `y` at `[y/N]` to grant the displayed access until the VM stops. Pressing Enter cancels. If approval is required, both standard input and standard error must be terminals. `sbx` doesn't remember approvals for future starts. For a running VM, [review the change](setting-lifetimes.md#review-a-network-change) instead.
 

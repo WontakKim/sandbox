@@ -87,19 +87,57 @@ def run_transition(container: Path, action: str, name: str, *, agent_socket: str
         raise SystemExit(f"sbx: cannot confirm deletion of {name}")
 
 
+def _validate_bind_path(path: str) -> None:
+    # Validate recorded paths without requiring the host source to still exist.
+    if (not isinstance(path, str) or not path.startswith("/") or not path.isprintable()
+            or path != path.rstrip() or any(char in path for char in ":,=")
+            or any(part in ("", ".", "..") for part in path[1:].split("/"))):
+        raise ValueError("invalid bind mount path")
+
+
+RESERVED_HOME_PATHS = tuple(Path(path) for path in (
+    ".sbx", ".ssh", ".agents/skills", ".claude/skills", ".claude/CLAUDE.md", ".claude/rules", ".claude/agents",
+    ".claude/settings.json", ".claude/settings.local.json", ".claude/projects", ".claude/.credentials.json",
+    ".claude.json", ".codex/AGENTS.md", ".codex/auth.json", ".codex/sessions", ".codex/history.jsonl",
+    ".gitconfig", ".git-credentials", ".config/git", ".gnupg", ".aws", ".netrc", ".npmrc", ".docker/config.json",
+    ".kube/config", ".config/gh", ".config/gcloud", ".profile", ".bashrc", ".bash_profile", ".bash_login",
+    ".bash_logout", ".config/environment.d", "bin", ".local/bin", ".local/lib", ".cargo/bin",
+))
+
+
+def _overlaps(first: Path, second: Path) -> bool:
+    return first.is_relative_to(second) or second.is_relative_to(first)
+
+
+def validate_share_destination(destination: str) -> None:
+    _validate_bind_path(destination)
+    if any(char in destination for char in "\\$*?[]"):
+        raise ValueError("expected a literal share destination")
+    if destination in ("/datasets", "/references") or destination.startswith("/mnt/"):
+        return
+    if not destination.startswith("/home/sandbox/"):
+        raise ValueError("expected a share destination under /home/sandbox or /mnt, or at /datasets or /references")
+    relative = Path(destination).relative_to("/home/sandbox")
+    if any(_overlaps(relative, reserved) for reserved in RESERVED_HOME_PATHS):
+        raise ValueError("share destination overlaps a protected sandbox path")
+
+
 @dataclass(frozen=True)
 class BindMount:
     source: str
     destination: str
     kind: Literal["file", "directory", "transcripts"]
+    # None identifies built-in grants whose access is fixed by kind.
+    writable: bool | None = None
 
     def __post_init__(self) -> None:
-        # Validate the recorded spelling without requiring the host source to still exist.
-        for path in (self.source, self.destination):
-            if (not isinstance(path, str) or not path.startswith("/") or not path.isprintable()
-                    or path != path.rstrip() or any(char in path for char in ":,=")
-                    or any(part in ("", ".", "..") for part in path[1:].split("/"))):
-                raise ValueError("invalid bind mount path")
+        _validate_bind_path(self.source)
+        if self.is_additional:
+            if not isinstance(self.writable, bool) or self.kind not in ("file", "directory"):
+                raise ValueError("expected a file or directory with boolean writable access")
+            validate_share_destination(self.destination)
+            return
+        _validate_bind_path(self.destination)
         home = "/home/sandbox/"
         if not self.destination.startswith(home) or self.destination.removeprefix(home) in (
             ".ssh", ".codex", ".claude", ".agents", ".claude/skills", ".agents/skills", ".claude/projects",
@@ -111,11 +149,38 @@ class BindMount:
         elif self.kind not in ("file", "directory"):
             raise ValueError("unknown bind mount kind")
 
+    @property
+    def is_additional(self) -> bool:
+        return self.writable is not None
+
+    @property
+    def is_writable(self) -> bool:
+        return self.kind == "transcripts" or self.writable is True
+
     def configuration(self) -> dict:
         return {
             "type": {"virtiofs": {}}, "source": self.source, "destination": self.destination,
-            "options": [] if self.kind == "transcripts" else ["ro"],
+            "options": [] if self.is_writable else ["ro"],
         }
+
+
+def validate_share_runtime(mounts: tuple[BindMount, ...], command: list[str], environment: list[str]) -> None:
+    paths = [Path(command[0])]
+    for entry in environment:
+        key, _, value = entry.partition("=")
+        if key == "LD_PRELOAD":
+            value = value.replace(" ", ":")
+        elif key == "LD_LIBRARY_PATH":
+            value = value.replace(";", ":")
+        elif key not in ("PATH", "PYTHONPATH", "NODE_PATH"):
+            continue
+        # Linux resolves relative entries from the guest workdir and treats // like /.
+        for path in value.split(":"):
+            absolute = "/" + path.lstrip("/") if path.startswith("/") else "/workspace/" + path
+            paths.append(Path(os.path.normpath(absolute)))
+    for mount in mounts:
+        if mount.is_additional and any(_overlaps(Path(mount.destination), path) for path in paths):
+            raise ValueError("share destination overlaps the image command or a runtime search path")
 
 
 # Container 1.8 creates a new root-only socket on each start, not on each exec.
@@ -176,6 +241,12 @@ class Instance:
             if state not in ("running", "stopped") or not self.matches(instance):
                 raise ValueError
             config = instance["configuration"]
+            if for_launch and any(mount.is_additional for mount in self.mounts):
+                command = self.generation["identity"]["command"]
+                try:
+                    validate_share_runtime(self.mounts, command, config["initProcess"]["environment"])
+                except ValueError as error:
+                    raise SystemExit(f"sbx: {error} on {self.name}") from None
             if for_launch and not (
                 config.get("networks") == instance["status"].get("networks") == []
                 and config.get("capAdd") == ["CAP_NET_ADMIN"] and config.get("capDrop") == []
@@ -201,17 +272,24 @@ class Instance:
     def user(self) -> str:
         return "0:0" if self.generation is None else "sandbox"
 
-    def check_conflicts(self, container: Path) -> None:
+    def active_peers(self, container: Path, *, creating: bool) -> list[dict]:
         listing = subprocess.run([container, "list", "--all", "--format", "json"],
                                  stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
         check_status(listing.returncode)
         try:
-            rows = json.loads(listing.stdout)
+            rows = json.loads(listing.stdout, object_pairs_hook=require_unique_keys)
             if not isinstance(rows, list):
                 raise ValueError
+            peers = []
             for row in rows:
-                if row["id"] == self.name or row["configuration"]["labels"].get("sbx.project") == self.project:
+                labels = row["configuration"]["labels"]
+                if creating and (row["id"] == self.name or (
+                    self.project is not None and labels.get("sbx.project") == self.project
+                )):
                     raise SystemExit(f"sbx: conflicting container {row['id']}; cannot create sandbox")
+                if "sbx.instance" in labels and row["id"] != self.name and row["status"]["state"] != "stopped":
+                    peers.append(row["configuration"])
+            return peers
         except (AttributeError, KeyError, TypeError, ValueError):
             raise SystemExit("sbx: cannot verify container inventory") from None
 
@@ -221,9 +299,10 @@ class Instance:
         shares = ["--ssh"] if self.forward_agent else []
         for mount in self.mounts:
             if mount.kind == "file":
-                shares.extend(["--volume", f"{mount.source}:{mount.destination}:ro"])
+                mode = "" if mount.is_writable else ":ro"
+                shares.extend(["--volume", f"{mount.source}:{mount.destination}{mode}"])
             else:
-                mode = "" if mount.kind == "transcripts" else ",readonly"
+                mode = "" if mount.is_writable else ",readonly"
                 shares.extend(["--mount", f"type=bind,source={mount.source},target={mount.destination}{mode}"])
         # Resolve `.` in the child so path characters never enter --mount's grammar.
         result = subprocess.run([
