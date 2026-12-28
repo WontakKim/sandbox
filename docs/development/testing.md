@@ -84,7 +84,14 @@ If a prerequisite check fails, fix the reported prerequisite before retrying. A 
 
 ## Test CLI networking with real VMs
 
-Use this opt-in suite to check `-f`, `-r`, [project port approvals](../reference/configuration.md#project-port-requests), and [network changes across sessions](../reference/setting-lifetimes.md#review-a-network-change). It also checks that Bash receives separate arguments after `--` in disposable and shared VMs. The suite drives the checkout's `sbx` in terminals, including confirmed restarts, forced stops, and permanent removal of test disks.
+Use this opt-in suite to check persistent disks, `-f`, `-r`, [project port approvals](../reference/configuration.md#project-port-requests), and [changes to a running VM](../reference/setting-lifetimes.md#review-changes-to-a-running-vm). It also checks that Bash receives separate arguments after `--` in disposable and shared VMs. The suite drives the checkout's `sbx` in terminals, including confirmed restarts, forced stops, and permanent removal of test disks.
+
+When a persistent sandbox restarts, the VM must have a fresh run ID while the sandbox ID and the disk file’s device and inode stay the same. The suite checks that stopping the VM detaches the disk and that confirmed `sbx rm` deletes it.
+
+- **Mount changes:** The guest builds and installs a small Debian package under its own home without root or downloads. Its command, package record, and a guest-only file must survive adding, removing, and restoring file and directory shares, changing access modes, and switching sources. The suite checks the live mount options in `/proc/self/mountinfo` and writes through to the Mac only when permitted.
+- **Shared restart:** With two sessions open, continuing with current settings or declining a restart must leave a new project share and reverse port unavailable. Confirming applies both to one new session.
+- **Conflicting targets:** An occupied target can prevent startup after the old sessions end. The suite also checks that `sbx` rejects a target aliased by a guest link. Reopening without those shares must leave the guest file and link intact.
+- **[Recovery](../how-tos/recover-a-session.md):** The suite interrupts its own launcher and confirms `sbx stop --recover` before reopening the disk. It checks that an uncertain session or a held disk lock blocks another launch. The runner intercepts VM changes during those attempts so it never tests exclusion by attaching the disk twice.
 
 With no network settings in the Mac file, the suite checks that `default: deny` in the workspace blocks TCP connections to gateway DNS. Adding a rule to allow the gateway takes effect only after a confirmed restart. The test sends no DNS query.
 
