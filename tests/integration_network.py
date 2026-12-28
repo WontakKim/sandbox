@@ -27,7 +27,7 @@ import sbx
 from sbx.image.generations import current_image
 from sbx.runtime.container import BindMount, Instance, cleanup_disposable
 from sbx.session import persistent
-from sbx.session.shares import Shares, capture_shares
+from sbx.session.shares import capture_shares
 from sbx.settings import open_private_directory
 from sbx.state import get_private_root, read_state, state_lock, write_state
 
@@ -208,6 +208,8 @@ class NetworkIntegrationTests(unittest.TestCase):
         helper = shutil.which("sbx-network")
         self.assertIsNotNone(container, "install Apple Container 1.8.0")
         self.assertIsNotNone(helper, "build both network helpers from this checkout")
+        runtime = shutil.which("sbx-runtime")
+        self.assertIsNotNone(runtime, "build sbx-runtime from this checkout")
         record = read_ubuntu_record()
         root = Path(tempfile.mkdtemp(prefix="sbx-network-")).resolve()
         self.keep = False
@@ -229,6 +231,7 @@ class NetworkIntegrationTests(unittest.TestCase):
             write_state(state, "image-ubuntu", record)
             self.generation = current_image(self.container, state, "ubuntu")
             self.assertIsNotNone(self.generation)
+        (tools / "sbx-runtime").symlink_to(Path(runtime).resolve(strict=True))
         self.prepare_tools(tools, Path(helper).resolve(strict=True))
         self.config = self.home / ".sbx/config.yaml"
         self.config.touch(mode=0o600)
@@ -254,9 +257,6 @@ case "$1:$2" in
     image:save)
         [ "$#" = 7 ] && [ "$3:$4:$5" = --platform:linux/arm64:--output ] &&
         [ "$6" = "$TMPDIR/archive.tar" ] && [ "$7" = {shlex.quote(self.generation['stage'])} ] || exit 1 ;;
-    export:--output)
-        [ "$#" = 4 ] && [ "$3" = "$TMPDIR/archive.tar" ] &&
-        [ -n "$SBX_TEST_DISK" ] && [ "$4" = "$SBX_TEST_DISK" ] || exit 1 ;;
     list:*|inspect:*|create:*|start:*|exec:*|stop:*|delete:*) ;;
     *) exit 1 ;;
 esac
@@ -284,16 +284,28 @@ exec {shlex.quote(str(self.container))} "$@"
             self.assertFalse(name in self.before, "refusing a pre-existing ID")
             self.assertEqual(instance["project"], project)
             self.assertEqual(instance["generation"], self.generation)
-            self.assertEqual(instance.get("shares", {}), self.expected_shares)
             self.assertIsNone(instance["trust"])
             self.assertIsNone(record["intent"])
             identity = self.workspace.lstat()
             self.assertEqual((instance["device"], instance["inode"]), (identity.st_dev, identity.st_ino))
-            status = persistent.inspect(self.container, instance, for_launch=True)
+            run_id = record["run_id"]
+            if run_id is not None:
+                self.assertRegex(run_id, r"^sbx-r-[0-9a-f]{32}$")
+                self.assertNotIn(run_id, self.before, "refusing a pre-existing run")
+                self.assertEqual(record["shares"], self.expected_shares)
+                self.assertEqual(self.workspace_ids(), [run_id])
+            else:
+                self.assertFalse(self.workspace_ids())
+            with persistent.lock_disk(state, record) as fd:
+                info = os.fstat(fd)
+                status = persistent.inspect(self.container, record, for_launch=True)
+                self.assertEqual(status, "running" if run_id else "stopped")
             if self.disk is None:
                 self.disk = name
+                self.identity = info
+            self.assertTrue(os.path.samestat(self.identity, info))
             self.assertEqual(name, self.disk)
-            return status, len(record["sessions"]), record["run_id"]
+            return status, len(record["sessions"]), run_id
 
     def verify(self, count):
         status = "running" if count else "stopped"
@@ -329,6 +341,7 @@ exec {shlex.quote(str(self.container))} "$@"
             delete.send(self.disk)
             delete.finish(0)
         self.assertFalse(self.workspace_ids())
+        self.assertFalse(list(self.state.glob("*.ext4")))
         self.assertFalse(list(self.state.glob("project-*.json")))
         self.assertFalse(list(self.state.glob("*.lease")))
         self.keep = False
@@ -510,9 +523,10 @@ read -r && exit 37'''
         project.parent.mkdir()
         project.write_text("share:\n  - ~/.claude/statusline.sh\n"
                            "  - {source: ~/output, target: /mnt/output, writable: true}\n")
-        shares = capture_shares({"share": ["~/.claude/statusline.sh", {
+        settings = {"share": ["~/.claude/statusline.sh", {
             "source": "~/output", "target": "/mnt/output", "writable": True,
-        }]}, ["bash"], self.workspace, use_config=True)
+        }]}
+        shares = capture_shares(settings, ["bash"], self.workspace, use_config=True)
         self.assertEqual(shares.mounts, (
             BindMount(str(script), "/home/sandbox/.claude/statusline.sh", "file", writable=False),
             BindMount(str(output), "/mnt/output", "directory", writable=True),
@@ -534,19 +548,21 @@ read -r && exit 37'''
         self.assertEqual((output / "result").read_text(), self.token)
         peer.exit()
         first.exit()
-        self.assertEqual(self.verify(0), original)
+        self.assertIsNone(self.verify(0))
 
         updated = self.home / "updated"
         updated.write_text("replacement")
         updated.replace(script)
-        with patch.dict(os.environ, SBX_TEST_DISK=self.disk):
-            resumed = Terminal(self)
-            prompt = resumed.expect(rb"\[y/N\]")
-            for detail in ("replac", str(script), self.disk):
-                self.assertIn(detail, prompt)
-            self.assertEqual(self.verify(0), original)
-            resumed.send("y")
-            resumed.shell()
+        current = capture_shares(settings, ["bash"], self.workspace, use_config=True)
+        self.assertEqual(current.mounts, shares.mounts)
+        self.expected_shares = persistent.share_record(current)
+        resumed = Terminal(self)
+        prompt = resumed.expect(rb"\[y/N\]")
+        for detail in ("replac", str(script), self.disk):
+            self.assertIn(detail, prompt)
+        self.assertIsNone(self.verify(0))
+        resumed.send("y")
+        resumed.shell()
         self.assertNotEqual(self.verify(1), original)
         resumed.command(f'test "$(< ~/saved)" = {self.token} && test "$(< ~/.claude/statusline.sh)" = replacement')
         resumed.command(f"{CHECK_READ_ONLY} ~/.claude/statusline.sh")
@@ -561,10 +577,9 @@ read -r && exit 37'''
         link.parent.mkdir(mode=0o700)
         link.symlink_to("../hosts")
         destination = "/home/sandbox/.ssh/known_hosts"
-        identity = source.stat()
-        self.expected_shares = persistent.share_record(Shares(
-            (BindMount(str(source), destination, "file"),), ((identity.st_dev, identity.st_ino),),
-        ))
+        shares = capture_shares({}, ["bash"], self.workspace, use_config=True)
+        self.assertEqual(shares.mounts, (BindMount(str(source), destination, "file"),))
+        self.expected_shares = persistent.share_record(shares)
 
         first = Terminal(self).shell()
         self.verify(1)
@@ -579,12 +594,18 @@ read -r && exit 37'''
         link.symlink_to(other)
         refused = run(*CLI, cwd=self.workspace, check=False)
         self.assertGreater(refused.returncode, 0)
-        self.assertIn(f"stale shares on {self.disk}", refused.stderr)
+        self.assertIn("replacement", refused.stderr)
         self.assertEqual(self.verify(0), original)
 
         link.unlink()
         link.symlink_to(source)
-        resumed = Terminal(self).shell()
+        current = capture_shares({}, ["bash"], self.workspace, use_config=True)
+        self.assertEqual(current.mounts, shares.mounts)
+        self.expected_shares = persistent.share_record(current)
+        resumed = Terminal(self)
+        self.assertIn("replac", resumed.expect(rb"\[y/N\]"))
+        resumed.send("y")
+        resumed.shell()
         self.verify(1)
         resumed.command(f'cmp ~/saved {destination} && test "$(< ~/saved)" = {self.token}')
         resumed.exit()
@@ -878,4 +899,4 @@ cp SKILL.md workspace/probe
         self.closed(override)
         self.approval(Terminal(self, "-e", "-f", override), None, ports).reject()
         self.verify(0)
-        self.assertEqual(self.workspace_ids(), [self.disk])
+        self.assertFalse(self.workspace_ids())

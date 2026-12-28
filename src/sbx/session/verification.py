@@ -90,20 +90,18 @@ def verify_session_mounts(container: Path, name: str, mounts: tuple[BindMount, .
     data = observe(container, name, 'exec /usr/bin/cat -- "$1"', ".sbx mount", "/proc/self/mountinfo")
     # Field 6 describes this mount; the shared virtiofs superblock can still be writable.
     rows = [line.split() for line in data.splitlines()]
-    settings = [row[5].split(b",") for row in rows if len(row) >= 10 and row[4] == WORKSPACE_SETTINGS.encode()]
-    if len(settings) != 1 or b"ro" not in settings[0] or b"rw" in settings[0]:
+    if not _matches_live_mount(rows, WORKSPACE_SETTINGS.encode(), b"ro"):
         raise SystemExit(f"sbx: cannot verify a read-only {WORKSPACE_SETTINGS} mount on {name}; "
                          "check the workspace directory and Apple Container version")
-    if not any(mount.is_additional for mount in mounts):
-        return
+    workspaces = [row for row in rows if len(row) >= 5 and row[4] == b"/workspace"]
+    if not _matches_live_mount(workspaces, b"/workspace", b"rw"):
+        raise SystemExit(f"sbx: cannot verify the writable /workspace mount on {name}")
     # Spaces are the only mountinfo-escaped bytes allowed in these destinations.
     targets = {mount.destination.encode().replace(b" ", br"\040"): mount for mount in mounts}
     allowed = targets.keys() | {b"/workspace", WORKSPACE_SETTINGS.encode()}
     if any(len(row) >= 10 and row[-3] == b"virtiofs" and row[4] not in allowed for row in rows):
         raise SystemExit(f"sbx: unexpected host mount on {name}")
     for target, mount in targets.items():
-        if not mount.is_additional:
-            continue
         expected = b"rw" if mount.is_writable else b"ro"
         if not _matches_live_mount(rows, target, expected):
             raise SystemExit(f"sbx: cannot verify {expected.decode()} mount at {mount.destination} on {name}")
@@ -114,7 +112,7 @@ def verify_session_mounts(container: Path, name: str, mounts: tuple[BindMount, .
 
 
 def verify_share_image(container: Path, image: str, instance: Instance) -> None:
-    if not any(mount.is_additional for mount in instance.mounts):
+    if not instance.mounts:
         return
     verify_image_targets(container, instance)
     stage = instance.generation["stage"]

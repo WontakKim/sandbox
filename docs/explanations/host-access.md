@@ -6,7 +6,7 @@ The VM separates guest Linux processes from macOS, but it doesn't isolate the pr
 
 **Review the selected workspace's `.sbx/config.yaml` before launching or joining.** It can [override your Mac defaults](../reference/configuration.md#defaults-and-precedence) without separate approval. Contributors can choose the image, import exported variables, enable SSH agent forwarding, share Claude settings and writable project history, change host CA trust, and loosen outbound rules.
 
-The Mac terminal prompt covers additional project ports and [shares](../reference/configuration.md#additional-host-paths) for one VM run. When you reopen a stopped disk, the same prompt can also ask you to [reapprove a replaced file listed in `share`](../how-tos/manage-disks.md#reapprove-a-replaced-file), even if your Mac settings grant access.
+The Mac terminal prompt covers additional project ports and [shares](../reference/configuration.md#additional-host-paths) for one VM run. When you reopen a stopped disk, the same prompt can also ask you to [reapprove a replacement source](../how-tos/manage-disks.md#reapprove-a-replaced-file), even if your Mac settings grant access.
 
 ## Files and credentials
 

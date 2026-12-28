@@ -51,6 +51,466 @@ class SessionTests(unittest.TestCase):
         lines = (self.home / "calls").read_text().splitlines()
         return [args for line in lines if (args := json.loads(line))[0] in actions]
 
+    def test_missing_disk_helper_leaves_no_provision_intent(self):
+        with patch("shutil.which", side_effect=lambda name: None if name == "sbx-runtime" else f"/fake/{name}"):
+            with self.assertRaisesRegex(SystemExit, "sbx-runtime"):
+                self.cli("-w", self.workspace)
+        self.assertFalse(list(self.home.glob(".sbx/state/project-*.json")))
+        self.assertFalse(list(self.home.glob(".sbx/state/sbx-p-*")))
+        self.assertEqual(self.cli("-w", self.workspace), 0)
+
+    def sandbox(self, index=0):
+        return self.calls("provision")[index][1]["sandbox"]
+
+    def root(self, index=0):
+        return self.home / ".sbx/state" / (self.sandbox(index) + ".ext4")
+
+    def test_each_boot_uses_a_new_vm_on_one_private_disk(self):
+        for flags in ((), ("--no-config",)):
+            with self.subTest(flags=flags):
+                self.assertEqual(self.cli(*flags, "-w", self.workspace), 0)
+                self.assertFalse(list(self.home.glob("vm-*")))
+                name = self.sandbox(-1)
+                self.assertRegex(name, r"^sbx-p-[0-9a-f]{32}$")
+                disk = self.root(-1)
+                info = disk.stat()
+                disk.write_bytes(b"guest data")
+                self.assertEqual(self.cli(*flags, "ubuntu", "-w", self.workspace), 0)
+                self.assertTrue(os.path.samestat(info, disk.stat()))
+                self.assertEqual(disk.read_bytes(), b"guest data")
+                self.assertFalse(list(self.home.glob("vm-*")))
+                self.assertEqual(self.cli("ls"), 0)
+                self.assert_inventory_row(name, "stopped", 0, trust="bare" if flags else "host")
+                first, second = [args[1] for args in self.calls("create")[-2:]]
+                self.assertNotEqual(first["run"]["id"], second["run"]["id"])
+                self.assertNotEqual(first["run"]["token"], second["run"]["token"])
+                for request in (first, second):
+                    self.assertEqual(request["sandbox"], name)
+                    self.assertEqual(request["disk"], {"device": info.st_dev, "inode": info.st_ino})
+                    self.assertEqual(request["generation"], self.calls("provision")[-1][1]["generation"])
+                    run = request["run"]["id"]
+                    self.assertRegex(run, r"^sbx-r-[0-9a-f]{32}$")
+                    self.assertIn((run, ["/bin/bash"]), self.container.guest_commands)
+                    self.assertIn(["network", "/fake/container", run], self.calls("network"))
+                    self.assertIn(["stop", run], self.calls("stop"))
+                    self.assertIn(["delete", run], self.calls("delete"))
+                self.assert_no_leases()
+        self.assertEqual(len(self.calls("provision")), 2)
+        self.assertNotEqual(self.sandbox(0), self.sandbox(1))
+
+    def test_only_confirmed_idle_private_disk_can_be_removed(self):
+        self.assertEqual(self.cli("-w", self.workspace), 0)
+        name = self.sandbox()
+        path = self.root()
+        old = path.with_suffix(".saved")
+        path.rename(old)
+        path.touch(mode=0o600)
+        for args in (("-w", self.workspace), ("rm", name), ("stop", name)):
+            with self.assertRaisesRegex(SystemExit, "disk"):
+                self.cli(*args)
+        self.assertEqual(self.cli("ls"), 1)
+        self.assert_inventory_row(name, "unknown", "unknown")
+        self.assertTrue(path.exists())
+        old.replace(path)
+        self.confirm("rm", name, answer="", rejection="cancelled")
+        self.assertTrue(path.exists())
+        self.confirm("rm", name)
+        self.assertFalse(path.exists())
+        self.assertEqual(len(self.calls("provision", "create", "delete")), 3)
+
+    def test_orphaned_disk_is_not_superseded_after_losing_the_project_record(self):
+        self.assertEqual(self.cli("-w", self.workspace), 0)
+        project, = self.home.glob(".sbx/state/project-*.json")
+        project.unlink()
+        with self.assertRaises(SystemExit):
+            self.cli("-w", self.workspace)
+        self.assertEqual(len(self.calls("provision")), 1)
+        self.assertTrue(self.root().exists())
+
+    def disk_lock(self):
+        root = self.root()
+        info = root.stat()
+        return root.parent / f"disk-{info.st_dev}-{info.st_ino}.lock"
+
+    def test_disk_lock_excludes_competitors_without_locking_out_the_vm(self):
+        phases = []
+
+        def contend(args):
+            if args[0] in ("create", "start", "stop", "delete"):
+                with self.root().open() as vm:
+                    try:
+                        fcntl.flock(vm, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        self.fail("the VM cannot exclusively open the backing disk")
+                self.assertTrue(self.disk_lock().is_file())
+                with self.disk_lock().open() as competitor:
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(competitor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    phases.append(args[0])
+
+        self.container.before = contend
+        self.assertEqual(self.cli("-w", self.workspace), 0)
+        self.assertEqual(phases, ["create", "start", "stop", "delete"])
+
+    def test_disk_lock_and_foreign_attachment_exclude_launch_and_removal(self):
+        self.assertEqual(self.cli("-w", self.workspace), 0)
+        name = self.sandbox()
+        path = self.root()
+        before = self.calls("create", "start", "stop", "delete")
+        with self.disk_lock().open() as other:
+            fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            for args in (("-w", self.workspace), ("rm", name)):
+                with self.assertRaisesRegex(SystemExit, "disk"):
+                    self.cli(*args)
+        foreign = self.home / "vm-other"
+        foreign.write_text(json.dumps({"id": "other", "configuration": {"labels": {}},
+                                       "disk": {"device": path.stat().st_dev, "inode": path.stat().st_ino}}))
+        for args in (("-w", self.workspace), ("rm", name)):
+            with self.assertRaisesRegex(SystemExit, "detached"):
+                self.cli(*args)
+        self.assertTrue(path.exists())
+        self.assertEqual(self.calls("create", "start", "stop", "delete"), before)
+
+    def test_detached_disk_checks_new_mount_and_keeps_history_across_removal(self):
+        source = self.configure_share_file()
+        proof = self.container.mountinfo
+        self.container.mountinfo = MOUNTINFO
+        self.assertEqual(self.cli("-w", self.workspace), 0)
+        root = self.root().stat()
+        config = self.share_settings("share: [{source: ~/index, target: /mnt/index}]")
+        self.container.mountinfo = proof
+        placeholder = self.container.exported_disk
+        with self.assertRaisesRegex(SystemExit, "occupied"):
+            self.cli("-w", self.workspace)
+        self.assertEqual(len(self.calls("create")), 1)
+        self.container.exported_disk = archive([])
+        self.assertEqual(self.cli("-w", self.workspace), 0)
+        self.container.exported_disk = placeholder
+        config.write_text("share: []")
+        with self.assertRaisesRegex(SystemExit, "unexpected host mount"):
+            self.cli("-w", self.workspace)
+        self.container.mountinfo = MOUNTINFO
+        self.assertEqual(self.cli("-w", self.workspace), 0)
+        self.assertEqual(self.calls("create")[-1][1]["mounts"], [])
+        self.container.mountinfo = proof.replace(b"index ro", b"index rw")
+        config.write_text("share: [{source: ~/index, target: /mnt/index, writable: true}]")
+        self.assertEqual(self.cli("-w", self.workspace), 0)
+        self.assertEqual(self.calls("create")[-1][1]["mounts"], [
+            {"source": str(source), "destination": "/mnt/index", "kind": "file", "writable": True},
+        ])
+        self.assertTrue(os.path.samestat(root, self.root().stat()))
+        self.assertEqual(len(self.calls("provision")), 1)
+        self.assertEqual(len(self.calls("export")), 3)
+
+    def test_replaced_directory_requires_approval_only_until_verified(self):
+        source = self.home / "data"
+        source.mkdir()
+        self.share_settings("share: [{source: ~/data, target: /datasets}]")
+        self.container.set_image_layers(archive([]), archive([]))
+        self.container.mountinfo += b"52 47 0:30 /share /datasets ro - virtiofs virtiofs rw\n"
+        self.container.mount_modes["/datasets"] = b"41ed"
+        self.assertEqual(self.cli("-w", self.workspace), 0)
+        source.rename(self.home / "old")
+        source.mkdir()
+        self.container.exported_disk = archive([("datasets", tarfile.DIRTYPE, "")])
+        with self.assertRaisesRegex(SystemExit, "terminal"):
+            self.cli("-w", self.workspace)
+        with self.assertRaisesRegex(SystemExit, "cancelled"):
+            self.launch_with_answers(["\n"], is_first_start=True)
+        self.assert_share_prompt(self.errors.getvalue(), "~/data", source, "/datasets", "directory", "read-only",
+                                 replaced=True)
+        self.assertEqual(self.launch_with_answers(["y\n"], is_first_start=True), 0)
+        self.assertEqual(self.cli("-w", self.workspace), 0)
+        self.assertEqual(len(self.calls("start")), 3)
+        self.assertEqual(len(self.calls("provision")), 1)
+
+    def test_interrupted_vm_mutation_recovers_only_after_observed_effect(self):
+        for action in ("create", "start", "stop", "delete"):
+            with self.subTest(action=action):
+                workspace = self.home / action
+                workspace.mkdir()
+                pending = []
+
+                def interrupt(command, **options):
+                    if command[1] == action:
+                        pending.append((command, options))
+                        raise KeyboardInterrupt
+                    return self.container(command, **options)
+
+                with patch("subprocess.run", side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
+                    self.cli("-w", workspace)
+                name = self.sandbox(-1)
+                root = self.root(-1).stat()
+                for args in (("stop", "--recover", name), ("rm", name), ("-w", workspace)):
+                    with self.assertRaisesRegex(SystemExit, "unresolved"):
+                        self.cli(*args)
+                (command, options), = pending
+                self.assertEqual(self.container(command, **options).returncode, 0)
+                self.confirm("stop", "--recover", name, answer="", rejection="cancelled")
+                self.confirm("stop", "--recover", name)
+                self.assert_no_leases()
+                self.assertEqual(self.cli("ls"), 0)
+                self.assert_inventory_row(name, "stopped", 0, workspace=workspace)
+                self.assertFalse(list(self.home.glob("vm-*")))
+                self.assertTrue(os.path.samestat(root, self.root(-1).stat()))
+                self.assertEqual(self.cli("-w", workspace), 0)
+                self.assertTrue(os.path.samestat(root, self.root(-1).stat()))
+
+    def test_retry_only_after_synchronous_provision_rejection_without_a_disk(self):
+        for returncode, leftover in ((1, False), (1, True), (-9, False)):
+            workspace = self.home / f"case-{returncode}-{leftover}"
+            workspace.mkdir()
+
+            def fail(command, **options):
+                if command[1] != "provision":
+                    return self.container(command, **options)
+                if leftover:
+                    self.container(command, **options)
+                return subprocess.CompletedProcess(command, returncode, b"", b"private-marker")
+
+            with self.subTest(returncode=returncode, leftover=leftover):
+                with patch("subprocess.run", side_effect=fail), self.assertRaisesRegex(SystemExit, "provision"):
+                    self.cli("-w", workspace)
+                if returncode == 1 and not leftover:
+                    self.assertEqual(self.cli("-w", workspace), 0)
+                else:
+                    with self.assertRaisesRegex(SystemExit, "unresolved provision"):
+                        self.cli("-w", workspace)
+                    if leftover:
+                        self.assertTrue(self.root(-1).exists())
+        self.assertEqual(len(self.calls("create")), 1)
+
+    def sandbox_boots(self):
+        return [request["sandbox"] for _, request in self.calls("create")]
+
+    def assert_retired(self, count):
+        runs = [run for _, run in self.calls("start")[:count]]
+        self.assertEqual(len(runs), count)
+        self.assertEqual(self.calls("stop", "delete"), [[action, run] for run in runs for action in ("stop", "delete")])
+
+    def assert_boots(self, count, *, retired=None):
+        self.assertEqual(self.sandbox_boots(), [self.sandbox()] * count)
+        runs = [request["run"]["id"] for _, request in self.calls("create")]
+        self.assertEqual(len(set(runs)), count)
+        self.assertEqual(self.calls("start"), [["start", run] for run in runs])
+        self.assert_retired(count if retired is None else retired)
+
+    def test_live_runner_verifies_ownership_and_distinguishes_idle_disk_from_run(self):
+        from integration_network import NetworkIntegrationTests
+
+        self.share_settings("trust_host_cas: false")
+        child, release = self.hold_guest()
+        runner = NetworkIntegrationTests()
+        runner.container = Path("/fake/container")
+        runner.home, runner.workspace = self.home, self.workspace
+        runner.state = self.home / ".sbx/state"
+        runner.before = {"unrelated"}
+        runner.disk = None
+        runner.expected_shares = {}
+        runner.generation = self.calls("provision")[0][1]["generation"]
+        run = self.calls("start")[0][1]
+        self.assertEqual(runner.target(), ("running", 1, run))
+        runner.before.add(run)
+        with self.assertRaises(AssertionError):
+            runner.target()
+        runner.before.remove(run)
+        release.unlink()
+        self.finish(child, 0)
+        self.assertEqual(runner.target(), ("stopped", 0, None))
+        self.assertEqual(runner.disk, self.sandbox())
+        self.root().rename(self.home / "original")
+        self.root().touch(mode=0o600)
+        with self.assertRaises((AssertionError, SystemExit)):
+            runner.target()
+
+    def test_interrupted_confirmed_removal_can_only_finish_with_confirmation(self):
+        for after in (False, True):
+            with self.subTest(after=after):
+                self.assertEqual(self.cli("-w", self.workspace), 0)
+                name = self.sandbox(-1)
+                root = self.root(-1)
+                unlink = os.unlink
+
+                def interrupt(path, **options):
+                    if path != root.name:
+                        return unlink(path, **options)
+                    if after:
+                        unlink(path, **options)
+                    raise KeyboardInterrupt
+
+                answer = io.StringIO(name + "\n")
+                answer.isatty = lambda: True
+                with (
+                    patch("os.unlink", side_effect=interrupt), patch("sys.stdin", answer),
+                    self.assertRaises(KeyboardInterrupt),
+                ):
+                    self.cli("rm", name)
+                self.assertEqual(root.exists(), not after)
+                with self.assertRaisesRegex(SystemExit, "unresolved remove"):
+                    self.cli("-w", self.workspace)
+                self.confirm("rm", name, answer="", rejection="cancelled")
+                self.assertEqual(root.exists(), not after)
+                self.confirm("rm", name)
+                self.assertFalse(root.exists())
+                self.assertEqual(self.cli("ls"), 0)
+                self.assertFalse(self.output.getvalue())
+
+    def test_removal_rechecks_directory_entry_after_final_detachment_proof(self):
+        self.assertEqual(self.cli("-w", self.workspace), 0)
+        name = self.sandbox()
+        disk = self.root()
+        project, = disk.parent.glob("project-*.json")
+
+        def substitute(args):
+            if args[0] == "list" and json.loads(project.read_text())["intent"]:
+                disk.rename(self.home / "saved")
+                disk.write_bytes(b"other data")
+                disk.chmod(0o600)
+
+        self.container.before = substitute
+        answer = io.StringIO(name + "\n")
+        answer.isatty = lambda: True
+        with patch("sys.stdin", answer), self.assertRaisesRegex(SystemExit, "disk"):
+            self.cli("rm", name)
+        self.assertEqual(disk.read_bytes(), b"other data")
+        self.assertTrue((self.home / "saved").is_file())
+
+    def test_recorded_run_that_disappears_cannot_reopen_until_recovered(self):
+        child, _ = self.hold_guest()
+        child.kill()
+        self.finish(child, -9)
+        self.disconnect_gateway(self.calls("start")[0][1])
+        self.disk().unlink()
+        self.assertEqual(self.cli("ls"), 1)
+        self.assert_inventory_row(self.sandbox(), "unknown", "unknown")
+        with self.assertRaises(SystemExit):
+            self.cli("-w", self.workspace)
+        self.assertFalse(self.calls("stop", "delete"))
+        self.confirm("stop", "--recover", self.sandbox())
+        self.assertEqual(self.cli("ls"), 0)
+        self.assert_inventory_row(self.sandbox(), "stopped", 0)
+        self.assertTrue(self.root().exists())
+
+    def test_missing_project_and_disk_do_not_release_a_reserved_sandbox(self):
+        self.assertEqual(self.cli("-w", self.workspace), 0)
+        project, = self.home.glob(".sbx/state/project-*.json")
+        self.root().rename(self.home / "moved")
+        project.unlink()
+        with self.assertRaisesRegex(SystemExit, "ownership"):
+            self.cli("-w", self.workspace)
+        self.assertEqual(len(self.calls("provision")), 1)
+
+    def test_verified_run_must_keep_its_ownership_index_through_final_stop_inspection(self):
+        name = self.create_idle_vm()
+        index = self.home / ".sbx/state" / (name + ".json")
+        inspections = 0
+
+        def replace_index(args):
+            nonlocal inspections
+            if args[0] == "inspect":
+                inspections += 1
+                if inspections == 2:
+                    index.write_text("{}")
+
+        self.container.before = replace_index
+        with self.assertRaisesRegex(SystemExit, "ownership"):
+            self.cli("stop", name)
+        self.assertFalse(self.calls("stop", "delete"))
+
+    def test_receipt_probe_cannot_bypass_disk_exclusion(self):
+        def contend():
+            held = self.enterContext(self.disk_lock().open())
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        self.container.after_guest = contend
+        with self.assertRaisesRegex(SystemExit, "disk"):
+            self.cli("-w", self.workspace)
+        self.assertFalse(any(call[-2] == "receipt" for call in self.calls("exec")))
+        self.assertFalse(self.calls("stop", "delete"))
+
+    def test_application_cannot_remove_an_unknown_disk_layout(self):
+        self.assertEqual(self.cli("-w", self.workspace), 0)
+        project, = self.home.glob(".sbx/state/project-*.json")
+        with persistent.state_lock(project.stem) as state:
+            original = persistent.read_project(state, project.stem)
+        for invalid in ({"format": "unknown"}, {"disk": {**original["disk"], "path": "foreign"}},
+                        {"instance": {**original["instance"], "generation": {}}},
+                        {"instance": {**original["instance"], "shares": {}}}):
+            with self.subTest(invalid=invalid), persistent.state_lock(project.stem) as state:
+                persistent.save_project(state, project.stem, original | invalid)
+            for args in (("-w", self.workspace), ("rm", self.sandbox()), ("stop", self.sandbox())):
+                with self.assertRaisesRegex(SystemExit, "unsupported"):
+                    self.cli(*args)
+            self.assertTrue(self.root().exists())
+        self.assertEqual(len(self.calls("create")), 1)
+
+    def test_history_directory_is_not_created_on_declined_port_request_with_prior_shares(self):
+        self.share_file(".ssh/known_hosts")
+        self.assertEqual(self.cli("claude", "-w", self.workspace), 0)
+        self.write_project_config("claude: {sessions: true}\nnetwork: {reverse: [9000]}")
+        with self.assertRaisesRegex(SystemExit, "cancelled"):
+            self.launch_with_answers(["\n"], "claude")
+        self.assertFalse((self.home / ".claude/projects").exists())
+        self.assertEqual(len(self.calls("create")), 1)
+
+    def test_missing_helper_at_provision_does_not_leave_a_pending_sandbox(self):
+        lookups = 0
+
+        def lookup(tool):
+            nonlocal lookups
+            if tool == "sbx-runtime":
+                lookups += 1
+                if lookups > 1:
+                    return None
+            return f"/fake/{tool}"
+
+        with patch("shutil.which", side_effect=lookup), self.assertRaisesRegex(SystemExit, "sbx-runtime"):
+            self.cli("-w", self.workspace)
+        self.assertFalse(self.calls("provision", "create"))
+        self.assertEqual(self.cli("-w", self.workspace), 0)
+
+    def test_recovery_can_finish_after_verified_vm_deletion_and_interrupted_lease_cleanup(self):
+        child, _ = self.hold_guest()
+        child.kill()
+        self.finish(child, -9)
+        name = self.sandbox()
+        project, = self.home.glob(".sbx/state/project-*.json")
+        nonce, = json.loads(project.read_text())["sessions"]
+        unlink = os.unlink
+
+        def interrupt(path, **options):
+            unlink(path, **options)
+            if path == nonce + ".lease":
+                raise KeyboardInterrupt
+
+        answer = io.StringIO(name + "\n")
+        answer.isatty = lambda: True
+        with (
+            patch("os.unlink", side_effect=interrupt), patch("sys.stdin", answer), self.assertRaises(KeyboardInterrupt),
+        ):
+            self.cli("stop", "--recover", name)
+        self.assert_no_leases()
+        self.assertFalse(list(self.home.glob("vm-*")))
+        self.confirm("stop", "--recover", name)
+        self.assertEqual(self.cli("ls"), 0)
+        self.assert_inventory_row(name, "stopped", 0)
+        self.assert_retired(1)
+
+    def test_unverifiable_run_approvals_and_intent_never_authorize_access(self):
+        self.hold_guest()
+        project, = self.home.glob(".sbx/state/project-*.json")
+        with persistent.state_lock(project.stem) as state:
+            original = persistent.read_project(state, project.stem)
+        for damaged in ({"share_approvals": []}, {"intent": {"operation": None, "id": "0" * 32}}):
+            with self.subTest(field=next(iter(damaged))):
+                with persistent.state_lock(project.stem) as state:
+                    persistent.save_project(state, project.stem, original | damaged)
+                with self.assertRaisesRegex(SystemExit, "invalid"):
+                    self.cli("-w", self.workspace)
+                self.assertEqual(self.cli("ls"), 1)
+        self.assertFalse(self.calls("stop", "delete"))
+        self.assert_single_guest()
+
     def assert_single_guest(self):
         probe, guest = self.calls("exec")
         self.assertEqual(probe[-1], "/proc/self/mountinfo")
@@ -324,7 +784,7 @@ class SessionTests(unittest.TestCase):
         with chdir(self.workspace):
             self.assertEqual(self.cli(), 0)
         self.assertEqual(self.cli("ls"), 0)
-        self.assert_inventory_row(self.calls("start")[0][1], "stopped", 0)
+        self.assert_inventory_row(self.sandbox(), "stopped", 0)
 
     def test_persistent_guest_arguments_do_not_select_a_workspace_or_change_the_disk_command(self):
         (self.workspace / "ls").mkdir()
@@ -332,9 +792,10 @@ class SessionTests(unittest.TestCase):
             self.assertEqual(self.cli("--", "ls"), 0)
             self.assertEqual(self.cli("ubuntu", "--"), 0)
             self.assertEqual(self.cli(), 0)
-        name = self.calls("start")[0][1]
+        name = self.sandbox()
+        first, second, third = (run for _, run in self.calls("start"))
         self.assertEqual(self.container.guest_commands, [
-            (name, ["/bin/bash", "ls"]), (name, ["/bin/bash"]), (name, ["/bin/bash"]),
+            (first, ["/bin/bash", "ls"]), (second, ["/bin/bash"]), (third, ["/bin/bash"]),
         ])
         self.assertEqual(self.cli("ls"), 0)
         self.assert_inventory_row(name, "stopped", 0)
@@ -346,7 +807,7 @@ class SessionTests(unittest.TestCase):
         name = self.calls("start")[0][1]
         self.assertEqual(self.container.guest_commands, [(name, ["claude"])])
         self.assertEqual(self.cli("ls"), 0)
-        self.assert_inventory_row(name, "stopped", 0, image="claude")
+        self.assert_inventory_row(self.sandbox(), "stopped", 0, image="claude")
 
     def test_default_image_resumes_named_disk(self):
         config = self.home / ".sbx/config.yaml"
@@ -356,9 +817,9 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(self.cli("-w", self.workspace), 0)
         self.assertEqual(self.cli("codex", "-w", self.workspace), 0)
         self.assertEqual(self.cli("-w", self.workspace), 0)
-        self.assertEqual(len(self.calls("create")), 1)
-        name = self.calls("start")[0][1]
-        self.assertEqual(self.container.guest_commands, [(name, ["codex"])] * 3)
+        self.assertEqual(len(self.calls("provision")), 1)
+        self.assertEqual(self.container.guest_commands, [(run, ["codex"]) for _, run in self.calls("start")])
+        self.assert_boots(3)
 
     def test_guest_arguments_are_local_to_each_join_and_never_saved(self):
         config = self.home / ".sbx/config.yaml"
@@ -382,7 +843,7 @@ class SessionTests(unittest.TestCase):
         try:
             project, = state.glob("project-*.json")
             before = json.loads(project.read_text())
-            name = before["instance"]["id"]
+            name = before["run_id"]
             arguments = [next_argument, "--no-config", "-r", "9090", "-w", "other", "--", "-e"]
             self.container.after_guest = Mock(side_effect=assert_arguments_not_saved)
             with chdir(self.workspace):
@@ -432,7 +893,7 @@ class SessionTests(unittest.TestCase):
 
     def test_conflicting_state_directory_blocks_commands_without_changing_disk_records(self):
         self.assertEqual(self.cli("-w", self.workspace), 0)
-        name = self.calls("start")[0][1]
+        name = self.sandbox()
         root = self.home / ".sbx"
         legacy = root.rename(self.home / ".sandbox")
         index = legacy / "state" / f"{name}.json"
@@ -479,13 +940,13 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(self.cli("--no-config", "ubuntu", "-w", self.workspace), 0)
         (self.home / ".sbx/config.toml").write_text('default_image = "codex"')
         self.assertEqual(self.cli("--no-config", "-w", self.workspace), 0)
-        first, resumed = self.calls("start")
+        first, resumed = self.sandbox_boots()
         self.assertEqual(resumed, first)
-        self.assertEqual(len(self.calls("create")), 1)
+        self.assertEqual(len(self.calls("provision")), 1)
 
     def test_separator_keeps_management_argument_parsing(self):
         self.assertEqual(self.cli("-w", self.workspace), 0)
-        name = self.calls("start")[0][1]
+        name = self.sandbox()
         self.assertEqual(self.cli("stop", "--", name), 0)
         self.run_container.reset_mock()
         for args in [("ls",), ("stop", name), ("rm", name), ("images",), ("build", "ubuntu")]:
@@ -499,7 +960,7 @@ class SessionTests(unittest.TestCase):
         for filename in ("config.toml", "config.yaml"):
             with self.subTest(filename=filename):
                 self.assertEqual(self.cli("-w", self.workspace), 0)
-                name = self.calls("start")[-1][1]
+                name = self.sandbox(-1)
                 config = self.home / ".sbx" / filename
                 config.write_text("private-marker: [")
                 config.chmod(0o600)
@@ -508,7 +969,7 @@ class SessionTests(unittest.TestCase):
                 self.assertNotIn("private-marker", self.output.getvalue() + self.errors.getvalue())
                 self.assertEqual(self.cli("stop", name), 0)
                 self.confirm("rm", name)
-                self.assertEqual(self.calls("delete")[-1], ["delete", name])
+                self.assertFalse(self.root(-1).exists())
                 config.unlink()
 
     def legacy_disk(self, profile):
@@ -516,13 +977,12 @@ class SessionTests(unittest.TestCase):
             return sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
         self.assertEqual(self.cli("-w", self.workspace), 0)
-        name = self.calls("start")[-1][1]
+        name = self.sandbox(-1)
         state = self.home / ".sbx/state"
         index = state / f"{name}.json"
         source = state / (json.loads(index.read_text())["key"] + ".json")
         current = json.loads(source.read_text())["instance"]
-        disk = self.home / f"vm-{name}"
-        row = json.loads(disk.read_text())
+        disk = self.root(-1)
         instance = {key: current[key] for key in ("id", "token", "device", "inode", "generation")}
         # Reproduce the old on-disk format and label contract, independent of the new key.
         project = {"image": "ubuntu", "workspace": str(self.workspace), "access": "rw", "profile": profile}
@@ -544,15 +1004,12 @@ class SessionTests(unittest.TestCase):
             image_row = json.loads(tag.read_text())
             image_row["configuration"]["name"] = "docker.io/" + stage
             tag.rename(self.home / ("tag-" + stage.replace("/", "-"))).write_text(json.dumps(image_row))
-            row["configuration"]["image"]["reference"] = "docker.io/" + stage
         key = "project-" + digest(project)
         record = {"instance": instance, "intent": None, "sessions": []}
         record["checksum"] = digest({key: record})
         target = source.rename(state / f"{key}.json")
         target.write_text(json.dumps(record))
         index.write_text(json.dumps({"key": key, "token": instance["token"]}))
-        row["configuration"]["labels"] = {"sbx.instance": digest(instance), "sbx.project": digest(project)}
-        disk.write_text(json.dumps(row))
         return name, {file: file.read_bytes() for file in (target, index, disk)}
 
     def test_legacy_null_profile_is_never_repurposed(self):
@@ -560,13 +1017,15 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(self.cli("-w", self.workspace), 0)
         self.assertEqual(self.cli("--no-config", "-w", self.workspace), 0)
         self.assertEqual(len({name for _, name in self.calls("start")}), 3)
-        self.assertFalse(self.calls("delete"))
+        self.assertEqual(self.cli("ls"), 1)
+        self.assertIn("unsupported", self.errors.getvalue())
+        self.assertNotIn(legacy, self.output.getvalue())
+        self.assert_inventory_row(self.sandbox(1), "stopped", 0)
+        self.assert_inventory_row(self.sandbox(2), "stopped", 0, trust="bare")
+        for args in (("stop", legacy), ("rm", legacy)):
+            with self.assertRaisesRegex(SystemExit, "unsupported"):
+                self.cli(*args)
         self.assertEqual({file: file.read_bytes() for file in files}, files)
-        self.assertEqual(self.cli("ls"), 0)
-        self.assert_inventory_row(legacy, "stopped", 0, trust="legacy")
-        self.assertEqual(self.cli("stop", legacy), 0)
-        self.confirm("rm", legacy)
-        self.assertEqual(self.calls("delete"), [["delete", legacy]])
 
     def test_no_config_reuses_a_separate_disk_even_without_eligible_roots(self):
         self.assertEqual(self.cli("-w", self.workspace), 0)
@@ -574,16 +1033,16 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(self.cli("--no-config", "-w", self.workspace), 0)
         (self.home / ".sbx/config.yaml").touch(mode=0o600)
         self.assertEqual(self.cli("-w", self.workspace), 0)
-        integrated, plain, resumed, blank = self.calls("start")
+        integrated, plain, resumed, blank = self.sandbox_boots()
         self.assertNotEqual(integrated, plain)
         self.assertEqual(plain, resumed)
         self.assertEqual(integrated, blank)
-        self.assertEqual(len(self.calls("create")), 2)
+        self.assertEqual(len(self.calls("provision")), 2)
         self.assertEqual(len(self.calls("build")), 1)
-        self.assertFalse(self.calls("delete"))
+        self.assert_retired(4)
         self.assertEqual(self.cli("ls"), 0)
-        self.assert_inventory_row(integrated[1], "stopped", 0)
-        self.assert_inventory_row(plain[1], "stopped", 0, trust="bare")
+        self.assert_inventory_row(integrated, "stopped", 0)
+        self.assert_inventory_row(plain, "stopped", 0, trust="bare")
 
     def test_integrated_disk_uses_host_variant_and_no_config_selects_ordinary(self):
         self.enable_roots()
@@ -591,10 +1050,10 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(self.cli("--no-config", "-w", self.workspace), 0)
         self.assertEqual(self.cli("ubuntu", "-w", self.workspace), 0)
         base, variant = self.calls("build")
-        trusted, ordinary = self.calls("create")
-        self.assertEqual(trusted[-2], variant[variant.index("--tag") + 1])
-        self.assertEqual(ordinary[-2], base[base.index("--tag") + 1])
-        first, other, resumed = self.calls("start")
+        trusted, ordinary = self.calls("provision")
+        self.assertEqual(trusted[1]["generation"]["stage"], variant[variant.index("--tag") + 1])
+        self.assertEqual(ordinary[1]["generation"]["stage"], base[base.index("--tag") + 1])
+        first, other, resumed = self.sandbox_boots()
         self.assertNotEqual(first, other)
         self.assertEqual(first, resumed)
         for record in (self.home / ".sbx/state").glob("*.json"):
@@ -606,7 +1065,7 @@ class SessionTests(unittest.TestCase):
         config.write_text("default_image: codex")
         config.chmod(0o600)
         self.assertEqual(self.cli("-w", self.workspace), 0)
-        create, = self.calls("create")
+        create, = self.calls("provision")
         alias = self.home / "link"
         alias.symlink_to(self.workspace)
         # A cache hit leaves the ordinary generation unchanged; only the variant can cause the notice.
@@ -624,21 +1083,21 @@ class SessionTests(unittest.TestCase):
             self.assertEqual(self.cli("build", "codex"), 0)
         self.assertEqual(latest.read_bytes(), original)
         self.assertEqual(self.cli("ls"), 0)
-        name = self.calls("start")[0][1]
+        name = self.sandbox()
         self.assert_inventory_row(name, "stopped", 0, "update", image="codex")
         self.assertEqual(self.cli("codex", "-w", alias), 0)
         self.assertEqual(self.cli("build", "codex", "--no-config"), 0)
         self.assertEqual(self.cli("-w", self.workspace), 0)
-        stage = self.home / ("tag-" + create[-2].replace("/", "-"))
+        stage = self.home / ("tag-" + create[1]["generation"]["stage"].replace("/", "-"))
         row = json.loads(stage.read_text())
         row["variants"][0]["digest"] = "sha256:" + "9" * 64
         stage.write_text(json.dumps(row))
         with self.assertRaises(SystemExit):
             self.cli("-w", self.workspace)
         self.assertEqual(len(self.calls("build")), 6)
-        self.assertEqual(self.calls("create"), [create])
+        self.assertEqual(self.calls("provision"), [create])
         clients = [args for args in self.calls("exec") if args[1] == "-it"]
-        self.assertEqual([(args[2], args[-1]) for args in clients], [(create[create.index("--name") + 1], "codex")] * 3)
+        self.assertEqual([(args[2], args[-1]) for args in clients], [(run, "codex") for _, run in self.calls("start")])
         self.assertEqual(list((self.home / ".sbx/state").glob("*.lease")), [])
 
     def assert_stale_trust(self, name):
@@ -658,7 +1117,7 @@ class SessionTests(unittest.TestCase):
             with self.subTest(enabled=enabled):
                 config.write_text(f"trust_host_cas: {str(enabled).lower()}")
                 self.assertEqual(self.cli("-w", self.workspace), 0)
-                name = self.calls("start")[-1][1]
+                name = self.sandbox(-1)
                 before = self.calls("build", "create", "start", "exec", "stop", "delete")
                 config.write_text(f"trust_host_cas: {str(not enabled).lower()}")
                 self.assert_stale_trust(name)
@@ -676,7 +1135,7 @@ class SessionTests(unittest.TestCase):
     def test_changed_trust_rejects_stopped_disk_without_rebuild_or_replacement(self):
         anchor = self.enable_roots()
         self.assertEqual(self.cli("-w", self.workspace), 0)
-        name = self.calls("start")[0][1]
+        name = self.sandbox()
         before = self.calls("build", "create", "start", "exec", "stop", "delete")
         for snapshot in (OTHER_CA, b""):
             anchor.write_bytes(snapshot)
@@ -696,7 +1155,7 @@ class SessionTests(unittest.TestCase):
         other.mkdir()
         for workspace in (self.workspace, other):
             self.assertEqual(self.cli("-w", workspace), 0)
-        enabled, disabled = (call[1] for call in self.calls("start"))
+        enabled, disabled = self.sandbox_boots()
         (other / ".sbx").rmdir()
         os.environ.pop("MISSING_IMPORT", None)
         project.write_text("trust_host_cas: true\nenv: [MISSING_IMPORT]")
@@ -714,7 +1173,7 @@ class SessionTests(unittest.TestCase):
     def test_inventory_marks_unverifiable_workspace_trust_without_blocking_management(self):
         self.assertEqual(self.cli("-w", self.workspace), 0)
         self.assertEqual(self.cli("--no-config", "-w", self.workspace), 0)
-        configured, bare = (call[1] for call in self.calls("start"))
+        configured, bare = self.sandbox_boots()
 
         def check_inventory():
             self.assertEqual(self.cli("ls"), 0)
@@ -738,14 +1197,14 @@ class SessionTests(unittest.TestCase):
     def test_trust_inventory_compares_against_ordinary_base_independently_of_trust(self):
         anchor = self.enable_roots()
         self.assertEqual(self.cli("-w", self.workspace), 0)
-        name = self.calls("start")[0][1]
+        name = self.sandbox()
         self.assertEqual(self.cli("ls"), 0)
         self.assert_inventory_row(name, "stopped", 0)
         self.assertEqual(self.cli("build", "ubuntu", "--no-config"), 0)
         self.assertEqual(self.cli("ls"), 0)
         self.assert_inventory_row(name, "stopped", 0, "update")
         self.assertEqual(self.cli("-w", self.workspace), 0)
-        self.assertEqual(self.calls("start"), [["start", name]] * 2)
+        self.assert_boots(2)
         self.assertEqual(len(self.calls("build")), 3)
         anchor.write_bytes(OTHER_CA)
         self.assertEqual(self.cli("ls"), 0)
@@ -770,14 +1229,16 @@ class SessionTests(unittest.TestCase):
     def test_long_inventory_values_keep_headers_and_notices_intact(self):
         image = "q" * 63
         anchor = self.enable_roots()
-        self.legacy_disk("z" * 63)
+        extra = self.home / ("z" * 63)
+        extra.mkdir()
+        self.assertEqual(self.cli("-w", extra), 0)
         recipe = self.home / ".sbx/images" / image / "Containerfile"
         recipe.parent.mkdir(parents=True)
         recipe.write_text('FROM ubuntu:24.04\nUSER sandbox\nCMD ["/bin/bash"]\n')
         workspace = self.workspace.rename(self.home / ("한글" * 32))
         self.assertEqual(self.cli("build", image), 0)
         self.assertEqual(self.cli(image, "-w", workspace), 0)
-        short = self.calls("start")[-1][1][6:18]
+        short = self.sandbox(-1)[6:18]
         for has_notes in (False, True):
             if has_notes:
                 self.assertEqual(self.cli("build", image, "--no-config"), 0)
@@ -793,27 +1254,24 @@ class SessionTests(unittest.TestCase):
                             self.assertIn(word, text.split())
                     self.assertEqual((text.count("q"), text.count("z"), text.count("한")), (63, 63, 32))
 
-    def test_named_legacy_disks_are_identifiable_and_manageable_without_host_access(self):
+    def test_named_legacy_disks_are_never_adopted_even_without_host_access(self):
         self.enable_roots()
         legacy, files = self.legacy_disk("none")
         self.assertEqual(self.cli("-w", self.workspace), 0)
-        current = self.calls("start")[-1][1]
-        self.assertNotEqual(legacy, current)
+        self.assertNotEqual(legacy, self.sandbox(-1))
         with patch("shutil.which", side_effect=lambda name: None if name == "sbx-builder" else f"/fake/{name}"):
-            self.assertEqual(self.cli("ls"), 0)
-            self.assert_inventory_row(legacy, "stopped", 0, trust="legacy=none")
-            self.assert_inventory_row(current, "stopped", 0, "stale-trust")
-            self.assertEqual(self.cli("stop", legacy), 0)
-            self.assertEqual({file: file.read_bytes() for file in files}, files)
-        self.confirm("rm", legacy, MISSING_TOOL="sbx-builder")
-        self.assertEqual(self.calls("delete"), [["delete", legacy]])
-        self.assertEqual(self.cli("-w", self.workspace), 0)
-        self.assertEqual(self.calls("start")[-1][1], current)
+            self.assertEqual(self.cli("ls"), 1)
+            self.assertIn("unsupported", self.errors.getvalue())
+            self.assert_inventory_row(self.sandbox(-1), "stopped", 0, "stale-trust")
+            for args in (("stop", legacy), ("rm", legacy)):
+                with self.assertRaisesRegex(SystemExit, "unsupported"):
+                    self.cli(*args)
+        self.assertEqual({file: file.read_bytes() for file in files}, files)
 
     def test_unavailable_host_cas_identify_retained_disk_before_runtime(self):
         anchor = self.enable_roots()
         self.assertEqual(self.cli("-w", self.workspace), 0)
-        name = self.calls("start")[0][1]
+        name = self.sandbox()
         self.run_container.reset_mock()
         with patch("shutil.which", side_effect=lambda name: None if name == "sbx-builder" else f"/fake/{name}"):
             self.assert_stale_trust(name)
@@ -832,9 +1290,10 @@ class SessionTests(unittest.TestCase):
         self.container.before = change_at_start
         with self.assertRaises(SystemExit) as failure:
             self.cli("-w", self.workspace)
-        name = self.calls("start")[0][1]
+        name = self.sandbox()
         self.assertIn(name, str(failure.exception))
-        self.assertEqual(self.calls("exec", "stop", "delete"), [["stop", name]])
+        self.assertFalse(self.calls("exec"))
+        self.assert_retired(1)
         self.assertEqual(list((self.home / ".sbx/state").glob("*.lease")), [])
         self.assert_stale_trust(name)
         self.assertEqual(len(self.calls("start")), 1)
@@ -861,7 +1320,7 @@ class SessionTests(unittest.TestCase):
         recipe.unlink()
         (self.home / ".sbx/state/image-studio.json").unlink()
         self.assertEqual(self.cli(*args), 0)
-        self.assertEqual(len(self.calls("build", "create")), 4)
+        self.assertEqual(len(self.calls("build", "provision")), 4)
         clients = [args for args in self.calls("exec") if args[1] == "-it"]
         self.assertEqual([args[-2:] for args in clients], [["/bin/bash", "--noprofile"]] * 2)
 
@@ -902,15 +1361,15 @@ class SessionTests(unittest.TestCase):
         with patch("fcntl.flock", side_effect=competing_launch):
             self.assertEqual(self.cli("-w", self.workspace), 0)
         self.assertTrue(won)
-        self.assertEqual(len(self.calls("create")), 1)
+        self.assertEqual(len(self.calls("provision")), 1)
         self.assertEqual(len(self.calls("build")), 3)
-        self.assertEqual(self.calls("start")[0], self.calls("start")[1])
+        self.assert_boots(2)
 
     def test_trust_loss_during_join_keeps_running_peer_and_exact_id_management(self):
         anchor = self.enable_roots()
         first = self.process("-w", self.workspace, WAIT="exec", NAME="first")
         marker = self.wait_for(first, "first")
-        name = self.calls("start")[0][1]
+        name = self.sandbox()
 
         def lose_trust(args):
             if args[0] == "inspect":
@@ -926,14 +1385,14 @@ class SessionTests(unittest.TestCase):
         self.assertNotIn("private-marker", self.output.getvalue() + self.errors.getvalue())
         marker.unlink()
         self.finish(first, 0)
-        self.assertEqual(self.calls("stop"), [["stop", name]])
+        self.assert_retired(1)
         self.assertEqual(list((self.home / ".sbx/state").glob("*.lease")), [])
         for target in ("sbx-" + "a" * 32, "sbx-p-" + "b" * 32):
             with self.assertRaises(SystemExit):
                 self.cli("rm", target)
         self.assertEqual(self.cli("stop", name), 0)
         self.confirm("rm", name)
-        self.assertEqual(self.calls("delete"), [["delete", name]])
+        self.assertFalse(self.root(-1).exists())
 
     def test_trust_binding_lost_during_persistent_create_blocks_start(self):
         self.enable_roots()
@@ -947,7 +1406,8 @@ class SessionTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             self.cli("ubuntu", "-w", self.workspace)
         self.assertEqual(len(self.calls("create")), 1)
-        self.assertEqual(self.calls("start", "exec", "delete"), [])
+        self.assertFalse(self.calls("start", "exec"))
+        self.assertTrue(self.root().exists())
 
     def test_help_distinguishes_persistent_launch_and_disk_management(self):
         with self.assertRaises(SystemExit):
@@ -968,6 +1428,7 @@ class SessionTests(unittest.TestCase):
         self.assertRegex(help_text, r"(?i)loosen outbound .*without separate approval")
         self.assertRegex(help_text, r"\bshare:.*read-only.*writable: true")
         self.assertRegex(help_text, r"(?i)share:.*replac.*file.*stop.*reopen.*approv")
+        self.assertRegex(help_text, r"(?i)stopped.*change.*shares.*same disk")
         replacement_help = [sentence for sentence in help_text.lower().split(".")
                             if "replac" in sentence and "file" in sentence]
         self.assertIn("persistent", " ".join(replacement_help))
@@ -992,7 +1453,7 @@ class SessionTests(unittest.TestCase):
     def test_terminal_inventory_shows_compact_ids_and_literal_workspaces_only_on_tty(self):
         workspace = self.workspace.rename(self.home / "한 글 [red]x\x1b[2J\n\t\u202e-end")
         self.assertEqual(self.cli("-w", workspace), 0)
-        name = self.calls("start")[0][1]
+        name = self.sandbox()
         with patch.dict(os.environ, FORCE_COLOR="1"):
             self.assertEqual(self.cli("ls"), 0)
         self.assertEqual(self.output.getvalue(), f"{name} ubuntu host rw stopped 0 {json.dumps(str(workspace))}\n")
@@ -1031,13 +1492,13 @@ class SessionTests(unittest.TestCase):
             self.cli("ubuntu", "-w", self.workspace)
         self.assertEqual(error.exception.code, 143)
         build, create = self.calls("build", "create")
-        self.assertEqual(create[-2:], [build[build.index("--tag") + 1], "infinity"])
-        self.assertIn("--init", create)
-        self.assertNotIn("--rm", create)
-        self.assertEqual(create[create.index("--entrypoint") + 1], "/usr/bin/sleep")
-        self.assertEqual(create[create.index("--mount") + 1], "type=bind,source=.,target=/workspace")
-        self.assertNotIn(str(self.workspace), " ".join(create))
-        instance = create[create.index("--name") + 1]
+        request = create[1]
+        self.assertEqual(request["generation"]["stage"], build[build.index("--tag") + 1])
+        self.assertEqual(request["workspace"], str(self.workspace))
+        self.assertEqual(request["mounts"], [])
+        self.assertFalse(request["ssh"])
+        self.assertEqual(self.run_container.call_args.args[0], [Path("/fake/sbx-runtime"), "create"])
+        instance = request["sandbox"]
         self.assertEqual(self.cli("ls"), 0)
         self.assert_inventory_row(instance, "unresolved-create", "unknown")
         for width in (80, 64, 48):
@@ -1075,6 +1536,16 @@ class SessionTests(unittest.TestCase):
         return path
 
     def assert_share_flags(self, create, *, files=(), directories=()):
+        if isinstance(create[1], dict):
+            request = create[1]
+            self.assertEqual(request["workspace"], str(self.workspace))
+            self.assertFalse(request["ssh"])
+            self.assertCountEqual(request["mounts"], [
+                {"source": str(self.home / path), "destination": "/home/sandbox/" + path,
+                 "kind": kind, "writable": False}
+                for kind, paths in (("file", files), ("directory", directories)) for path in paths
+            ])
+            return
         volumes = [create[i + 1] for i, flag in enumerate(create) if flag == "--volume"]
         mounts = [create[i + 1] for i, flag in enumerate(create) if flag == "--mount"]
         self.assertCountEqual(volumes, [f"{self.home}/{path}:/home/sandbox/{path}:ro" for path in files])
@@ -1142,7 +1613,8 @@ class SessionTests(unittest.TestCase):
         host.write_text(f"share: [~/missing, {entry}]")
         self.write_project_config(f"share: [{entry}]")
         self.assertEqual(self.cli("-w", self.workspace), 0)
-        self.assertIn(f"{source}:/mnt/index:ro", self.calls("create")[-1])
+        self.assertIn({"source": str(source), "destination": "/mnt/index", "kind": "file", "writable": False},
+                      self.calls("create")[-1][1]["mounts"])
         self.write_project_config("share: []")
         self.container.mountinfo = MOUNTINFO
         self.assertEqual(self.cli("-e", "-w", self.workspace), 0)
@@ -1202,7 +1674,7 @@ class SessionTests(unittest.TestCase):
                 self.assertIn("[y/N]", self.errors.getvalue())
             self.assertEqual(self.calls("create", "start", "network", "exec"), before)
             self.assertEqual(self.launch_with_answers(["yes\n"], *mode, is_first_start=True), 0)
-        self.assertEqual(len(self.calls("create")), 2)
+        self.assertEqual(len(self.calls("create")), 3)
         self.assertEqual(len(self.calls("start")), 3)
 
     def assert_share_prompt(self, prompt, source, resolved, target, kind, access, *, replaced=False):
@@ -1246,8 +1718,10 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(self.launch_with_answers([answer], is_first_start=True), 0)
         answer.assert_called_once()
         create, = self.calls("create")
-        self.assertIn(f"{source}:/mnt/index:ro", create)
-        self.assertIn(f"type=bind,source={directory},target=/home/sandbox/output", create)
+        self.assertCountEqual(create[1]["mounts"], [
+            {"source": str(source), "destination": "/mnt/index", "kind": "file", "writable": False},
+            {"source": str(directory), "destination": "/home/sandbox/output", "kind": "directory", "writable": True},
+        ])
 
     def test_configured_share_project_mac_approval_compares_verified_root_target_and_access(self):
         source = self.configure_share_file()
@@ -1272,7 +1746,9 @@ class SessionTests(unittest.TestCase):
         self.assertIn("read-write", self.errors.getvalue())
         self.assertEqual(len(self.calls("create")), 2)
         self.assertEqual(self.launch_with_answers(["y\n"], is_first_start=True), 0)
-        self.assertIn(f"{source}:/mnt/index", self.calls("create")[-1])
+        self.assertEqual(self.calls("create")[-1][1]["mounts"], [
+            {"source": str(source), "destination": "/mnt/index", "kind": "file", "writable": True},
+        ])
 
     def test_configured_share_confirmation_pins_source_and_link_routes(self):
         source = self.configure_share_file()
@@ -1318,7 +1794,7 @@ class SessionTests(unittest.TestCase):
                     self.launch_with_answers([approve], *mode, is_first_start=True)
                 (self.home / "previous").replace(alias)
                 self.assertFalse([call for call in self.calls("exec") if call[1] == "-it"])
-                self.assertEqual(len(self.calls("start")), len(self.calls("stop", "delete")))
+                self.assertEqual(len(self.calls("start")), len(self.calls("delete")))
                 self.assert_no_leases()
         self.assertEqual(len(self.calls("create")), 2)
 
@@ -1360,7 +1836,7 @@ class SessionTests(unittest.TestCase):
             return self.cli("-w", self.workspace)
 
         def workspace():
-            return self.cli("--no-config", "-w", links)
+            return self.bare_workspace(links)
 
         self.launch_with_peer(workspace, shared)
         self.launch_with_peer(shared, workspace)
@@ -1375,8 +1851,11 @@ class SessionTests(unittest.TestCase):
         host = self.share_settings(config)
         self.write_project_config(config)
 
+        proof = self.container.mountinfo
+
         def join(*args):
             self.container.on_guest = None
+            self.container.mountinfo = proof
             host.write_text(config.replace("~/index", "~/links/mac"))
             state = self.home / ".sbx/state"
             original = {path: path.read_bytes() for path in state.glob("*.json")}
@@ -1391,7 +1870,7 @@ class SessionTests(unittest.TestCase):
 
         def start_peer(*args):
             self.container.on_guest = join
-            return self.cli("--no-config", "-w", links)
+            return self.bare_workspace(links)
 
         self.container.on_guest = start_peer
         self.assertEqual(self.cli("-w", self.workspace), 0)
@@ -1411,7 +1890,7 @@ class SessionTests(unittest.TestCase):
             self.cli("-w", self.workspace)
         self.assertFalse(self.calls("create", "start", "exec"))
 
-    def test_configured_share_disk_preserves_verified_route_and_layout_but_ignores_order(self):
+    def test_reordering_shares_needs_no_consent_but_replacing_paths_or_routes_does(self):
         source = self.configure_share_file()
         alias = self.home / "alias"
         alias.symlink_to(source)
@@ -1426,27 +1905,23 @@ class SessionTests(unittest.TestCase):
         directory = "{source: ~/data, target: /datasets}"
         config = self.share_settings(f"share: [{file}, {directory}]")
         self.assertEqual(self.cli("-w", self.workspace), 0)
-        name = self.calls("start")[0][1]
+        name = self.sandbox()
         config.write_text(f"share: [{directory}, {file}]")
         self.assertEqual(self.cli("-w", self.workspace), 0)
-        self.assertEqual(self.calls("start"), [["start", name]] * 2)
+        self.assert_boots(2)
         before = self.calls("create", "start", "exec", "stop", "delete")
-        for entry, other in (
-            (file.replace("alias", "index"), directory), (file.replace("/mnt/index", "/mnt/new"), directory),
-            (file, directory.replace("}", ", writable: true}")),
-        ):
-            with self.subTest(entry=entry, other=other), self.assertRaisesRegex(SystemExit, "stale shares"):
-                config.write_text(f"share: [{other}, {entry}]")
-                self.cli("-w", self.workspace)
+        config.write_text(f"share: [{directory}, {file.replace('alias', 'index')}]")
+        with self.assertRaisesRegex(SystemExit, "replacement"):
+            self.cli("-w", self.workspace)
         config.write_text(f"share: [{directory}, {file}]")
         alias.rename(self.home / "original")
         alias.symlink_to(source)
-        with self.assertRaisesRegex(SystemExit, "stale shares"):
+        with self.assertRaisesRegex(SystemExit, "replacement"):
             self.cli("-w", self.workspace)
         (self.home / "original").replace(alias)
         folder.rename(self.home / "backup")
         folder.mkdir()
-        with self.assertRaisesRegex(SystemExit, "stale shares"):
+        with self.assertRaisesRegex(SystemExit, "replacement"):
             self.cli("-w", self.workspace)
         source.unlink()
         with self.assertRaisesRegex(SystemExit, "share"):
@@ -1456,7 +1931,7 @@ class SessionTests(unittest.TestCase):
         self.assert_inventory_row(name, "stopped", 0)
         self.assertEqual(self.cli("stop", name), 0)
         self.confirm("rm", name)
-        self.assertEqual(self.calls("delete"), [["delete", name]])
+        self.assertFalse(self.root(-1).exists())
 
     def replace_shared_file(self):
         source = self.configure_share_file()
@@ -1504,9 +1979,8 @@ class SessionTests(unittest.TestCase):
                 if next_file == "second":
                     self.share_file(next_file)
                 (self.home / next_file).replace(source)
-        self.assertEqual(len(self.calls("create")), 1)
-        self.assertEqual(self.calls("start"), [["start", instance["id"]]] * 7)
-        self.assertFalse(self.calls("delete"))
+        self.assertEqual(len(self.calls("provision")), 1)
+        self.assert_boots(7)
         self.assert_no_leases()
 
     def test_share_replacement_mac_is_not_a_project_request(self):
@@ -1567,7 +2041,7 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(len(self.calls("start")), 2)
         self.assert_no_leases()
 
-    def test_share_replacement_cannot_cover_other_changes(self):
+    def test_share_replacement_never_silently_approves_other_changes(self):
         self.configure_share_file()
         source = self.share_file("folder/data")
         alias = self.home / "link"
@@ -1578,13 +2052,14 @@ class SessionTests(unittest.TestCase):
         before = self.calls("create", "start", "exec", "stop", "delete")
 
         def refuse():
-            with self.assertRaisesRegex(SystemExit, "share"):
-                self.launch_with_answers([])
-            self.assertNotIn("[y/N]", self.errors.getvalue())
+            with self.assertRaisesRegex(SystemExit, "cancelled"):
+                self.launch_with_answers(["\n"])
+            self.assertIn("Replaced", self.errors.getvalue())
 
         self.share_file("new").replace(source)
         source.chmod(0o666)
-        refuse()
+        with self.assertRaisesRegex(SystemExit, "share"):
+            self.cli("-w", self.workspace)
         source.chmod(0o600)
         config.write_text(f"share: [{{source: {alias}, target: /mnt/index}}]")
         refuse()
@@ -1672,7 +2147,7 @@ class SessionTests(unittest.TestCase):
             state = os.open(project.parent, os.O_DIRECTORY)
             try:
                 record = persistent.read_project(state, project.stem)
-                record["run_id"] = change_last_hex_digit(record["run_id"])
+                record["accepted"]["race"] = str(time.monotonic_ns())
                 persistent.save_project(state, project.stem, record)
             finally:
                 os.close(state)
@@ -1686,6 +2161,8 @@ class SessionTests(unittest.TestCase):
             self.container.before = drift
             with self.subTest(phase=phase), self.assertRaisesRegex(SystemExit, "changed"):
                 self.launch_with_answers([compete if phase == "prompt" else "yes\n"])
+            if phase == "mount type":
+                self.confirm("stop", "--recover", self.sandbox())
             with self.assertRaisesRegex(SystemExit, "terminal"):
                 self.cli("-w", self.workspace)
         self.assertEqual(len(self.calls("start")), 2)
@@ -1700,7 +2177,7 @@ class SessionTests(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "changed"):
             self.launch_with_answers(["y\n"])
         self.assertEqual(self.cli("ls"), 0)
-        self.assert_inventory_row(self.calls("start")[0][1], "unresolved-start", "unknown")
+        self.assert_inventory_row(self.sandbox(), "unresolved-start", "unknown")
         self.assertEqual(len(self.container.guest_commands), 1)
 
     def test_share_replacement_interrupted_proof_cannot_persist_project_approval(self):
@@ -1717,7 +2194,7 @@ class SessionTests(unittest.TestCase):
             self.launch_with_answers(["y\n"])
         project, = (self.home / ".sbx/state").glob("project-*.json")
         self.assertFalse(json.loads(project.read_bytes()).get("share_approvals"))
-        with self.assertRaisesRegex(SystemExit, "uncertain session"):
+        with self.assertRaisesRegex(SystemExit, "unresolved admit"):
             self.launch_with_answers([])
         self.assertEqual(len(self.container.guest_commands), 1)
 
@@ -1744,13 +2221,14 @@ class SessionTests(unittest.TestCase):
         known = self.share_file(".ssh/known_hosts")
         self.replace_shared_file()
 
+        self.container.exported_disk = ...
         def drift(args):
-            if "mount type" in args:
+            if args[-1] == "/mnt/index":
                 known.rename(self.home / "saved")
                 known.touch()
 
         self.container.before = drift
-        with self.assertRaisesRegex(SystemExit, "stale shares"):
+        with self.assertRaisesRegex(SystemExit, "shares changed"):
             self.launch_with_answers(["y\n"])
         self.assertEqual(len(self.container.guest_commands), 1)
         self.assertEqual(len(self.calls("stop")), 2)
@@ -1761,7 +2239,7 @@ class SessionTests(unittest.TestCase):
 
     def test_share_replacement_unconfirmed_start_stays_unresolved(self):
         self.replace_shared_file()
-        name = self.calls("start")[0][1]
+        name = self.sandbox()
 
         def fail_start(args):
             if args[0] == "start":
@@ -1775,21 +2253,18 @@ class SessionTests(unittest.TestCase):
         self.assert_inventory_row(name, "unresolved-start", "unknown")
         with self.assertRaisesRegex(SystemExit, "unresolved start"):
             self.launch_with_answers([])
-        self.assertEqual(self.calls("start", "stop", "delete"), [["start", name], ["stop", name], ["start", name]])
+        self.assert_boots(2, retired=1)
         self.assertEqual(len(self.container.guest_commands), 1)
 
-    def test_configured_share_disk_stale_layout_does_not_ask_for_unusable_access(self):
+    def test_changed_target_requires_a_new_project_approval(self):
         self.configure_share_file()
         self.share_settings("share: [{source: ~/index, target: /mnt/index}]")
         self.assertEqual(self.cli("-w", self.workspace), 0)
-        name = self.calls("start")[0][1]
         self.write_project_config("share: [~/index]")
-        with self.assertRaisesRegex(SystemExit, f"stale shares on {name}") as refused:
+        with self.assertRaisesRegex(SystemExit, "cancelled"):
             self.launch_with_answers(["\n"])
-        message = str(refused.exception).lower()
-        for detail in ("review", "original", "restore", "trust", "back up", "guest files"):
-            self.assertIn(detail, message)
-        self.assertNotIn("[y/N]", self.errors.getvalue())
+        self.assertIn("/home/sandbox/index", self.errors.getvalue())
+        self.assertTrue(self.root().exists())
         self.assertEqual(len(self.calls("start")), 1)
 
     def test_configured_share_join_only_explicit_grants_survive_loss_of_mac_authority(self):
@@ -1921,9 +2396,8 @@ class SessionTests(unittest.TestCase):
         self.container.after_guest = restart
         with self.assertRaisesRegex(SystemExit, "session ended"):
             self.launch_with_answers(["y\n"], is_first_start=True)
-        name = self.calls("start")[0][1]
-        self.assertEqual(self.calls("start", "stop"), [["start", name], ["stop", name]] * 2)
-        self.assertEqual(len(self.calls("create")), 1)
+        self.assert_boots(2)
+        self.assertEqual(len(self.calls("provision")), 1)
         self.assert_no_leases()
 
     def test_configured_share_restart_requires_live_mount_proof_before_ending_peer(self):
@@ -2032,7 +2506,9 @@ class SessionTests(unittest.TestCase):
         self.container.exported_disk = valid
         self.assertEqual(self.cli("-w", self.workspace), 0)
         self.assertEqual(len(self.calls("start")), 2)
-        self.assertTrue(all(not Path(call[call.index("--output") + 1]).exists() for call in self.calls("export")))
+        exports = [call for call in self.run_container.call_args_list if call.args[0][1] == "export"]
+        self.assertTrue(exports)
+        self.assertTrue(all(call.kwargs["stdout"].closed for call in exports))
 
     def test_share_disk_denies_indirect_aliases_and_redirected_companion_mounts(self):
         self.grant_writable_file()
@@ -2085,12 +2561,15 @@ class SessionTests(unittest.TestCase):
                 self.disk().write_text(json.dumps(row))
 
         self.container.before = change_environment
-        with self.assertRaisesRegex(SystemExit, "overlap"):
+        with self.assertRaisesRegex(SystemExit, "verify container"):
             self.cli("-w", self.workspace)
         self.assertFalse(self.calls("start", "exec"))
         self.assert_no_leases()
         self.assertEqual(self.cli("ls"), 0)
-        self.assert_inventory_row(json.loads(self.disk().read_text())["id"], "stopped", 0)
+        self.assert_inventory_row(self.sandbox(), "unresolved-create", "unknown")
+        self.confirm("stop", "--recover", self.sandbox())
+        self.assertEqual(self.cli("ls"), 0)
+        self.assert_inventory_row(self.sandbox(), "stopped", 0)
 
     def test_share_rechecks_same_file_link_hops_between_create_and_start(self):
         self.grant_writable_file()
@@ -2111,7 +2590,7 @@ class SessionTests(unittest.TestCase):
         self.assertFalse(self.calls("start", "exec"))
         self.assert_no_leases()
         self.assertEqual(self.cli("ls"), 0)
-        self.assert_inventory_row(json.loads(self.disk().read_text())["id"], "stopped", 0)
+        self.assert_inventory_row(self.sandbox(), "stopped", 0)
 
     def test_share_rechecks_source_after_slow_image_and_disk_checks(self):
         self.grant_writable_file()
@@ -2140,6 +2619,10 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(self.cli("-w", self.workspace), 0)
         self.assert_no_leases()
 
+    def bare_workspace(self, workspace):
+        with patch.object(self.container, "mountinfo", MOUNTINFO):
+            return self.cli("--no-config", "-w", workspace)
+
     def launch_with_peer(self, first, second, *, allow=False):
         def on_guest(*args):
             self.container.on_guest = None
@@ -2164,7 +2647,7 @@ class SessionTests(unittest.TestCase):
                 return self.cli(*mode, "-w", self.workspace)
 
             def workspace():
-                return self.cli("--no-config", "-w", self.home / "output")
+                return self.bare_workspace(self.home / "output")
 
             self.launch_with_peer(workspace, shared)
             self.launch_with_peer(shared, workspace)
@@ -2172,12 +2655,15 @@ class SessionTests(unittest.TestCase):
     def test_share_active_builtin_and_writable_parent_exclude_each_other_in_both_orders(self):
         self.grant_writable_file()
         self.share_file(".ssh/known_hosts")
+        self.container.exported_disk = ...
         self.container.mount_modes["/mnt/index"] = b"41ed"
         other = self.home / "other"
         other.mkdir()
 
         def builtin():
-            with patch.dict(self.defaults, {"share": [], "ssh": {"known_hosts": True}}):
+            with patch.dict(self.defaults, {"share": [], "ssh": {"known_hosts": True}}), patch.object(
+                self.container, "mountinfo", MOUNTINFO,
+            ):
                 return self.cli("-w", other)
 
         def shared():
@@ -2202,7 +2688,7 @@ class SessionTests(unittest.TestCase):
             return self.cli("-e", "-w", self.workspace)
 
         def workspace():
-            return self.cli("--no-config", "-w", links)
+            return self.bare_workspace(links)
 
         self.launch_with_peer(shared, workspace)
         self.launch_with_peer(workspace, shared)
@@ -2218,13 +2704,13 @@ class SessionTests(unittest.TestCase):
             self.defaults["share"][0]["source"] = "~/moved/index"
             return self.cli("-e", "-w", self.workspace)
 
-        self.launch_with_peer(lambda: self.cli("--no-config", "-w", other), after_rename)
+        self.launch_with_peer(lambda: self.bare_workspace(other), after_rename)
 
     def test_share_active_concurrent_starts_serialize_even_on_distinct_retained_disks(self):
         self.grant_writable_file()
         other = self.home / "output"
         self.assertEqual(self.cli("-w", self.workspace), 0)
-        self.assertEqual(self.cli("--no-config", "-w", other), 0)
+        self.assertEqual(self.bare_workspace(other), 0)
         child = self.process("--no-config", "-w", other, WAIT="start exec")
         starting = self.wait_for(child, "start")
         flock = fcntl.flock
@@ -2317,10 +2803,13 @@ class SessionTests(unittest.TestCase):
                     self.cli(*mode, "-w", self.workspace)
                 self.assertFalse([call for call in self.calls("exec") if call[1] == "-it"])
                 name = self.calls("start")[-1][1]
-                expected = ["delete", "--force", name] if mode else ["stop", name]
+                expected = ["delete", "--force", name] if mode else ["delete", name]
                 self.assertEqual(self.calls("stop", "delete")[-1], expected)
                 self.assert_no_leases()
         self.container.mountinfo = valid
+        with self.assertRaisesRegex(SystemExit, "occupied"):
+            self.cli("-w", self.workspace)
+        self.container.exported_disk = archive([])
         for mode in ((), ("-e",)):
             self.assertEqual(self.cli(*mode, "-w", self.workspace), 0)
         self.assertEqual(len([call for call in self.calls("exec") if call[1] == "-it"]), 2)
@@ -2339,7 +2828,7 @@ class SessionTests(unittest.TestCase):
                 failures.append(str(error))
             self.assertFalse(self.calls("stop", "delete"))
             self.assertEqual(self.cli("ls"), 0)
-            self.assert_inventory_row(self.calls("start")[0][1], "running", 1)
+            self.assert_inventory_row(self.sandbox(), "running", 1)
             return 0
 
         self.container.on_guest = on_guest
@@ -2389,10 +2878,10 @@ class SessionTests(unittest.TestCase):
                                 directories=[".claude/skills/write"])
         self.build_studio(["codex"])
         self.assertEqual(self.cli("studio", "-w", self.workspace), 0)
-        self.assertEqual(self.calls("start")[0], self.calls("start")[1])
-        self.assertEqual([guest for name, guest in self.container.guest_commands], [command, command])
+        self.assert_boots(2)
+        self.assertEqual([guest for _, guest in self.container.guest_commands], [command, command])
         self.assertEqual(self.cli("--no-config", "studio", "-w", self.workspace), 0)
-        self.assert_share_flags(self.calls("create")[1])
+        self.assert_share_flags(self.calls("create")[-1])
         self.assert_session_values_private("private-marker")
 
     def test_share_linked_skill_records_only_the_resolved_directory_and_rejects_retargeting(self):
@@ -2403,73 +2892,74 @@ class SessionTests(unittest.TestCase):
         link.symlink_to(target)
         self.assertEqual(self.cli("codex", "-w", self.workspace), 0)
         create, = self.calls("create")
-        self.assertCountEqual([create[i + 1] for i, flag in enumerate(create) if flag == "--mount"], [
-            "type=bind,source=.,target=/workspace",
-            f"type=bind,source={target},target=/home/sandbox/.agents/skills/review,readonly",
-        ])
+        self.assertEqual(create[1]["mounts"], [{
+            "source": str(target), "destination": "/home/sandbox/.agents/skills/review",
+            "kind": "directory", "writable": False,
+        }])
         link.unlink()
         link.symlink_to(other)
-        with self.assertRaisesRegex(SystemExit, "stale shares"):
+        with self.assertRaisesRegex(SystemExit, "replacement"):
             self.cli("codex", "-w", self.workspace)
         self.assertEqual(len(self.calls("start")), 1)
-        self.assertFalse(self.calls("delete"))
+        self.assert_retired(1)
 
-    def test_share_link_reuse_requires_the_same_resolved_path_and_file_identity(self):
+    def test_replacing_a_link_or_its_resolved_file_requires_reapproval(self):
         target = self.share_file("dotfiles/hosts")
         link = self.home / ".ssh/known_hosts"
         link.parent.mkdir()
         link.symlink_to(target)
         self.assertEqual(self.cli("-w", self.workspace), 0)
         create, = self.calls("create")
-        self.assertEqual(create[create.index("--volume") + 1], f"{target}:/home/sandbox/.ssh/known_hosts:ro")
+        self.assertEqual(create[1]["mounts"], [{"source": str(target), "destination": "/home/sandbox/.ssh/known_hosts",
+                                               "kind": "file", "writable": False}])
         link.unlink()
         link.symlink_to("../dotfiles/hosts")
-        self.assertEqual(self.cli("-w", self.workspace), 0)
-        self.assertEqual(self.calls("start")[0], self.calls("start")[1])
+        with self.assertRaisesRegex(SystemExit, "replacement"):
+            self.cli("-w", self.workspace)
+        self.assertEqual(self.launch_with_answers(["y\n"]), 0)
+        self.assert_boots(2)
         before = self.calls("create", "start", "exec", "stop", "delete")
         moved = target.rename(target.with_name("other"))
         link.unlink()
         link.symlink_to(moved)
-        with self.subTest("same inode, different path"), self.assertRaisesRegex(SystemExit, "stale shares"):
+        with self.subTest("same inode, different path"), self.assertRaisesRegex(SystemExit, "replacement"):
             self.cli("-w", self.workspace)
         target.write_bytes(moved.read_bytes())
         link.unlink()
         link.symlink_to(target)
-        with self.subTest("same path, different inode"), self.assertRaisesRegex(SystemExit, "stale shares"):
+        with self.subTest("same path, different inode"), self.assertRaisesRegex(SystemExit, "replacement"):
             self.cli("-w", self.workspace)
         self.assertEqual(self.calls("create", "start", "exec", "stop", "delete"), before)
 
-    def test_share_changes_block_restart_without_losing_management(self):
+    def test_builtin_changes_apply_after_stop_without_losing_management(self):
         known = self.share_file(".ssh/known_hosts")
         self.assertEqual(self.cli("claude", "-w", self.workspace), 0)
         self.assert_share_flags(self.calls("create")[0], files=[".ssh/known_hosts"])
-        name = self.calls("start")[0][1]
+        name = self.sandbox()
         known.write_text("in-place edit")
         self.assertEqual(self.cli("claude", "-w", self.workspace), 0)
-        before = self.calls("create", "start", "exec", "stop", "delete")
         config = self.share_settings("ssh: {known_hosts: false}")
-        with self.assertRaisesRegex(SystemExit, f"stale shares on {name}") as refused:
-            self.cli("claude", "-w", self.workspace)
-        self.assertIn("restore", str(refused.exception).lower())
+        self.assertEqual(self.cli("claude", "-w", self.workspace), 0)
+        self.assert_share_flags(self.calls("create")[-1])
         config.unlink()
         skill = self.share_file(".claude/skills/new/SKILL.md")
-        with self.assertRaisesRegex(SystemExit, name):
-            self.cli("claude", "-w", self.workspace)
+        self.assertEqual(self.cli("claude", "-w", self.workspace), 0)
+        self.assert_share_flags(self.calls("create")[-1], files=[".ssh/known_hosts"], directories=[".claude/skills/new"])
         skill.unlink()
         known.rename(self.home / "original")
         known.write_text("in-place edit")
-        with self.assertRaisesRegex(SystemExit, name):
+        with self.assertRaisesRegex(SystemExit, "replacement"):
             self.cli("claude", "-w", self.workspace)
         known.unlink()
-        with self.assertRaisesRegex(SystemExit, name):
-            self.cli("claude", "-w", self.workspace)
-        self.assertEqual(self.calls("create", "start", "exec", "stop", "delete"), before)
+        self.assertEqual(self.cli("claude", "-w", self.workspace), 0)
+        self.assert_share_flags(self.calls("create")[-1])
+        self.assert_boots(5)
         self.assert_no_leases()
         self.assertEqual(self.cli("ls"), 0)
         self.assert_inventory_row(name, "stopped", 0, image="claude")
         self.assertEqual(self.cli("stop", name), 0)
         self.confirm("rm", name)
-        self.assertEqual(self.calls("delete"), [["delete", name]])
+        self.assertFalse(self.root(-1).exists())
 
     def test_share_loss_during_create_or_start_keeps_an_idle_manageable_disk(self):
         for phase, message in (("create", "share"), ("start", "known_hosts")):
@@ -2486,8 +2976,10 @@ class SessionTests(unittest.TestCase):
                 self.run_container.reset_mock()
                 with self.assertRaisesRegex(SystemExit, message):
                     self.cli("-w", self.workspace)
-                name = json.loads(self.disk().read_text())["id"]
-                expected = [["start", name], ["stop", name]] if phase == "start" else []
+                name = self.sandbox(-1)
+                run = self.calls("create")[-1][1]["run"]["id"]
+                expected = [["start", run], ["stop", run]] if phase == "start" else []
+                expected.append(["delete", run])
                 actions = [call.args[0][1:] for call in self.run_container.call_args_list]
                 self.assertEqual([call for call in actions if call[0] in ("start", "exec", "stop", "delete")], expected)
                 self.assert_no_leases()
@@ -2499,7 +2991,7 @@ class SessionTests(unittest.TestCase):
         known = self.share_file(".ssh/known_hosts")
         first = self.process("-w", self.workspace, WAIT="exec")
         marker = self.wait_for(first, "exec")
-        name = self.calls("start")[0][1]
+        name = self.sandbox()
         try:
             config = self.share_settings("ssh: {known_hosts: false}")
             with self.assertRaisesRegex(SystemExit, name):
@@ -2514,7 +3006,8 @@ class SessionTests(unittest.TestCase):
             self.container.before = revoke_during_join
             with self.assertRaisesRegex(SystemExit, "share"):
                 self.cli("-w", self.workspace)
-            self.assert_single_guest()
+            self.assertEqual([call[-2] for call in self.calls("exec") if call[1] != "-it"], [".sbx mount", "mount type"])
+            self.assertEqual(len([call for call in self.calls("exec") if call[1] == "-it"]), 1)
             self.assertFalse(self.calls("stop", "delete"))
             self.assertEqual(self.cli("ls"), 0)
             self.assert_inventory_row(name, "running", 1)
@@ -2527,7 +3020,8 @@ class SessionTests(unittest.TestCase):
         self.share_settings("claude: {sessions: true}")
         source = self.share_file(".claude/CLAUDE.md")
         self.share_file(".claude/projects/-other/history.jsonl")
-        self.assertEqual(self.cli("claude", "-w", self.workspace), 0)
+        first = self.process("claude", "-w", self.workspace, WAIT="guest")
+        release = self.wait_for(first, "guest")
         row = json.loads(self.disk().read_text())
         mounts = row["configuration"]["mounts"]
         instructions, workspace, history = mounts
@@ -2546,9 +3040,11 @@ class SessionTests(unittest.TestCase):
                 with self.assertRaisesRegex(SystemExit, "verify"):
                     self.cli("claude", "-w", self.workspace)
                 mount["options"] = ["ro"] if mount is instructions else []
-        self.assertEqual(len(self.calls("start")), 2)
+        self.assertEqual(len(self.calls("start")), 1)
         self.disk().write_text(json.dumps(row))
-        self.confirm("rm", row["id"])
+        release.unlink()
+        self.finish(first, 0)
+        self.confirm("rm", self.sandbox())
         self.assertEqual((bucket / "memory").read_text(), "new content")
 
     def listen_agent(self):
@@ -2576,7 +3072,8 @@ class SessionTests(unittest.TestCase):
     def agent_events(self, name):
         events = []
         for call in self.calls("start", "exec"):
-            self.assertIn(name, call)
+            if name not in call:
+                continue
             options = call[1:call.index(name)]
             if call[0] == "start":
                 events.append("start")
@@ -2608,26 +3105,28 @@ class SessionTests(unittest.TestCase):
         sockets = self.observe_start_sockets()
         for _ in range(2):
             self.assertEqual(self.cli("-w", self.workspace), 0)
-        create, = self.calls("create")
-        self.assertIn("--ssh", create)
+        for _, request in self.calls("create"):
+            self.assertTrue(request["ssh"])
         self.assertEqual(sockets, [path, path])
         first = self.process("-w", self.workspace, WAIT="exec", SSH_AUTH_SOCK=path)
         marker = self.wait_for(first, "exec")
         try:
             self.assertEqual(self.cli("-w", self.workspace), 0)
-            name = create[create.index("--name") + 1]
-            self.assertEqual(self.agent_events(name), ["start", "prepare", "guest"] * 3 + ["guest"])
+            one, two, joined = [run for _, run in self.calls("start")]
+            for run in (one, two):
+                self.assertEqual(self.agent_events(run), ["start", "prepare", "guest"])
+            self.assertEqual(self.agent_events(joined), ["start", "prepare", "guest", "guest"])
             self.assert_session_values_private(path)
         finally:
             marker.unlink()
             self.finish(first, 0)
 
-    def test_share_agent_replacement_denies_join_and_restart(self):
+    def test_share_agent_replacement_denies_join_and_requires_review_after_stop(self):
         path = self.listen_agent()
         config = self.share_settings("ssh: {forward_agent: true}")
         first = self.process("-w", self.workspace, WAIT="exec", SSH_AUTH_SOCK=path)
         marker = self.wait_for(first, "exec")
-        name = self.calls("start")[0][1]
+        name = self.sandbox()
         try:
             old = Path(path).rename(self.home / "old-agent")
             with patch.dict(os.environ, SSH_AUTH_SOCK=str(old)), self.assertRaisesRegex(SystemExit, name):
@@ -2639,13 +3138,13 @@ class SessionTests(unittest.TestCase):
         finally:
             marker.unlink()
             self.finish(first, 0)
-        with self.assertRaisesRegex(SystemExit, name):
+        with self.assertRaisesRegex(SystemExit, "replacement"):
             self.cli("-w", self.workspace)
         config.unlink()
-        with self.assertRaisesRegex(SystemExit, name):
-            self.cli("-w", self.workspace)
-        self.assertEqual(len(self.calls("start")), 1)
-        self.assertEqual(len([call for call in self.calls("exec") if call[1] == "-it"]), 1)
+        self.assertEqual(self.cli("-w", self.workspace), 0)
+        self.assertFalse(self.calls("create")[-1][1]["ssh"])
+        self.assertEqual(len(self.calls("start")), 2)
+        self.assertEqual(len([call for call in self.calls("exec") if call[1] == "-it"]), 2)
         Path(path).unlink()
         self.confirm("rm", name)
 
@@ -2701,10 +3200,10 @@ class SessionTests(unittest.TestCase):
                 self.cli(*flags, "-w", self.workspace)
         persistent, ephemeral = self.calls("start")
         self.assertEqual(self.calls("exec", "stop", "delete"),
-                         [["stop", persistent[1]], ["delete", "--force", ephemeral[1]]])
+                         [["stop", persistent[1]], ["delete", persistent[1]], ["delete", "--force", ephemeral[1]]])
         self.assert_no_leases()
         self.assertEqual(self.cli("ls"), 0)
-        self.assert_inventory_row(persistent[1], "stopped", 0)
+        self.assert_inventory_row(self.sandbox(), "stopped", 0)
 
     def test_share_inspect_rechecks_actual_mounts_at_admission(self):
         self.share_file(".ssh/known_hosts")
@@ -2718,7 +3217,8 @@ class SessionTests(unittest.TestCase):
                     def change_mode(args):
                         nonlocal disk
                         if args[0] == "create":
-                            disk = self.home / ("vm-" + args[args.index("--name") + 1])
+                            run = args[args.index("--name") + 1] if flags else args[1]["run"]["id"]
+                            disk = self.home / ("vm-" + run)
                         if disk and (args[:2] == ["image", "inspect"] or args == ["host-cas"]):
                             row = json.loads(disk.read_text())
                             if row["status"]["state"] == phase:
@@ -2738,7 +3238,7 @@ class SessionTests(unittest.TestCase):
                         row = json.loads(disk.read_text())
                         row["configuration"]["mounts"][0]["options"] = ["ro"]
                         disk.write_text(json.dumps(row))
-                        self.assertEqual(self.cli("stop", row["id"]), 0)
+                        self.confirm("stop", "--recover", self.sandbox(-1))
                         self.assert_no_leases()
 
     def test_missing_session_import_never_falls_back_to_the_image(self):
@@ -2912,7 +3412,7 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(self.cli("studio", "-w", self.workspace), 0)
         clients = [args for args in self.calls("exec") if args[1] == "-it"]
         self.assertEqual([args[-2:] for args in clients], [["/bin/bash", "--noprofile"]] * 2)
-        self.assertEqual(len(self.calls("build", "create")), 2)
+        self.assertEqual(len(self.calls("build", "provision")), 2)
 
     def test_user_image_missing_during_setup_must_not_trigger_implicit_build(self):
         path = self.home / ".sbx/state/image-studio.json"
@@ -2935,9 +3435,9 @@ class SessionTests(unittest.TestCase):
             self.assertEqual(self.cli(image, "-w", self.workspace), 0)
         clients = [args for args in self.calls("exec") if args[1] == "-it"]
         self.assertEqual([args[-1] for args in clients], ["codex", "claude", "/bin/bash", "codex"])
-        self.assertEqual(len({args[2] for args in clients}), 3)
-        self.assertEqual(clients[0][2], clients[-1][2])
-        self.assertEqual(len(self.calls("create")), 3)
+        self.assertEqual(len({args[2] for args in clients}), 4)
+        self.assertEqual(self.sandbox_boots()[0], self.sandbox_boots()[-1])
+        self.assertEqual(len(self.calls("provision")), 3)
 
     def test_image_locked_through_creation_not_during_interaction(self):
         observed = []
@@ -2959,7 +3459,7 @@ class SessionTests(unittest.TestCase):
     def test_guest_exit_one_stops_after_confirmed_status_and_keeps_disk(self):
         self.container.status = 1
         self.assertEqual(self.cli("-w", self.workspace), 1)
-        start, probe, client, witness, *cleanup, stop = self.calls("start", "exec", "stop", "delete")
+        start, probe, client, witness, *cleanup, stop, delete = self.calls("start", "exec", "stop", "delete")
         instance = start[1]
         self.assertEqual(probe[:2], ["exec", instance])
         self.assertEqual(probe[-1], "/proc/self/mountinfo")
@@ -2974,10 +3474,11 @@ class SessionTests(unittest.TestCase):
         self.assertEqual([args[-1] for args in cleanup], [str(Path(witness[-1]).parent)])
         self.assertEqual(stop, ["stop", instance])
         self.assertEqual(self.cli("ls"), 0)
-        self.assert_inventory_row(instance, "stopped", 0)
+        self.assertEqual(delete, ["delete", instance])
+        self.assert_inventory_row(self.sandbox(), "stopped", 0)
         self.assertEqual(self.cli("ubuntu", "-w", self.workspace), 1)
-        self.assertEqual(self.calls("start", "stop", "delete"), [start, stop] * 2)
-        self.assertEqual(len(self.calls("build", "create")), 2)
+        self.assert_boots(2)
+        self.assertEqual(len(self.calls("build", "provision")), 2)
 
     def test_workspace_option_mounts_directories_named_like_commands_or_options(self):
         self.container.status = 37
@@ -2988,10 +3489,8 @@ class SessionTests(unittest.TestCase):
                 for args in [("-w", f"./{directory}"), (f"--workspace={directory}",)]:
                     with self.subTest(args=args):
                         self.assertEqual(self.cli(*args), 37)
-                        name = self.calls("start")[-1][1]
-                        row = json.loads(Path("vm-" + name).read_text())
-                        mount, = row["configuration"]["mounts"]
-                        self.assertEqual(mount["source"], str(Path(directory).resolve()))
+                        request = self.calls("create")[-1][1]
+                        self.assertEqual(request["workspace"], str(Path(directory).resolve()))
 
     def test_aliases_and_rebuild_reuse_original_disk_command_and_fresh_sessions(self):
         alias = self.home / "alias"
@@ -3000,14 +3499,13 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(self.cli("ubuntu", "-w", alias), 0)
         self.assertEqual(self.cli("build", "ubuntu"), 0)
         self.assertEqual(self.cli("ls"), 0)
-        self.assert_inventory_row(self.calls("start")[0][1], "stopped", 0, "update")
+        self.assert_inventory_row(self.sandbox(), "stopped", 0, "update")
         for path, code in ((self.workspace, 143), (variant if variant.exists() else alias, 255)):
             self.container.status = code
             self.assertEqual(self.cli("ubuntu", "-w", path), code)
         self.assertEqual(len(self.calls("build")), 2)
-        self.assertEqual(len(self.calls("create")), 1)
-        starts = self.calls("start")
-        self.assertEqual(starts, [starts[0]] * 3)
+        self.assertEqual(len(self.calls("provision")), 1)
+        self.assert_boots(3)
         clients = [args for args in self.calls("exec") if args[1] == "-it"]
         self.assertEqual(len({args[-2] for args in clients}), 3)
         self.assertTrue(all(args[-1] == "/bin/bash" for args in clients))
@@ -3017,7 +3515,7 @@ class SessionTests(unittest.TestCase):
         refreshed = ["/bin/sh", "-i"]
         self.build_studio(original)
         self.assertEqual(self.cli("studio", "-w", self.workspace), 0)
-        original_id = json.loads(self.disk().read_text())["id"]
+        original_id = self.calls("start")[0][1]
 
         self.build_studio(refreshed)
         fresh = self.home / "fresh"
@@ -3029,14 +3527,15 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(first, (original_id, original))
         self.assertNotEqual(fresh_id, original_id)
         self.assertEqual(command, refreshed)
-        self.assertEqual(resumed, (original_id, original))
+        self.assertEqual(resumed, (self.calls("start")[-1][1], original))
+        self.assertEqual(self.sandbox_boots(), [self.sandbox(), self.sandbox(1), self.sandbox()])
 
     def disk(self):
         path, = self.home.glob("vm-*")
         return path
 
     def test_rejects_wrong_runtime_ownership_or_context(self):
-        self.assertEqual(self.cli("ubuntu", "-w", self.workspace), 0)
+        self.hold_guest()
         original = self.disk().read_text()
         labels = json.loads(original)["configuration"]["labels"]
         for key, value in (
@@ -3090,7 +3589,8 @@ class SessionTests(unittest.TestCase):
             with self.subTest(phase=phase):
                 with self.assertRaises(SystemExit):
                     self.cli("-w", workspace)
-                self.assertEqual(self.calls("exec", "network", "delete"), [])
+                self.assertFalse(self.calls("exec", "network"))
+                self.assertTrue(self.root(-1).exists())
                 self.assertEqual(len(self.calls("start")), int(phase == "running"))
 
     def test_workspace_settings_must_be_mounted_read_only_before_guest_access(self):
@@ -3106,11 +3606,11 @@ class SessionTests(unittest.TestCase):
                         self.cli(*mode, "-w", self.workspace)
                     self.assertFalse([call for call in self.calls("exec") if call[1] == "-it"])
                     name = self.calls("start")[-1][1]
-                    expected = ["delete", "--force", name] if mode else ["stop", name]
+                    expected = ["delete", "--force", name] if mode else ["delete", name]
                     self.assertEqual(self.calls("stop", "delete")[-1], expected)
                     self.assert_no_leases()
         self.assertEqual(self.cli("ls"), 0)
-        self.assert_inventory_row(self.calls("start")[0][1], "stopped", 0)
+        self.assert_inventory_row(self.sandbox(), "stopped", 0)
 
     def test_workspace_settings_link_swap_during_mount_check_blocks_guest_access(self):
         for mode in ((), ("-e", "--no-config")):
@@ -3136,25 +3636,23 @@ class SessionTests(unittest.TestCase):
             self.cli("-w", self.workspace)
         self.assertFalse(self.calls("stop", "delete"))
         self.assertEqual(self.cli("ls"), 0)
-        self.assert_inventory_row(self.calls("start")[0][1], "running", 1)
+        self.assert_inventory_row(self.sandbox(), "running", 1)
         self.assertEqual(len([call for call in self.calls("exec") if call[1] == "-it"]), 1)
         marker.unlink()
         self.finish(first, 0)
         self.assert_no_leases()
 
-    def test_legacy_workspace_settings_allow_management_but_not_join_or_start(self):
+    def test_missing_workspace_protection_blocks_join_but_allows_recovery_on_a_fresh_run(self):
         first, _ = self.hold_guest()
         row = json.loads(self.disk().read_text())
-        name = row["id"]
+        name = self.sandbox()
         row["configuration"].pop("readonlyPaths")
         self.disk().write_text(json.dumps(row))
 
         def refused():
             before = self.calls("create", "start", "stop", "exec", "delete")
-            with self.assertRaisesRegex(SystemExit, name) as error:
+            with self.assertRaisesRegex(SystemExit, "verify container"):
                 self.cli("-w", self.workspace)
-            self.assertIn(".sbx", str(error.exception))
-            self.assertIn("back up", str(error.exception).lower())
             self.assertEqual(self.calls("create", "start", "stop", "exec", "delete"), before)
 
         with self.subTest(status="running"):
@@ -3166,27 +3664,28 @@ class SessionTests(unittest.TestCase):
         self.confirm("stop", "--recover", name)
         self.assertEqual(self.cli("ls"), 0)
         self.assert_inventory_row(name, "stopped", 0)
-        with self.subTest(status="stopped"):
-            refused()
+        self.assertEqual(self.cli("-w", self.workspace), 0)
+        self.assert_boots(2)
         self.assertEqual(self.cli("stop", name), 0)
         self.confirm("rm", name)
-        self.assertEqual(self.calls("delete"), [["delete", name]])
+        self.assertFalse(self.root(-1).exists())
 
-    def test_legacy_network_disk_blocks_launch_but_allows_confirmed_removal(self):
-        self.assertEqual(self.cli("-w", self.workspace), 0)
+    def test_incompatible_network_blocks_join_but_allows_verified_stop_and_removal(self):
+        self.hold_guest()
         row = json.loads(self.disk().read_text())
-        name = row["id"]
+        name = self.sandbox()
         row["configuration"].update(networks=[{"network": "default"}], capAdd=[])
         del row["configuration"]["dns"]
         self.disk().write_text(json.dumps(row))
         before = self.calls("create", "start", "stop", "exec", "delete")
-        with self.assertRaisesRegex(SystemExit, name):
+        with self.assertRaisesRegex(SystemExit, "verify container"):
             self.cli("-w", self.workspace)
         self.assertEqual(self.calls("create", "start", "stop", "exec", "delete"), before)
         self.assertEqual(self.cli("ls"), 0)
-        self.assert_inventory_row(name, "stopped", 0)
+        self.assert_inventory_row(name, "running", 1)
+        self.assertEqual(self.force_stop(name, name + "\n"), 0)
         self.confirm("rm", name)
-        self.assertEqual(self.calls("delete"), [["delete", name]])
+        self.assertFalse(self.root(-1).exists())
 
     def test_immutable_stage_is_checked_after_create_and_on_resume(self):
         self.assertEqual(self.cli("ubuntu", "-w", self.workspace), 0)
@@ -3209,7 +3708,8 @@ class SessionTests(unittest.TestCase):
         self.container.before = change_stage
         with self.assertRaises(SystemExit):
             self.cli("ubuntu", "-w", second)
-        self.assertEqual(len(self.calls("start", "delete")), 1)
+        self.assertEqual(len(self.calls("start")), 1)
+        self.assertTrue(self.root(-1).exists())
         self.assertEqual(len(self.calls("build")), 1)
 
     def test_rejects_workspace_replacement_before_create_or_resume(self):
@@ -3234,13 +3734,13 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(len(self.calls("start")), 1)
 
     def test_inventory_keeps_id_visible_without_claiming_changed_runtime(self):
-        self.assertEqual(self.cli("ubuntu", "-w", self.workspace), 0)
+        self.hold_guest()
         row = json.loads(self.disk().read_text())
         row["configuration"]["mounts"][0]["options"] = ["ro"]
         self.disk().write_text(json.dumps(row))
         self.assertEqual(self.cli("ls"), 1)
-        self.assert_inventory_row(row["id"], "unknown", "unknown")
-        problem = f"cannot verify container {row['id']}"
+        self.assert_inventory_row(self.sandbox(), "unknown", "unknown")
+        problem = "cannot verify container; check Apple Container and sandbox settings"
         self.assertEqual(self.errors.getvalue(), f"sbx: {problem}\n")
         table = self.terminal_inventory(status=1)
         self.assert_color(table, "unknown", "yellow")
@@ -3250,7 +3750,7 @@ class SessionTests(unittest.TestCase):
         self.assert_color(diagnostic, "ERROR:", "red")
         self.assertTrue(diagnostic.get_style_at_offset(Console(), 0).bold)
         for action in ("stop", "rm"):
-            for target in (row["id"], row["id"].removeprefix("sbx-p-")[:12]):
+            for target in (self.sandbox(), self.sandbox()[6:18]):
                 with self.assertRaisesRegex(SystemExit, "verify"):
                     self.cli(action, target)
         self.assertEqual(self.calls("delete"), [])
@@ -3260,7 +3760,7 @@ class SessionTests(unittest.TestCase):
         message = "inspection failed\n\x1b[2Jhidden"
 
         def fail_inspection(args):
-            if args[0] == "inspect":
+            if args[0] == "list":
                 raise OSError(message)
 
         self.container.before = fail_inspection
@@ -3272,24 +3772,24 @@ class SessionTests(unittest.TestCase):
         self.terminal_inventory(status=1, NO_COLOR="1")
         self.assertEqual(self.errors.getvalue(), message + "\n")
 
-    def test_missing_runtime_is_red_on_terminal_but_keeps_the_unknown_pipe_record(self):
+    def test_missing_disk_is_red_on_terminal_but_keeps_the_unknown_pipe_record(self):
         self.assertEqual(self.cli("-w", self.workspace), 0)
-        name = self.calls("start")[0][1]
-        self.disk().unlink()
+        name = self.sandbox()
+        self.root().unlink()
         self.assertEqual(self.cli("ls"), 1)
         self.assertEqual(self.output.getvalue(),
                          f"{name} ubuntu host rw unknown unknown {json.dumps(str(self.workspace))}\n")
-        self.assertEqual(self.errors.getvalue(), f"sbx: missing sandbox {name}\n")
+        self.assertIn("disk", self.errors.getvalue())
         table = self.terminal_inventory(status=1)
         self.assert_color(table, "missing", "red")
         self.assertIn("?", table.plain.split())
         diagnostic = Text.from_ansi(self.errors.getvalue())
-        self.assertEqual(diagnostic.plain.splitlines(), [f"ERROR: missing sandbox {name}"])
+        self.assertIn("disk", diagnostic.plain)
         self.assert_color(diagnostic, "ERROR:", "red")
 
     def test_inconsistent_id_index_rejects_both_entry_and_management(self):
         self.assertEqual(self.cli("ubuntu", "-w", self.workspace), 0)
-        name = self.calls("start")[0][1]
+        name = self.sandbox()
         index = self.home / ".sbx/state" / (name + ".json")
         row = json.loads(index.read_text())
         row["token"] = "different"
@@ -3299,12 +3799,12 @@ class SessionTests(unittest.TestCase):
                      ("stop", name, "--force")):
             with self.subTest(args=args), self.assertRaises(SystemExit):
                 self.cli(*args)
-        self.assertEqual(len(self.calls("start", "delete")), 1)
+        self.assert_boots(1)
 
     def test_missing_or_corrupt_record_never_creates_a_second_disk(self):
         self.assertEqual(self.cli("ubuntu", "-w", self.workspace), 0)
         state = self.home / ".sbx/state"
-        record, = (p for p in state.glob("*.json") if self.disk().name[3:] in p.read_text())
+        record, = state.glob("project-*.json")
         original = json.loads(record.read_text())
         for value in ({}, {**original, "intent": {}}, {**original, "sessions": None}, None):
             if value is None:
@@ -3338,7 +3838,7 @@ class SessionTests(unittest.TestCase):
         with patch.dict(os.environ, NO_COLOR="1"), self.assertRaises(SystemExit) as failure:
             self.cli("-w", self.workspace, is_terminal=True)
         self.assertEqual(failure.exception.code, 137)
-        name = self.calls("start")[0][1]
+        name = self.sandbox()
         warning = f"WARNING: uncertain session; check sbx stop --recover {name}"
         self.assertEqual(self.errors.getvalue().splitlines().count(warning), 1)
         self.assertEqual(self.calls("stop", "delete"), [])
@@ -3369,7 +3869,7 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(termios.tcgetattr(terminal), settings)
         self.assertIn("uncertain", errors)
         self.assertEqual(self.cli("ls"), 0)
-        self.assert_inventory_row(self.calls("start")[0][1], "running", "unknown")
+        self.assert_inventory_row(self.sandbox(), "running", "unknown")
         table = self.terminal_inventory()
         self.assertEqual(table.plain.splitlines()[1].split()[3:5], ["running", "?"])
         self.assert_color(table, "running", "green")
@@ -3523,7 +4023,7 @@ class SessionTests(unittest.TestCase):
 
         self.container.before = check_default
         self.assertEqual(self.cli("-w", self.workspace), 0)
-        self.assertEqual(len(self.calls("create")), 1)
+        self.assertEqual(len(self.calls("provision")), 1)
 
     def test_shared_forward_relay_survives_requesting_terminal_until_last_exit(self):
         port = self.available_port()
@@ -3534,7 +4034,7 @@ class SessionTests(unittest.TestCase):
         self.wait_for_publication(port, True)
         second = self.process("ubuntu", "-w", self.workspace, WAIT="exec", NAME="second", STATUS="37")
         joining = self.wait_for(second, "second")
-        self.assertEqual(len(self.calls("create")), 1)
+        self.assertEqual(len(self.calls("provision")), 1)
         self.assertEqual(len(self.calls("start")), 1)
         original.unlink()
         self.finish(first, 7)
@@ -3557,7 +4057,7 @@ class SessionTests(unittest.TestCase):
         child = self.process("--forward", str(port), "-w", self.workspace, WAIT="guest")
         self.wait_for(child, "guest")
         self.wait_for_publication(port, True)
-        name = self.calls("start")[0][1]
+        name = self.sandbox()
         child.terminate()
         self.finish(child, 143)
         self.assertEqual(self.calls("stop", "delete"), [])
@@ -3573,7 +4073,7 @@ class SessionTests(unittest.TestCase):
         (self.home / "listening").write_text(str(port))
         first = self.process("-f", str(port), "-w", self.workspace, WAIT="guest")
         marker = self.wait_for(first, "guest")
-        name = self.calls("start")[0][1]
+        name = self.sandbox()
         self.wait_for_publication(port, True)
         with socket.create_connection(("127.0.0.1", port), timeout=2) as client, client.makefile("rb") as response:
             greeting = b"\xff" + str(port).encode()
@@ -3590,7 +4090,7 @@ class SessionTests(unittest.TestCase):
         marker.unlink()
         self.finish(first, 1)
         self.wait_for_publication(port, False)
-        self.assertEqual(self.calls("start"), [["start", name]] * 2)
+        self.assert_boots(2, retired=1)
         self.assertEqual(len((self.home / "watchers").read_text().splitlines()), 1)
         release.unlink()
         self.finish(second, 0)
@@ -3617,7 +4117,7 @@ class SessionTests(unittest.TestCase):
         a = self.wait_for(first, "first")
         b = self.wait_for(second, "second")
         self.assertEqual(len(self.calls("build", "create", "start")), 3)
-        name = self.calls("start")[0][1]
+        name = self.sandbox()
         self.assertEqual(self.cli("ls"), 0)
         self.assert_inventory_row(name, "running", 2)
         a.unlink()
@@ -3627,7 +4127,7 @@ class SessionTests(unittest.TestCase):
         self.assert_inventory_row(name, "running", 1)
         b.unlink()
         self.finish(second, 1)
-        self.assertEqual(self.calls("stop", "delete"), [["stop", name]])
+        self.assert_retired(1)
 
     def test_termination_while_waiting_for_gateway_stops_without_a_pending_session(self):
         (self.home / "hold-network").touch()
@@ -3637,7 +4137,8 @@ class SessionTests(unittest.TestCase):
         self.wait_for(child, "network-" + name)
         child.terminate()
         self.finish(child, 143)
-        self.assertEqual(self.calls("exec", "stop", "delete"), [["stop", name]])
+        self.assertFalse(self.calls("exec"))
+        self.assert_retired(1)
         self.assertEqual(list((self.home / ".sbx/state").glob("*.lease")), [])
 
     def test_workspace_replacement_while_awaiting_gateway_prevents_exec(self):
@@ -3653,16 +4154,17 @@ class SessionTests(unittest.TestCase):
         _, errors = child.communicate(timeout=5)
         self.assertNotEqual(child.returncode, 0, errors)
         self.assertIn("directory", errors)
-        self.assertEqual(self.calls("exec", "stop", "delete"), [["stop", name]])
+        self.assertFalse(self.calls("exec"))
+        self.assert_retired(1)
 
     def test_missing_network_binary_does_not_start_a_retained_vm(self):
         self.assertEqual(self.cli("-w", self.workspace), 0)
-        name = self.calls("start")[0][1]
+        name = self.sandbox()
         with patch("shutil.which", side_effect=lambda tool: None if tool == "sbx-network" else f"/fake/{tool}"):
             with self.assertRaisesRegex(SystemExit, "sbx-network"):
                 self.cli("-w", self.workspace)
             self.assertEqual(self.cli("stop", name), 0)
-        self.assertEqual(self.calls("start", "stop"), [["start", name], ["stop", name]])
+        self.assert_boots(1)
 
     def test_only_live_ready_gateway_admits_a_guest(self):
         for reply, should_exit in (
@@ -3677,11 +4179,12 @@ class SessionTests(unittest.TestCase):
                 self.assertNotEqual(child.returncode, 0, errors)
                 self.assertNotIn("Traceback", errors)
                 self.assertIn("network", errors)
-                self.assertEqual(self.calls("exec", "delete"), [])
+                self.assertFalse(self.calls("exec"))
+                self.assert_retired(len(self.calls("start")))
                 self.assertEqual(len(self.calls("start")), len(self.calls("stop")))
                 self.assertEqual(list((self.home / ".sbx/state").glob("*.lease")), [])
         self.assertEqual(self.cli("-w", self.workspace), 0)
-        self.assertEqual(len(self.calls("create")), 1)
+        self.assertEqual(len(self.calls("provision")), 1)
 
     def write_network_policy(self, policy):
         config = self.home / ".sbx/config.yaml"
@@ -3715,7 +4218,7 @@ class SessionTests(unittest.TestCase):
         for _ in range(2):
             self.assertEqual(self.cli("-w", self.workspace), 0)
             settings.rmdir()
-        self.assertEqual(len(self.calls("create")), 1)
+        self.assertEqual(len(self.calls("provision")), 1)
         self.assertEqual(len(self.calls("start")), 2)
 
     def test_workspace_settings_require_a_real_directory_even_without_config(self):
@@ -3814,7 +4317,7 @@ class SessionTests(unittest.TestCase):
                     guest = [call for call in self.calls("exec") if call[1] == "-it"][-1]
                     self.assertEqual(guest[-1], command)
                 if not mode:
-                    first, other, resumed = self.calls("start")
+                    first, other, resumed = self.sandbox_boots()
                     self.assertEqual(first, resumed)
                     self.assertNotEqual(first, other)
 
@@ -3834,15 +4337,15 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(self.cli("-e", "codex", "-w", self.workspace), 0)
         self.assert_share_flags(self.calls("create")[-1])
         project.write_text("ssh: {forward_agent: false}\nclaude: {}")
-        with self.assertRaisesRegex(SystemExit, "stale shares"):
-            self.cli("claude", "-w", self.workspace)
+        self.assertEqual(self.cli("claude", "-w", self.workspace), 0)
+        self.assert_share_flags(self.calls("create")[-1], directories=[".claude/skills/skip"])
         self.assertEqual(self.cli("-e", "claude", "-w", self.workspace), 0)
         self.assert_share_flags(self.calls("create")[-1], directories=[".claude/skills/skip"])
         project.write_text("ssh: {forward_agent: false}\nclaude: {rules: true}")
         with self.assertRaisesRegex(SystemExit, "claude.rules"):
             self.cli("-e", "claude", "-w", self.workspace)
 
-    def test_project_agent_forwarding_is_bound_to_the_disk(self):
+    def test_project_agent_forwarding_is_bound_to_each_run(self):
         path = self.listen_agent()
         self.share_settings("ssh: {known_hosts: false}")
         self.share_file(".ssh/known_hosts")
@@ -3851,11 +4354,11 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(self.cli("-w", self.workspace), 0)
         self.assertEqual(sockets, [path])
         create, = self.calls("create")
-        self.assertIn("--ssh", create)
-        self.assertNotIn("--volume", create)
+        self.assertTrue(create[1]["ssh"])
+        self.assertFalse(create[1]["mounts"])
         project.write_text("ssh: {}")
-        with self.assertRaisesRegex(SystemExit, "stale shares"):
-            self.cli("-w", self.workspace)
+        self.assertEqual(self.cli("-w", self.workspace), 0)
+        self.assertFalse(self.calls("create")[-1][1]["ssh"])
 
     def test_project_session_values_merge_before_import_and_refresh_on_join(self):
         self.build_session_probe('printf "%s:%s:%s:%s:" "$MODE" "$KEEP" "${EMPTY-unset}" "${IMPORT-unset}"\n'
@@ -3900,18 +4403,23 @@ class SessionTests(unittest.TestCase):
                     self.run_container.assert_not_called()
 
     def test_project_config_accepts_the_full_schema_without_saving_it_as_network_state(self):
-        self.container.on_guest = Mock(return_value=0)
         self.write_project_config(
             "default_image: ubuntu\ntrust_host_cas: true\nenv: [MODE=private-marker]\n"
             "git: {user: {name: Example, email: a@example.invalid}}\nssh: {forward_agent: false}\n"
             "claude: {settings: true, sessions: true, skills: [review]}\ncodex: {instructions: true}\n"
             "network: {rules: []}"
         )
+        def inspect_network(*args):
+            record, = (self.home / ".sbx/state").glob("project-*.json")
+            network = json.loads(record.read_text())["network"]
+            self.assertEqual(network["project"], {"rules": []})
+            self.assertIsNone(network["source"])
+            return 0
+
+        self.container.on_guest = inspect_network
         self.assertEqual(self.cli("-w", self.workspace), 0)
         record, = (self.home / ".sbx/state").glob("project-*.json")
-        network = json.loads(record.read_text())["network"]
-        self.assertEqual(network["project"], {"rules": []})
-        self.assertIsNone(network["source"])
+        self.assertNotIn("network", json.loads(record.read_text()))
         self.assert_session_values_private("private-marker", "a@example.invalid")
 
     def test_project_config_validates_each_file_before_overrides(self):
@@ -4047,7 +4555,7 @@ class SessionTests(unittest.TestCase):
                 "default": "deny", "rules": [{"allow": "10.1.2.3"}], "reverse": [8000, 9000],
             })
             self.assertIn(f"127.0.0.1:{port}", self.errors.getvalue())
-        self.assertEqual(len(self.calls("create")), 2)
+        self.assertEqual(len(self.calls("create")), 3)
         self.assertEqual(len(self.calls("start")), 3)
 
     def test_project_port_denial_on_stopped_disk_does_not_create_project_history(self):
@@ -4282,7 +4790,7 @@ class SessionTests(unittest.TestCase):
                 self.launch_with_answers(["y\n"], *mode, is_first_start=True)
             self.assertIn("9001", config.read_text())
             self.assertFalse(self.calls("network", "exec"))
-        self.assertEqual(len(self.calls("stop", "delete")), 2)
+        self.assertEqual(len(self.calls("stop", "delete")), 3)
 
     def test_project_race_new_request_during_join_cannot_bypass_mismatch_check(self):
         self.hold_guest()
@@ -4379,7 +4887,6 @@ class SessionTests(unittest.TestCase):
         peer = self.process("-w", self.workspace, "-r", "8080", WAIT="guest")
         self.wait_for(peer, "guest")
         self.write_project_config("network: {reverse: [9000]}")
-        name = self.calls("start")[0][1]
         self.assertEqual(self.launch_with_answers(["2\n"]), 0)
         preview = self.errors.getvalue()
         with self.assertRaisesRegex(SystemExit, "network.*terminal"):
@@ -4407,7 +4914,7 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(self.launch_with_answers(self.restart_answers("y\n", grant)), 0)
         grant.assert_called_once()
         self.assertEqual(self.calls("network")[-1][-1], {"default": "deny", "rules": [], "reverse": [9000]})
-        self.assertEqual(self.calls("start", "stop"), [["start", name], ["stop", name]] * 2)
+        self.assert_boots(2)
 
     def test_project_egress_changes_apply_only_on_confirmed_restart_with_fresh_grants(self):
         self.write_network_policy("{default: deny, reverse: [8000]}")
@@ -4440,7 +4947,7 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(self.calls("network")[-1][-1], {
             "default": "deny", "rules": [{"allow": "10.1.2.4"}], "reverse": [8000, 9000],
         })
-        self.assertEqual(len(self.calls("create")), 1)
+        self.assertEqual(len(self.calls("provision")), 1)
         self.assertEqual(len(self.calls("network")), 2)
 
     def test_project_restart_broken_grant_display_cannot_authorize_a_stop(self):
@@ -4554,7 +5061,7 @@ class SessionTests(unittest.TestCase):
 
     def test_network_change_confirmation_is_separate_visible_and_defaults_to_no(self):
         self.hold_guest()
-        name = self.calls("start")[0][1]
+        name = self.sandbox()
         project, = (self.home / ".sbx/state").glob("project-*.json")
         original = project.read_bytes()
 
@@ -4639,7 +5146,7 @@ class SessionTests(unittest.TestCase):
 
     def test_network_change_unsafe_stage_has_no_continue_or_restart_offer(self):
         self.hold_guest()
-        stage = self.calls("create")[0][-2]
+        stage = self.calls("create")[0][1]["generation"]["stage"]
         (self.home / ("tag-" + stage.replace("/", "-"))).unlink()
         with self.assertRaises(SystemExit):
             self.launch_with_answers(["2\n"], "-r", 8080)
@@ -4671,10 +5178,11 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(self.launch_with_answers(["1\n", "y\n"]), 37)
         self.assertIn("host.sbx:9000", self.errors.getvalue())
         self.assertNotIn(f"127.0.0.1:{port}", self.errors.getvalue())
-        self.assertEqual(self.calls("start", "stop", "delete"), [["start", name], ["stop", name]] * 2)
-        self.assertEqual(len(self.calls("create")), 1)
+        self.assert_boots(2)
+        self.assertEqual(len(self.calls("provision")), 1)
         policy = {"default": "deny", "rules": [{"allow": "10.1.2.4"}], "reverse": [9000]}
-        self.assertEqual(self.calls("network")[1:], [["network", "/fake/container", name, "--policy", policy]])
+        run = self.calls("start")[-1][1]
+        self.assertEqual(self.calls("network")[1:], [["network", "/fake/container", run, "--policy", policy]])
         self.assertEqual(len([call for call in self.calls("exec") if call[1] == "-it"]), 2)
         self.assert_no_leases()
 
@@ -4682,7 +5190,6 @@ class SessionTests(unittest.TestCase):
         self.write_network_policy("{invalid: true}")
         peer = self.process("-w", self.workspace, "--no-config", "-r", "8080", WAIT="guest")
         self.wait_for(peer, "guest")
-        name = self.calls("start")[0][1]
         port = self.available_port()
         (self.home / "listening").write_text(str(port))
 
@@ -4692,7 +5199,7 @@ class SessionTests(unittest.TestCase):
 
         self.container.before = verify_forward
         self.assertEqual(self.launch_with_answers(["1\n", "Y\n"], "--no-config", "-f", port), 0)
-        self.assertEqual(self.calls("network")[1:], [["network", "/fake/container", name]])
+        self.assertEqual(self.calls("network")[1:], [["network", "/fake/container", self.calls("start")[-1][1]]])
         self.assertIn(f"127.0.0.1:{port}", self.errors.getvalue())
         self.assertNotIn("host.sbx:8080", self.errors.getvalue())
         self.assert_no_leases()
@@ -4735,7 +5242,7 @@ class SessionTests(unittest.TestCase):
                 self.assertEqual(self.calls("exec"), before)
                 self.assertFalse(self.calls("stop", "delete"))
                 self.assertEqual(self.cli("ls"), 0)
-                self.assert_inventory_row(self.calls("start")[0][1], "running", 2)
+                self.assert_inventory_row(self.sandbox(), "running", 2)
 
     def test_network_change_unsafe_incomplete_run_does_not_offer_fallback(self):
         self.hold_guest()
@@ -4757,7 +5264,7 @@ class SessionTests(unittest.TestCase):
             record["checksum"] = sha256(json.dumps({project.stem: record}, sort_keys=True).encode()).hexdigest()
             project.write_text(json.dumps(record))
             with self.subTest(field=field):
-                with self.assertRaisesRegex(SystemExit, "network"):
+                with self.assertRaisesRegex(SystemExit, "invalid sandbox state" if field == "run_id" else "network"):
                     self.launch_with_answers(["2\n"], "-r", 8080)
                 self.assertNotIn("Continue", self.errors.getvalue())
         self.assert_no_network_action()
@@ -4802,9 +5309,9 @@ class SessionTests(unittest.TestCase):
             self.disk().write_text(json.dumps(row))
             return "y\n"
 
-        with self.assertRaisesRegex(SystemExit, "incompatible network"):
+        with self.assertRaisesRegex(SystemExit, "verify container"):
             self.launch_with_answers(["1\n", replace_network], "-r", 8080)
-        with self.assertRaisesRegex(SystemExit, "incompatible network"):
+        with self.assertRaisesRegex(SystemExit, "verify container"):
             self.launch_with_answers(["2\n"], "-r", 8080)
         self.assertNotIn("Continue", self.errors.getvalue())
         self.assert_no_network_action()
@@ -4838,7 +5345,7 @@ class SessionTests(unittest.TestCase):
 
     def test_network_change_race_rechecks_generation_after_proof(self):
         def remove_stage():
-            stage = self.calls("create")[0][-2]
+            stage = self.calls("create")[0][1]["generation"]["stage"]
             (self.home / ("tag-" + stage.replace("/", "-"))).unlink()
 
         self.assert_restart_aborts_during_proof(remove_stage)
@@ -4848,7 +5355,7 @@ class SessionTests(unittest.TestCase):
 
     def test_network_change_race_rechecks_ownership_after_external_checks(self):
         self.hold_guest()
-        name = self.calls("start")[0][1]
+        name = self.sandbox()
         index = self.home / ".sbx/state" / f"{name}.json"
 
         def break_ownership(args):
@@ -4884,7 +5391,7 @@ class SessionTests(unittest.TestCase):
         self.assertIn("Active sessions: 2", self.errors.getvalue())
         self.assertFalse(self.calls("stop", "delete"))
         self.assertEqual(self.cli("ls"), 0)
-        self.assert_inventory_row(self.calls("start")[0][1], "running", 2)
+        self.assert_inventory_row(self.sandbox(), "running", 2)
 
     def test_network_change_failure_stopping_does_not_start_or_join(self):
         self.hold_guest()
@@ -4892,19 +5399,20 @@ class SessionTests(unittest.TestCase):
         with self.assertRaises(SystemExit) as failure:
             self.launch_with_answers(["1\n", "yes\n"], "-r", 8080)
         self.assertEqual(failure.exception.code, 9)
-        name = self.calls("start")[0][1]
-        self.assertEqual(self.calls("start", "stop", "delete"), [["start", name], ["stop", name]])
+        name = self.sandbox()
+        run = self.calls("start")[0][1]
+        self.assertEqual(self.calls("start", "stop", "delete"), [["start", run], ["stop", run]])
         self.assertEqual(len([call for call in self.calls("exec") if call[1] == "-it"]), 1)
         self.assertEqual(self.cli("ls"), 0)
         self.assert_inventory_row(name, "unresolved-stop", "unknown")
 
     def test_network_change_failure_gateway_stops_without_fallback_or_guest(self):
         self.hold_guest()
-        name = self.calls("start")[0][1]
+        name = self.sandbox()
         with patch.dict(os.environ, NETWORK_REPLY="ERROR\n"), self.assertRaisesRegex(SystemExit, "network"):
             self.launch_with_answers(["1\n", "yes\n"], "-r", 8080)
         self.assertNotIn("private-marker", self.errors.getvalue())
-        self.assertEqual(self.calls("start", "stop", "delete"), [["start", name], ["stop", name]] * 2)
+        self.assert_boots(2)
         self.assertEqual(len(self.calls("network")), 2)
         self.assertEqual(len([call for call in self.calls("exec") if call[1] == "-it"]), 1)
         self.assert_no_leases()
@@ -4913,7 +5421,7 @@ class SessionTests(unittest.TestCase):
 
     def test_network_change_failure_start_reports_unconfirmed_outcome_without_retrying(self):
         self.hold_guest()
-        name = self.calls("start")[0][1]
+        name = self.sandbox()
 
         def fail_start(args):
             if args[0] == "start":
@@ -4924,7 +5432,7 @@ class SessionTests(unittest.TestCase):
             self.launch_with_answers(["1\n", "yes\n"], "-r", 8080)
         self.assertEqual(failure.exception.code, 9)
         self.assertIn("sbx ls", self.errors.getvalue())
-        self.assertEqual(self.calls("start", "stop", "delete"), [["start", name], ["stop", name], ["start", name]])
+        self.assert_boots(2, retired=1)
         self.assertEqual(len(self.calls("network")), 1)
         self.assertEqual(len([call for call in self.calls("exec") if call[1] == "-it"]), 1)
         self.assertEqual(self.cli("ls"), 0)
@@ -4932,7 +5440,6 @@ class SessionTests(unittest.TestCase):
 
     def assert_restart_aborts_after_stop(self, change, message):
         self.hold_guest()
-        name = self.calls("start")[0][1]
 
         def change_during_stop(args):
             if args[0] == "stop":
@@ -4943,13 +5450,13 @@ class SessionTests(unittest.TestCase):
             self.launch_with_answers(["1\n", "yes\n"], "-r", 8080)
         diagnostic = self.errors.getvalue() if failure.exception.code == 2 else str(failure.exception)
         self.assertIn(message, diagnostic)
-        self.assertEqual(self.calls("start", "stop", "delete"), [["start", name], ["stop", name]])
+        self.assert_retired(1)
         self.assert_no_leases()
 
     def test_network_change_race_during_stop_does_not_start_with_stale_consent(self):
         self.assert_restart_aborts_after_stop(lambda: self.write_network_policy("{default: deny}"), "settings changed")
         self.assertEqual(self.cli("ls"), 0)
-        self.assert_inventory_row(self.calls("start")[0][1], "stopped", 0)
+        self.assert_inventory_row(self.sandbox(), "stopped", 0)
 
     def test_network_change_race_trust_loss_during_stop_keeps_the_disk_idle(self):
         self.assert_restart_aborts_after_stop(self.enable_roots().unlink, "stale trust")
@@ -4964,12 +5471,10 @@ class SessionTests(unittest.TestCase):
     def test_network_snapshot_is_required_only_while_running(self):
         first = self.process("-w", self.workspace, WAIT="exec")
         marker = self.wait_for(first, "exec")
-        name = self.calls("start")[0][1]
         project, = (self.home / ".sbx/state").glob("project-*.json")
         record = json.loads(project.read_text())
         del record["checksum"]
         del record["network"]
-        record["network_policy"] = None
         record["checksum"] = sha256(json.dumps({project.stem: record}, sort_keys=True).encode()).hexdigest()
         project.write_text(json.dumps(record))
         with self.assertRaisesRegex(SystemExit, "network"):
@@ -4978,14 +5483,13 @@ class SessionTests(unittest.TestCase):
         marker.unlink()
         self.finish(first, 0)
         self.assertEqual(self.cli("-r", 8192, "-w", self.workspace), 0)
-        self.assertEqual(self.calls("start"), [["start", name]] * 2)
+        self.assert_boots(2)
         self.assertEqual(self.calls("network")[-1][-1]["reverse"], [8192])
 
     def test_network_snapshot_inherits_running_ports_but_recomputes_for_a_new_start(self):
         config = self.write_network_policy("{reverse: [8000]}")
         first = self.process("-r", "8080", "-w", self.workspace, WAIT="exec")
         marker = self.wait_for(first, "exec")
-        name = self.calls("start")[0][1]
         try:
             self.assertEqual(self.cli("-w", self.workspace), 0)
             self.assertEqual(self.cli("-w", self.workspace, "-r", 8080), 0)
@@ -5003,8 +5507,8 @@ class SessionTests(unittest.TestCase):
             self.finish(first, 0)
         config.unlink()
         self.assertEqual(self.cli("-w", self.workspace), 0)
-        self.assertEqual(self.calls("network")[-1], ["network", "/fake/container", name])
-        self.assertEqual(len(self.calls("create")), 1)
+        self.assertEqual(self.calls("network")[-1], ["network", "/fake/container", self.calls("start")[-1][1]])
+        self.assertEqual(len(self.calls("provision")), 1)
 
     def test_gateway_policy_ephemeral_sends_only_the_captured_ordered_rules(self):
         config = self.write_network_policy("""
@@ -5067,7 +5571,7 @@ class SessionTests(unittest.TestCase):
         config = self.write_network_policy("{rules: [{deny: 10.1.2.3}]}")
         first = self.process("-w", self.workspace, WAIT="exec")
         marker = self.wait_for(first, "exec")
-        name = self.calls("start")[0][1]
+        name = self.sandbox()
         try:
             config.write_text("network: {rules: [{deny: '10.1.2.3'}], default: allow}")
             self.assertEqual(self.cli("-w", self.workspace), 0)
@@ -5085,16 +5589,18 @@ class SessionTests(unittest.TestCase):
             marker.unlink()
             self.finish(first, 0)
         self.assertEqual(self.cli("-w", self.workspace), 0)
-        self.assertEqual(self.calls("network")[-1], ["network", "/fake/container", name])
+        self.assertEqual(self.calls("network")[-1], ["network", "/fake/container", self.calls("start")[-1][1]])
         self.write_network_policy("{default: deny}")
         self.assertEqual(self.cli("-w", self.workspace), 0)
-        expected = ["network", "/fake/container", name, "--policy", {"default": "deny", "rules": []}]
+        run = self.calls("start")[-1][1]
+        expected = ["network", "/fake/container", run, "--policy", {"default": "deny", "rules": []}]
         self.assertEqual(self.calls("network")[-1], expected)
-        self.assertEqual(len(self.calls("create")), 1)
+        self.assertEqual(len(self.calls("provision")), 1)
         config.unlink()
         self.assertEqual(self.cli("stop", name), 0)
         self.confirm("rm", name)
-        self.assertEqual(self.calls("delete"), [["delete", name]])
+        self.assertFalse(self.root().exists())
+        self.assert_retired(3)
 
     def test_gateway_policy_failure_never_retries_unfiltered_or_prints_helper_errors(self):
         self.write_network_policy("{default: deny}")
@@ -5108,7 +5614,7 @@ class SessionTests(unittest.TestCase):
         expected = ["--policy", {"default": "deny", "rules": []}]
         self.assertEqual([call[3:] for call in self.calls("network")], [expected, expected])
         self.assertEqual(len(self.calls("stop")), 1)
-        self.assertEqual(len(self.calls("delete")), 1)
+        self.assertEqual(len(self.calls("delete")), 2)
 
     def test_gateway_policy_cannot_be_added_by_joining_an_unfiltered_peer(self):
         first = self.process("-w", self.workspace, WAIT="exec")
@@ -5135,11 +5641,11 @@ class SessionTests(unittest.TestCase):
                 with self.assertRaisesRegex(SystemExit, "network"):
                     self.cli("-w", self.workspace)
                 with self.assertRaisesRegex(SystemExit, "network"):
-                    self.cli("stop", name, "--force")
+                    self.cli("stop", self.sandbox(), "--force")
                 self.assertEqual(self.calls("start"), [["start", name]])
             lease.unlink()
         self.assertEqual(self.cli("-w", self.workspace), 0)
-        self.assertEqual(self.calls("start"), [["start", name]] * 2)
+        self.assert_boots(2)
 
     def test_one_ready_gateway_survives_first_terminal_until_last_stop(self):
         first = self.process("-w", self.workspace, WAIT="exec", NAME="first")
@@ -5156,7 +5662,10 @@ class SessionTests(unittest.TestCase):
         b.unlink()
         self.finish(second, 0)
         self.assertEqual(self.cli("-w", self.workspace), 0)
-        self.assertEqual(self.calls("network", "stop"), [gateway, ["stop", name]] * 2)
+        next_run = self.calls("start")[1][1]
+        self.assertNotEqual(next_run, name)
+        self.assertEqual(self.calls("network", "stop"), [gateway, ["stop", name],
+                                                        ["network", "/fake/container", next_run], ["stop", next_run]])
 
     def disconnect_gateway(self, name):
         gateway = self.home / ("network-" + name)
@@ -5192,16 +5701,16 @@ class SessionTests(unittest.TestCase):
             self.assertEqual(self.calls("start", "network", "exec", "stop", "delete"), before)
         marker.unlink()
         self.finish(first, 0)
-        self.assertEqual(self.calls("stop"), [["stop", name]])
+        self.assertEqual(self.calls("stop"), [["stop", self.calls("start")[0][1]]])
 
     def test_terminal_cleanup_warning_preserves_guest_failure(self):
         self.container.status = 37
         self.container.failed_stop_state = "running"
         with patch.dict(os.environ, NO_COLOR="1"):
             self.assertEqual(self.cli("-w", self.workspace, is_terminal=True), 37)
-        name = self.calls("start")[0][1]
+        name = self.sandbox()
         self.assertEqual(self.errors.getvalue().splitlines().count(f"WARNING: cleanup failed for {name}: 9"), 1)
-        self.assertEqual(self.calls("stop"), [["stop", name]])
+        self.assertEqual(self.calls("stop"), [["stop", self.calls("start")[0][1]]])
 
     def test_stop_failure_reports_cleanup_and_preserves_guest_failure(self):
         for code, state in ((37, "running"), (0, "running"), (37, "stopped"), (0, "stopped")):
@@ -5213,7 +5722,7 @@ class SessionTests(unittest.TestCase):
                 result = self.cli("ubuntu", "-w", directory)
                 self.assertEqual(result, code or 9)
                 self.assertIn("cleanup", self.errors.getvalue())
-                name = self.calls("start")[-1][1]
+                name = self.sandbox(-1)
                 self.assertEqual(self.cli("ls"), 0)
                 self.assert_inventory_row(name, "unresolved-stop", "unknown", workspace=directory)
                 with self.assertRaisesRegex(SystemExit, "stop"):
@@ -5221,11 +5730,18 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(len(self.calls("stop")), 4)
 
     def create_idle_vm(self):
-        self.assertEqual(self.cli("ubuntu", "-w", self.workspace), 0)
-        row = json.loads(self.disk().read_text())
-        row["status"]["state"] = "running"
-        self.disk().write_text(json.dumps(row))
-        return row["id"]
+        with patch.object(self.container, "transport", 1), self.assertRaises(SystemExit):
+            self.cli("ubuntu", "-w", self.workspace)
+        key, _ = persistent.project_identity("ubuntu", self.workspace, True)
+        with persistent.state_lock(key) as state:
+            record = persistent.read_project(state, key)
+            nonce, = record["sessions"]
+            self.disconnect_gateway(record["run_id"])
+            persistent.release_gateway(state, record["run_id"])
+            os.unlink(nonce + ".lease", dir_fd=state)
+            record["sessions"].clear()
+            persistent.save_project(state, key, record)
+            return record["instance"]["id"]
 
     def hold_guest(self, marker="guest", **env):
         child = self.process("-w", self.workspace, WAIT="guest", NAME=marker, **env)
@@ -5233,7 +5749,7 @@ class SessionTests(unittest.TestCase):
 
     def test_stop_active_suggests_force_only_for_known_live_sessions(self):
         first, _ = self.hold_guest()
-        name = self.calls("start")[0][1]
+        name = self.sandbox()
         with self.assertRaisesRegex(SystemExit, f"sbx stop {name} --force"):
             self.cli("stop", name)
         first.kill()
@@ -5245,10 +5761,10 @@ class SessionTests(unittest.TestCase):
 
     def test_force_stop_on_stopped_disk_is_a_no_op_in_either_flag_position(self):
         self.assertEqual(self.cli("-w", self.workspace), 0)
-        name = self.calls("start")[0][1]
+        name = self.sandbox()
         self.assertEqual(self.cli("stop", "--force", name), 0)
         self.assertEqual(self.cli("stop", name[6:18], "--force"), 0)
-        self.assertEqual(self.calls("stop", "delete"), [["stop", name]])
+        self.assert_retired(1)
 
     def force_stop(self, target, answer, *, input_tty=True, error_tty=True):
         terminal = io.StringIO()
@@ -5266,7 +5782,7 @@ class SessionTests(unittest.TestCase):
         for answer in ("", "yes\n", short + "\n", name + " \n", name):
             with self.subTest(answer=answer), self.assertRaisesRegex(SystemExit, "cancelled"):
                 self.force_stop(short, answer)
-        self.assertEqual(self.calls("stop", "delete"), [["stop", name]])
+        self.assertFalse(self.calls("stop", "delete"))
 
         def confirm():
             preview = Text.from_ansi(self.errors.getvalue()).plain
@@ -5278,13 +5794,13 @@ class SessionTests(unittest.TestCase):
         answer = Mock(side_effect=confirm)
         self.assertEqual(self.force_stop(short, answer), 0)
         answer.assert_called_once()
-        self.assertEqual(self.calls("stop", "delete"), [["stop", name]] * 2)
+        self.assert_retired(1)
 
     def test_force_stop_sessions_requires_delivery_of_every_exec_before_stopping(self):
         self.hold_guest("first")
         second = self.process("-w", self.workspace, WAIT="exec", NAME="second")
         self.wait_for(second, "second")
-        name = self.calls("start")[0][1]
+        name = self.sandbox()
         pending = self.home / self.calls("exec")[-1][-2]
         with self.assertRaisesRegex(SystemExit, "unresolved exec"):
             self.force_stop(name, name + "\n")
@@ -5302,26 +5818,26 @@ class SessionTests(unittest.TestCase):
 
         self.container.before = contend
         self.assertEqual(self.force_stop(name, name + "\n"), 0)
-        self.assertEqual(self.calls("stop", "delete"), [["stop", name]])
+        self.assert_retired(1)
         self.assert_no_leases()
         self.assertEqual(self.cli("ls"), 0)
         self.assert_inventory_row(name, "stopped", 0)
         self.assertEqual(self.cli("-w", self.workspace), 0)
-        self.assertEqual(self.calls("start"), [["start", name]] * 2)
+        self.assert_boots(2)
 
     def test_force_stop_rejects_sessions_on_a_stopped_vm(self):
         self.hold_guest()
         row = json.loads(self.disk().read_text())
         row["status"]["state"] = "stopped"
         self.disk().write_text(json.dumps(row))
-        name = row["id"]
+        name = self.sandbox()
         with self.assertRaisesRegex(SystemExit, "sessions"):
             self.force_stop(name, name + "\n")
         self.assertFalse(self.calls("stop", "delete"))
 
     def test_force_stop_failure_keeps_unresolved_intent_and_peer_lease(self):
         self.hold_guest()
-        name = self.calls("start")[0][1]
+        name = self.sandbox()
         nonce = self.assert_single_guest()[-2]
         self.container.failed_stop_state = "stopped"
         with self.assertRaises(SystemExit) as error:
@@ -5338,7 +5854,7 @@ class SessionTests(unittest.TestCase):
 
     def test_force_stop_requires_gateway_release_before_confirming_success(self):
         name = self.create_idle_vm()
-        lease = self.home / ".sbx/state" / f"network-{name}.lease"
+        lease = self.home / ".sbx/state" / f"network-{self.calls('start')[-1][1]}.lease"
         with lease.open("x") as gateway, patch("sbx.session.persistent.time") as clock:
             lease.chmod(0o600)
             fcntl.flock(gateway, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -5367,7 +5883,7 @@ class SessionTests(unittest.TestCase):
 
     def test_force_stop_rechecks_leases_after_waiting_for_exec_delivery(self):
         first, _ = self.hold_guest()
-        name = self.calls("start")[0][1]
+        name = self.sandbox()
 
         def lose_launcher(args):
             if args[0] == "exec" and args[-2] == "start":
@@ -5383,7 +5899,7 @@ class SessionTests(unittest.TestCase):
 
     def test_force_stop_rechecks_ownership_after_waiting_for_exec_delivery(self):
         self.hold_guest()
-        name = self.calls("start")[0][1]
+        name = self.sandbox()
 
         def replace(args):
             if args[0] == "exec" and args[-2] == "start":
@@ -5398,7 +5914,7 @@ class SessionTests(unittest.TestCase):
 
     def test_force_stop_rechecks_ownership_index_after_waiting_for_exec_delivery(self):
         self.hold_guest()
-        name = self.calls("start")[0][1]
+        name = self.sandbox()
         index = self.home / ".sbx/state" / f"{name}.json"
 
         def replace_index(args):
@@ -5413,7 +5929,7 @@ class SessionTests(unittest.TestCase):
     def test_force_stop_rejects_replaced_peer_even_with_same_count(self):
         first, release = self.hold_guest("first")
         self.hold_guest("remaining")
-        name = self.calls("start")[0][1]
+        name = self.sandbox()
 
         def replace_peer():
             release.unlink()
@@ -5436,7 +5952,7 @@ class SessionTests(unittest.TestCase):
 
     def assert_retired_guest(self, *, transport, status):
         first, release = self.hold_guest("first", TRANSPORT=transport)
-        name = self.calls("start")[0][1]
+        name = self.sandbox()
         self.assertEqual(self.force_stop(name, name + "\n"), 0)
         replacement, end = self.hold_guest("replacement")
         before = self.calls("stop", "delete", "exec")
@@ -5460,7 +5976,8 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(self.force_stop(name, name + "\n"), 0)
         self.hold_guest("new")
         before = self.calls("exec", "stop", "delete")
-        persistent.finish(Path("/fake/container"), project.stem, original["instance"], nonce, has_receipt=True)
+        persistent.finish(Path("/fake/container"), project.stem, original["instance"], original["run_id"], nonce,
+                          has_receipt=True)
         self.assertEqual(self.calls("exec", "stop", "delete"), before)
         self.assertEqual(self.cli("ls"), 0)
         self.assert_inventory_row(name, "running", 1)
@@ -5475,7 +5992,7 @@ class SessionTests(unittest.TestCase):
                 self.cli("stop", target)
         self.assertEqual(self.cli("stop", name), 0)
         self.assertEqual(self.cli("stop", name), 0)
-        self.assertEqual(self.calls("stop", "delete"), [["stop", name]] * 2)
+        self.assert_retired(1)
 
     def test_management_id_syntax_is_exact_before_runtime_setup(self):
         short = "012345abcdef"
@@ -5502,7 +6019,8 @@ class SessionTests(unittest.TestCase):
             (state / filename).touch()
         before = self.calls("stop", "delete")
         self.assertEqual(self.cli("stop", name.removeprefix("sbx-p-")[:12]), 0)
-        self.assertEqual(self.calls("stop", "delete"), [*before, ["stop", name]])
+        run = self.calls("start")[0][1]
+        self.assertEqual(self.calls("stop", "delete"), [*before, ["stop", run], ["delete", run]])
 
     def confirm(self, *args, answer=None, rejection=None, full_id=None, **env):
         master, terminal = os.openpty()
@@ -5525,7 +6043,7 @@ class SessionTests(unittest.TestCase):
         workspace = self.workspace.rename(self.home / "한 글 [red]x\n\x1b[2J-end")
         self.enable_roots()
         self.finish(self.process("-w", workspace, TRANSPORT="1"), 1)
-        name = self.calls("start")[0][1]
+        name = self.sandbox()
         for args, state, consequences in (
             (("stop", "--recover"), "running", ("kill", "unseen jobs")),
             (("rm",), "stopped", ("guest disk", "not", "workspace")),
@@ -5556,11 +6074,11 @@ class SessionTests(unittest.TestCase):
                 self.assertIn("cancelled", result)
             if state == "running":
                 self.confirm(*args, name)
-        self.assertEqual(self.calls("delete"), [])
+        self.assertTrue(self.root().exists())
 
     def test_terminal_confirmation_highlights_only_the_warning_label(self):
         self.assertEqual(self.cli("-w", self.workspace), 0)
-        name = self.calls("start")[0][1]
+        name = self.sandbox()
         with (
             patch.dict(os.environ, {"HOME": str(self.home), "TERM": "xterm"}, clear=True),
             patch("sys.stdin", io.StringIO("no\n")) as answer, patch.object(answer, "isatty", return_value=True),
@@ -5572,11 +6090,11 @@ class SessionTests(unittest.TestCase):
         self.assert_color(preview, "WARNING:", "yellow")
         self.assertTrue(preview.get_style_at_offset(Console(), preview.plain.index("WARNING:")).bold)
         self.assertIsNone(preview.get_style_at_offset(Console(), preview.plain.index("guest disk")).color)
-        self.assertEqual(self.calls("delete"), [])
+        self.assertTrue(self.root().exists())
 
     def test_failed_preview_does_not_consume_consent_or_remove_the_disk(self):
         self.assertEqual(self.cli("ubuntu", "-w", self.workspace), 0)
-        name = self.calls("start")[0][1]
+        name = self.sandbox()
         for failure in (BrokenPipeError("disconnected"), None):
             answer = io.StringIO(name + "\n")
             errors = io.StringIO()
@@ -5602,11 +6120,11 @@ class SessionTests(unittest.TestCase):
                     sbx.main()
                 self.assertTrue(has_preview_failed)
                 self.assertEqual(answer.tell(), 0)
-                self.assertEqual(self.calls("delete"), [])
+                self.assertTrue(self.root().exists())
 
     def test_incomplete_confirmation_does_not_read_consent(self):
         self.assertEqual(self.cli("-w", self.workspace), 0)
-        name = self.calls("start")[0][1]
+        name = self.sandbox()
         for terminal in (True, False):
             for part in ("guest disk", "Type "):
                 answer = io.StringIO(name + "\n")
@@ -5619,11 +6137,11 @@ class SessionTests(unittest.TestCase):
                 ):
                     sbx.main()
                 self.assertEqual(answer.tell(), 0)
-                self.assertEqual(self.calls("delete"), [])
+                self.assertTrue(self.root().exists())
 
     def test_short_id_recovery_and_removal_require_full_confirmation(self):
         self.finish(self.process("-w", self.workspace, TRANSPORT="1"), 1)
-        name = self.calls("start")[0][1]
+        name = self.sandbox()
         short = name.removeprefix("sbx-p-")[:12]
         for args, warning in (
             (("stop", "--recover"), "Stopping may kill unobserved jobs."),
@@ -5634,17 +6152,17 @@ class SessionTests(unittest.TestCase):
             self.assertEqual(stderr, f"{warning} Type {name} to confirm: sbx: cancelled\n")
             self.assertEqual(self.calls("exec", "stop", "delete"), before)
             self.confirm(*args, short, full_id=name)
-        self.assertEqual([args[1] for args in self.calls("exec") if args[-2] == "start"], [name])
-        self.assertEqual(self.calls("stop", "delete"), [["stop", name], ["delete", name]])
+        self.assertEqual([args[1] for args in self.calls("exec") if args[-2] == "start"], [self.calls("start")[0][1]])
+        self.assert_retired(1)
         with self.assertRaisesRegex(SystemExit, "stale"):
             self.cli("stop", short)
 
     def test_short_id_cannot_alias_a_replacement_disk(self):
         self.assertEqual(self.cli("-w", self.workspace), 0)
-        previous = self.calls("start")[0][1]
+        previous = self.sandbox()
         self.confirm("rm", previous)
         self.assertEqual(self.cli("-w", self.workspace), 0)
-        name = self.calls("start")[-1][1]
+        name = self.sandbox(-1)
         short = name.removeprefix("sbx-p-")[:12]
         # Put the retired disk's reservation under a deliberately colliding ID.
         state = self.home / ".sbx/state"
@@ -5665,7 +6183,7 @@ class SessionTests(unittest.TestCase):
             self.cli("stop", retired)
         self.assertEqual(self.calls("inspect", "stop", "delete"), before)
         self.confirm("rm", name)
-        self.assertEqual(self.calls("delete"), [["delete", previous], ["delete", name]])
+        self.assertFalse(self.root(-1).exists())
 
     def test_short_id_stop_cannot_race_a_new_reservation(self):
         name = self.create_idle_vm()
@@ -5679,11 +6197,11 @@ class SessionTests(unittest.TestCase):
         self.container.before = compete
         with self.assertRaisesRegex(SystemExit, "ambiguous"):
             self.cli("stop", short)
-        self.assertEqual(self.calls("stop", "delete"), [["stop", name]])
+        self.assertFalse(self.calls("stop", "delete"))
 
     def test_short_id_rechecks_reservations_after_confirmation(self):
         self.assertEqual(self.cli("-w", self.workspace), 0)
-        name = self.calls("start")[0][1]
+        name = self.sandbox()
         short = name.removeprefix("sbx-p-")[:12]
         master, terminal = os.openpty()
         self.addCleanup(os.close, master)
@@ -5701,35 +6219,36 @@ class SessionTests(unittest.TestCase):
         _, stderr = child.communicate(timeout=5)
         self.assertEqual(child.returncode, 1, stderr)
         self.assertIn("ambiguous", stderr)
-        self.assertEqual(self.calls("delete"), [])
+        self.assertTrue(self.root().exists())
 
     def test_rm_requires_tty_and_exact_confirmation_never_follows_replacement(self):
         file = self.workspace / "keep"
         file.write_text("unchanged")
         self.assertEqual(self.cli("ubuntu", "-w", self.workspace), 0)
-        name = self.calls("start")[0][1]
+        name = self.sandbox()
         moved = self.workspace.rename(self.home / "moved")
         with patch("sys.stdin", io.StringIO(name + "\n")), self.assertRaisesRegex(SystemExit, "terminal"):
             self.cli("rm", name)
         for answer in ("yes", name[:-1], name + " "):
             self.confirm("rm", name, answer=answer, rejection="cancelled")
-            self.assertEqual(self.calls("delete"), [])
+            self.assertTrue(self.root().exists())
         self.confirm("rm", name)
         self.assertEqual(self.cli("ls"), 0)
         self.assertEqual(self.output.getvalue().splitlines(), [])
         moved.rename(self.workspace)
         self.assertEqual(file.read_text(), "unchanged")
         self.assertEqual(self.cli("ubuntu", "-w", self.workspace), 0)
-        self.assertNotEqual(name, self.calls("start")[-1][1])
+        self.assertNotEqual(name, self.sandbox(-1))
         with self.assertRaisesRegex(SystemExit, "stale"):
             self.cli("rm", name)
-        self.assertEqual(self.calls("delete"), [["delete", name]])
+        self.assertFalse(self.root().exists())
+        self.assertTrue(self.root(-1).exists())
 
     def test_recovery_requires_no_live_peer_confirmed_exec_start_and_explicit_consent(self):
         first = self.process("ubuntu", "-w", self.workspace, WAIT="exec", NAME="pending")
         self.wait_for(first, "pending")
         self.finish(self.process("ubuntu", "-w", self.workspace, TRANSPORT="1"), 1)
-        name = self.calls("start")[0][1]
+        name = self.sandbox()
         for args in (("stop",), ("stop", "--recover"), ("stop", "--force"), ("rm",)):
             for target in (name, name.removeprefix("sbx-p-")[:12]):
                 with self.subTest(args=args, target=target), self.assertRaisesRegex(SystemExit, "active"):
@@ -5755,14 +6274,14 @@ class SessionTests(unittest.TestCase):
         self.confirm("stop", "--recover", name, answer=name[:-1], rejection="cancelled")
         self.assertEqual(self.calls("stop", "delete"), [])
         self.confirm("stop", "--recover", name)
-        self.assertEqual(self.calls("stop", "delete"), [["stop", name]])
+        self.assert_retired(1)
         self.assertEqual(self.cli("ubuntu", "-w", self.workspace), 0)
-        self.assertEqual(self.calls("start"), [["start", name]] * 2)
+        self.assert_boots(2)
 
     def test_arrival_during_last_stop_waits_then_restarts_same_disk(self):
         leaving = self.process("ubuntu", "-w", self.workspace, WAIT="exec stop")
         running = self.wait_for(leaving, "exec")
-        name = self.calls("start")[0][1]
+        name = self.sandbox()
         state = self.home / ".sbx/state"
         key = json.loads((state / f"{name}.json").read_text())["key"]
         lock = state / f"{key}.lock"
@@ -5779,36 +6298,29 @@ class SessionTests(unittest.TestCase):
             self.finish(joining, 0)
             self.assertTrue(os.path.samefile(competitor.fileno(), lock))
             fcntl.flock(competitor, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        self.assertEqual(self.calls("start", "stop"), [["start", name], ["stop", name]] * 2)
+        self.assert_boots(2)
 
-    def test_late_mutation_after_owner_death_never_unblocks_on_status_alone(self):
-        master, terminal = os.openpty()
-        self.addCleanup(os.close, master)
-        self.addCleanup(os.close, terminal)
+    def test_late_mutation_after_owner_death_never_implicitly_unblocks_reuse(self):
         for action in ("create", "start", "stop", "delete"):
             with self.subTest(action=action):
                 directory = self.home / ("project-" + action)
                 directory.mkdir()
-                if action == "delete":
-                    self.assertEqual(self.cli("ubuntu", "-w", directory), 0)
-                    name = self.calls("start")[-1][1]
-                    child = self.process("rm", name, stdin=terminal, WAIT=action, NAME=action)
-                    os.write(master, (name + "\n").encode())
-                else:
-                    child = self.process("ubuntu", "-w", directory, WAIT=action, NAME=action)
+                child = self.process("ubuntu", "-w", directory, WAIT=action, NAME=action)
                 self.wait_for(child, action)
                 child.kill()
                 self.finish(child, -9)
                 request = self.calls(action)[-1]
-                name = request[request.index("--name") + 1] if action == "create" else request[-1]
+                name = self.sandbox(-1)
                 for phase in ("pending", "arrived"):
                     if phase == "arrived":
-                        self.container(["/fake/container", *request], cwd=directory)
+                        if action == "create":
+                            self.container(["/fake/sbx-runtime", "create"], input=json.dumps(request[1]).encode())
+                        else:
+                            self.container(["/fake/container", *request], cwd=directory)
                     before = self.calls("create", "start", "exec", "stop", "delete")
                     self.assertEqual(self.cli("ls"), 0)
                     self.assert_inventory_row(name, f"unresolved-{action}", "unknown", workspace=directory)
-                    for args in (("ubuntu", "-w", directory), ("stop", name), ("stop", "--recover", name), ("rm", name),
-                                 ("stop", name, "--force")):
+                    for args in (("ubuntu", "-w", directory), ("stop", name), ("rm", name), ("stop", name, "--force")):
                         with self.assertRaisesRegex(SystemExit, action):
                             self.cli(*args)
                     self.assertEqual(self.calls("create", "start", "exec", "stop", "delete"), before)
@@ -5822,7 +6334,8 @@ class SessionTests(unittest.TestCase):
         self.container.before = replace
         with self.assertRaises(SystemExit):
             self.cli("ubuntu", "-w", self.workspace)
-        self.assertEqual(self.calls("exec", "delete"), [])
+        self.assertFalse(self.calls("exec"))
+        self.assert_retired(1)
         self.assertEqual(len(self.calls("stop")), 1)
 
     def test_client_spawn_failure_is_not_a_pending_guest(self):
@@ -5836,7 +6349,7 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(len(self.calls("stop")), 1)
         self.container.before = lambda args: None
         self.assertEqual(self.cli("ubuntu", "-w", self.workspace), 0)
-        self.assertEqual(len(self.calls("create")), 1)
+        self.assertEqual(len(self.calls("provision")), 1)
         self.assertEqual(list((self.home / ".sbx/state").glob("*.lease")), [])
 
     def test_receipt_for_another_session_is_not_an_exit(self):

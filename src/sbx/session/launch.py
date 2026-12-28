@@ -99,8 +99,8 @@ def launch(
 
     share_request = capture_share_request(host, project, identity)
 
-    def checked_shares(generation: dict) -> Shares:
-        shares = require_shares(defaults, generation, workspace, use_config=use_config)
+    def checked_shares(generation: dict, prepare_history: bool = True) -> Shares:
+        shares = require_shares(defaults, generation, workspace, use_config=use_config, prepare_history=prepare_history)
         if shares.additional != share_request.selected:
             raise SystemExit("sbx: host shares changed during launch; review the changes and retry")
         if not share_request.authorized:

@@ -24,11 +24,13 @@ Starting from `sbx ubuntu -w ~/Projects/example`, here's how each change affects
 | Add `--no-config` | `sbx` selects a separate disk even when the config file is empty, and skips configured network restrictions. |
 | Add `-e` or `--ephemeral` | Each launch starts a fresh VM that `sbx` tries to remove on exit, leaving the persistent disk untouched. |
 
-Matching a disk record isn't enough to reuse it. Before joining or restarting a VM, `sbx` verifies the workspace directory's device and inode, VM ownership labels, [image generation](image-generations.md), host mounts, and network compatibility against its records. [Changed settings](../reference/setting-lifetimes.md) can block a join or restart. Before opening each session, `sbx` also checks that `/workspace/.sbx` is mounted read-only in the guest. You can still [manage incompatible disks by ID](../how-tos/manage-disks.md#reopen-a-retained-disk), including disks created without this protection.
+`sbx` keeps a private root filesystem separate from Apple Container. It provisions the disk once from the verified [image generation](image-generations.md). Each boot creates a new VM with the same root. A normal stop removes that VM and verifies release of the disk. Only confirmed `sbx rm ID` deletes the detached disk.
+
+Before joining or starting a VM, `sbx` checks the workspace directory’s device and inode, the recorded disk, ownership labels, image, mounts, and network settings. It verifies that `/workspace/.sbx` is mounted read-only in the guest before opening each session. [Changed settings](../reference/setting-lifetimes.md) can block a join or restart.
 
 ## Concurrent launches and exits
 
-`sbx` coordinates concurrent terminals with two kinds of locks. A short-lived project lock ensures only one launcher updates a project's session records at a time, while each active launcher holds its own **lease** lock for the lifetime of its session.
+A project lock serializes session record changes. A separate lock keyed by the disk file’s device and inode and checks of Apple Container’s attachments prevent reuse while another VM owns the disk. Each launcher holds its own **lease** lock for the lifetime of its session.
 
 If two terminals request the same new persistent disk at once, only one launcher creates it. The other launcher discovers the disk either on its initial lookup or when it rechecks during setup, and verifies the disk before joining.
 

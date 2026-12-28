@@ -57,19 +57,10 @@ To apply the changes without interrupting anyone or to stop an older VM first:
 
 ## Retained disk
 
-Some settings are bound to a persistent disk when it is created, so changing them—or their underlying host sources—can block future joins or restarts.
+The disk keeps its original image generation, workspace identity, and host trust. Changing [`trust_host_cas`](configuration.md#host-ca-trust), changing the eligible root set, or failing to verify it can block reuse. Enabled with no eligible roots is distinct from disabled. A [rebuild](../explanations/image-generations.md) doesn’t update the disk.
 
-| Input | What can block a join or restart |
-| --- | --- |
-| [`trust_host_cas`](configuration.md#host-ca-trust) and eligible roots | Turning import on or off, changing the eligible root set, or failing to verify it. Enabled with no eligible roots counts as different from disabled. |
-| [`share`](configuration.md#additional-host-paths) | Adding or removing a mount, changing its source path, link chain, guest target, or access mode, or replacing a directory. Reordering entries is fine. A replaced file blocks joins and restarts while the VM runs. |
-| [`ssh.known_hosts`, `claude.*`, `codex.*`](configuration.md#ssh-and-tool-sharing) | Changing the set of mounts, replacing a shared source, or having a source fail safety checks. |
-| [`ssh.forward_agent`](configuration.md#ssh-and-tool-sharing) | Changing the forwarding setting, or having a replaced, missing, or inaccessible agent socket. |
+**Host mounts and SSH agent forwarding last for one VM run.** While the VM runs, changing the selected mounts, their access modes, or the agent can block new joins without revoking existing access. Each additional mount needs a current Mac grant or your [explicit approval](configuration.md#project-share-approval) from this VM start.
 
-For a stopped VM, you can [reapprove a replaced `share` file](../how-tos/manage-disks.md#reapprove-a-replaced-file). The configured source spelling, parent directories, symbolic links, resolved Mac path, guest path, and access mode must stay the same. The file must still pass the ownership and permission checks. `sbx` remembers the new file for that disk only after it verifies the running VM and its mounts. Replacing it again, even with the original file, requires another review.
+After the VM stops, you can add, change, or remove shares and network settings without replacing the disk. A new mount needs an absent guest target. A previously verified mount needs its original empty placeholder of the same type, even after an intervening run without that mount. If the guest stored data there or redirected the path, choose a different target. `sbx` won’t delete the data to make room.
 
-**A matching disk doesn't grant access by itself.** To join, each additional mount needs a current Mac grant or your [explicit approval](configuration.md#project-share-approval) from this VM start. If you remove a Mac grant that covered the project request at startup, `sbx` refuses new joins. You can't change a running VM's mounts.
-
-For built-in read-only Mac home shares, `sbx` records the resolved Mac path and the identity of the mounted file or directory. Rewriting a symbolic link to reach the same path and the same file or directory doesn't change the grant. A different path or a replacement at the same path blocks reuse. Running sessions may see in-place edits to a shared file.
-
-Stopping the VM doesn't rewrite a disk's grants or remove old certificates, and a failed check doesn't revoke access from sessions already running. Review [the original settings and sources](../how-tos/manage-disks.md#replace-a-disk-safely) before deciding to replace a disk. A [rebuilt image](../explanations/image-generations.md) also leaves a retained disk on its original generation.
+Even with a Mac grant, [review replacements](../how-tos/manage-disks.md#reapprove-a-replaced-file) when reopening a disk. This includes replaced files, directories, links, built-in sources, and forwarded agent sockets. `sbx` remembers a new identity only after verifying the running VM and its mounts. Reverting to a previous identity also requires review. In-place edits may reach a running guest.

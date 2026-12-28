@@ -156,8 +156,8 @@ class DiagnosticTests(unittest.TestCase):
         anchor.write_bytes(CA)
         launch = ("-w", ".")
         self.cli(*launch, use_runtime=True, status=0, is_stderr_tty=False)
-        disk, = self.home.glob("vm-*")
-        name = disk.name.removeprefix("vm-")
+        disk, = self.home.glob(".sbx/state/*.ext4")
+        name = disk.stem
         anchor.write_bytes(b"private-marker")
         legacy = f"sbx: stale trust on {name}; review host CAs and recreate the sandbox\n"
         self.assertEqual(self.cli(*launch, use_runtime=True, is_stderr_tty=False), legacy.encode())

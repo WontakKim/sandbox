@@ -183,6 +183,28 @@ def validate_share_runtime(mounts: tuple[BindMount, ...], command: list[str], en
             raise ValueError("share destination overlaps the image command or a runtime search path")
 
 
+def active_peers(container: Path, name: str, project: str | None, *, creating: bool) -> list[dict]:
+    listing = subprocess.run([container, "list", "--all", "--format", "json"],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+    check_status(listing.returncode)
+    try:
+        rows = json.loads(listing.stdout, object_pairs_hook=require_unique_keys)
+        if not isinstance(rows, list):
+            raise ValueError
+        peers = []
+        for row in rows:
+            labels = row["configuration"]["labels"]
+            if creating and (row["id"] == name or (
+                project is not None and labels.get("sbx.project") == project
+            )):
+                raise SystemExit(f"sbx: conflicting container {row['id']}; cannot create sandbox")
+            if "sbx.instance" in labels and row["id"] != name and row["status"]["state"] != "stopped":
+                peers.append(row["configuration"])
+        return peers
+    except (AttributeError, KeyError, TypeError, ValueError):
+        raise SystemExit("sbx: cannot verify container inventory") from None
+
+
 # Container 1.8 creates a new root-only socket on each start, not on each exec.
 PREPARE_SSH_AGENT = """
 set -eu
@@ -273,29 +295,12 @@ class Instance:
         return "0:0" if self.generation is None else "sandbox"
 
     def active_peers(self, container: Path, *, creating: bool) -> list[dict]:
-        listing = subprocess.run([container, "list", "--all", "--format", "json"],
-                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
-        check_status(listing.returncode)
-        try:
-            rows = json.loads(listing.stdout, object_pairs_hook=require_unique_keys)
-            if not isinstance(rows, list):
-                raise ValueError
-            peers = []
-            for row in rows:
-                labels = row["configuration"]["labels"]
-                if creating and (row["id"] == self.name or (
-                    self.project is not None and labels.get("sbx.project") == self.project
-                )):
-                    raise SystemExit(f"sbx: conflicting container {row['id']}; cannot create sandbox")
-                if "sbx.instance" in labels and row["id"] != self.name and row["status"]["state"] != "stopped":
-                    peers.append(row["configuration"])
-            return peers
-        except (AttributeError, KeyError, TypeError, ValueError):
-            raise SystemExit("sbx: cannot verify container inventory") from None
+        return active_peers(container, self.name, self.project, creating=creating)
 
     def create(self, container: Path) -> None:
         stage = "ubuntu:24.04" if self.generation is None else self.generation["stage"]
-        selection = ["--user", self.user] if self.project is None else ["--label", f"sbx.project={self.project}"]
+        if self.project is not None:
+            raise ValueError("a persistent VM requires an independent disk")
         shares = ["--ssh"] if self.forward_agent else []
         for mount in self.mounts:
             if mount.kind == "file":
@@ -307,7 +312,7 @@ class Instance:
         # Resolve `.` in the child so path characters never enter --mount's grammar.
         result = subprocess.run([
             container, "create", "--init", "--name", self.name,
-            "--label", f"sbx.instance={self.token}", *selection, "--platform", "linux/arm64",
+            "--label", f"sbx.instance={self.token}", "--user", self.user, "--platform", "linux/arm64",
             "--network", "none", "--dns", "192.168.127.1", "--cap-add", "NET_ADMIN",
             "--mount", "type=bind,source=.,target=/workspace", "--read-only-path", WORKSPACE_SETTINGS,
             *shares, "--workdir", "/workspace",
