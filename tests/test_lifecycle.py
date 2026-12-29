@@ -121,6 +121,10 @@ class LifecycleTests(unittest.TestCase):
         releases = []
         entries = []
 
+        def launch(*args):
+            starts.append(self.errors.tell())
+            self.assertEqual(self.launch(*args), 37)
+
         def observe(args):
             if args[0] == "release":
                 key, _ = project_identity(self.workspace)
@@ -131,20 +135,28 @@ class LifecycleTests(unittest.TestCase):
             if args[:2] == ["exec", "-it"]:
                 entries.append(self.errors.getvalue())
                 if len(entries) == 1:
-                    self.assertEqual(self.launch(), 37)
+                    launch()
 
         self.container.before = observe
         for ports in ((), ("-f", "3000")):
             with self.subTest(ports=ports):
                 self.workspace = self.home / ("forwarded" if ports else "local")
                 self.workspace.mkdir()
+                starts = []
                 releases.clear()
                 entries.clear()
-                self.assertEqual(self.launch(*ports), 37)
-                self.assertEqual(self.launch(*ports), 37)
-                self.assertEqual(len(releases), 3)  # Create, join, restart.
+                launch(*ports)
+                launch(*ports)
+                self.assertEqual(len(releases), 3)  # Create, join, reopen.
                 self.assertEqual(releases, entries)
-                for receipt in releases:
+                statuses = (("Created", "Started"), ("Reused",), ("Started",))
+                for start, release, expected in zip(starts, releases, statuses, strict=True):
+                    receipt = release[start:]
+                    self.assertRegex(receipt, r"Running\s+([1-9]\d*)/\1\b")
+                    for status in expected:
+                        self.assertIn(status, receipt)
+                    if ports:
+                        self.assertIn("Monitoring", receipt)
                     self.assertTrue(receipt.endswith("\x1b[2J\x1b[H"))
 
     def test_interactive_entry_clears_only_the_visible_screen_after_startup(self):
@@ -196,8 +208,12 @@ class LifecycleTests(unittest.TestCase):
         self.use_interactive_terminal()
 
         def fail_upload(command, **options):
-            if command[1] == "exec" and b'"action":"release"' in options.get("input", b""):
-                return subprocess.CompletedProcess(command, 1)
+            if command[1:3] == ["exec", "-i"] and any(
+                str(arg).startswith("/opt/sbx/") and str(arg).endswith(".json") for arg in command
+            ):
+                request = json.loads(options["input"])
+                if request.get("action") == "release":
+                    return subprocess.CompletedProcess(command, 1)
             return self.container(command, **options)
 
         with patch("subprocess.run", side_effect=fail_upload), self.assertRaisesRegex(SystemExit, "exec failed"):

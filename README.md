@@ -131,7 +131,7 @@ Both launch modes use `IMAGE` first, then [`default_image`](docs/reference/confi
 | `sbx --no-config` | Use a separate writable Ubuntu Snapshot on the same disk. Switching modes on a running VM requires a confirmed restart that ends all Processes. |
 | `sbx --no-config -e` | Start a disposable Ubuntu VM without host defaults. |
 
-In both launch modes, `sbx` finishes startup progress before handing the terminal to the guest. When standard input, output, and error are all terminals, `sbx` clears the visible screen and moves the cursor to the top left without erasing scrollback. It skips this step if you pass arguments after `--` or set `TERM=dumb`.
+In both launch modes, `sbx` finishes startup progress before handing the terminal to the guest. When standard input, output, and error are all terminals, `sbx` clears the visible screen and moves the cursor to the top left without erasing scrollback. It skips this step if you pass arguments after `--` or set `TERM=dumb` on your Mac.
 
 Note that coding-agent sign-in and authenticated API calls haven't been verified end to end.
 
