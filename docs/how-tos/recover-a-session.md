@@ -1,8 +1,8 @@
 # Recover after losing a terminal
 
-Use this procedure when a launcher exits unexpectedly and leaves an **uncertain session** blocking access to a persistent sandbox. Recovery stops the VM while keeping its guest disk; it doesn't restore the lost terminal.
+If a terminal or launcher disappears, first check whether `sbx` has already cleaned up its foreground Process. A verified loss can end that Process and its descendants while other Processes keep running. A quiet terminal or broken connection alone [doesn’t prove that the owner is gone](../explanations/session-lifecycle.md#why-an-exit-can-be-uncertain).
 
-**Recovery can kill jobs you can no longer see.** If you need those jobs to finish, don't stop the VM. Also don't use `sbx rm` for recovery—`sbx rm` permanently deletes the guest disk.
+**`sbx stop --recover` stops the entire Workspace VM and may kill unseen jobs in any Container.** It keeps all Snapshots but doesn’t restore a terminal or resume a command. Don’t use `--force` to bypass unknown ownership. Never use `sbx rm` for recovery: it deletes every Snapshot on the disk.
 
 ## 1. Identify the disk
 
@@ -12,52 +12,38 @@ Run these commands on your Mac. From a [source checkout](install.md#run-from-a-c
 sbx ls
 ```
 
-Match the [image, workspace, and trust mode](manage-disks.md#identify-the-disk), and use the displayed `ID` in place of `ID` below. Read `STATE` before `SESSIONS`. A `?` under `SESSIONS` (`unknown` in redirected output) means the session count is uncertain, not that recovery is automatically possible. Even `0` counts only recorded `sbx` sessions, not background jobs running in the VM.
+Match the [Workspace and disk ID](manage-disks.md#identify-the-disk). Read `STATE` and diagnostics, then check `PROCESSES` on **every row for that ID**. Counts are per Image and mode, not VM totals. A `?` (`unknown` in redirected output) means the count is uncertain, not that every launcher is gone.
 
-Note that both `sbx stop` and `sbx stop --recover` may start Apple Container services or install a missing kernel before inspecting the disk.
+| What you see | Next step |
+| --- | --- |
+| `stopped`, all counts `0` | No recovery needed. [Reopen the retained slot](manage-disks.md#reopen-a-retained-disk). |
+| `running`, all counts known | Let live commands finish normally. If all counts are `0` and any remaining jobs can end, [stop the idle VM](manage-disks.md#stop-an-idle-vm). |
+| `running` with an uncertain count | Check other terminals. Continue only after all launchers have exited and you accept stopping unseen jobs. |
+| `unknown` or `missing` | Read the diagnostic. An unexpectedly stopped or absent VM may be recoverable. If the disk is missing or ownership can’t be verified, stop here. |
+| `unresolved-create`, `unresolved-start`, `unresolved-admit`, `unresolved-stop`, `unresolved-delete` | A VM operation is incomplete. After the launcher exits, recovery can check the recorded run. `delete` means VM retirement, not disk removal. |
+| `unresolved-bootstrap`, `unresolved-ensure`, `unresolved-prepare`, `unresolved-release`, `unresolved-clean`, `unresolved-retire`, `unresolved-shutdown` | A guest request may still take effect. `sbx` needs the original operation’s verified reply. An apparently empty VM or a timeout isn’t enough. |
+| `unresolved-provision` or `unresolved-remove` | Recovery can’t resolve disk creation or removal. See [disk management](manage-disks.md#decide-what-to-do). |
 
-| `STATE` | `SESSIONS` | Next step |
-| --- | --- | --- |
-| `unknown` or `missing` | Any | Check the diagnostic. For an unexpected VM stop, continue only when no launcher is live. If the disk or ownership cannot be verified, stop here and seek operator assistance. |
-| `unresolved-create` | Any | If the launcher has exited, continue below. Recovery requires `sbx` to verify that the recorded VM exists and is stopped. |
-| `unresolved-start`, `unresolved-admit`, `unresolved-stop`, or `unresolved-delete` | Any | If the launcher has exited, continue below. `sbx` checks the recorded run and refuses to guess the outcome of a pending request. `delete` here means VM retirement, not guest disk removal. |
-| `unresolved-provision` or `unresolved-remove` | Any | See [disk management](manage-disks.md#decide-what-to-do). Session recovery cannot resolve disk creation or removal. |
-| `running` | One or more | Exit the live sessions normally, then check `sbx ls` again. |
-| `running` | `0` | Recovery isn't needed. [Stop the idle VM](manage-disks.md#stop-an-idle-vm) only if its background jobs can safely end. |
-| `running` | `?` or `unknown` | Continue only if no live launchers remain and you accept stopping unseen jobs. |
-| `stopped` | `0` | Recovery isn't needed. [Check whether you can reopen the disk](manage-disks.md#reopen-a-retained-disk). |
-| `stopped` | Any other count | Don't attempt recovery. Preserve `~/.sbx/state` and seek operator assistance. |
+If a launcher holds a lock, even `sbx ls` or recovery can wait or fail. **Don’t delete lock files.** If the check stays blocked or the disk, ownership or request outcome can’t be verified, preserve `~/.sbx/state` in place and seek operator assistance.
 
-**If the recorded VM is absent, `sbx stop --recover` can't clear `unresolved-create`.** `sbx` can't rule out a pending request. It won't retry creation or let you remove that disk even after you restore a missing [init image](install.md#check-the-vm-init-image) or share. Preserve `~/.sbx/state` and seek operator assistance.
-
-If the launch error concerns trust, shares, or a changed network policy and no operation is pending, [check when settings take effect](../reference/setting-lifetimes.md) instead—recovery doesn't change those settings.
+If the launch error concerns trust, shares, or network policy and no operation is pending, [check when settings take effect](../reference/setting-lifetimes.md). Recovery doesn’t change those settings.
 
 ## 2. Confirm the stop
 
-Recovery succeeds only when all of these conditions hold:
+A recovery attempt may start Apple Container services or install a missing kernel. It requires a recorded VM run. `sbx` must verify the disk, its attachment, and the VM or its absence. Every remaining Process must have a verifiably lost launcher lease. **A live lease or unknown ownership blocks recovery.** Before cleaning up recorded Processes on a running VM, `sbx` also checks the guest inventory and Process status.
 
-- `sbx` can verify the disk, its attachment, and the recorded VM or its absence. For an interrupted create, start, stop, or delete request, the observed state must confirm the requested effect.
-- No recorded session has a live lease.
-- If the VM is running, each recorded session has a matching guest start marker.
+For an interrupted VM create, start, stop, or delete request, the observed state must confirm the requested effect. For example, `unresolved-create` requires the recorded VM to exist and be stopped. An absent VM can’t rule out a pending create, even after you restore a missing [init image](install.md#check-the-vm-init-image) or share.
 
-A start marker indicates delivery, not completion, and other processes running as the guest user can interfere with markers. See [why an exit can be uncertain](../explanations/session-lifecycle.md#why-an-exit-can-be-uncertain).
-
-Run the recovery command on your Mac with stdin attached to a terminal (TTY) and stderr visible in the terminal so you can read the preview and prompt. If you can't verify the target disk in the preview, don't confirm.
+If you accept ending all remaining work, run the command in a Mac terminal with stdin and stderr attached. Substitute the disk `ID` from `sbx ls`:
 
 ```sh
 sbx stop --recover ID
 ```
 
-Check the preview and type the **full ID** only if it matches the disk you intend to stop; a short ID can't confirm recovery. After you confirm, `sbx` rechecks the target and verifies the start markers before stopping the VM.
+Check the Workspace and all Images and trust modes in the preview. Type the **full ID** only if the target is correct. A short ID can select the disk but can’t confirm recovery. `sbx` rechecks the target after confirmation and can still refuse to stop it.
 
 ## 3. Verify the result
 
-On your Mac, inspect the disk again:
+Run `sbx ls` again. Expect **every row** for the original ID to show `STATE` `stopped` and `PROCESSES` `0` before you [reopen a retained slot](manage-disks.md#reopen-a-retained-disk). Recovery doesn’t infer approval for unverified mounts.
 
-```sh
-sbx ls
-```
-
-Recovery succeeded if the same disk `ID` now shows `STATE` `stopped` and `SESSIONS` `0`. `sbx` doesn’t restore sessions, resume startup, or infer approval for unverified mounts. [Check how to reopen a retained disk](manage-disks.md#reopen-a-retained-disk) before launching.
-
-If a live launcher blocks recovery, close that session normally. If `sbx` can't verify VM ownership, request delivery, or the outcome of a pending operation, preserve `~/.sbx/state` and seek operator assistance—don't delete lock files, edit state records, or force removal.
+If a live launcher blocks recovery, exit its command normally. If uncertainty persists, keep the disk and state intact. Don’t edit records, repeat the original request by hand, or force removal.

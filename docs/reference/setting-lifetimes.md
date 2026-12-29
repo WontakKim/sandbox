@@ -1,70 +1,68 @@
 # When settings take effect
 
-Use this reference to see whether a change takes effect on your next session, requires restarting the VM, or requires a different disk. For YAML keys, defaults, and examples, see [Local configuration](configuration.md).
+Use this reference to see whether a change affects your next Process, requires restarting the VM, or changes which Snapshot you use. For YAML keys, defaults, and examples, see [Local configuration](configuration.md).
 
 ## Disk selection
 
-Before starting or joining a VM, review the selected workspace's `.sbx/config.yaml`. It can [override Mac defaults](configuration.md#defaults-and-precedence), including host access, without separate approval. The lifetimes below apply to the resulting settings from both files. All launch modes leave `/workspace` writable except for the [read-only `/workspace/.sbx` directory](configuration.md#configuration-file).
+Before starting or joining a VM, review the selected workspace's `.sbx/config.yaml`. It can [override Mac defaults](configuration.md#defaults-and-precedence), including host access, without separate approval. All launch modes leave `/workspace` writable except for the [read-only `/workspace/.sbx` directory](configuration.md#configuration-file).
 
 | Input | Effect on the next launch |
 | --- | --- |
-| [`default_image`](configuration.md#defaults-and-precedence) | Selects the image unless your command names one. Choosing a different image selects a different disk for the same workspace. |
-| `--no-config` | Bypasses configuration, additional and built-in host shares, Git defaults, host CA trust, and configured network rules, while [built-in network exclusions](configuration.md#built-in-exclusions) still apply. A persistent launch selects a separate disk even when no config file exists. |
-| `-e`, `--ephemeral` | Starts a fresh VM instead of joining or restarting a persistent disk. Configuration still applies unless you also pass `--no-config`. |
+| `-w`, `--workspace` | Select the persistent Workspace by resolved Mac directory. Its Images and configuration modes share one data disk. |
+| [`default_image`](configuration.md#defaults-and-precedence) | Select the Image unless the command names one. A different Image uses its own writable Snapshot and Container, not another VM. New tool mounts can require review. |
+| `--no-config` | Select a separate slot on the same disk. Skip both files, additional and built-in host shares, Git defaults, host CA trust, and configured network rules. Explicit port flags and [built-in exclusions](configuration.md#built-in-exclusions) still apply. Switching modes on a running VM requires a confirmed restart, even with empty config files. |
+| `-e`, `--ephemeral` | Start a fresh disposable VM without joining or restarting the persistent VM. Configuration still applies unless you also pass `--no-config`. |
 
 For the full selection rules, see [how `sbx` selects a disk](../explanations/session-lifecycle.md#disk-selection).
 
-## New session
+## New Process
 
-These settings apply to each new session you start, including when you join a running VM, without requiring a VM restart.
+These inputs apply to each new Process, including when you join a running VM or continue with its current mounts and network settings. They don’t change the Snapshot selection.
 
 | Input | Effect without restarting the VM |
 | --- | --- |
-| Arguments after `--` | `sbx` appends them to the image command for this session only. They don't select a different disk or change network settings. |
-| [`env`](configuration.md#session-variables) | Overrides matching image `ENV` values for the new command. Existing processes keep their values. |
+| Arguments after `--` | `sbx` appends them to the Image’s full command for this Process only. |
+| [`env`](configuration.md#process-variables) | Overrides matching image `ENV` values for the new command. Existing Processes keep their values. |
 | [`git.user`](configuration.md#git-identity) | Supplies Git defaults unless `GIT_CONFIG_SYSTEM` is set in `env` or the image. Guest global and repository settings can override these defaults. |
 
-For example, adding `MODE=debug` to `env` applies to a second shell you open in the same VM without changing the first shell. Pass only values you're willing to share with the guest. Guest processes can read, print, or save them.
+For example, adding `MODE=debug` to `env` applies to a second shell you open in the same Container without changing the first shell. Pass only values you're willing to share with the guest. Guest processes can read, print, or save them.
 
 ## Running VM
 
-All sessions share one gateway and the same [forward and reverse ports](configuration.md#tcp-ports). Forward monitoring and reverse access belong to the running VM, not to the terminal that requested them. Network settings don't apply to image builds.
+All Containers share guest `localhost`, one gateway and the same [forward and reverse ports](configuration.md#tcp-ports). The grants last until the VM stops, even if the requesting Process exits. A server started by that Process ends with its other descendants. Network settings don't apply to image builds.
 
-**Joining and restarting use different defaults.** When you join, omitting `-f` or `-r` inherits the running ports for that direction. Joining doesn't require another port approval. The launch receipt on a terminal shows the ports in effect. When you restart, `sbx` uses the current flags, [project port requests](configuration.md#project-port-requests), and Mac defaults, in that order for each direction. Repeat every command-line port you still need.
+**Joining and restarting use different defaults.** When you join, omitting `-f` or `-r` inherits the running ports for that direction. Joining doesn't require another port approval. When you restart, `sbx` uses the current flags, [project port requests](configuration.md#project-port-requests), and Mac defaults, in that order for each direction. Repeat every command-line port you still need.
 
 For example, with no configured ports, `sbx -f 3000` followed by `sbx` in a second terminal shares port `3000`. If you then run `sbx -r 8080`, a restart adds reverse access to `8080` but drops forwarding for `3000`. To request both on restart, use `sbx -f 3000 -r 8080`.
 
 ### Review a network change
 
-When you request different ports or change configured ports or [outbound rules](configuration.md#outbound-network-rules), `sbx` shows the active session count and compares the running settings (`-`) with a fresh start (`+`). It also reports changes to Mac settings overridden by the workspace or flags, and to workspace settings overridden by flags. For example, clearing the workspace rules with `rules: []` instead of inheriting an empty list triggers review even though access stays the same. Reordering rules also counts as a change.
+When you request different ports or change configured ports or [outbound rules](configuration.md#outbound-network-rules), `sbx` shows the total active Process count and compares the running settings (`-`) with a fresh start (`+`). It also reports changes to Mac settings overridden by the workspace or flags, and to workspace settings overridden by flags. For example, clearing the workspace rules with `rules: []` instead of inheriting an empty list triggers review even though access stays the same. Reordering rules also counts as a change.
 
 ### Review changes to a running VM
 
-On your next persistent launch, `sbx` reviews changes to [built-in shares](configuration.md#ssh-and-tool-sharing), project history, additional shares, and SSH agent forwarding together with any network changes. Check which mounts would disappear (`-`) or appear (`+`), including their resolved Mac paths, guest targets, and access modes. A replaced file or link can trigger review even when the path looks the same. Repeat any port flags you need on restart, even for a mount-only change.
+On a persistent launch, `sbx` reviews configuration mode, [built-in shares](configuration.md#ssh-and-tool-sharing), project history, additional shares, and SSH agent forwarding together with any network changes. Check which mounts would disappear (`-`) or appear (`+`), including their resolved Mac paths, guest targets, and access modes. A replaced file or link can trigger review even when the path looks the same. Repeat any port flags you need on restart, even for a mount-only change.
 
-**Current access remains in effect until the VM stops**, even if the new settings would restrict it. **Restarting ends all sessions and background processes.** Save your work first; you can lose unsaved changes. `sbx` can check for conflicts with retained guest data only after stopping the VM.
+Each Container gets only the VM mounts that apply to its Image’s command. For example, if Claude has a settings mount, opening an Ubuntu shell in the same VM doesn’t give Bash that mount. Conversely, starting Claude with settings sharing enabled can prompt for a restart if the VM lacks that mount. Continuing without a restart doesn’t add it.
+
+**Current access remains in effect until the VM stops**, even if the new settings would restrict it. **Restarting ends all Processes and their descendants across every Container.** Save everyone’s work first. Checks against a retained Snapshot can still fail after the old VM stops.
 
 With standard input and standard error on a terminal, choose:
 
-- **Cancel** (default): Leave the VM alone and exit without opening a session.
-- **Continue with current settings**: Join with the running mounts, agent access, ports, and outbound rules. `sbx` doesn’t apply or queue changes or approve new grants. For example, you can join without a newly requested share. This choice isn’t available if an existing mount or agent changed, was removed, or is no longer authorized.
-- **Restart sandbox and apply changes**: Check the disk ID, image, workspace, session count, and any [replacement sources](../how-tos/manage-disks.md#reapprove-a-replaced-file), extra project ports, and [shares](configuration.md#project-share-approval). Answering `y` at the separate `[y/N]` prompt **also accepts replacements for this disk and grants the displayed project access for the new VM run**. A successful restart opens only the requested session on the same disk. Press Enter to cancel instead.
+- **Cancel** (default): Leave the VM alone and exit without starting a Process.
+- **Continue with current settings**, when offered: Join in the same configuration mode with only the applicable running mounts, agent access, ports and outbound rules. This doesn’t approve or queue additions. `sbx` must still verify existing access, including current Mac grants or [project share approvals](configuration.md#project-share-approval) from this VM run. Changing modes, removing or replacing an existing mount, or losing authorization prevents continuation.
+- **Restart sandbox and apply changes**: Check the disk ID, Workspace, Images, total Process count, and any [replacement sources](../how-tos/manage-disks.md#reapprove-a-replaced-file), extra project ports and shares. At the separate `[y/N]` prompt, `y` also accepts replacements for this disk and grants the displayed project access for the new VM run. A successful restart opens only the requested Process on the same disk. Press Enter to cancel instead.
 
-Without a terminal, a mismatch fails instead of choosing for you. If verification fails before the stop, `sbx` won’t restart the VM. If [disk checks](#retained-disk) fail after the stop, `sbx` keeps the disk but doesn’t restore previous sessions or old access. Check `sbx ls`, resolve the conflict, and retry.
+Without a terminal, a mismatch fails instead of choosing for you. If verification fails before the stop, `sbx` won’t restart the VM. If [disk checks](#retained-disk) fail after the stop, `sbx` keeps the disk but doesn’t restore previous Processes or old access. Check `sbx ls` before retrying.
 
-To apply the changes without interrupting anyone:
-
-1. Wait for background jobs to finish and exit all sessions normally.
-2. Run `sbx ls` on your Mac.
-3. If the VM still shows `running` with `0` sessions, [stop the idle VM](../how-tos/manage-disks.md#stop-an-idle-vm).
-4. Once `sbx ls` shows `stopped` and `0`, [reopen the same disk](../how-tos/manage-disks.md#reopen-a-retained-disk). The next start uses the updated settings without a restart prompt. Any required access approvals still apply.
+To avoid interrupting anyone, wait for each Process’s work to finish before exiting it. Run `sbx ls` on your Mac and [check all rows for the ID](../how-tos/manage-disks.md#decide-what-to-do). Once the VM is `stopped`, [reopen the desired slot](../how-tos/manage-disks.md#reopen-a-retained-disk). The next start uses the updated settings without a restart prompt. Any required access approvals still apply.
 
 ## Retained disk
 
-The disk keeps its original image generation, workspace identity, and host trust. Changing [`trust_host_cas`](configuration.md#host-ca-trust), changing the eligible root set, or failing to verify it can block reuse. Enabled with no eligible roots is distinct from disabled. A [rebuild](../explanations/image-generations.md) doesn’t update the disk.
+The disk keeps the Workspace identity. Each Image and mode keeps its own generation, host trust and mount target history. Changing [`trust_host_cas`](configuration.md#host-ca-trust), changing the eligible roots, or failing to verify them can block reuse of the selected slot. Enabled with no eligible roots is distinct from disabled. A [rebuild](../explanations/image-generations.md) doesn’t update existing Snapshots.
 
-**Host mounts and SSH agent forwarding last for one VM run.** Each additional mount needs a current Mac grant or your [explicit approval](configuration.md#project-share-approval) from this VM start. Approval for one run doesn’t carry over to the next.
+**Host mounts and SSH agent forwarding last for one VM run.** Each additional mount needs a current Mac grant or your explicit approval for this run. Approval for one run doesn’t carry over to the next.
 
-After the VM stops, you can add, change, or remove shares and network settings without replacing the disk. A new mount needs an absent guest target. A previously verified mount needs its original empty placeholder of the same type, even after an intervening run without that mount. If the guest stored data there or redirected the path, choose a different target. `sbx` won’t delete the data to make room.
+After the VM stops, you can add, change, or remove shares and network settings without replacing the disk. A new mount needs an absent guest target. A previously verified mount needs an empty, protected placeholder of the same type in that Snapshot, even after an intervening run without that mount. If the guest stored data there or redirected the path, choose a different target. `sbx` won’t delete the data to make room.
 
-Even with a Mac grant, [review replacements](../how-tos/manage-disks.md#reapprove-a-replaced-file) when reopening a disk. This includes replaced files, directories, links, built-in sources, and forwarded agent sockets. `sbx` remembers a new identity only after verifying the running VM and its mounts. Reverting to a previous identity also requires review. In-place edits may reach a running guest.
+Even with a Mac grant, [review replacements](../how-tos/manage-disks.md#reapprove-a-replaced-file) when reopening a disk. This includes replaced files, directories, links, built-in sources, and forwarded agent sockets. `sbx` records accepted source identities for the disk, not just one Image. Reverting to a previous identity also requires review. In-place edits may reach a running guest.
