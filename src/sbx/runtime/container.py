@@ -78,13 +78,11 @@ def _inspect_container(container: Path, name: str, *, timeout: int | None = None
     return result
 
 
-def run_transition(container: Path, action: str, name: str, *, agent_socket: str | None = None) -> None:
+def start_disposable(container: Path, name: str, *, agent_socket: str | None = None) -> None:
     # Container 1.8 selects the forwarded socket from start's environment, not create or exec.
     env = {**os.environ, "SSH_AUTH_SOCK": agent_socket} if agent_socket else None
-    result = subprocess.run([container, action, name], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, env=env)
+    result = subprocess.run([container, "start", name], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, env=env)
     check_status(result.returncode)
-    if action == "delete" and _inspect_container(container, name) is not None:
-        raise SystemExit(f"sbx: cannot confirm deletion of {name}")
 
 
 def _validate_bind_path(path: str) -> None:

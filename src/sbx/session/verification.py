@@ -115,6 +115,12 @@ def verify_share_image(container: Path, image: str, instance: Instance) -> None:
     if not instance.mounts:
         return
     verify_image_targets(container, instance)
+    verify_image_runtime(container, image, instance)
+
+
+def verify_image_runtime(container: Path, image: str, instance: Instance) -> None:
+    if not instance.mounts:
+        return
     stage = instance.generation["stage"]
     row = inspect_image(container, stage)
     identity = image_identity(row, stage, image)

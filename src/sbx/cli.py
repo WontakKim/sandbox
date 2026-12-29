@@ -109,16 +109,17 @@ def _run() -> int:
         )
         if verb == "ls":
             parser.description = (
-                "List persistent sandboxes. On a terminal, ? means the session count is uncertain. "
+                "List persistent Workspaces by Image and config mode. Each ID covers all rows for that disk. "
+                "On a terminal, ? means the Process count is uncertain. "
                 "stale-trust means host trust changed or couldn't be verified for that workspace."
             )
         parser.set_defaults(action=verb)
         if verb == "stop":
             mode = parser.add_mutually_exclusive_group()
             mode.add_argument("--recover", action="store_const", dest="action", const="recover",
-                              help="confirm stopping uncertain sessions")
+                              help="confirm recovery after Process owner loss; unresolved operations may block recovery")
             mode.add_argument("--force", action="store_const", dest="action", const="force",
-                              help="confirm stopping all active sessions and background jobs; keep the guest disk")
+                              help="confirm stopping all active Processes and their descendants; keep the guest disk")
         if verb != "ls":
             parse_id = parse_id_for_terminal if is_terminal_stream(sys.stderr) else persistent.parse_id
             parser.add_argument("id", type=parse_id, metavar="ID")
@@ -148,12 +149,16 @@ def _run() -> int:
             prog="sbx", usage="%(prog)s [OPTIONS] [IMAGE] [-- ARGS...]", allow_abbrev=False,
             formatter_class=argparse.RawDescriptionHelpFormatter,
             description=(
-                "By default, sbx opens a persistent session in the current directory (.).\n"
+                "By default, sbx runs a foreground Process in the current directory (.).\n"
                 "Use -w DIRECTORY to select another workspace. Options can come before\n"
                 "or after the image name, but must precede --.\n\n"
                 "sbx appends each argument after -- to the image command for this\n"
-                "session only. Don't pass secrets: process listings can show arguments.\n\n"
-                "The last confirmed exit stops the VM, but its disk can retain credentials.\n"
+                "Process only. Don't pass secrets: guest process listings can show arguments.\n\n"
+                "All Images in a persistent Workspace share one VM and one disk. Each\n"
+                "Image and config mode has its own pinned writable Snapshot. Processes\n"
+                "of the same Image share a Container. The last Process stops that\n"
+                "Container. The last Container stops the VM. The disk can retain credentials.\n"
+                "Switching config modes on a running VM requires a confirmed restart.\n"
                 "All modes share your writable checkout. sbx creates its top-level .sbx\n"
                 "directory if missing. Only /workspace/.sbx is read-only, not nested copies.\n\n"
                 "Launch only workspaces you trust. Review the selected workspace's\n"
@@ -171,7 +176,7 @@ def _run() -> int:
                 "restart the VM or reopen the stopped disk.\n"
                 "Use --no-config to skip both files, extra mounts, home directory shares,\n"
                 "Git defaults and host trust, not the writable checkout.\n\n"
-                "Network settings apply to every session until the VM stops. Omitted fields\n"
+                "Processes share localhost and network settings until the VM stops. Omitted fields\n"
                 "inherit Mac defaults. Use [] to clear a list. At startup, -f and -r\n"
                 "replace the port list for their direction. Extra project ports and shares\n"
                 "require approval in a Mac terminal at each VM start.\n"
@@ -180,8 +185,8 @@ def _run() -> int:
                 "Review mount and network changes together in a Mac terminal. You can\n"
                 "cancel (default), restart on the same disk, or continue with current\n"
                 "settings only if existing host access is still valid and authorized.\n"
-                "Confirming a restart [y/N] will end all sessions and background jobs.\n"
-                "You can lose unsaved work even if the new session fails to start.\n"
+                "Confirming a restart [y/N] will end all Processes and their descendants.\n"
+                "You can lose unsaved work even if the new Process fails to start.\n"
                 "To keep command-line ports, repeat their flags on restart.\n\n"
                 "Both launch modes use the command-line image first, then default_image\n"
                 "from the workspace, then ~/.sbx/config.yaml, then managed Ubuntu."
@@ -190,12 +195,12 @@ def _run() -> int:
                 "Commands:\n"
                 "  sbx images             List image sources and local tag status.\n"
                 "  sbx build IMAGE        Build a packaged or trusted user image.\n"
-                "  sbx ls                 Show IDs and session counts. Terminals show short IDs\n"
+                "  sbx ls                 Show IDs and Process counts. Terminals show short IDs\n"
                 "                         when unique; redirected output always uses full IDs.\n"
                 "  sbx stop ID            Stop an idle VM and keep its disk.\n"
-                "  sbx stop ID --force    Confirm ending all active sessions and background jobs.\n"
+                "  sbx stop ID --force    Confirm ending all active Processes and their descendants.\n"
                 "  sbx stop --recover ID  Recover after launcher loss; may kill unseen jobs.\n"
-                "  sbx rm ID              Permanently discard a stopped disk.\n\n"
+                "  sbx rm ID              Delete a stopped disk and all its Snapshots.\n\n"
                 "Examples:\n"
                 "  sbx -e                 Open a disposable VM in the current directory.\n"
                 "  sbx claude -w project  Run Claude in the project directory.\n"

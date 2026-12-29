@@ -1,4 +1,5 @@
 import fcntl
+import json
 import os
 from pathlib import Path
 import select
@@ -12,6 +13,7 @@ import unittest
 from unittest.mock import patch
 
 from sbx.state import state_lock
+from session_runtime import install_guest_tools
 from test_sbx import install_launch_helpers
 
 
@@ -34,7 +36,15 @@ if not is_system:
     sys.path.insert(0, tests)
     from session_runtime import Container
     name = Path(sys.argv[0]).name
-    options = {"input": sys.stdin.buffer.read()} if name == "sbx-runtime" else {"cwd": Path.cwd()}
+    if sys.argv[1:4] == ["exec", "-it", "--user"]:
+        if not (root / "early-eof").exists():
+            (Path.home() / sys.argv[-1]).write_text(str(37 if (root / "nonzero").exists() else 0))
+        if (root / "hold-stream").exists():
+            import time
+            time.sleep(30)
+        sys.exit(9)
+    upload = name == "sbx-runtime" or sys.argv[1:3] == ["exec", "-i"]
+    options = {"input": sys.stdin.buffer.read()} if upload else {"cwd": Path.cwd()}
     result = Container()(["/fake/" + name, *sys.argv[1:]], **options)
     sys.stdout.buffer.write(result.stdout or b"")
     sys.stderr.buffer.write(result.stderr or b"")
@@ -64,6 +74,7 @@ class StartupTests(unittest.TestCase):
         (self.root / "sbx-builder").symlink_to(executable)
         (self.root / "sbx-runtime").symlink_to(executable)
         install_launch_helpers(self.root)
+        install_guest_tools(self.root)
 
     def launch(self, project, *options):
         workspace = self.root / project
@@ -154,7 +165,7 @@ class StartupTests(unittest.TestCase):
 
     def expect_action(self, process, action):
         # First use invokes a fresh CLI process per build, verification and VM operation.
-        deadline = time.monotonic() + (15 if action == "exec" else 5)
+        deadline = time.monotonic() + (40 if action == "exec" else 5)
         while True:
             timeout = deadline - time.monotonic()
             self.assertTrue(timeout > 0 and select.select([process.stderr], [], [], timeout)[0], f"waiting for {action}")
@@ -171,6 +182,62 @@ class StartupTests(unittest.TestCase):
     def proceed(self, process):
         process.stdin.write("\n")
         process.stdin.flush()
+
+    def ready_guest(self):
+        (self.root / "kernels").mkdir()
+        (self.root / "kernels/default.kernel-arm64").touch()
+        guest = self.launch("sample", "--no-config")
+        self.expect_action(guest, "exec")
+        self.wait_until(lambda: self.guest_calls("release"))
+        return guest
+
+    def guest_calls(self, action):
+        return [event for line in (self.home / "calls").read_text().splitlines()
+                if (event := json.loads(line))[0] == action]
+
+    def wait_until(self, observed):
+        deadline = time.monotonic() + 40
+        while not observed():
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.05)
+
+    def wait_for_retirement(self):
+        project, = self.state.glob("project-*.json")
+        self.wait_until(lambda: json.loads(project.read_text())["run_id"] is None)
+        self.assertEqual(len(self.guest_calls("delete")), 1)
+        self.assertFalse(list(self.state.glob("*.lease")))
+
+    def test_real_watcher_cleans_cli_loss_and_retires_the_vm(self):
+        (self.root / "early-eof").touch()
+        guest = self.ready_guest()
+        guest.kill()
+        guest.communicate(timeout=10)
+        self.wait_for_retirement()
+        for action in ("clean", "retire", "shutdown", "stop"):
+            self.assertEqual(len(self.guest_calls(action)), 1, action)
+        self.assertEqual(len(list(self.state.glob("*.ext4"))), 1)
+
+    def test_live_cli_exits_on_primary_status_without_waiting_for_client_streams(self):
+        (self.root / "nonzero").touch()
+        (self.root / "hold-stream").touch()
+        guest = self.ready_guest()
+        self.proceed(guest)
+        self.assertEqual(guest.wait(timeout=25), 37)
+        self.wait_for_retirement()
+        self.assertEqual(len(self.guest_calls("clean")), 1)
+        self.assertFalse(list(self.state.glob("exit-*")))
+
+    def test_early_attach_eof_does_not_terminate_a_running_process(self):
+        (self.root / "early-eof").touch()
+        guest = self.ready_guest()
+        self.proceed(guest)
+        self.wait_until(lambda: len(self.guest_calls("status")) >= 2)
+        self.assertFalse(self.guest_calls("clean"))
+        self.assertIsNone(guest.poll())
+        process = self.guest_calls("release")[0][1]["process"]
+        (self.home / process).write_text("37")
+        self.assertEqual(guest.wait(timeout=30), 37)
+        self.wait_for_retirement()
 
     def test_concurrent_launches_start_service_once(self):
         self.assert_serialized_setup("start")
@@ -214,4 +281,4 @@ class StartupTests(unittest.TestCase):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         for guest in (first, second):
             self.proceed(guest)
-            self.assertEqual(guest.wait(timeout=5), 0)
+            self.assertEqual(guest.wait(timeout=30), 0)

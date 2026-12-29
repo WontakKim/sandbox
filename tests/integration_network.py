@@ -271,7 +271,7 @@ exec {shlex.quote(str(self.container))} "$@"
         with tempfile.TemporaryDirectory() as tools:
             blocked = Path(tools) / "mutation"
             for name, allowed in (("container", "system:status|list:*|inspect:*|image:inspect|image:list"),
-                                  ("sbx-runtime", "verify:*|detached:*")):
+                                  ("sbx-runtime", "workspace-verify:|workspace-detached:")):
                 executable = shutil.which(name)
                 self.assertIsNotNone(executable)
                 guard = Path(tools) / name
@@ -294,7 +294,7 @@ esac
             mount.get("source") == str(self.workspace) for mount in row["configuration"]["mounts"])]
 
     def target(self):
-        key, project = persistent.project_identity("ubuntu", self.workspace, True)
+        key, project = persistent.project_identity(self.workspace)
         # Observe only stable CLI boundaries, including prompts where a lock regression could hang the runner.
         with open_private_directory(self.state, check_entries=False) as state:
             record = persistent.read_project(state, key)
@@ -306,7 +306,11 @@ esac
             self.assertFalse(name in self.before, "refusing a pre-existing ID")
             self.assertEqual(instance["project"], project)
             self.assertEqual(instance["generation"], self.generation)
-            self.assertIsNone(instance["trust"])
+            self.assertTrue(record["slots"])
+            for slot in record["slots"].values():
+                self.assertEqual(slot["image"], "ubuntu")
+                self.assertEqual(slot["generation"], self.generation)
+                self.assertIsNone(slot["trust"])
             self.assertIsNone(record["intent"])
             identity = self.workspace.lstat()
             self.assertEqual((instance["device"], instance["inode"]), (identity.st_dev, identity.st_ino))
@@ -320,14 +324,14 @@ esac
                 self.assertFalse(self.workspace_ids())
             with persistent.lock_disk(state, record) as fd:
                 info = os.fstat(fd)
-                status = persistent.inspect(self.container, record, for_launch=True)
+                status = persistent.inspect(self.container, record)
                 self.assertEqual(status, "running" if run_id else "stopped")
             if self.disk is None:
                 self.disk = name
                 self.identity = info
             self.assertTrue(os.path.samestat(self.identity, info))
             self.assertEqual(name, self.disk)
-            return status, len(record["sessions"]), run_id
+            return status, len(record["processes"]), run_id
 
     def verify(self, count):
         status = "running" if count else "stopped"

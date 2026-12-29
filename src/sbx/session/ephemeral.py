@@ -6,7 +6,7 @@ from uuid import uuid4
 from ..host_cas import HostCAs, has_current_host_cas
 from ..image.selection import missing_build, resolve_generation
 from ..progress import Lifecycle
-from ..runtime.container import Instance, cleanup_disposable, run_transition
+from ..runtime.container import Instance, cleanup_disposable, start_disposable
 from ..runtime.network import network_executable, start_network
 from ..runtime.process import prepare_guest_exec, read_terminal, run_interactive
 from ..state import state_lock
@@ -65,7 +65,7 @@ def launch(
             progress.operation(sandbox, "Starting", "Started")
             with admit_mounts(container, instance, shares, action="start"):
                 check_admission("stopped")
-                run_transition(container, "start", instance.name, agent_socket=shares.agent_socket)
+                start_disposable(container, instance.name, agent_socket=shares.agent_socket)
                 if instance.inspect(container, for_launch=True) != "running":
                     raise SystemExit(f"sbx: expected a running container {instance.name}")
             if shares.forward_agent:

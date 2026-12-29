@@ -69,7 +69,7 @@ class RuntimeSharesTests(unittest.TestCase):
                                   additional_sources=("~/data",), additional_hops=(((7, 8), (9, 10)),))
             with self.subTest(access=access):
                 saved = {"instance": {"id": "disk", "generation": GENERATION, "project": {"workspace": "/project"}},
-                         "disk": {"device": 1, "inode": 4}, "run_id": "vm",
+                         "disk": {"device": 1, "inode": 4}, "run_id": "vm", "use_config": True,
                          "shares": share_record(selected)}
                 instance = make_instance(json.loads(json.dumps(saved)))
                 self.assertEqual(instance.mounts, selected.mounts)

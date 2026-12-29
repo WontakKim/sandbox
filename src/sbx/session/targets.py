@@ -10,7 +10,6 @@ from tempfile import TemporaryDirectory
 import zlib
 
 from ..runtime.container import Instance, require_unique_keys
-from ..runtime.disk import Disk
 from ..state import get_private_root
 
 
@@ -40,7 +39,7 @@ def target_kinds(instance: Instance) -> dict[str, str]:
 
 
 def _check_targets(
-    archive: tarfile.TarFile, instance: Instance, destinations: dict[str, str], previous: dict[str, str],
+    archive: tarfile.TarFile, instance: Instance, destinations: dict[str, str],
     *, links: dict[PurePosixPath, PurePosixPath] | None = None,
 ) -> None:
     targets = {PurePosixPath(path): kind for path, kind in destinations.items()}
@@ -67,13 +66,7 @@ def _check_targets(
             if not member.isdir() or member.mode & 0o022:
                 raise SystemExit("sbx: share target requires safe guest directories without links")
         elif path in targets:
-            # Container 1.8 leaves empty root-owned mount points on a previously started disk.
-            matches = member.isdir() if targets[path] == "directory" else member.isreg()
-            known = previous.get(str(path)) == targets[path]
-            if (not known or not matches or member.uid or member.size or member.mode & 0o7022
-                    or any(key.startswith(("SCHILY.xattr.", "SCHILY.acl.", "LIBARCHIVE.xattr."))
-                           for key in member.pax_headers)):
-                raise SystemExit("sbx: unsafe or occupied share target; cannot hide existing guest data")
+            raise SystemExit("sbx: occupied share target; cannot hide existing guest data")
         elif not targets.keys().isdisjoint(path.parents):
             raise SystemExit("sbx: share target would hide existing guest data")
         else:
@@ -92,8 +85,6 @@ def _check_targets(
             if path in links:
                 parts.extend(reversed(links[path].parts))
                 hops += 1
-    if any(str(path) in previous and (path in pending or not pending.isdisjoint(path.parents)) for path in targets):
-        raise SystemExit("sbx: missing share mount point on stopped disk; check the disk before retrying")
     # tarfile also stops on a bad header after the first member. Require a real end marker.
     archive.fileobj.seek(archive.offset)
     if archive.fileobj.read(1024) != bytes(1024):
@@ -128,16 +119,4 @@ def verify_image_targets(container: Path, instance: Instance) -> None:
         targets = target_kinds(instance)
         for layer in layers:
             with blob(layer["digest"]) as data, tarfile.open(fileobj=data, mode="r:*") as archive:
-                _check_targets(archive, instance, targets, previous={}, links=links)
-
-
-def verify_retained_targets(disk: Disk, instance: Instance, previous: dict[str, str]) -> None:
-    """Use the disk's verified mount history, including targets omitted from intervening runs."""
-    targets = target_kinds(instance)
-    if not targets:
-        return
-    try:
-        with disk.export(list(targets)) as data, tarfile.open(fileobj=data, mode="r:") as archive:
-            _check_targets(archive, instance, targets, previous)
-    except _ARCHIVE_ERRORS:
-        raise SystemExit("sbx: cannot verify share targets on the stopped disk; check available disk space") from None
+                _check_targets(archive, instance, targets, links=links)
