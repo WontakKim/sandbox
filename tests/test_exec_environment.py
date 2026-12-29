@@ -4,12 +4,10 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
 from sbx.runtime import process
-from sbx.session import client
 
 
 CONTAINER = Path("/fake/container")
@@ -97,43 +95,30 @@ class ExecEnvironmentTests(unittest.TestCase):
         self.assertEqual(result.stdout, b"")
         self.assertNotIn(b"synthetic", result.stderr)
 
+    def test_process_environment_without_inheriting_the_host(self):
+        command, carriers = process.prepare_command(["/usr/bin/printenv"], environment={"TOKEN": "guest-value"})
+        self.assertNotIn("guest-value", str(command))
+        self.assertNotIn("HOST_ONLY", carriers)
+        output = subprocess.check_output(command, env={"TOKEN": "image", **carriers}, text=True)
+        self.assertIn("TOKEN=guest-value", output.splitlines())
+        self.assertNotIn("SBX_EXEC_", output)
+        self.assertNotIn("HOST_ONLY", output)
+
     def test_invalid_grant_is_not_an_uncertain_session(self):
-        instance = {"id": "sandbox", "generation": {"identity": {"command": ["true"]}}}
-        with patch("subprocess.Popen") as launch, self.assertRaises(client.ClientNotStarted):
-            client.run_guest(CONTAINER, instance, "a" * 32, (None, True), environment={"HOME": "/other"})
+        with patch("subprocess.Popen") as launch, self.assertRaises(ValueError):
+            process.prepare_command(["true"], environment={"HOME": "/other"})
         launch.assert_not_called()
 
     def test_persistent_overrides_reach_command_but_not_receipt(self):
-        directory = Path(self.enterContext(TemporaryDirectory(prefix="result-", dir="/tmp")))
-        nonce = directory.name.removeprefix("result-")
-        instance = {"id": "sandbox", "generation": {"identity": {"command": ["/usr/bin/printenv", "nonce"]}}}
-        with (patch.dict(os.environ, clear=True), patch("subprocess.Popen") as launch,
-              patch("subprocess.run") as receipt, patch.object(client, "restore_terminal", return_value=True)):
-            launch.return_value.__enter__.return_value.wait.return_value = 0
-            receipt.return_value = subprocess.CompletedProcess([], 0, f"{nonce} 41\n".encode(), b"")
-            status = client.run_guest(CONTAINER, instance, nonce, (None, True), environment={"nonce": "literal"})
-            self.assertEqual(status, 41)
+        command = ["/bin/bash", "-ec", "/usr/bin/printenv nonce; exit 41"]
+        with patch.dict(os.environ, clear=True):
+            guest, carriers = process.prepare_command(command, environment={"nonce": "literal"})
             self.assertFalse(os.environ)
-        args, = launch.call_args.args
-        self.assertNotIn("literal", str(args))
-        self.assertNotIn("--env", receipt.call_args.args[0])
-        self.assertIsNone(receipt.call_args.kwargs.get("env"))
-        observer, carriers = self.guest_process(args, launch.call_args.kwargs["env"])
-        # Inspect utility environments instead of running the Linux-only mv -T on macOS.
-        helpers = r'''function /bin/mkdir { TOOL=mkdir /usr/bin/printenv >&2; }
-function /bin/mv { TOOL=mv /usr/bin/printenv >&2; }
-source /dev/stdin'''
-        script = observer.index("-c") + 1
-        original = observer[script]
-        observer[script] = helpers
-        result = subprocess.run(observer, input=original, env=carriers, capture_output=True, text=True, check=True)
+        self.assertNotIn("literal", str(guest))
+        result = subprocess.run(guest, env=carriers, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 41)
         self.assertEqual(result.stdout, "literal\n")
-        self.assertIn("TOOL=mkdir", result.stderr)
-        self.assertIn("TOOL=mv", result.stderr)
-        self.assertNotIn("literal", result.stderr)
-        for name in carriers:
-            self.assertNotIn(name, result.stderr)
-        self.assertEqual((directory / "staging").read_text(), f"{nonce} 0\n")
+        self.assertEqual(result.stderr, "")
 
     def test_disposable_client_receives_carrier_and_returns_exit_status(self):
         args, host = process.prepare_guest_exec(CONTAINER, "sandbox", PREFIX, ["true"], environment={"TOKEN": "test"})

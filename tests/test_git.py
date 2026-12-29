@@ -10,7 +10,6 @@ import unittest
 from unittest.mock import patch
 
 from sbx.runtime import git, process
-from sbx.session import client
 
 
 USER = {"name": "Synthetic Host", "email": "host@example.invalid"}
@@ -133,31 +132,16 @@ class GitTests(unittest.TestCase):
             self.assertEqual(subprocess.check_output(shell, env=env | override), b"Custom\n")
 
     def test_persistent_identity_reaches_git_but_not_receipt_or_instance(self):
-        directory = Path(self.enterContext(TemporaryDirectory(prefix="result-", dir="/tmp")))
-        nonce = directory.name.removeprefix("result-")
         command = ["/bin/bash", "-ec", 'git config --get user.email; exit 42']
-        instance = {"id": "sandbox", "generation": {"identity": {"command": command}}}
-        with (patch("subprocess.Popen") as launch, patch.object(client, "observe") as receipt,
-              patch.object(client, "restore_terminal", return_value=True) as restore):
-            launch.return_value.__enter__.return_value.wait.return_value = 0
-            receipt.return_value = f"{nonce} 42\n".encode()
-            status = client.run_guest(Path("/container"), instance, nonce, (None, True), git_user=USER)
-        self.assertEqual(status, 42)
-        restore.assert_called_once_with(None, True)
+        guest, carriers = process.prepare_command(command, git_user=USER)
         for value in USER.values():
-            self.assertNotIn(value, str((instance, receipt.call_args)))
-        shell, env = self.forwarded(*launch.call_args.args, launch.call_args.kwargs["env"], USER)
-        # Skip Linux setpriv and inspect helper environments instead of running Linux-only mv -T.
-        observer = shell[shell.index("/bin/bash"):]
-        script = observer.index("-c") + 1
-        original = observer[script]
-        observer[script] = '''function /bin/mkdir { /usr/bin/printenv >&2; }
-function /bin/mv { /usr/bin/printenv >&2; }
-source /dev/stdin'''
-        result = subprocess.run(observer, input=original, env=env, capture_output=True, text=True, check=True)
+            self.assertNotIn(value, str(guest))
+        image = dict(os.environ)
+        del image["GIT_CONFIG_NOSYSTEM"]
+        result = subprocess.run(guest, env=image | carriers, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 42)
         self.assertEqual(result.stdout, "host@example.invalid\n")
         self.assertNotIn(USER["email"], result.stderr)
-        self.assertEqual((directory / "staging").read_text(), f"{nonce} 42\n")
 
     def test_terminated_child_preserves_status_and_removes_config(self):
         shell, env = self.guest(["/bin/bash", "-c", 'printf %s "$GIT_CONFIG_SYSTEM"; kill -TERM "$$"'])
@@ -189,9 +173,8 @@ source /dev/stdin'''
                 with self.assertRaises(ValueError) as error:
                     process.prepare_guest_exec(Path("/container"), "sandbox", [], ["true"], git_user=user)
                 self.assertNotIn("private", str(error.exception))
-        instance = {"id": "sandbox", "generation": {"identity": {"command": ["true"]}}}
-        with patch("subprocess.Popen") as launch, self.assertRaises(client.ClientNotStarted):
-            client.run_guest(Path("/container"), instance, "a" * 32, (None, True), git_user={"name": 42})
+        with patch("subprocess.Popen") as launch, self.assertRaises(ValueError):
+            process.prepare_command(["true"], git_user={"name": 42})
         launch.assert_not_called()
 
     def test_session_defaults_are_private_and_removed_after_child_exit(self):

@@ -14,6 +14,7 @@ from ..image.generations import image_identity
 from ..settings import is_image_path
 from ..state import check_private_file, get_private_root
 from .container import BindMount, Instance, _validate_bind_path, canonical_path, require_unique_keys
+from .process import check_status
 from .disk import Disk, _launch, _owner, _provision, is_generation, runtime_executable
 
 
@@ -155,7 +156,7 @@ def _valid_reply(action: str, reply: dict, container: str | None, slot: str | No
 
 def provision(sandbox: str, generation: dict) -> Disk:
     _check_anchor(generation)
-    return _provision("workspace-provision", sandbox, generation)
+    return _provision(sandbox, generation)
 
 
 def require_detached(disk: Disk) -> None:
@@ -181,6 +182,8 @@ class Workspace:
                                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, **kwargs)
         except (OSError, subprocess.TimeoutExpired):
             raise SystemExit(f"sbx: cannot confirm container {args[0]}; check Apple Container") from None
+        if args[0] in ("start", "stop", "delete"):
+            check_status(result.returncode)
         if result.returncode:
             raise SystemExit(f"sbx: container {args[0]} failed; check Apple Container")
         return result.stdout

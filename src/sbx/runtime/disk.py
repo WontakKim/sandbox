@@ -1,5 +1,3 @@
-from collections.abc import Iterator
-from contextlib import contextmanager
 from dataclasses import dataclass
 import json
 import os
@@ -8,8 +6,6 @@ import re
 import shutil
 import stat
 import subprocess
-from tempfile import TemporaryFile
-from typing import BinaryIO
 
 from ..state import get_private_root
 from .container import Instance, require_unique_keys
@@ -43,36 +39,6 @@ class Disk:
         result = _invoke(action, self.sandbox, disk=self.identity, **fields)
         self.verify_file()
         return result
-
-    @contextmanager
-    def export(self, targets: list[str]) -> Iterator[BinaryIO]:
-        """Yield untrusted tar data. The native reader checks for entries that tar omits at each target."""
-        with TemporaryFile(dir=get_private_root() / "state") as output:
-            self._request("export", output=output, targets=targets)
-            output.seek(0)
-            yield output
-
-    def create(self, container: Path, instance: Instance) -> None:
-        reply = self._request("create", **_owner(instance), **_launch(instance))
-        if reply != {"state": "stopped"} or self.inspect(container, instance, for_launch=True) != "stopped":
-            raise SystemExit("sbx: cannot confirm creation of a stopped sandbox VM")
-
-    def inspect(self, container: Path, instance: Instance, *, for_launch: bool = False) -> str | None:
-        reply = self._request("verify", **_owner(instance))
-        try:
-            state = instance.inspect(container, for_launch=for_launch)
-        except (OSError, SystemExit) as error:
-            if isinstance(error, SystemExit) and isinstance(error.code, int):
-                raise
-            raise SystemExit("sbx: cannot verify container; check Apple Container and sandbox settings") from None
-        if reply != {"state": state or "absent"}:
-            raise SystemExit("sbx: cannot confirm the sandbox VM and disk attachment")
-        self.verify_file()
-        return state
-
-    def require_detached(self) -> None:
-        if self._request("detached") != {"state": "absent"}:
-            raise SystemExit("sbx: cannot confirm release of the sandbox disk")
 
 
 def _launch(instance: Instance) -> dict:
@@ -114,29 +80,24 @@ def is_generation(generation: dict) -> bool:
             and generation["identity"].keys() == {"index", "manifest", "layers", "command"})
 
 
-def _invoke(action: str, sandbox: str, *, output: BinaryIO | None = None, **fields) -> dict:
+def _invoke(action: str, sandbox: str, **fields) -> dict:
     if "generation" in fields and not is_generation(fields["generation"]):
         raise SystemExit("sbx: invalid sandbox image generation")
-    provisioning = action in ("provision", "workspace-provision")
+    provisioning = action == "workspace-provision"
     runtime = runtime_executable(provisioning=provisioning)
     try:
         result = subprocess.run(
             [runtime, action], input=json.dumps({"sandbox": sandbox, **fields}).encode(),
-            env={"HOME": str(Path.home())}, stdout=output or subprocess.PIPE, stderr=subprocess.DEVNULL,
-            timeout=160 if action.startswith("workspace-") else None,
+            env={"HOME": str(Path.home())}, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            timeout=160,
         )
     except subprocess.TimeoutExpired:
         raise SystemExit(f"sbx: sbx-runtime {action} timed out; action not confirmed") from None
     except OSError:
         raise SystemExit("sbx: cannot run sbx-runtime; check the installation") from None
     if result.returncode:
-        if action == "export":
-            raise SystemExit("sbx: cannot verify the stopped disk; check for occupied share targets, "
-                             "available disk space and Apple Container 1.8.0")
         error = ProvisionRejected if provisioning and result.returncode > 0 else SystemExit
         raise error(f"sbx: cannot confirm sbx-runtime {action}; check Apple Container 1.8.0 and disk access")
-    if output is not None:
-        return {}
     try:
         reply = json.loads(result.stdout, object_pairs_hook=require_unique_keys)
         if not isinstance(reply, dict):
@@ -146,13 +107,9 @@ def _invoke(action: str, sandbox: str, *, output: BinaryIO | None = None, **fiel
         raise SystemExit(f"sbx: invalid sbx-runtime {action} response") from None
 
 
-def provision(sandbox: str, generation: dict) -> Disk:
-    return _provision("provision", sandbox, generation)
-
-
-def _provision(action: str, sandbox: str, generation: dict) -> Disk:
+def _provision(sandbox: str, generation: dict) -> Disk:
     _validate_sandbox(sandbox)
-    result = _invoke(action, sandbox, generation=generation)
+    result = _invoke("workspace-provision", sandbox, generation=generation)
     try:
         disk = Disk(sandbox, **result)
     except TypeError:

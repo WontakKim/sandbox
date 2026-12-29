@@ -532,6 +532,7 @@ def _recheck_sources(
 
 def capture_shares(
     defaults: dict, command: list[str], workspace: Path, *, use_config: bool, prepare_history: bool = True,
+    tools: tuple[str, ...] = (),
 ) -> Shares:
     """Use the verified generation's command and the resolved workspace, not a requested image name."""
     if not use_config:
@@ -542,15 +543,17 @@ def capture_shares(
     if entries and workspace.resolve(strict=True) != workspace:
         raise ValueError("additional shares require a resolved workspace path")
     identity = workspace.stat()
-    tool = os.path.basename(command[0])
+    tools = tuple(dict.fromkeys((*tools, os.path.basename(command[0]))))
     transcripts = history = history_parent = None
-    if tool == "claude" and defaults.get("claude", {}).get("sessions"):
+    if "claude" in tools and defaults.get("claude", {}).get("sessions"):
         transcripts = _transcript_source(workspace)
         if existing := _get_source(transcripts, "transcripts", identity):
             history = existing.info
         # Reject a containing share before creating a missing project directory inside it.
         history_parent = next(parent for parent in transcripts.parents if os.path.lexists(parent))
-    mounts = _select_mounts(defaults, tool, identity, history)
+    mounts = {}
+    for tool in tools:
+        mounts.update(_select_mounts(defaults, tool, identity, history))
     additional = {entry.destination: entry for entry in entries}
     selected = dict(resolve_share(entry, identity, history=history) for entry in entries)
     sources = mounts | selected
@@ -594,10 +597,12 @@ def capture_shares(
 
 def require_shares(
     defaults: dict, generation: dict, workspace: Path, *, use_config: bool, prepare_history: bool = True,
+    tools: tuple[str, ...] = (),
 ) -> Shares:
     try:
         command = generation["identity"]["command"]
-        shares = capture_shares(defaults, command, workspace, use_config=use_config, prepare_history=prepare_history)
+        shares = capture_shares(defaults, command, workspace, use_config=use_config, prepare_history=prepare_history,
+                                tools=tools)
         if shares.additional_sources:
             environment = [f"{key}={value}" for key, value in defaults.get("env", {}).items()]
             validate_share_runtime(shares.mounts, command, environment)

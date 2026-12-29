@@ -2,14 +2,14 @@ from dataclasses import replace
 import json
 import os
 from pathlib import Path
-import stat
 import subprocess
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
 from sbx.runtime.container import BindMount, Instance
-from sbx.runtime.disk import Disk, provision
+from sbx.runtime.disk import Disk
+from sbx.runtime.workspace import Workspace, provision, require_detached
 from sbx.state import state_lock
 from test_runtime_shares import WORKSPACE, inspection
 
@@ -33,6 +33,13 @@ def inspected_run(state="stopped", mounts=None, ssh=False):
     row["id"] = config["id"] = RUN["id"]
     config["labels"] = {"sbx.instance": RUN["token"], "sbx.project": RUN["project"]}
     config["image"]["reference"] = GENERATION["stage"]
+    config["platform"]["variant"] = "v8"
+    config["initProcess"]["environment"] = [
+        "HOME=/home/sandbox", "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    ]
+    config["mounts"].append({"type": {"block": {"format": "ext4", "cache": {"on": {}}, "sync": {"fsync": {}}}},
+                             "source": str(Path.home().resolve() / ".sbx/state" / f"{SANDBOX}.ext4"),
+                             "destination": "/run/sbx-data", "options": []})
     return response([row])
 
 
@@ -54,31 +61,6 @@ class DiskTests(unittest.TestCase):
         info = self.path.stat()
         return {"device": info.st_dev, "inode": info.st_ino}
 
-    def test_export_is_private_rewound_and_closed_even_on_failed_verification(self):
-        identity = self.make_disk()
-        disk = Disk(SANDBOX, **identity)
-        targets = ["/mnt/a b", "/datasets"]
-
-        def export(args, *, input, stdout, **kwargs):
-            self.assertEqual(args[1], "export")
-            self.assertEqual(json.loads(input), {"sandbox": SANDBOX, "disk": identity, "targets": targets})
-            info = os.fstat(stdout.fileno())
-            self.assertEqual(info.st_mode, stat.S_IFREG | 0o600)
-            self.assertEqual(info.st_size, 0)
-            self.assertLessEqual(info.st_nlink, 1)
-            stdout.write(b"archive contents")
-            return subprocess.CompletedProcess(args, status)
-
-        self.command.side_effect = export
-        status = 0
-        with disk.export(targets) as output:
-            self.assertEqual(output.read(), b"archive contents")
-        self.assertTrue(output.closed)
-        status = 1
-        with self.assertRaisesRegex(SystemExit, "share target"), disk.export(targets):
-            self.fail("failed export must not expose partial data")
-        self.assertTrue(self.command.call_args.kwargs["stdout"].closed)
-
     def test_create_translates_effective_access_then_confirms_stopped_backing_and_launch(self):
         identity = self.make_disk()
         disk = Disk(SANDBOX, **identity)
@@ -91,9 +73,10 @@ class DiskTests(unittest.TestCase):
                   extra.configuration(), output.configuration()]
         self.command.side_effect = [response({"state": "stopped"}), response({"state": "stopped"}),
                                     inspected_run(mounts=mounts, ssh=True)]
-        disk.create(CONTAINER, instance)
+        Workspace(CONTAINER, disk, instance).create()
         create, verify, inspect = self.command.call_args_list
-        self.assertEqual([call.args[0][1] for call in (create, verify, inspect)], ["create", "verify", "inspect"])
+        self.assertEqual([call.args[0][1] for call in (create, verify, inspect)],
+                         ["workspace-create", "workspace-verify", "inspect"])
         self.assertFalse(create.kwargs.get("shell"))
         self.assertEqual(json.loads(create.kwargs["input"]), {
             "sandbox": SANDBOX, "disk": identity, "generation": GENERATION, "run": RUN,
@@ -109,7 +92,7 @@ class DiskTests(unittest.TestCase):
                                       ("stopped", "absent", inspected_run("absent"))):
             self.command.side_effect = [response({"state": created}), response({"state": checked}), row]
             with self.subTest(created=created, checked=checked), self.assertRaises(SystemExit):
-                disk.create(CONTAINER, INSTANCE)
+                Workspace(CONTAINER, disk, INSTANCE).create()
 
     def test_inspect_requires_agreement_on_the_owner_backing_and_state(self):
         identity = self.make_disk()
@@ -118,9 +101,9 @@ class DiskTests(unittest.TestCase):
             with self.subTest(state=state):
                 self.command.reset_mock()
                 self.command.side_effect = [response({"state": state}), inspected_run(state)]
-                self.assertEqual(disk.inspect(CONTAINER, INSTANCE), None if state == "absent" else state)
+                self.assertEqual(Workspace(CONTAINER, disk, INSTANCE).inspect(), None if state == "absent" else state)
                 verify, inspect = self.command.call_args_list
-                self.assertEqual(verify.args[0][1], "verify")
+                self.assertEqual(verify.args[0][1], "workspace-verify")
                 self.assertEqual(json.loads(verify.kwargs["input"]), {
                     "sandbox": SANDBOX, "disk": identity, "generation": GENERATION, "run": RUN,
                 })
@@ -132,7 +115,7 @@ class DiskTests(unittest.TestCase):
                                 ("stopped", response(foreign)), ("unknown", inspected_run("absent"))):
             self.command.side_effect = [response({"state": state}), observed]
             with self.subTest(state=state, observed=observed), self.assertRaises(SystemExit):
-                disk.inspect(CONTAINER, INSTANCE)
+                Workspace(CONTAINER, disk, INSTANCE).inspect()
 
     def test_run_identity_must_be_complete_and_distinct_from_the_sandbox(self):
         disk = Disk(SANDBOX, **self.make_disk())
@@ -140,7 +123,7 @@ class DiskTests(unittest.TestCase):
         for fields in ({"name": SANDBOX}, {"name": "sbx-r-123"}, {"token": "a" * 32}, {"token": "A" * 64},
                        {"project": None}, {"project": "g" * 64}, {"generation": None}):
             with self.subTest(fields=fields), self.assertRaises(SystemExit):
-                disk.inspect(CONTAINER, replace(INSTANCE, **fields))
+                Workspace(CONTAINER, disk, replace(INSTANCE, **fields)).inspect()
         self.command.assert_not_called()
 
     def test_only_the_pinned_generation_fields_may_be_sent(self):
@@ -156,14 +139,14 @@ class DiskTests(unittest.TestCase):
             self.command.side_effect = [response({"state": "absent"}), error]
             with self.subTest(error=error):
                 with self.assertRaises(SystemExit) as failure:
-                    disk.inspect(CONTAINER, INSTANCE)
+                    Workspace(CONTAINER, disk, INSTANCE).inspect()
                 self.assertNotIn("sensitive", str(failure.exception))
 
     def test_disk_must_still_match_after_container_inspection(self):
         disk = Disk(SANDBOX, **self.make_disk())
 
         def inspect(args, **kwargs):
-            if args[1] == "verify":
+            if args[1] == "workspace-verify":
                 return response({"state": "stopped"})
             self.path.rename(self.path.with_name("original"))
             self.make_disk()
@@ -171,7 +154,7 @@ class DiskTests(unittest.TestCase):
 
         self.command.side_effect = inspect
         with self.assertRaises(SystemExit):
-            disk.inspect(CONTAINER, INSTANCE)
+            Workspace(CONTAINER, disk, INSTANCE).inspect()
 
     def test_replaced_disk_invalidates_release_even_during_the_inventory_check(self):
         disk = Disk(SANDBOX, **self.make_disk())
@@ -183,23 +166,23 @@ class DiskTests(unittest.TestCase):
 
         self.command.side_effect = replace_disk
         with self.assertRaises(SystemExit):
-            disk.require_detached()
+            require_detached(disk)
         with self.assertRaises(SystemExit):
-            disk.require_detached()
+            require_detached(disk)
         self.command.assert_called_once()
 
     def test_detached_requires_only_and_exactly_confirmed_absence(self):
         identity = self.make_disk()
         disk = Disk(SANDBOX, **identity)
         self.command.return_value = response({"state": "absent"})
-        disk.require_detached()
-        self.assertEqual(self.command.call_args.args[0][1], "detached")
+        require_detached(disk)
+        self.assertEqual(self.command.call_args.args[0][1], "workspace-detached")
         self.assertEqual(json.loads(self.command.call_args.kwargs["input"]), {"sandbox": SANDBOX, "disk": identity})
         for output in (b'{"state":"stopped"}', b'{"state":"running"}', b'{"state":"absent","extra":1}',
                        b'{"state":"running","state":"absent"}', b'"absent"', b""):
             self.command.return_value = subprocess.CompletedProcess([], 0, output, b"")
             with self.subTest(output=output), self.assertRaises(SystemExit):
-                disk.require_detached()
+                require_detached(disk)
 
     def test_provision_requires_a_full_persistent_id_before_invoking_the_helper(self):
         for name in (None, "abc123", "../" + SANDBOX, SANDBOX.upper(), SANDBOX + "\n", "sbx-r-" + "a" * 32):
@@ -264,7 +247,7 @@ class DiskTests(unittest.TestCase):
         self.assertEqual(disk, Disk(SANDBOX, **self.identity))
         self.lookup.assert_called_once_with("sbx-runtime")
         call = self.command.call_args
-        self.assertEqual(list(map(str, call.args[0])), ["/fake/sbx-runtime", "provision"])
+        self.assertEqual(list(map(str, call.args[0])), ["/fake/sbx-runtime", "workspace-provision"])
         self.assertFalse(call.kwargs.get("shell"))
         self.assertEqual(call.kwargs["env"], {"HOME": str(Path.home())})
         self.assertEqual(json.loads(call.kwargs["input"]), {"sandbox": SANDBOX, "generation": GENERATION})
