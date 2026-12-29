@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import patch
 
 from sbx.runtime.container import BindMount
-from sbx.session.shares import capture_shares, validate_share_settings
+from sbx.workspace.shares import capture_shares, validate_share_settings
 from fixtures import simulate_owner
 
 

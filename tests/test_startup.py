@@ -16,7 +16,7 @@ import unittest
 from unittest.mock import patch
 
 from sbx.state import state_lock
-from session_runtime import install_guest_tools
+from workspace_runtime import install_guest_tools
 from test_sbx import install_launch_helpers
 
 
@@ -42,7 +42,7 @@ if is_system or sys.argv[1:3] == ["exec", "-it"]:
     sys.stdin.readline()
 if not is_system:
     sys.path.insert(0, tests)
-    from session_runtime import Container
+    from workspace_runtime import Container
     name = Path(sys.argv[0]).name
     if sys.argv[1:4] == ["exec", "-it", "--user"]:
         if os.isatty(0):

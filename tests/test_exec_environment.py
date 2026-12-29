@@ -145,7 +145,7 @@ class ExecEnvironmentTests(unittest.TestCase):
         self.assertNotIn("SBX_EXEC_", output)
         self.assertNotIn("HOST_ONLY", output)
 
-    def test_invalid_grant_is_not_an_uncertain_session(self):
+    def test_invalid_grant_is_not_an_uncertain_process(self):
         with patch("subprocess.Popen") as launch, self.assertRaises(ValueError):
             process.prepare_command(["true"], environment={"HOME": "/other"})
         launch.assert_not_called()

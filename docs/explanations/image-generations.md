@@ -1,6 +1,6 @@
 # Why a rebuild leaves your disk unchanged
 
-An **Image** supplies a base filesystem and default command. A **generation** identifies one verified build of that Image. Each [Workspace](session-lifecycle.md#disk-selection) has one persistent data disk with a slot for each Image name and configuration mode you use. Each slot pins a generation and keeps a writable **Snapshot**. Moving `:latest` doesn’t overwrite installed tools, guest files or credentials in that Snapshot.
+An **Image** supplies a base filesystem and default command. A **generation** identifies one verified build of that Image. Each [Workspace](workspace-lifecycle.md#disk-selection) has one persistent data disk with a slot for each Image name and configuration mode you use. Each slot pins a generation and keeps a writable **Snapshot**. Moving `:latest` doesn’t overwrite installed tools, guest files or credentials in that Snapshot.
 
 ## A rebuild in practice
 

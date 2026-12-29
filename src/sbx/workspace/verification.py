@@ -86,7 +86,7 @@ def _matches_live_mount(rows: list[list[bytes]], target: bytes, expected: bytes)
     return [mode for mode in row[5].split(b",") if mode in (b"ro", b"rw")] == [expected]
 
 
-def verify_session_mounts(container: Path, name: str, mounts: tuple[BindMount, ...]) -> None:
+def verify_guest_mounts(container: Path, name: str, mounts: tuple[BindMount, ...]) -> None:
     data = observe(container, name, 'exec /usr/bin/cat -- "$1"', ".sbx mount", "/proc/self/mountinfo")
     # Field 6 describes this mount; the shared virtiofs superblock can still be writable.
     rows = [line.split() for line in data.splitlines()]

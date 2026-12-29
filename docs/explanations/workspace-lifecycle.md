@@ -37,6 +37,6 @@ Each Mac launcher owns one Process and its terminal I/O. It holds a private lock
 
 A verified launcher loss or terminal hangup can trigger cleanup of that Process and its descendants without ending a live peer. Silence, end of input or a broken monitor connection alone doesn’t prove loss. If ownership is unknown, `sbx` won’t treat it as lost.
 
-Cleanup isn’t guaranteed. A stalled lock holder can delay checks, and a request that timed out may still take effect. `sbx` can block reuse or shutdown rather than replay an operation or assume it failed. [Check all rows for the disk before recovering](../how-tos/recover-a-session.md).
+Cleanup isn’t guaranteed. A stalled lock holder can delay checks, and a request that timed out may still take effect. `sbx` can block reuse or shutdown rather than replay an operation or assume it failed. [Check all rows for the disk before recovering](../how-tos/recover-a-workspace.md).
 
 To see the normal lifecycle in practice, [open two terminals on one project](../tutorials/two-terminals.md).

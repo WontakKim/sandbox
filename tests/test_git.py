@@ -177,7 +177,7 @@ class GitTests(unittest.TestCase):
             process.prepare_command(["true"], git_user={"name": 42})
         launch.assert_not_called()
 
-    def test_session_defaults_are_private_and_removed_after_child_exit(self):
+    def test_process_defaults_are_private_and_removed_after_child_exit(self):
         command = [sys.executable, "-I", "-c", '''
 import os, stat, subprocess
 path = os.environ["GIT_CONFIG_SYSTEM"]

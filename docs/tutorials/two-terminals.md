@@ -39,7 +39,7 @@ Open three Mac terminal tabs:
 
    Find your Workspace’s `ubuntu` row with `TRUST` `host` or `off`, `STATE` `running` and `PROCESSES` `1`. Note the `ID`. Other Images or a `bare` Ubuntu slot can have the same ID and state but their own counts. Follow the **same row** throughout.
 
-If `PROCESSES` shows `?`, [check whether recovery is safe](../how-tos/recover-a-session.md) before continuing.
+If `PROCESSES` shows `?`, [check whether recovery is safe](../how-tos/recover-a-workspace.md) before continuing.
 
 ## 2. Join from another terminal
 
@@ -109,4 +109,4 @@ Compare the row in tab C against the full sequence:
 | Exit B | `stopped` | `0` |
 | Reopen A with the same command | `running` | `1` |
 
-Run `exit` in **A · Guest** to stop the VM again. From here, you can [keep or discard the disk](../how-tos/manage-disks.md) or read [how Processes share a VM](../explanations/session-lifecycle.md).
+Run `exit` in **A · Guest** to stop the VM again. From here, you can [keep or discard the disk](../how-tos/manage-disks.md) or read [how Processes share a VM](../explanations/workspace-lifecycle.md).

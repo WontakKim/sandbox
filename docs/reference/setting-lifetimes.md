@@ -13,7 +13,7 @@ Before starting or joining a VM, review the selected workspace's `.sbx/config.ya
 | `--no-config` | Select a separate slot on the same disk. Skip both files, additional and built-in host shares, Git defaults, host CA trust, and configured network rules. Explicit port flags and [built-in exclusions](configuration.md#built-in-exclusions) still apply. Switching modes on a running VM requires a confirmed restart, even with empty config files. |
 | `-e`, `--ephemeral` | Start a fresh disposable VM without joining or restarting the persistent VM. Configuration still applies unless you also pass `--no-config`. |
 
-For the full selection rules, see [how `sbx` selects a disk](../explanations/session-lifecycle.md#disk-selection).
+For the full selection rules, see [how `sbx` selects a disk](../explanations/workspace-lifecycle.md#disk-selection).
 
 ## New Process
 

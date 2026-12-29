@@ -12,7 +12,7 @@ import tty
 from unittest.mock import patch
 
 import sbx
-from session_runtime import MOUNTINFO, NETWORK, spawn
+from workspace_runtime import MOUNTINFO, NETWORK, spawn
 from test_build import BuildCase, RECIPES, USER_RECIPE
 
 

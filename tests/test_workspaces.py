@@ -25,11 +25,11 @@ from rich.console import Console
 from rich.text import Text
 
 import sbx
-from sbx.session import persistent
+from sbx.workspace import persistent
 from sbx.runtime import ownership
 from fixtures import CA, OTHER_CA
 from image_fixture import image
-from session_runtime import interrupt_second_status, isolated_foreground, MOUNTINFO, Container, archive, spawn
+from workspace_runtime import interrupt_second_status, isolated_foreground, MOUNTINFO, Container, archive, spawn
 from test_launch import redirect_descriptor
 
 
@@ -59,7 +59,7 @@ class LiveRunnerTests(unittest.TestCase):
                 self.assertEqual(run(tool, action).stdout.strip(), action)
 
 
-class SessionTests(unittest.TestCase):
+class WorkspaceTests(unittest.TestCase):
     def setUp(self):
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.workspace = self.home / "work $HOME ;'x,readonly=1"
@@ -1468,7 +1468,7 @@ class SessionTests(unittest.TestCase):
         (self.home / "invalid").write_bytes(b"4\nprivate-marker")
         for worker in (EarlyExitWorker, threading.Thread):
             with (self.subTest(worker=worker), patch.dict(os.environ, NO_COLOR="1"),
-                  patch("sbx.session.publish.threading", wraps=threading, Thread=worker)):
+                  patch("sbx.workspace.publish.threading", wraps=threading, Thread=worker)):
                 self.assert_publish_without_exec_noise(port, is_terminal=True)
                 name = self.calls("start")[-1][1]
                 warning = f"WARNING: cannot forward ports for {name}"
@@ -1850,7 +1850,7 @@ class SessionTests(unittest.TestCase):
             row["configuration"]["name"] = "docker.io/" + stage
             return row
 
-        with patch("session_runtime.image", side_effect=cached_agent):
+        with patch("workspace_runtime.image", side_effect=cached_agent):
             self.assertEqual(self.cli("build", "codex"), 0)
         self.assertEqual(latest.read_bytes(), original)
         self.assertEqual(self.cli("ls"), 0)
@@ -1920,7 +1920,7 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(self.calls("build", "workspace-create", "create", "start", "exec", "stop", "delete"), before)
         self.assertEqual(list((self.home / ".sbx/state").glob("*.lease")), [])
 
-    def test_inventory_uses_each_recorded_workspace_trust_without_importing_session_values(self):
+    def test_inventory_uses_each_recorded_workspace_trust_without_importing_process_values(self):
         self.share_settings("trust_host_cas: false")
         project = self.write_project_config("trust_host_cas: true")
         other = self.home / "other"
@@ -2076,7 +2076,7 @@ class SessionTests(unittest.TestCase):
         self.assert_stale_trust(name)
         self.assertEqual([call.args[0][1:] for call in self.run_container.call_args_list], [["host-cas"]])
 
-    def test_trust_drift_during_start_rolls_back_only_the_unlaunched_session(self):
+    def test_trust_drift_during_start_rolls_back_only_the_unlaunched_process(self):
         anchor = self.enable_roots()
 
         def change_at_start(args):
@@ -2374,7 +2374,7 @@ class SessionTests(unittest.TestCase):
                 self.assertEqual(self.cli("-e", "--no-config", image, "-w", self.workspace), 0)
                 self.assert_share_flags(self.calls("workspace-create", "create")[-1])
         self.assertFalse((self.home / ".claude/projects").exists())
-        self.assert_session_values_private("private-marker")
+        self.assert_process_values_private("private-marker")
 
     def share_settings(self, settings):
         path = self.home / ".sbx/config.yaml"
@@ -3409,7 +3409,7 @@ class SessionTests(unittest.TestCase):
     def grant_writable_file(self):
         source = self.share_file("output/index")
         self.defaults = {"share": [{"source": str(source), "target": "/mnt/index", "writable": True}]}
-        self.enterContext(patch("sbx.session.launch.load_defaults", return_value=self.defaults))
+        self.enterContext(patch("sbx.workspace.launch.load_defaults", return_value=self.defaults))
         self.container.set_image_layers(archive([("mnt", tarfile.DIRTYPE, "")], mode="w:gz"), archive([]))
         self.container.writable_files.add("/mnt/index")
         self.container.mount_modes["/mnt/index"] = b"8180"
@@ -3736,7 +3736,7 @@ class SessionTests(unittest.TestCase):
         self.assertFalse(list(state.glob("sbx-p-*.json")) + list(state.glob("project-*.json")))
         self.assert_no_leases()
 
-    def test_share_runtime_session_paths_checked_on_create_join_and_restart(self):
+    def test_share_runtime_environment_paths_checked_on_create_join_and_restart(self):
         self.grant_writable_file()
         self.container.on_guest = lambda *args: 0
 
@@ -3853,7 +3853,7 @@ class SessionTests(unittest.TestCase):
         self.assertEqual([guest for _, guest in self.container.guest_commands], [command, command])
         self.assertEqual(self.cli("--no-config", "studio", "-w", self.workspace), 0)
         self.assert_share_flags(self.calls("workspace-create", "create")[-1])
-        self.assert_session_values_private("private-marker")
+        self.assert_process_values_private("private-marker")
 
     def test_share_linked_skill_records_only_the_resolved_directory_and_rejects_retargeting(self):
         target = self.share_file("dotfiles/first/SKILL.md").parent
@@ -4178,7 +4178,7 @@ class SessionTests(unittest.TestCase):
         self.assertIn("--ssh", self.calls("workspace-create", "create")[0])
         self.assertEqual(sockets, [path])
         self.assertEqual(self.agent_events(self.calls("start")[0][1]), ["start", "prepare", "guest"])
-        self.assert_session_values_private(path)
+        self.assert_process_values_private(path)
         self.assertEqual(self.cli("-e", "--no-config", "-w", self.workspace), 0)
         self.assert_share_flags(self.calls("workspace-create", "create")[1])
         self.assertEqual(len(self.calls("exec")), 5)
@@ -4201,7 +4201,7 @@ class SessionTests(unittest.TestCase):
             for run in (one, two):
                 self.assertEqual(self.agent_events(run), ["start", "prepare", "guest"])
             self.assertEqual(self.agent_events(joined), ["start", "prepare", "guest", "guest"])
-            self.assert_session_values_private(path)
+            self.assert_process_values_private(path)
         finally:
             marker.unlink()
             self.finish(first, 0)
@@ -4357,7 +4357,7 @@ class SessionTests(unittest.TestCase):
                         self.confirm("stop", "--recover", self.sandbox(-1))
                         self.assert_no_leases()
 
-    def test_missing_session_import_never_falls_back_to_the_image(self):
+    def test_missing_process_import_never_falls_back_to_the_image(self):
         self.build_studio(["/usr/bin/printenv"])
         config = self.home / ".sbx/config.yaml"
         config.write_text("env: [LITERAL=private-marker, MODE]")
@@ -4377,13 +4377,13 @@ class SessionTests(unittest.TestCase):
                     self.assertNotIn("private-marker", self.errors.getvalue() + self.output.getvalue())
                     self.run_container.assert_not_called()
 
-    def build_session_probe(self, script):
+    def build_process_probe(self, script):
         self.build_studio(["/bin/bash", "probe"])
         (self.workspace / "probe").write_text(script + "\nexit 37\n")
         (self.home / "guest").mkdir()
         self.enterContext(patch("sbx.runtime.git.SYSTEM_CONFIG", os.devnull))
 
-    def studio_session(self, *flags, suffix=()):
+    def studio_process(self, *flags, suffix=()):
         outputs = []
 
         def on_guest(command, environment):
@@ -4406,26 +4406,26 @@ class SessionTests(unittest.TestCase):
         return output
 
     def test_guest_arguments_follow_the_full_image_command_through_env_and_git(self):
-        self.build_session_probe(r'''printf '%s\0' "$0" "$MODE" "$@"
+        self.build_process_probe(r'''printf '%s\0' "$0" "$MODE" "$@"
 /usr/bin/git config --get user.name''')
         self.container.git_user = {"name": "Guest Author"}
         config = self.home / ".sbx/config.yaml"
-        config.write_text("env: [MODE=session]")
+        config.write_text("env: [MODE=process]")
         config.chmod(0o600)
         arguments = ["-p", "review this", "", "한 글", "$(false); $HOME * ' \"", "--", "--help", "--no-config"]
         for flags in ((), ("-e",)):
             with self.subTest(flags=flags):
-                output = self.studio_session(*flags, suffix=("--", *arguments))
-                self.assertEqual(output.split("\0"), ["probe", "session", *arguments, "Guest Author\n"])
+                output = self.studio_process(*flags, suffix=("--", *arguments))
+                self.assertEqual(output.split("\0"), ["probe", "process", *arguments, "Guest Author\n"])
 
-    def assert_session_values_private(self, *values):
+    def assert_process_values_private(self, *values):
         files = [self.home / "calls", *self.home.glob("vm-*"), *self.home.glob(".sbx/state/*.json")]
         observations = self.output.getvalue() + self.errors.getvalue() + "".join(path.read_text() for path in files)
         for value in values:
             self.assertNotIn(value, observations)
 
-    def assert_session_environment(self, *flags):
-        self.build_session_probe("/usr/bin/printenv")
+    def assert_process_environment(self, *flags):
+        self.build_process_probe("/usr/bin/printenv")
         os.environ.update(MODE="host-marker", HOST_EMPTY="", EMPTY="discard", UNLISTED="host-only")
         config = self.home / ".sbx/config.yaml"
         config.write_text("env: [MODE, HOST_EMPTY, EMPTY=, '_key2= literal-marker=$HOME $(false) = ']")
@@ -4436,22 +4436,22 @@ class SessionTests(unittest.TestCase):
                 os.environ.pop("MODE", None)
 
         self.container.before = remove_import_after_capture
-        entries = self.studio_session(*flags).splitlines()
+        entries = self.studio_process(*flags).splitlines()
         self.assertNotIn("MODE", os.environ)
         self.assertEqual([item for item in entries if item.startswith("MODE=")], ["MODE=host-marker"])
         for item in ("KEEP=original", "HOST_EMPTY=", "EMPTY=", "_key2= literal-marker=$HOME $(false) = "):
             self.assertIn(item, entries)
         self.assertFalse(any(item.startswith(("UNLISTED=", "SBX_EXEC_")) for item in entries))
-        self.assert_session_values_private("literal-marker", "host-marker", "host-only")
+        self.assert_process_values_private("literal-marker", "host-marker", "host-only")
 
-    def test_disposable_session_environment(self):
-        self.assert_session_environment("-e")
+    def test_disposable_process_environment(self):
+        self.assert_process_environment("-e")
 
-    def test_persistent_session_environment(self):
-        self.assert_session_environment()
+    def test_persistent_process_environment(self):
+        self.assert_process_environment()
 
-    def test_active_session_defaults(self):
-        self.build_session_probe('printf "%s:%s" "$MODE" "$KEEP"\n'
+    def test_active_process_defaults(self):
+        self.build_process_probe('printf "%s:%s" "$MODE" "$KEEP"\n'
                                  '[[ -z $GIT_CONFIG_SYSTEM ]] || /usr/bin/git config --get user.name')
         first = self.process("studio", "-w", self.workspace, WAIT="exec")
         marker = self.wait_for(first, "exec")
@@ -4462,12 +4462,12 @@ class SessionTests(unittest.TestCase):
             for value, author in (("first-marker", "First Author"), ("second-marker", "Second Author")):
                 os.environ["MODE"] = value
                 self.container.git_user = {"name": author}
-                self.assertEqual(self.studio_session(), f"{value}:literal-marker{author}\n")
+                self.assertEqual(self.studio_process(), f"{value}:literal-marker{author}\n")
             config.unlink()
             self.container.git_user = {}
-            self.assertEqual(self.studio_session(), "image:original")
+            self.assertEqual(self.studio_process(), "image:original")
             self.assertEqual(self.cli("ls"), 0)
-            self.assert_session_values_private("first-marker", "second-marker", "literal-marker",
+            self.assert_process_values_private("first-marker", "second-marker", "literal-marker",
                                                "First Author", "Second Author")
             actions = self.calls("workspace-create", "create", "start", "network")
             self.assertEqual([call[0] for call in actions], ["workspace-create", "start", "network"])
@@ -4476,37 +4476,37 @@ class SessionTests(unittest.TestCase):
             marker.unlink()
             self.finish(first, 0)
 
-    def assert_session_git_defaults(self, *flags):
-        self.build_session_probe('[[ -z $GIT_CONFIG_SYSTEM ]] || /usr/bin/git var GIT_AUTHOR_IDENT')
+    def assert_process_git_defaults(self, *flags):
+        self.build_process_probe('[[ -z $GIT_CONFIG_SYSTEM ]] || /usr/bin/git var GIT_AUTHOR_IDENT')
         self.container.git_user = {"name": "Host Marker", "email": "host@example.invalid"}
-        self.assertTrue(self.studio_session(*flags).startswith("Host Marker <host@example.invalid> "))
-        self.assert_session_values_private("Host Marker", "host@example.invalid")
+        self.assertTrue(self.studio_process(*flags).startswith("Host Marker <host@example.invalid> "))
+        self.assert_process_values_private("Host Marker", "host@example.invalid")
         self.run_container.reset_mock()
         config = self.home / ".sbx/config.yaml"
         explicit = "git: {user: {name: Config Marker, email: config@example.invalid}}\n"
         config.write_text(explicit)
         config.chmod(0o600)
-        self.assertTrue(self.studio_session(*flags).startswith("Config Marker <config@example.invalid> "))
-        self.assert_session_values_private("Config Marker", "config@example.invalid")
+        self.assertTrue(self.studio_process(*flags).startswith("Config Marker <config@example.invalid> "))
+        self.assert_process_values_private("Config Marker", "config@example.invalid")
         config.write_text(explicit + "env: [GIT_AUTHOR_NAME=Environment Marker]")
-        self.assertTrue(self.studio_session(*flags).startswith("Environment Marker <config@example.invalid> "))
-        self.assert_session_values_private("Environment Marker", "config@example.invalid")
+        self.assertTrue(self.studio_process(*flags).startswith("Environment Marker <config@example.invalid> "))
+        self.assert_process_values_private("Environment Marker", "config@example.invalid")
         system = self.home / "system"
         system.write_text("[user]\nname = System Marker\nemail = system@example.invalid\n")
         config.write_text(explicit + f"env: ['GIT_CONFIG_SYSTEM={system}']")
-        self.assertTrue(self.studio_session(*flags).startswith("System Marker <system@example.invalid> "))
+        self.assertTrue(self.studio_process(*flags).startswith("System Marker <system@example.invalid> "))
         self.assertNotIn("git", [call.args[0][0] for call in self.run_container.call_args_list])
-        self.assert_session_values_private("Config Marker", "config@example.invalid", "Environment Marker", str(system))
+        self.assert_process_values_private("Config Marker", "config@example.invalid", "Environment Marker", str(system))
         self.assertFalse((self.home / "guest/.gitconfig").exists())
 
-    def test_persistent_session_git_defaults(self):
-        self.assert_session_git_defaults()
+    def test_persistent_process_git_defaults(self):
+        self.assert_process_git_defaults()
 
-    def test_disposable_session_git_defaults(self):
-        self.assert_session_git_defaults("-e")
+    def test_disposable_process_git_defaults(self):
+        self.assert_process_git_defaults("-e")
 
-    def test_no_config_skips_session_defaults(self):
-        self.build_session_probe("/usr/bin/printenv")
+    def test_no_config_skips_process_defaults(self):
+        self.build_process_probe("/usr/bin/printenv")
         self.container.git_user = {"name": "Host Marker", "email": "host@example.invalid"}
         os.environ.pop("MISSING_IMPORT", None)
         config = self.home / ".sbx/config.yaml"
@@ -4514,10 +4514,10 @@ class SessionTests(unittest.TestCase):
                           "git: {user: {name: Explicit, email: explicit@example.invalid}}")
         config.chmod(0o600)
         for flags in ((), ("-e",)):
-            entries = self.studio_session("--no-config", *flags).splitlines()
+            entries = self.studio_process("--no-config", *flags).splitlines()
             self.assertIn("MODE=image", entries)
             self.assertFalse(any(item.startswith("GIT_CONFIG_SYSTEM=") for item in entries))
-            self.assert_session_values_private("private-marker", "host@example.invalid", "explicit@example.invalid")
+            self.assert_process_values_private("private-marker", "host@example.invalid", "explicit@example.invalid")
         self.assertNotIn("git", [call.args[0][0] for call in self.run_container.call_args_list])
 
     def test_built_user_command_and_nondefault_absolute_path_survive_recipe_removal(self):
@@ -4607,7 +4607,7 @@ class SessionTests(unittest.TestCase):
                         request = self.calls("workspace-create", "create")[-1][1]
                         self.assertEqual(request["workspace"], str(Path(directory).resolve()))
 
-    def test_aliases_and_rebuild_reuse_original_disk_command_and_fresh_sessions(self):
+    def test_aliases_and_rebuild_reuse_original_disk_command_and_fresh_processes(self):
         alias = self.home / "alias"
         alias.symlink_to(self.workspace)
         variant = self.home / self.workspace.name.swapcase()
@@ -4941,7 +4941,7 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(len(self.calls("workspace-create", "create", "start")), 2)
 
     def process(self, *args, stdin=subprocess.DEVNULL, stderr=subprocess.PIPE, **env):
-        code = "import sys; sys.path.insert(0, sys.argv.pop(1)); import session_runtime; session_runtime.run_cli()"
+        code = "import sys; sys.path.insert(0, sys.argv.pop(1)); import workspace_runtime; workspace_runtime.run_cli()"
         child = subprocess.Popen(
             [sys.executable, "-I", "-c", code, Path(__file__).parent, *args],
             stdin=stdin, stdout=subprocess.PIPE, stderr=stderr, text=True,
@@ -5258,7 +5258,7 @@ class SessionTests(unittest.TestCase):
         self.finish(second, 1)
         self.assert_retired(1)
 
-    def test_termination_while_waiting_for_gateway_stops_without_a_pending_session(self):
+    def test_termination_while_waiting_for_gateway_stops_without_a_pending_process(self):
         (self.home / "hold-network").touch()
         child = self.process("-w", self.workspace, WAIT="start")
         self.wait_for(child, "start").unlink()
@@ -5490,8 +5490,8 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(self.cli("-w", self.workspace), 0)
         self.assertFalse(self.calls("workspace-create", "create")[-1][1]["ssh"])
 
-    def test_project_session_values_merge_before_import_and_refresh_on_join(self):
-        self.build_session_probe('printf "%s:%s:%s:%s:" "$MODE" "$KEEP" "${EMPTY-unset}" "${IMPORT-unset}"\n'
+    def test_project_process_values_merge_before_import_and_refresh_on_join(self):
+        self.build_process_probe('printf "%s:%s:%s:%s:" "$MODE" "$KEEP" "${EMPTY-unset}" "${IMPORT-unset}"\n'
                                  '/usr/bin/git config --get user.name\n/usr/bin/git config --get user.email')
         first = self.process("studio", "-w", self.workspace, WAIT="exec")
         marker = self.wait_for(first, "exec")
@@ -5503,12 +5503,12 @@ class SessionTests(unittest.TestCase):
             project = self.write_project_config("env: [MODE=project-marker, EMPTY=, IMPORT]\ngit: {}")
             for flags in ((), ("-e",)):
                 with self.subTest(flags=flags):
-                    self.assertEqual(self.studio_session(*flags),
+                    self.assertEqual(self.studio_process(*flags),
                                      "project-marker:global-marker::imported-marker:Global\nglobal@example.invalid\n")
             project.write_text("env: []\ngit: {user: {name: Project, email: project@example.invalid}}")
             os.environ["MODE"] = "unused-marker"
-            self.assertEqual(self.studio_session(), "image:original:unset:unset:Project\nproject@example.invalid\n")
-            self.assert_session_values_private("project-marker", "global-marker", "imported-marker",
+            self.assertEqual(self.studio_process(), "image:original:unset:unset:Project\nproject@example.invalid\n")
+            self.assert_process_values_private("project-marker", "global-marker", "imported-marker",
                                                "global@example.invalid", "project@example.invalid")
             self.assertEqual(len(self.calls("start")), 2)
         finally:
@@ -5550,7 +5550,7 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(self.cli("-w", self.workspace), 0)
         record, = (self.home / ".sbx/state").glob("project-*.json")
         self.assertNotIn("network", json.loads(record.read_text()))
-        self.assert_session_values_private("private-marker", "a@example.invalid")
+        self.assert_process_values_private("private-marker", "a@example.invalid")
 
     def test_project_config_validates_each_file_before_overrides(self):
         for invalid, override in (
@@ -5622,7 +5622,7 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(self.calls("network")[-1][-1]["reverse"], [8080])
 
     def test_project_config_launch_does_not_echo_untrusted_paths_on_io_errors(self):
-        with patch("sbx.session.launch.load_project_defaults", side_effect=OSError("\x1bprivate-marker")):
+        with patch("sbx.workspace.launch.load_project_defaults", side_effect=OSError("\x1bprivate-marker")):
             with self.assertRaises(SystemExit):
                 self.cli("-w", self.workspace)
         self.assertIn(".sbx/config.yaml", self.errors.getvalue())
@@ -6253,7 +6253,7 @@ class SessionTests(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "network"):
             self.cli("-w", self.workspace)
 
-    def test_mount_review_continue_with_additions_uses_only_current_access_and_new_session_inputs(self):
+    def test_mount_review_continue_with_additions_uses_only_current_access_and_new_process_inputs(self):
         self.share_file("notes")
         self.share_settings("share: [~/notes]")
         peer = self.process("-w", self.workspace, "-r", "8080", WAIT="guest")
@@ -6308,7 +6308,7 @@ class SessionTests(unittest.TestCase):
         self.assertNotIn("Continue", self.errors.getvalue())
         self.assert_no_network_action()
 
-    def test_network_change_restart_drains_services_and_starts_one_session_on_the_same_disk(self):
+    def test_network_change_restart_drains_services_and_starts_one_process_on_the_same_disk(self):
         port = self.available_port()
         (self.home / "listening").write_text(str(port))
         peer = self.process("-w", self.workspace, "-f", str(port), "-r", "8080", WAIT="guest")
@@ -6936,7 +6936,7 @@ class SessionTests(unittest.TestCase):
         child = self.process("-w", self.workspace, WAIT="guest", NAME=marker, **env)
         return child, self.wait_for(child, marker)
 
-    def test_stop_active_suggests_force_only_for_known_live_sessions(self):
+    def test_stop_active_suggests_force_only_for_known_live_processes(self):
         first, _ = self.hold_guest()
         name = self.sandbox()
         with self.assertRaisesRegex(SystemExit, f"sbx stop {name} --force"):
@@ -6985,7 +6985,7 @@ class SessionTests(unittest.TestCase):
         answer.assert_called_once()
         self.assert_retired(1)
 
-    def test_force_stop_sessions_requires_delivery_of_every_exec_before_stopping(self):
+    def test_force_stop_processes_requires_delivery_of_every_exec_before_stopping(self):
         self.hold_guest("first")
         second = self.process("-w", self.workspace, WAIT="exec", NAME="second")
         self.wait_for(second, "second")
@@ -7007,7 +7007,7 @@ class SessionTests(unittest.TestCase):
         self.assertEqual(self.cli("-w", self.workspace), 0)
         self.assert_boots(2)
 
-    def test_force_stop_rejects_sessions_on_a_stopped_vm(self):
+    def test_force_stop_rejects_processes_on_a_stopped_vm(self):
         self.hold_guest()
         row = json.loads(self.disk().read_text())
         row["status"]["state"] = "stopped"
@@ -7037,7 +7037,7 @@ class SessionTests(unittest.TestCase):
     def test_force_stop_requires_gateway_release_before_confirming_success(self):
         name = self.create_idle_vm()
         lease = self.home / ".sbx/state" / f"network-{self.calls('start')[-1][1]}.lease"
-        with lease.open("x") as gateway, patch("sbx.session.persistent.time") as clock:
+        with lease.open("x") as gateway, patch("sbx.workspace.persistent.time") as clock:
             lease.chmod(0o600)
             fcntl.flock(gateway, fcntl.LOCK_EX | fcntl.LOCK_NB)
             clock.monotonic.side_effect = (0, float("inf"))
@@ -7510,7 +7510,7 @@ class SessionTests(unittest.TestCase):
                             self.cli(*args)
                     self.assertEqual(self.calls("workspace-create", "create", "start", "exec", "stop", "delete"), before)
 
-    def test_replacement_during_start_rolls_back_only_unlaunched_session(self):
+    def test_replacement_during_start_rolls_back_only_unlaunched_process(self):
         def replace(args):
             if args[0] == "start":
                 self.workspace.rename(self.home / "moved")

@@ -29,8 +29,8 @@ import sbx
 from sbx.image.generations import current_image
 from sbx.runtime import ownership
 from sbx.runtime.container import BindMount, Instance, cleanup_disposable
-from sbx.session import persistent
-from sbx.session.shares import capture_shares
+from sbx.workspace import persistent
+from sbx.workspace.shares import capture_shares
 from sbx.settings import open_private_directory
 from sbx.state import get_private_root, read_state, state_lock, write_state
 
@@ -521,7 +521,7 @@ class NetworkIntegrationTests(WorkspaceTestCase):
         return terminal
 
     def open_argument_probe(self, *flags):
-        script = '''[[ -t 0 && -t 1 && $PWD == /workspace ]] || exit 1
+        script = '''[[ -t 0 && -t 1 && $PWD == /workspace && $(stty size) == '40 160' ]] || exit 1
 printf '<%s>' "$#" "$@"
 read -r && exit 37'''
         terminal = Terminal(self, *flags, "-w", self.workspace, "--", "-c", script, "probe",
@@ -548,7 +548,7 @@ read -r && exit 37'''
         terminal.finish(37)
         self.assertFalse(self.workspace_ids())
 
-    def test_project_session_settings(self):
+    def test_project_process_settings(self):
         self.config.write_text(DEFAULTS + "env: [MODE=global, KEEP=host]\n"
                                "git: {user: {name: Global, email: global@example.invalid}}\n")
         project = self.workspace / ".sbx/config.yaml"
@@ -871,7 +871,7 @@ cp SKILL.md workspace/probe
         shell.exit()
         self.assertFalse(self.workspace_ids())
 
-    def test_join_and_restart_with_two_sessions(self):
+    def test_join_and_restart_with_two_processes(self):
         port = free_port()
         first = Terminal(self, "-f", port, "-r", self.first.server_port).shell()
         original = self.verify(1)
@@ -931,7 +931,7 @@ cp SKILL.md workspace/probe
         restart.exit()
         self.verify(0)
 
-    def test_disk_restart_reviews_project_mount_and_port_with_two_sessions(self):
+    def test_disk_restart_reviews_project_mount_and_port_with_two_processes(self):
         source = self.home / "note"
         source.write_text("shared")
         first = Terminal(self).shell()

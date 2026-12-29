@@ -265,7 +265,7 @@ def load_project_defaults(workspace: Path, identity: os.stat_result) -> dict:
 
 def parse_defaults(data: bytes, *, preserve_network_omissions: bool = False) -> dict:
     # Share capture uses the private file and directory checks in this module.
-    from .session.shares import validate_share_settings
+    from .workspace.shares import validate_share_settings
 
     defaults = parse_yaml(data)
     fields = ("default_image", "trust_host_cas", "network", "env", "git", "ssh", "claude", "codex", "share")

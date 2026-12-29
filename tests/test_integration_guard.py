@@ -12,9 +12,9 @@ from unittest.mock import patch
 import integration_network as network
 from image_fixture import image
 from sbx.image.generations import image_identity
-from sbx.session import persistent
+from sbx.workspace import persistent
 from sbx.state import state_lock
-from session_runtime import install_guest_tools
+from workspace_runtime import install_guest_tools
 from test_startup import CONTAINER
 
 

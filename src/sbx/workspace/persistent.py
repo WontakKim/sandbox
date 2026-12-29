@@ -38,7 +38,7 @@ from .admission import admit_mounts
 from .publish import report_conflicts, start_monitor
 from .shares import ShareGrant, Shares
 from .targets import target_kinds
-from .verification import verify_created_generation, verify_image_runtime, verify_session_mounts, verify_share_image
+from .verification import verify_created_generation, verify_image_runtime, verify_guest_mounts, verify_share_image
 
 
 FULL_ID = re.compile(r"sbx-p-(?P<short>[0-9a-f]{12})[0-9a-f]{20}")
@@ -1238,7 +1238,7 @@ def launch(
             with admit_mounts(container, running, shares, action="join"):
                 check_settings()
             if running.mounts or changes or is_restart:
-                verify_session_mounts(container, running.name, running.mounts)
+                verify_guest_mounts(container, running.name, running.mounts)
             check_running()
 
         is_restart = False
@@ -1348,7 +1348,8 @@ def launch(
         workload = Instance("", "", workspace, generation, mounts=selected.mounts, forward_agent=selected.forward_agent)
         verify_share_image(container, image, workload)
         check_settings()
-        progress = locks.enter_context(Lifecycle("Running", has_ports=bool(ports), reverse=effective["reverse"]))
+        startup = resources.enter_context(ExitStack())
+        progress = startup.enter_context(Lifecycle("Running", has_ports=bool(ports), reverse=effective["reverse"]))
         if is_new:
             progress.operation(sandbox, "Creating", "Created")
             plan = Instance(name, "", workspace, instance["generation"], fingerprint(project), shares.mounts,
@@ -1377,7 +1378,7 @@ def launch(
             run = Run(container, state, key, record)
             with admit_mounts(container, run.vm.instance, physical, action="join"):
                 check_settings()
-            verify_session_mounts(container, record["run_id"], run.vm.instance.mounts)
+            verify_guest_mounts(container, record["run_id"], run.vm.instance.mounts)
             check_running()
         else:
             if not is_new:
@@ -1413,7 +1414,7 @@ def launch(
                 progress.operation("Network  gateway", "Starting", "Ready")
                 start_gateway(network, container, state, run_id, policy, ports)
                 check_running()
-                verify_session_mounts(container, run_id, run.vm.instance.mounts)
+                verify_guest_mounts(container, run_id, run.vm.instance.mounts)
                 check_running()
                 run.vm.install()
                 run.check()
@@ -1474,7 +1475,17 @@ def launch(
                 record["share_approvals"] = share_approvals(record["run_id"], grants)
                 record["accepted"].update(source_identities(physical))
                 run.save()
-            run.mutate("release", lambda op: run.vm.release(op, task, process), container=task, process=process)
+
+            def finish_startup() -> None:
+                # The guest can write before release returns. Keep the locks until its reply is recorded.
+                startup.close()
+                if ports:
+                    progress.monitoring(ports)
+                if not guest_args:
+                    progress.clear_for_guest()
+
+            run.mutate("release", lambda op: run.vm.release(op, task, process, before_invoke=finish_startup),
+                       container=task, process=process)
         except (SystemExit, OSError):
             progress.has_failed = True
             if not record["intent"]:
@@ -1484,8 +1495,6 @@ def launch(
                 run.drain()
             raise
         locks.close()
-        if ports:
-            progress.monitoring(ports)
         code = wait_for_exit(container, key, run.scope, process, run.binding(process, proof), image, child, reports)
     return code or int(not restored)
 

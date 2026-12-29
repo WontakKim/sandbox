@@ -67,10 +67,24 @@ func startGate(ctx context.Context, c *client.Client, id string, input terminalI
 	if err := p.Start(ctx); err != nil {
 		return nil, err
 	}
+	// Release can open the gate as soon as we publish the PID and drop the start lock.
+	if err := resizeTerminal(ctx, p); err != nil {
+		return nil, err
+	}
 	if err := writeJSON(base+".claimed", p.Pid()); err != nil {
 		return nil, err
 	}
 	return p, nil
+}
+
+func resizeTerminal(ctx context.Context, p client.Process) error {
+	w, h, err := term.GetSize(0)
+	if err != nil || w <= 0 || h <= 0 {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	return p.Resize(ctx, uint32(w), uint32(h))
 }
 
 func attach(ctx context.Context, id string) int {
@@ -102,14 +116,6 @@ func attach(ctx context.Context, id string) int {
 	if err != nil {
 		return 125
 	}
-	resize := func() {
-		ctx, cancel := context.WithTimeout(ctx, time.Second)
-		defer cancel()
-		if w, h, err := term.GetSize(0); err == nil && w > 0 && h > 0 {
-			_ = p.Resize(ctx, uint32(w), uint32(h))
-		}
-	}
-	resize()
 	for {
 		select {
 		case status := <-wait:
@@ -124,7 +130,7 @@ func attach(ctx context.Context, id string) int {
 			if sig != syscall.SIGWINCH {
 				return 129
 			}
-			resize()
+			_ = resizeTerminal(ctx, p)
 		}
 	}
 }

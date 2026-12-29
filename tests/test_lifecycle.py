@@ -1,9 +1,11 @@
 from contextlib import redirect_stderr, redirect_stdout
+import fcntl
 import io
 import json
 import os
 import re
 from pathlib import Path
+import subprocess
 import tempfile
 import threading
 import time
@@ -15,7 +17,8 @@ from rich.console import Console
 from rich.text import Text
 
 import sbx
-from session_runtime import interrupt_second_status, isolated_foreground, Container
+from sbx.workspace.persistent import project_identity
+from workspace_runtime import interrupt_second_status, isolated_foreground, Container
 from test_launch import LaunchCase, redirect_descriptor
 
 
@@ -38,7 +41,7 @@ class LifecycleTests(unittest.TestCase):
         self.errors.isatty = lambda: True
 
     def launch(self, *args):
-        with patch("sys.argv", ["sbx", *args, "-w", str(self.workspace)]):
+        with patch("sys.argv", ["sbx", "-w", str(self.workspace), *args]):
             return sbx.main()
 
     def test_default_disposable_reports_managed_setup_before_guest_and_removal_afterwards(self):
@@ -106,6 +109,118 @@ class LifecycleTests(unittest.TestCase):
         with patch.object(self.errors, "write", record), patch("sbx.progress.monotonic", return_value=100) as clock:
             self.assertEqual(self.launch(), 37)
         self.assertRegex(self.errors.getvalue(), r"✔ Sandbox +ubuntu +Created +1\.0s")
+
+    def use_interactive_terminal(self):
+        self.enterContext(patch.dict(os.environ, TERM="xterm-256color"))
+        self.enterContext(patch("sys.stdin", io.StringIO())).isatty = lambda: True
+        self.output.isatty = lambda: True
+
+    def test_persistent_startup_is_silent_from_gate_release_through_guest_entry(self):
+        self.use_interactive_terminal()
+        (self.home / "listening").write_text("")
+        releases = []
+        entries = []
+
+        def launch(*args):
+            starts.append(self.errors.tell())
+            self.assertEqual(self.launch(*args), 37)
+
+        def observe(args):
+            if args[0] == "release":
+                key, _ = project_identity(self.workspace)
+                lock = self.home / ".sbx/state" / f"{key}.lock"
+                with lock.open() as file, self.assertRaises(BlockingIOError):
+                    fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                releases.append(self.errors.getvalue())
+            if args[:2] == ["exec", "-it"]:
+                entries.append(self.errors.getvalue())
+                if len(entries) == 1:
+                    launch()
+
+        self.container.before = observe
+        for ports in ((), ("-f", "3000")):
+            with self.subTest(ports=ports):
+                self.workspace = self.home / ("forwarded" if ports else "local")
+                self.workspace.mkdir()
+                starts = []
+                releases.clear()
+                entries.clear()
+                launch(*ports)
+                launch(*ports)
+                self.assertEqual(len(releases), 3)  # Create, join, reopen.
+                self.assertEqual(releases, entries)
+                statuses = (("Created", "Started"), ("Reused",), ("Started",))
+                for start, release, expected in zip(starts, releases, statuses, strict=True):
+                    receipt = release[start:]
+                    self.assertRegex(receipt, r"Running\s+([1-9]\d*)/\1\b")
+                    for status in expected:
+                        self.assertIn(status, receipt)
+                    if ports:
+                        self.assertIn("Monitoring", receipt)
+                    self.assertTrue(receipt.endswith("\x1b[2J\x1b[H"))
+
+    def test_interactive_entry_clears_only_the_visible_screen_after_startup(self):
+        self.use_interactive_terminal()
+        (self.home / "listening").write_text("")
+        handoffs = []
+
+        def observe(args):
+            if args[0] == "release" or (mode and args[:2] == ["exec", "-it"]):
+                handoffs.append(self.errors.getvalue())
+
+        self.container.before = observe
+        for mode in ((), ("-e",)):
+            for ports in ((), ("-f", "3000")):
+                with self.subTest(mode=mode, ports=ports):
+                    self.errors.seek(0)
+                    self.errors.truncate()
+                    self.assertEqual(self.launch(*mode, *ports), 37)
+                    handoff = handoffs.pop()
+                    if ports:
+                        self.assertIn("Monitoring", handoff)
+                    self.assertTrue(handoff.endswith("\x1b[2J\x1b[H"))
+                    self.assertEqual(self.errors.getvalue().count("\x1b[2J"), 1)
+                    self.assertNotIn("\x1b[3J", self.errors.getvalue())
+                    self.assertEqual(self.output.getvalue(), "")
+
+    def test_redirects_dumb_terminals_and_command_arguments_skip_screen_clear(self):
+        self.use_interactive_terminal()
+        for mode in ((), ("-e",)):
+            with self.subTest(mode=mode):
+                for stream in ("stdin", "stdout", "stderr"):
+                    with patch(f"sys.{stream}.isatty", return_value=False):
+                        self.assertEqual(self.launch(*mode), 37)
+                with patch.dict(os.environ, TERM="dumb"):
+                    self.assertEqual(self.launch(*mode), 37)
+                with patch.object(self.container, "on_guest", return_value=37):
+                    self.assertEqual(self.launch(*mode, "ubuntu", "--", "-c", "pwd"), 37)
+                self.assertNotIn("\x1b", self.errors.getvalue() + self.output.getvalue())
+
+    def test_setup_failure_leaves_the_terminal_intact(self):
+        self.use_interactive_terminal()
+        self.container.guest_error = "prepare"
+        with self.assertRaisesRegex(SystemExit, "target"):
+            self.launch()
+        self.assertIn("Failed", self.errors.getvalue())
+        self.assertNotIn("\x1b", self.errors.getvalue() + self.output.getvalue())
+
+    def test_failed_release_upload_does_not_clear_or_report_success(self):
+        self.use_interactive_terminal()
+
+        def fail_upload(command, **options):
+            if command[1:3] == ["exec", "-i"] and any(
+                str(arg).startswith("/opt/sbx/") and str(arg).endswith(".json") for arg in command
+            ):
+                request = json.loads(options["input"])
+                if request.get("action") == "release":
+                    return subprocess.CompletedProcess(command, 1)
+            return self.container(command, **options)
+
+        with patch("subprocess.run", side_effect=fail_upload), self.assertRaisesRegex(SystemExit, "exec failed"):
+            self.launch()
+        self.assertNotIn("\x1b", self.errors.getvalue() + self.output.getvalue())
+        self.assertIn("Failed", self.errors.getvalue())
+        self.assertFalse(self.container.guest_commands)
 
     def test_guest_line_is_not_overwritten_by_cleanup(self):
         def guest(args):
@@ -216,7 +331,7 @@ class LifecycleTests(unittest.TestCase):
     def test_unavailable_worker_thread_does_not_strand_a_persistent_gateway(self):
         (self.home / "listening").write_text("")
 
-        for module, attempt in (("session.publish", 1), ("session.publish", 2), ("runtime.network", 1)):
+        for module, attempt in (("workspace.publish", 1), ("workspace.publish", 2), ("runtime.network", 1)):
             starts = 0
             self.workspace = self.home / f"{module}-{attempt}"
             self.workspace.mkdir()
@@ -238,6 +353,7 @@ class LifecycleTests(unittest.TestCase):
                 self.assertEqual(list(self.home.glob(".sbx/state/*.lease")), [])
 
     def test_unavailable_worker_never_reports_monitoring(self):
+        self.use_interactive_terminal()
         startup_attempted = threading.Event()
         unavailable = RuntimeError("monitor worker unavailable")
 
@@ -246,16 +362,17 @@ class LifecycleTests(unittest.TestCase):
                 startup_attempted.set()
                 raise unavailable
 
-        with patch("sbx.session.publish.threading", wraps=threading, Thread=UnavailableWorker):
+        with patch("sbx.workspace.publish.threading", wraps=threading, Thread=UnavailableWorker):
             with self.assertRaisesRegex(SystemExit, str(unavailable)):
                 self.launch("-e", "--forward", "3000")
         self.assertEqual(list(self.home.glob("vm-*")), [])
         self.assertTrue(startup_attempted.is_set())
         receipt = self.errors.getvalue()
+        self.assertNotIn("\x1b", receipt + self.output.getvalue())
         self.assertNotIn("Monitoring", receipt)
         self.assertRegex(receipt, r"✘ Port +monitor +Failed")
 
-    def test_join_reuses_live_sandbox_and_detaches_with_remaining_session_count(self):
+    def test_join_reuses_live_sandbox_and_detaches_with_remaining_process_count(self):
         joined = []
 
         def join(args):

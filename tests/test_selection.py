@@ -210,7 +210,7 @@ class SelectionTests(LaunchCase, TrustCase):
                 self.write_config(text)
                 self.assert_invalid_config()
 
-    def test_build_validates_but_does_not_import_session_environment(self):
+    def test_build_validates_but_does_not_import_process_environment(self):
         os.environ.pop("MISSING_IMPORT", None)
         self.write_config("trust_host_cas: false\nenv: [MISSING_IMPORT, API_TOKEN, MODE=private-marker, EMPTY=]")
         with patch("subprocess.run", wraps=self.container) as run:
@@ -219,7 +219,7 @@ class SelectionTests(LaunchCase, TrustCase):
         for value in ("private-marker", "MISSING_IMPORT", "test-token"):
             self.assertNotIn(value, str((run.call_args_list, self.contexts, self.builds)))
 
-    def test_invalid_session_environment(self):
+    def test_invalid_process_environment(self):
         for env in (
             "null", "false", "{}", "TOKEN", "[null]", "[true]", "[2]", "[[]]", "[{TOKEN: private-marker}]",
             "['']", "[=private-marker]", "[2BAD]", "[BAD-NAME=private-marker]", "['KEY =value']", "[é]",

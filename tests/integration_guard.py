@@ -42,7 +42,7 @@ def check_new(name, settings):
 
 
 def project(root, settings):
-    from sbx.session import persistent
+    from sbx.workspace import persistent
     from sbx.settings import open_private_directory
 
     workspace = root / "workspace"
@@ -59,7 +59,7 @@ def project(root, settings):
 
 
 def owned_vm(root, settings, record, *, creating=False):
-    from sbx.session import persistent
+    from sbx.workspace import persistent
 
     disk = persistent.get_disk(record)
     disk.verify_file()
