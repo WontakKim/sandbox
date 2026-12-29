@@ -54,27 +54,6 @@ struct Disk {
         let formatter = try EXT4.Formatter(.init("/dev/fd/\(fd)"), minDiskSize: VolumeStorage.defaultVolumeSizeBytes,
                                            journal: .init(defaultMode: .ordered))
         try formatter.close()
-        return try finishProvisioning(fd)
-    }
-
-    func provision(_ snapshot: Filesystem) throws -> DiskIdentity {
-        guard case .block("ext4", _, _) = snapshot.type, snapshot.destination == "/",
-              snapshot.source.hasPrefix("/") else { throw RuntimeError.disk }
-        let source = open(snapshot.source, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
-        guard source >= 0 else { throw RuntimeError.disk }
-        defer { close(source) }
-        var info = stat()
-        // Clone into the opened state directory. clonefile never replaces an existing entry.
-        let directory = state.fileDescriptor
-        guard fstat(source, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_uid == geteuid(),
-              fclonefileat(source, directory, name, 0) == 0 else { throw RuntimeError.clone }
-        let fd = openat(directory, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
-        guard fd >= 0 else { throw RuntimeError.disk }
-        defer { close(fd) }
-        return try finishProvisioning(fd)
-    }
-
-    private func finishProvisioning(_ fd: Int32) throws -> DiskIdentity {
         var info = stat()
         guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1,
               fchmod(fd, 0o600) == 0, fsync(fd) == 0, fsync(state.fileDescriptor) == 0 else { throw RuntimeError.disk }
@@ -99,37 +78,6 @@ struct Disk {
         defer { free(resolved) }
         let physical = String(cString: resolved) + "/"
         return !physical.hasPrefix(root) && !root.hasPrefix(physical)
-    }
-
-    func export(_ identity: DiskIdentity, targets: [String], output: FileHandle) throws {
-        try verify(identity)
-        var info = stat()
-        guard fstat(output.fileDescriptor, &info) == 0, info.st_mode == S_IFREG | 0o600, info.st_nlink <= 1,
-              info.st_uid == geteuid(), info.st_size == 0, DiskIdentity(info) != identity else { throw RuntimeError.export }
-        let fd = openat(state.fileDescriptor, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
-        guard fd >= 0 else { throw RuntimeError.disk }
-        defer { close(fd) }
-        guard fstat(fd, &info) == 0, DiskIdentity(info) == identity else { throw RuntimeError.disk }
-        let reader = try EXT4.EXT4Reader(blockDevice: .init("/dev/fd/\(fd)"))
-        // The SDK archive omits sockets, FIFOs and devices. Check emptiness on the disk itself.
-        for target in targets {
-            guard isAbsolutePath(target) else { throw RuntimeError.export }
-            do {
-                let inode = try reader.stat(.init(target), followSymlinks: false).inode
-                switch inode.mode & S_IFMT {
-                case S_IFDIR:
-                    guard try reader.listDirectory(.init(target)).isEmpty else { throw RuntimeError.export }
-                case S_IFREG:
-                    guard inode.linksCount == 1 else { throw RuntimeError.export }
-                default:
-                    throw RuntimeError.export
-                }
-            } catch EXT4.PathIOError.notFound {
-                continue
-            }
-        }
-        try reader.export(archive: .init("/dev/fd/\(output.fileDescriptor)"))
-        try verify(identity)
     }
 
     func verify(_ expected: DiskIdentity) throws {
