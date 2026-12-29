@@ -685,7 +685,7 @@ class SessionTests(unittest.TestCase):
         self.finish(second, 0)
         self.assert_boots(1)
 
-    def test_new_admission_may_reuse_draining_container_before_retirement_begins(self):
+    def test_new_admission_after_interrupted_drain_keeps_the_disk_and_snapshot(self):
         def interrupt(event):
             if event[0] == "inventory" and self.calls("clean"):
                 raise KeyboardInterrupt
@@ -693,12 +693,30 @@ class SessionTests(unittest.TestCase):
         with patch.object(self.container, "before", interrupt), self.assertRaises(KeyboardInterrupt):
             self.cli("-w", self.workspace)
         self.assertFalse(self.calls("retire", "stop"))
+        disk = self.root().stat()
         self.assertEqual(self.cli("-w", self.workspace), 0)
+        self.assertTrue(os.path.samestat(disk, self.root().stat()))
+        self.assertEqual(len(self.calls("workspace-provision")), 1)
+        first_run, second_run = [run for run, _ in self.container.guest_commands]
+        used_runs = {first_run, second_run}
+        self.assertEqual({run for _, run in self.calls("start")}, used_runs)
+        self.assert_boots(len(used_runs))
         first, second = [event for _, event in self.calls("release")]
-        self.assertEqual(first["container"], second["container"])
         self.assertNotEqual(first["process"], second["process"])
-        self.assert_boots(1)
-        self.assertEqual(len(self.calls("retire")), 1)
+        self.assertCountEqual([request["process"] for _, request in self.calls("clean")],
+                              [first["process"], second["process"]])
+        admitted = {first["container"], second["container"]}
+        ensured = [request for _, request in self.calls("ensure")]
+        self.assertEqual({request["container"] for request in ensured}, admitted)
+        initial, *resumed = ensured
+        self.assertTrue(initial["create"])
+        for request in resumed:
+            self.assertEqual(request["slot"], initial["slot"])
+            self.assertFalse(request["create"])
+        self.assertCountEqual([request["container"] for _, request in self.calls("retire")], admitted)
+        guest = json.loads((self.home / ("guest-" + self.sandbox())).read_text())
+        self.assertFalse(guest["tasks"])
+        self.assertEqual(set(guest["slots"]), {initial["slot"]})
 
     def test_failed_ensure_leaves_a_fence_but_not_a_stranded_sibling(self):
         first, _ = self.hold_guest()
@@ -6517,17 +6535,43 @@ class SessionTests(unittest.TestCase):
             self.launch_with_answers([lose_launcher], "-r", 8080)
         self.assert_no_network_action()
 
+    def assert_each_uncertain_peer_blocks_stop(self, attempt):
+        first, second = [request["process"] for _, request in self.calls("release")]
+        self.assertNotEqual(first, second)
+        mutations = ("workspace-provision", "workspace-create", "start", "network", "ensure", "prepare", "release",
+                     "clean", "retire", "shutdown", "stop", "delete")
+        before = self.calls(*mutations)
+        for peer in (first, second):
+            queried = []
+
+            def uncertain_status(action, reply):
+                if action == "status":
+                    process = self.calls("status")[-1][1]["process"]
+                    queried.append(process)
+                    if process == peer:
+                        return {"state": "prepared"}
+                return reply
+
+            with self.subTest(peer=peer), patch.object(self.container, "mutate", uncertain_status):
+                with self.assertRaisesRegex(SystemExit, "uncertain Process"):
+                    attempt()
+                self.assertIn(peer, queried)
+                self.assertIn("Active Processes: 2", self.errors.getvalue())
+                self.assertEqual(self.calls(*mutations), before)
+                self.assertEqual(self.cli("ls"), 0)
+                self.assert_inventory_row(self.sandbox(), "running", 2)
+
     def test_network_change_restart_requires_every_peer_status(self):
         self.hold_guest("first")
         pending = self.process("-w", self.workspace, WAIT="exec")
         self.wait_for(pending, "exec")
-        self.container.mutate = lambda action, reply: {"state": "prepared"} if action == "status" else reply
-        with self.assertRaisesRegex(SystemExit, "uncertain Process"):
-            self.launch_with_answers(["1\n", "y\n"], "-r", 8080)
-        self.assertIn("Active Processes: 2", self.errors.getvalue())
-        self.assertFalse(self.calls("stop", "delete"))
-        self.assertEqual(self.cli("ls"), 0)
-        self.assert_inventory_row(self.sandbox(), "running", 2)
+
+        def restart():
+            return self.launch_with_answers(["1\n", "y\n"], "-r", 8080)
+
+        self.assert_each_uncertain_peer_blocks_stop(restart)
+        self.assertEqual(restart(), 0)
+        self.assert_boots(2)
 
     def test_network_change_failure_stopping_does_not_start_or_join(self):
         self.hold_guest()
@@ -6944,14 +6988,7 @@ class SessionTests(unittest.TestCase):
         second = self.process("-w", self.workspace, WAIT="exec", NAME="second")
         self.wait_for(second, "second")
         name = self.sandbox()
-        self.container.mutate = lambda action, reply: {"state": "prepared"} if action == "status" else reply
-        with self.assertRaisesRegex(SystemExit, "uncertain Process"):
-            self.force_stop(name, name + "\n")
-        self.assertIn("active processes: 2", self.errors.getvalue().lower())
-        self.assertFalse(self.calls("stop", "delete"))
-        self.assertEqual(self.cli("ls"), 0)
-        self.assert_inventory_row(name, "running", 2)
-        self.container.mutate = lambda action, reply: reply
+        self.assert_each_uncertain_peer_blocks_stop(lambda: self.force_stop(name, name + "\n"))
         lock, = (self.home / ".sbx/state").glob("project-*.lock")
 
         def contend(args):
