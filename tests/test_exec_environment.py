@@ -51,6 +51,47 @@ class ExecEnvironmentTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             process.validate_environment({"TOKEN": None})
 
+    def test_interactive_process_gets_terminal_colors_without_host_variables(self):
+        with (patch.dict(os.environ, TERM="xterm-256color", COLORTERM="truecolor", LANG="host-only"),
+              patch("os.isatty", return_value=True)):
+            command, carriers = process.prepare_command(["/usr/bin/printenv"])
+        entries = subprocess.check_output(command, env=carriers, text=True).splitlines()
+        self.assertIn("TERM=xterm-256color", entries)
+        self.assertFalse(any(entry.startswith(("HOST_ONLY=", "COLORTERM=", "LANG=")) for entry in entries))
+
+    def test_interactive_disposable_process_replaces_runtime_terminal_unless_configured(self):
+        for environment, expected in (({}, "xterm-256color"), ({"TERM": "vt100"}, "vt100"), ({"TERM": ""}, "")):
+            with (self.subTest(environment=environment), patch.dict(os.environ, TERM="screen-256color"),
+                  patch("os.isatty", return_value=True)):
+                args, host = process.prepare_guest_exec(CONTAINER, "sandbox", PREFIX, ["/usr/bin/printenv", "TERM"],
+                                                        environment=environment)
+                command, carriers = self.guest_process(args, host)
+                output = subprocess.check_output(command, env={"TERM": "xterm", **carriers}, text=True)
+                self.assertEqual(output, expected + "\n")
+
+    def test_redirected_streams_or_plain_host_preserve_runtime_terminal(self):
+        cases = (
+            ({"TERM": "xterm-256color"}, 0),
+            ({"TERM": "xterm-256color"}, 1),
+            ({"TERM": "xterm-256color", "NO_COLOR": ""}, None),
+            ({"TERM": "dumb"}, None),
+            ({"TERM": ""}, None),
+            ({}, None),
+        )
+        for host, redirected in cases:
+            with (self.subTest(host=host, redirected=redirected), patch.dict(os.environ, host),
+                  patch("os.isatty", side_effect=lambda fd: fd != redirected)):
+                command, carriers = process.prepare_command(["/usr/bin/printenv", "TERM"])
+                output = subprocess.check_output(command, env={"TERM": "xterm", **carriers}, text=True)
+                self.assertEqual(output, "xterm\n")
+
+    def test_configured_no_color_preserves_runtime_terminal(self):
+        with patch.dict(os.environ, TERM="xterm-256color"), patch("os.isatty", return_value=True):
+            command, carriers = process.prepare_command(["/usr/bin/printenv"], environment={"NO_COLOR": "1"})
+        entries = subprocess.check_output(command, env={"TERM": "xterm", **carriers}, text=True).splitlines()
+        self.assertIn("NO_COLOR=1", entries)
+        self.assertIn("TERM=xterm", entries)
+
     def test_no_grants_preserve_direct_exec(self):
         for environment in (None, {}):
             with self.subTest(environment=environment):

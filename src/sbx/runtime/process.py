@@ -66,13 +66,17 @@ def prepare_command(
         return carrier
 
     bash = ["/bin/bash", "--noprofile", "--norc", "-p", "-c"]
+    environment = environment or {}
+    if (os.environ.get("TERM") not in (None, "", "dumb") and "NO_COLOR" not in os.environ
+            and "NO_COLOR" not in environment and os.isatty(0) and os.isatty(1)):
+        environment = {"TERM": "xterm-256color", **environment}
     if environment:
         validate_environment(environment)
         pairs = []
         for key, value in environment.items():
             pairs.extend([key, forward(value)])
         command = [*bash, EXEC_ENVIRONMENT, "environment", *pairs, "--", *command]
-    if git_user and "GIT_CONFIG_SYSTEM" not in (environment or {}):
+    if git_user and "GIT_CONFIG_SYSTEM" not in environment:
         command = [*bash, EXEC_GIT, "git", forward(build_git_config(git_user)), *command]
     return command, carriers
 
