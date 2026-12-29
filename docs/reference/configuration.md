@@ -192,7 +192,7 @@ For a persistent launch, `sbx` sends the values in a private guest request and s
 
 ### Terminal colors
 
-For a colored Ubuntu prompt and `ls` output, `sbx` defaults the guest’s `TERM` to `xterm-256color` when both standard input and output are terminals. This applies to persistent and disposable launches, even with `--no-config`. An explicit `TERM` in `env` takes precedence.
+For a colored Ubuntu prompt and `ls` output, `sbx` defaults the guest’s `TERM` to `xterm-256color` when both standard input and output are terminals. This applies to persistent and disposable launches, even with `--no-config`. When configuration is enabled, an explicit `TERM` in `env` takes precedence.
 
 `sbx` skips this default if your Mac’s `TERM` is unset, empty, or `dumb`, or if you set `NO_COLOR` on your Mac or in `env`. Skipping the default doesn’t disable colors that guest programs already use.
 

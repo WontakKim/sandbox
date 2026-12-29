@@ -88,9 +88,9 @@ class ExecEnvironmentTests(unittest.TestCase):
     def test_configured_no_color_preserves_runtime_terminal(self):
         with patch.dict(os.environ, TERM="xterm-256color"), patch("os.isatty", return_value=True):
             command, carriers = process.prepare_command(["/usr/bin/printenv"], environment={"NO_COLOR": "1"})
-        entries = subprocess.check_output(command, env={"TERM": "xterm", **carriers}, text=True).splitlines()
+        entries = subprocess.check_output(command, env={"TERM": "vt100", **carriers}, text=True).splitlines()
         self.assertIn("NO_COLOR=1", entries)
-        self.assertIn("TERM=xterm", entries)
+        self.assertIn("TERM=vt100", entries)
 
     def test_no_grants_preserve_direct_exec(self):
         for environment in (None, {}):
