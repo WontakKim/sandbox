@@ -13,7 +13,7 @@ In your Mac terminal, `sbx` asks you to approve additional project [shares](#add
 | [`ssh`](#ssh-and-tool-sharing) | Share `~/.ssh/known_hosts` when present; don't forward the SSH agent. |
 | [`claude`](#ssh-and-tool-sharing) | Share available instructions, rules, agents, and skills; don't share settings or [project history](#claude-project-history). |
 | [`codex`](#ssh-and-tool-sharing) | Share available instructions and skills. |
-| [`env`](#process-variables) | Pass no additional variables to the Process. |
+| [`env`](#process-variables) | Import no Mac variables. Interactive launches can set `TERM=xterm-256color`. |
 | [`git.user`](#git-identity) | Read your Mac's global Git name and email when available. |
 | [`network`](#outbound-network-rules) | Allow outbound IPv4 TCP and UDP subject to [built-in exclusions](#built-in-exclusions). No [forward or reverse ports](#tcp-ports). |
 | [`trust_host_cas`](#host-ca-trust) | `true`: import eligible macOS root certificates. |
@@ -189,6 +189,12 @@ env:
 These values override matching image `ENV` entries for the new process, including when you join a running VM, while existing processes keep their values. Tools inside the guest can override them again, including through Claude's own `env` settings.
 
 For a persistent launch, `sbx` sends the values in a private guest request and sets them in the new Process’s environment. It doesn’t put the values in command arguments or `sbx ls`. Processes with sufficient access can still read them, and variable names can appear in arguments and error messages. Guest programs can also print or save values, and `sbx` doesn't redact their output.
+
+### Terminal colors
+
+For a colored Ubuntu prompt and `ls` output, `sbx` defaults the guest’s `TERM` to `xterm-256color` when both standard input and output are terminals. This applies to persistent and disposable launches, even with `--no-config`. When configuration is enabled, an explicit `TERM` in `env` takes precedence.
+
+`sbx` skips this default if your Mac’s `TERM` is unset, empty, or `dumb`, or if you set `NO_COLOR` on your Mac or in `env`. Skipping the default doesn’t disable colors that guest programs already use.
 
 ### Variable names and reserved words
 
