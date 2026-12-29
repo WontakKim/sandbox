@@ -119,7 +119,8 @@ class TranscriptTests(unittest.TestCase):
         for name in (".Sbx", ".Claude"):
             other = self.home / name
             other.mkdir()
-            if (self.home / name.lower()).exists():
+            canonical = self.home / name.lower()
+            if canonical.exists() and other.samefile(canonical):
                 with self.assertRaisesRegex(ValueError, "claude.sessions"):
                     self.capture()
             else:

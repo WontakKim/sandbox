@@ -1,68 +1,51 @@
 # Publish a release
 
-Use the [Release workflow](../../.github/workflows/release.yml) to publish a Homebrew bottle for Apple Silicon on macOS 26. The workflow tags the tested source commit, creates the GitHub Release, and then pushes a separate formula-only commit to `main`.
+Use the [Release workflow](../../.github/workflows/release.yml) to publish a source release and update Homebrew stable. Both jobs run on Ubuntu. Homebrew builds `sbx` on the user’s Mac with Xcode 26 or later.
 
 ## Before you release
 
 - Use a public repository on GitHub.com with `main` as the default branch. Protect `main`, restrict `v*` tag creation to the workflow, and prevent tag moves and deletions.
-- Allow the publish job's `GITHUB_TOKEN` to create tags, publish release assets, and push a formula-only fast-forward commit to `main`. Keep `main` unchanged while the workflow runs; it rechecks the remote branch and tag before publishing.
-- [Review the test results or run the checks](testing.md#run-the-standard-checks) before releasing. The pull request suite doesn't run on direct pushes or manual releases, and CI doesn't launch guest VMs or build guest images.
-- Confirm that the GitHub-hosted `macos-latest` runner still produces an `arm64_tahoe` bottle and that Homebrew still supplies Apple Container 1.8.0.
+- Allow the publish job’s `GITHUB_TOKEN` to create tags and releases and push a formula-only fast-forward commit to `main`. Keep `main` unchanged while the workflow runs.
+- Review the pull request results and [run the standard checks on a Mac](testing.md#run-the-standard-checks). The release workflow doesn’t compile the helpers, install the formula, verify Apple Container compatibility or run the tests. To check Homebrew packaging, [build the committed source](../../README.md#installation) and [test the local installation](testing.md#check-a-local-homebrew-build).
 
-**The publish job makes the tag and assets public before it updates the formula.** A failed run can leave some of those changes in place, so [check publication state](#recover-a-failed-release) before retrying.
+**The workflow makes the tag and GitHub Release public before it updates the formula.** A failure can leave some of those changes in place. [Check publication state](#recover-a-failed-release) before retrying.
 
 ## Select a version
 
-Choose a plain `X.Y.Z` project version whose `vX.Y.Z` tag is unused. If the [formula](../../Formula/sbx.rb) already has a stable release, the new version must be higher—for example, if both are `0.1.2`, a manual run fails even if the tag doesn't exist.
+Choose a plain `X.Y.Z` project version whose `vX.Y.Z` tag is unused. If the formula already has a stable release, the new version must be higher.
 
 | Trigger | What to do |
 | --- | --- |
-| Push to `main` (excluding force pushes) | Increase `[project].version` in `pyproject.toml`, run `uv lock`, and merge both `pyproject.toml` and `uv.lock` into `main`. Leave the formula unchanged. |
-| Manual run | If the version on `main` already qualifies, select **Actions → Release → Run workflow** on `main`. This also works for a first release with an empty stable section. |
+| Push to `main` (excluding force pushes) | Increase `[project].version` in `pyproject.toml`, run `uv lock`, and merge both `pyproject.toml` and `uv.lock` into `main`. Leave the formula’s stable section unchanged. |
+| Manual run | If the version on `main` already qualifies, select **Actions → Release → Run workflow** on `main`. |
 
-A push trigger compares `[project].version` before and after the **entire push**; an unchanged version skips packaging and publication. A manual run skips that push comparison, but still runs the formula and tag checks.
+A push compares the version before and after the entire push. An unchanged version skips publication. A manual run skips that comparison but still checks the stable version, source commit and tag availability.
 
 ## Verify publication
 
-1. **Check the Linux version job.** For an eligible release, confirm that it selects the expected tag.
-2. **Check the macOS package job.** Confirm that it builds a bottle from the source archive, reinstalls it locally, and verifies that Homebrew installed the expected version from that bottle. Then confirm that `brew test`, the Container version check, and `sbx images` all pass.
-3. **Check the Git tag and GitHub Release.** Confirm that the tag points to the tested **source commit** (not the formula update), and that the release contains the bottle, JSON metadata, and `SHA256SUMS`.
-4. **Verify asset checksums locally.** Download those three files into an empty directory, then run this command from that directory and confirm both listed files pass:
-
-   ```sh
-   shasum -a 256 -c SHA256SUMS
-   ```
-
-5. **Check the formula update on `main`.** Confirm that the formula-only commit reached `main` and that `Formula/sbx.rb` points to the released version and assets.
+1. **Check both jobs.** The check job hashes the source archive for the exact `main` commit. The publish job downloads it again and stops before creating the tag if the SHA-256 digests differ.
+2. **Check the tag and GitHub Release.** The tag must point to the source commit, not the later formula update. The release notes identify the commit archive and its SHA-256. Use that URL for checksum verification, not GitHub’s automatically generated tag archive.
+3. **Check the formula on `main`.** The formula-only commit must pin the same URL, version and SHA-256 in `Formula/sbx.rb`. To test the published version on a Mac, follow [Install Homebrew stable](../how-tos/install.md#install-homebrew-stable).
 
 ## Recover a failed release
 
-Inspect the remote tag, draft or published releases, uploaded assets, and current formula before choosing a recovery path.
+Inspect the remote tag, draft or published GitHub Release and current stable formula before choosing a recovery path.
 
 | What exists | Next action |
 | --- | --- |
 | No tag or release | Fix the failure, review the current `main` tip, and retry manually only if the version still qualifies. |
-| Tag exists, but publication is incomplete | Investigate the partial release. Don't move or reuse the tag or overwrite assets; use a higher version for a new run. |
-| Complete release, but the formula push failed | Recover only the formula as described below. Don't republish the assets or overwrite a newer release. |
+| Tag exists, but publication is incomplete | Investigate the partial release. Don’t move or reuse the tag. Use a higher version for a new run. |
+| Complete release, but the formula push failed | Recover only the formula as described below. Don’t republish or overwrite a newer release. |
 
 ### Recover only the formula
 
-Use Python 3.11 or later in a clean, trusted checkout of the **tagged source commit**. Keep all downloaded files and generated output outside the checkout. In the commands below, replace `OWNER/REPO` with the GitHub repository and `COMMIT` with the full source SHA. Run each step separately and stop if a command fails:
-
-1. **Print the source archive URL**, then download that archive outside the checkout:
-
-   ```sh
-   python3 -I scripts/bottle.py OWNER/REPO COMMIT source-url
-   ```
-
-2. **Verify the release assets and generate the formula.** Put only the three original release assets in a separate directory. Replace `ARCHIVE` with the downloaded source archive path and `ASSETS` with that directory, and save stdout outside the checkout:
+1. Use Python 3.11 or later, Git and curl in a clean, trusted checkout of the **tagged source commit**. Confirm `git rev-parse HEAD` matches the GitHub Release tag. Replace `OWNER/REPO` below with the GitHub repository.
+2. Download the commit archive and print the proposed formula without modifying the checkout:
 
    ```sh
-   python3 -I scripts/bottle.py \
-     OWNER/REPO COMMIT \
-     verify ARCHIVE ASSETS
+   GITHUB_REPOSITORY=OWNER/REPO GITHUB_SHA=$(git rev-parse HEAD) \
+     python3 -I scripts/release.py verify
    ```
 
-3. **Apply only the stable section on a new branch.** Switch from the tagged checkout to a new branch based on the latest `main`, then compare the generated formula with `Formula/sbx.rb`. If `main` already has a newer stable release, stop. Otherwise, apply only the generated stable section.
-
-4. **Submit and verify the update.** Merge the change through the usual review process, then confirm that the update reached `main` and that `Formula/sbx.rb` points to the intended bottle.
+3. Compare the proposed URL and SHA-256 with the release notes and the version with the tag. Stop on any mismatch or if `main` already pins this or a newer release.
+4. On a new branch based on the latest `main`, apply only the generated stable section of `Formula/sbx.rb`. Submit the change through the usual review process and verify the formula on `main` after merge.

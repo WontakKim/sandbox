@@ -17,43 +17,24 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       tag: ${{ steps.version.outputs.tag }}
+      source_sha256: ${{ steps.version.outputs.source_sha256 }}
     steps:
-      - &checkout
-        uses: actions/checkout@v7
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Check the version, main and tag availability
+      - name: Check the version, main, tag and source archive
         id: version
         env:
           BEFORE: ${{ github.event.before }}
         run: python3 -I scripts/release.py check
 
-  package:
+  publish:
     needs: check
     if: needs.check.outputs.tag != ''
-    runs-on: macos-latest
     env:
       TAG: ${{ needs.check.outputs.tag }}
-    steps:
-      - *checkout
-      - uses: actions/setup-python@v7
-        with:
-          python-version: '3.14'
-      - name: Build and test the Homebrew bottle
-        env:
-          RUNNER_KIND: ${{ runner.environment }}
-        run: python3 -I scripts/release.py build
-      - uses: actions/upload-artifact@v7
-        with:
-          name: bottle
-          path: ${{ runner.temp }}/assets
-          if-no-files-found: error
-
-  publish:
-    needs: [check, package]
-    env:
-      TAG: ${{ needs.check.outputs.tag }}
+      SOURCE_SHA256: ${{ needs.check.outputs.source_sha256 }}
     concurrency:
       group: sbx-release
       cancel-in-progress: false
@@ -61,12 +42,11 @@ jobs:
     permissions:
       contents: write
     steps:
-      - *checkout
-      - uses: actions/download-artifact@v8
+      - uses: actions/checkout@v7
         with:
-          name: bottle
-          path: ${{ runner.temp }}/assets
-      - name: Verify assets, tag the source commit and publish
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify the source archive, tag the commit and publish
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 -I scripts/release.py publish

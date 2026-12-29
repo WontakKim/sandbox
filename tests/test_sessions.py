@@ -2846,6 +2846,8 @@ class SessionTests(unittest.TestCase):
                 self.launch_with_answers(["\n"])
             self.assert_share_prompt(self.errors.getvalue(), requested, resolved, target, kind, "read-only", replaced=True)
 
+        # Keep the approved inode allocated so later replacements have distinct identities.
+        self.enterContext(source.open("rb"))
         self.share_file("new").replace(source)
         source.chmod(0o666)
         with self.assertRaisesRegex(SystemExit, "share"):

@@ -6,7 +6,7 @@ Run the standard checks to test the CLI, network helpers, Workspace guest, build
 
 Run these checks from the root of a trusted checkout on an Apple Silicon Mac using `uv`, Python 3.14, Go 1.26, and Xcode 26 or later with Swift 6.2 or later. The first run may download tools and dependencies. You don't need a Homebrew installation of `sbx`.
 
-The steps below match the [pull request workflow](../../.github/workflows/test.yml). Run each command separately, check its exit status, and stop if a check fails:
+On every pull request, [Test](../../.github/workflows/test.yml) runs the Python and Go suites on Ubuntu, checks the Go targets with `go vet`, builds the Linux guest tools and checks the formula’s Ruby syntax. [Swift](../../.github/workflows/swift.yml) runs on macOS for changes to `src/builder/` or the Swift workflow itself. Linux doesn’t exercise case-insensitive filesystem behavior or macOS-specific APIs. Run the following checks on your Mac before releasing. Stop if a check fails:
 
 1. **Run the Python CLI test suite:**
 

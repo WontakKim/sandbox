@@ -1,11 +1,17 @@
+import hashlib
 import json
 from pathlib import Path
+import re
 import secrets
 import shutil
 import subprocess
 import sys
+import tempfile
+import unittest
 
-from test_bottle import ASSET, METADATA, REPOSITORY, ROOT, BottleFixture
+
+ROOT = Path(__file__).resolve().parents[1]
+REPOSITORY = 'Example-Org/Sandbox'
 
 
 # Only these executables are on PATH. Only local Git operations reach the temporary repository.
@@ -70,6 +76,13 @@ elif command == 'gh' and args[0] == 'api':
     with open('tag', 'x') as file:
         json.dump(tag, file)
 elif command == 'gh' and args[:2] == ['release', 'create']:
+    parser = argparse.ArgumentParser(allow_abbrev=False)
+    parser.add_argument('tag')
+    parser.add_argument('--repo')
+    parser.add_argument('--verify-tag', action='store_true')
+    parser.add_argument('--title')
+    parser.add_argument('--notes')
+    parser.parse_args(args[2:])  # No positional assets belong in a source release.
     if os.environ.get('FAIL') in args:
         sys.exit(19)
 else:
@@ -77,15 +90,24 @@ else:
 '''
 
 
-class ReleaseTests(BottleFixture):
+class ReleaseTests(unittest.TestCase):
     def setUp(self):
-        super().setUp()
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.project = self.root / 'pyproject.toml'
+        self.project.write_text('[project]\nversion = "1.2.9"\n')
+        self.source = self.root / 'source.tar.gz'
+        self.source.write_bytes(b'source archive\x00')
+        self.digest = hashlib.sha256(self.source.read_bytes()).hexdigest()
+        self.formula = self.root / 'Formula/sbx.rb'
+        self.formula.parent.mkdir()
+        formula = (ROOT / 'Formula/sbx.rb').read_text()
+        self.initial = re.sub(r'(# Begin stable release.*?\n).*?(  # End stable release)', r'\1\2', formula, flags=re.S)
+        self.formula.write_text(self.initial)
         self.bin = self.root / 'bin'
         self.bin.mkdir()
         self.canary = 'release-test-' + secrets.token_hex(16)
         self.temp = self.root / 'runner temp'
         self.temp.mkdir()
-        self.assets = self.temp / 'assets'
         self.output = self.root / 'output'
         self.calls = self.root / 'calls'
         self.calls.touch()
@@ -116,6 +138,7 @@ class ReleaseTests(BottleFixture):
         )
         if command == 'publish':
             env['GH_TOKEN'] = self.canary
+            env['SOURCE_SHA256'] = self.digest
         return subprocess.run(
             [sys.executable, '-I', ROOT / 'scripts/release.py', command], cwd=self.root,
             capture_output=True, text=True, env=env | changes,
@@ -139,29 +162,63 @@ class ReleaseTests(BottleFixture):
                 (self.root / 'before').write_text(f'[project]\nversion = "{version}"\n')
                 result = self.release('check', GITHUB_EVENT_NAME='push', BEFORE=before)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(self.output.read_text().strip(), f'tag={tag}')
+                fields = dict(line.split('=', 1) for line in self.output.read_text().splitlines())
+                self.assertEqual(fields['tag'], tag)
+                if tag:
+                    self.assertEqual(fields['source_sha256'], self.digest)
+                else:
+                    self.assertFalse(any(tool == 'curl' for tool, _, _ in self.commands()))
                 self.assertTrue(any(tool == 'git' and before + ':pyproject.toml' in args
                                     for tool, args, _ in self.commands()))
             self.output.unlink(missing_ok=True)
         result = self.release('check')
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.output.read_text().strip(), 'tag=v1.2.9')
+        self.assertIn('tag=v1.2.9', self.output.read_text().splitlines())
+        self.assertIn(f'source_sha256={self.digest}', self.output.read_text().splitlines())
 
-    def test_build_rejects_a_self_hosted_mac_before_touching_homebrew(self):
-        result = self.release('build', RUNNER_KIND='self-hosted', RUNNER_OS='macOS', RUNNER_ARCH='ARM64')
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn('GitHub-hosted', result.stderr)
-        self.assertFalse(any(tool == 'brew' for tool, _, _ in self.commands()))
+    def expected_formula(self):
+        fields = (f'  url "{self.source_url}"\n  version "1.2.9"\n  sha256 "{self.digest}"\n')
+        return self.initial.replace('  # End stable release', fields + '  # End stable release')
 
-    def get_verified_formula(self):
-        expected = self.bottle('verify', self.source, self.assets, commit=self.tested_commit)
-        self.assertEqual(expected.returncode, 0, expected.stderr)
-        self.assertIn(self.source_url, expected.stdout)
-        return expected.stdout
+    def test_replaces_only_the_previous_stable_source(self):
+        previous = self.expected_formula().replace(self.tested_commit, 'b' * 40)
+        self.formula.write_text(previous.replace('1.2.9', '1.2.8').replace(self.digest, 'a' * 64))
+        result = self.release('verify')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, self.expected_formula())
+
+    def test_rejects_duplicate_or_older_versions_and_ambiguous_formula_sections(self):
+        previous = self.expected_formula()
+        for formula in ('', self.initial * 2, previous, previous.replace('1.2.9', '1.2.10'),
+                        self.initial.replace('  # End stable release', '  invalid\n  # End stable release')):
+            with self.subTest(formula=formula[:150]):
+                self.formula.write_text(formula)
+                result = self.release('check')
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(self.output.exists())
+                self.assertEqual(self.formula.read_text(), formula)
+
+    def test_rejects_invalid_release_coordinates_before_download(self):
+        for changes in ({'GITHUB_REPOSITORY': 'owner/../other'}, {'GITHUB_REPOSITORY': 'a/#{code}'},
+                        {'GITHUB_SHA': 'main'}, {'GITHUB_SHA': '0' * 40}):
+            with self.subTest(changes=changes):
+                self.assertNotEqual(self.release('verify', **changes).returncode, 0)
+        for version in ('v1.2.9', '01.2.9', '1.2', '1.2.9-rc1', '1.２.9', '1.2.9/..'):
+            with self.subTest(version=version):
+                self.project.write_text(f'[project]\nversion = "{version}"\n')
+                self.assertNotEqual(self.release('check').returncode, 0)
+        self.assertFalse(any(tool == 'curl' for tool, _, _ in self.commands()))
+
+    def test_push_rejects_downgrades_and_invalid_previous_versions(self):
+        for version in ('1.2.10', '1.2.08', '1.2', '1.2.8-rc1'):
+            with self.subTest(version=version):
+                (self.root / 'before').write_text(f'[project]\nversion = "{version}"\n')
+                result = self.release('check', GITHUB_EVENT_NAME='push', BEFORE='b' * 40)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse(self.output.exists())
 
     def test_verify_is_repeatable_and_leaves_the_checkout_alone(self):
-        self.package(commit=self.tested_commit)
-        expected = self.get_verified_formula()
+        expected = self.expected_formula()
         for _ in range(2):
             start = len(self.commands())
             result = self.release('verify', GH_TOKEN=self.canary)
@@ -173,8 +230,7 @@ class ReleaseTests(BottleFixture):
                              for tool, args, token in self.commands()))
 
     def test_publish_tags_the_tested_commit_then_releases_before_pushing(self):
-        self.package(commit=self.tested_commit)
-        expected = self.get_verified_formula()
+        expected = self.expected_formula()
         self.git('add', 'source.tar.gz')  # Unrelated staged content must stay out of the formula commit.
         result = self.release('publish')
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -194,22 +250,31 @@ class ReleaseTests(BottleFixture):
         self.assertIn('sha=' + self.tested_commit, tag)
         self.assertEqual(release[:3], ['release', 'create', 'v1.2.9'])
         self.assertIn('--verify-tag', release)
-        for name in (ASSET, METADATA, 'SHA256SUMS'):
-            self.assertIn(str(self.assets / name), release)
+        notes = release[release.index('--notes') + 1]
+        self.assertIn(self.source_url, notes)
+        self.assertIn(self.digest, notes)
+        self.assertFalse(any(tool == 'brew' for tool, _, _ in self.commands()))
         self.assertEqual(push[push.index('push'):], ['push', 'origin', 'HEAD:refs/heads/main'])
 
-    def test_tampered_assets_stop_before_any_writes(self):
-        self.package(commit=self.tested_commit)
-        (self.assets / ASSET).write_bytes(b'changed')
+    def test_changed_archive_stops_before_any_writes(self):
+        self.source.write_bytes(b'changed')
         result = self.release('publish')
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn('checksums', result.stderr)
+        self.assertIn('SHA-256', result.stderr)
         self.assertEqual(self.formula.read_text(), self.initial)
         self.assertFalse(any(token or tool == 'gh' or 'commit' in args or 'push' in args
                              for tool, args, token in self.commands()))
 
+    def test_empty_download_and_moved_main_prevent_publication(self):
+        result = self.release('publish', MAIN='b' * 40)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('Unexpected remote', result.stderr)
+        self.source.write_bytes(b'')
+        self.assertNotEqual(self.release('check').returncode, 0)
+        self.assertFalse(self.output.exists())
+        self.assertFalse(any(tool == 'gh' or 'push' in args for tool, args, _ in self.commands()))
+
     def test_existing_tag_is_never_reused(self):
-        self.package(commit=self.tested_commit)
         (self.root / 'tag').write_text(json.dumps({'ref': 'refs/tags/v1.2.9', 'sha': self.tested_commit}))
         result = self.release('publish')
         self.assertNotEqual(result.returncode, 0)
@@ -217,7 +282,6 @@ class ReleaseTests(BottleFixture):
         self.assertFalse(any(tool == 'gh' or 'push' in args for tool, args, _ in self.commands()))
 
     def test_moved_tag_stops_before_release(self):
-        self.package(commit=self.tested_commit)
         result = self.release('publish', AFTER_TAG='c' * 40)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('Unexpected remote', result.stderr)
@@ -225,7 +289,6 @@ class ReleaseTests(BottleFixture):
         self.assertFalse(any('push' in args for _, args, _ in self.commands()))
 
     def test_failed_release_does_not_push_a_formula(self):
-        self.package(commit=self.tested_commit)
         result = self.release('publish', FAIL='create')
         self.assertNotEqual(result.returncode, 0)
         self.assertTrue(any(args[:2] == ['release', 'create'] for _, args, _ in self.commands()))
