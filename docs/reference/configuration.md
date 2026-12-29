@@ -4,7 +4,7 @@ Set Mac defaults in `~/.sbx/config.yaml` and override them in the selected works
 
 **Trust the workspace and review its file before each launch, including joins and `-e`.** Without separate approval, contributors can select an image, import exported Mac variables, forward your SSH agent, share Claude settings and writable project history, change host CA trust, or loosen [outbound restrictions](#outbound-network-rules). Mac defaults aren't limits. Check [when changes take effect](setting-lifetimes.md) for a running VM.
 
-In your Mac terminal, `sbx` asks you to approve additional project [shares](#additional-host-paths) and [ports](#project-port-requests) for one VM run. If you replace a file listed individually in `share` at the same path, the prompt also asks you to [reapprove it when you reopen the disk](../how-tos/manage-disks.md#reapprove-a-replaced-file), even with a Mac grant. `sbx` remembers the replacement for that disk only after it verifies the running VM and its mounts.
+In your Mac terminal, `sbx` asks you to approve additional project [shares](#additional-host-paths) and [ports](#project-port-requests) for one VM run. When you reopen a disk, the same prompt covers [replacement sources](../how-tos/manage-disks.md#reapprove-a-replaced-file), even with a Mac grant.
 
 | Key | Default if omitted |
 | --- | --- |
@@ -99,7 +99,7 @@ At each VM start, including `-e` and restarts, review the requested files and di
 
 A Mac entry covers a project request for the same verified file or directory at the same guest path with equal or greater access. A read-only Mac entry never authorizes writes. A different target requires approval even for the same file. Project approval lasts only until this VM stops.
 
-Even with a Mac grant, replacing a `share` file at the same path requires [explicit approval when reopening the disk](../how-tos/manage-disks.md#reapprove-a-replaced-file). Check [disk and join restrictions](setting-lifetimes.md#retained-disk) before changing shares.
+Even with a Mac grant, replacing a file, directory, or link in a share path requires [explicit approval](../how-tos/manage-disks.md#reapprove-a-replaced-file) when restarting the VM or reopening the disk. For a running VM, [review share and network changes together](setting-lifetimes.md#review-changes-to-a-running-vm).
 
 ## SSH and tool sharing
 
@@ -138,7 +138,7 @@ For all read-only sources, including optional Claude settings:
 - `HOME` and its ancestors must be real directories. Below `HOME`, links in the selected Mac source path can be relative, absolute, or chained. Targets can be outside your home directory.
 - You must own the links, files, and directories you share. Files and directories must be readable. Neither they nor their user-owned parent directories may grant write access to the group or others. Hard-linked files and special files block launch.
 - Keep sources separate from the writable workspace and any [shared project history](#claude-project-history). Even passing through one of those directories while resolving a source path blocks launch. `sbx` checks intermediate directories, including those before `..`.
-- In-place edits on your Mac can reach running sessions. Changing the resolved source path or replacing a mounted file or directory can [block reuse of a disk](../how-tos/manage-disks.md#replace-a-disk-safely).
+- In-place edits on your Mac can reach running sessions. Changing the resolved source path or replacing a mounted file or directory can [require review before reopening](../how-tos/manage-disks.md#reapprove-a-replaced-file).
 
 **Symbolic links inside a read-only directory stay links.** When scanning the directory, `sbx` doesn't follow or rewrite links, copy their targets, or mount additional Mac paths. Apart from the `SKILL.md` check above, broken and looping links inside the directory don't block launch. Linux resolves links in the guest, where a target such as `/workspace` remains writable.
 

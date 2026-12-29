@@ -1,5 +1,6 @@
 """Opt-in network, consent and mount checks with the checkout's sbx and Apple Container."""
 
+from contextlib import contextmanager
 import errno
 import http.server
 import json
@@ -27,7 +28,7 @@ import sbx
 from sbx.image.generations import current_image
 from sbx.runtime.container import BindMount, Instance, cleanup_disposable
 from sbx.session import persistent
-from sbx.session.shares import Shares, capture_shares
+from sbx.session.shares import capture_shares
 from sbx.settings import open_private_directory
 from sbx.state import get_private_root, read_state, state_lock, write_state
 
@@ -208,6 +209,8 @@ class NetworkIntegrationTests(unittest.TestCase):
         helper = shutil.which("sbx-network")
         self.assertIsNotNone(container, "install Apple Container 1.8.0")
         self.assertIsNotNone(helper, "build both network helpers from this checkout")
+        runtime = shutil.which("sbx-runtime")
+        self.assertIsNotNone(runtime, "build sbx-runtime from this checkout")
         record = read_ubuntu_record()
         root = Path(tempfile.mkdtemp(prefix="sbx-network-")).resolve()
         self.keep = False
@@ -229,6 +232,7 @@ class NetworkIntegrationTests(unittest.TestCase):
             write_state(state, "image-ubuntu", record)
             self.generation = current_image(self.container, state, "ubuntu")
             self.assertIsNotNone(self.generation)
+        (tools / "sbx-runtime").symlink_to(Path(runtime).resolve(strict=True))
         self.prepare_tools(tools, Path(helper).resolve(strict=True))
         self.config = self.home / ".sbx/config.yaml"
         self.config.touch(mode=0o600)
@@ -254,15 +258,33 @@ case "$1:$2" in
     image:save)
         [ "$#" = 7 ] && [ "$3:$4:$5" = --platform:linux/arm64:--output ] &&
         [ "$6" = "$TMPDIR/archive.tar" ] && [ "$7" = {shlex.quote(self.generation['stage'])} ] || exit 1 ;;
-    export:--output)
-        [ "$#" = 4 ] && [ "$3" = "$TMPDIR/archive.tar" ] &&
-        [ -n "$SBX_TEST_DISK" ] && [ "$4" = "$SBX_TEST_DISK" ] || exit 1 ;;
     list:*|inspect:*|create:*|start:*|exec:*|stop:*|delete:*) ;;
     *) exit 1 ;;
 esac
 exec {shlex.quote(str(self.container))} "$@"
 ''')
         guard.chmod(0o700)
+
+    @contextmanager
+    def prevent_vm_changes(self):
+        # A broken exclusion check must never attempt a second attachment, even briefly.
+        with tempfile.TemporaryDirectory() as tools:
+            blocked = Path(tools) / "mutation"
+            for name, allowed in (("container", "system:status|list:*|inspect:*|image:inspect|image:list"),
+                                  ("sbx-runtime", "verify:*|detached:*")):
+                executable = shutil.which(name)
+                self.assertIsNotNone(executable)
+                guard = Path(tools) / name
+                guard.write_text(f'''#!/bin/sh
+case "$1:$2" in
+    {allowed}) exec {shlex.quote(executable)} "$@" ;;
+    *) : > {shlex.quote(str(blocked))}; exit 1 ;;
+esac
+''')
+                guard.chmod(0o700)
+            with patch.dict(os.environ, PATH=f"{tools}:{os.environ['PATH']}"):
+                yield
+            self.assertFalse(blocked.exists(), "unexpected VM mutation requested")
 
     def inventory(self):
         return json.loads(run(self.container, "list", "--all", "--format", "json").stdout)
@@ -284,16 +306,28 @@ exec {shlex.quote(str(self.container))} "$@"
             self.assertFalse(name in self.before, "refusing a pre-existing ID")
             self.assertEqual(instance["project"], project)
             self.assertEqual(instance["generation"], self.generation)
-            self.assertEqual(instance.get("shares", {}), self.expected_shares)
             self.assertIsNone(instance["trust"])
             self.assertIsNone(record["intent"])
             identity = self.workspace.lstat()
             self.assertEqual((instance["device"], instance["inode"]), (identity.st_dev, identity.st_ino))
-            status = persistent.inspect(self.container, instance, for_launch=True)
+            run_id = record["run_id"]
+            if run_id is not None:
+                self.assertRegex(run_id, r"^sbx-r-[0-9a-f]{32}$")
+                self.assertNotIn(run_id, self.before, "refusing a pre-existing run")
+                self.assertEqual(record["shares"], self.expected_shares)
+                self.assertEqual(self.workspace_ids(), [run_id])
+            else:
+                self.assertFalse(self.workspace_ids())
+            with persistent.lock_disk(state, record) as fd:
+                info = os.fstat(fd)
+                status = persistent.inspect(self.container, record, for_launch=True)
+                self.assertEqual(status, "running" if run_id else "stopped")
             if self.disk is None:
                 self.disk = name
+                self.identity = info
+            self.assertTrue(os.path.samestat(self.identity, info))
             self.assertEqual(name, self.disk)
-            return status, len(record["sessions"]), record["run_id"]
+            return status, len(record["sessions"]), run_id
 
     def verify(self, count):
         status = "running" if count else "stopped"
@@ -329,6 +363,7 @@ exec {shlex.quote(str(self.container))} "$@"
             delete.send(self.disk)
             delete.finish(0)
         self.assertFalse(self.workspace_ids())
+        self.assertFalse(list(self.state.glob("*.ext4")))
         self.assertFalse(list(self.state.glob("project-*.json")))
         self.assertFalse(list(self.state.glob("*.lease")))
         self.keep = False
@@ -510,9 +545,10 @@ read -r && exit 37'''
         project.parent.mkdir()
         project.write_text("share:\n  - ~/.claude/statusline.sh\n"
                            "  - {source: ~/output, target: /mnt/output, writable: true}\n")
-        shares = capture_shares({"share": ["~/.claude/statusline.sh", {
+        settings = {"share": ["~/.claude/statusline.sh", {
             "source": "~/output", "target": "/mnt/output", "writable": True,
-        }]}, ["bash"], self.workspace, use_config=True)
+        }]}
+        shares = capture_shares(settings, ["bash"], self.workspace, use_config=True)
         self.assertEqual(shares.mounts, (
             BindMount(str(script), "/home/sandbox/.claude/statusline.sh", "file", writable=False),
             BindMount(str(output), "/mnt/output", "directory", writable=True),
@@ -534,24 +570,91 @@ read -r && exit 37'''
         self.assertEqual((output / "result").read_text(), self.token)
         peer.exit()
         first.exit()
-        self.assertEqual(self.verify(0), original)
+        self.assertIsNone(self.verify(0))
 
         updated = self.home / "updated"
         updated.write_text("replacement")
         updated.replace(script)
-        with patch.dict(os.environ, SBX_TEST_DISK=self.disk):
-            resumed = Terminal(self)
-            prompt = resumed.expect(rb"\[y/N\]")
-            for detail in ("replac", str(script), self.disk):
-                self.assertIn(detail, prompt)
-            self.assertEqual(self.verify(0), original)
-            resumed.send("y")
-            resumed.shell()
+        current = capture_shares(settings, ["bash"], self.workspace, use_config=True)
+        self.assertEqual(current.mounts, shares.mounts)
+        self.expected_shares = persistent.share_record(current)
+        resumed = Terminal(self)
+        prompt = resumed.expect(rb"\[y/N\]")
+        for detail in ("replac", str(script), self.disk):
+            self.assertIn(detail, prompt)
+        self.assertIsNone(self.verify(0))
+        resumed.send("y")
+        resumed.shell()
         self.assertNotEqual(self.verify(1), original)
         resumed.command(f'test "$(< ~/saved)" = {self.token} && test "$(< ~/.claude/statusline.sh)" = replacement')
         resumed.command(f"{CHECK_READ_ONLY} ~/.claude/statusline.sh")
         resumed.exit()
         self.verify(0)
+
+    def test_disk_keeps_guest_package_across_mount_changes(self):
+        first = Terminal(self).shell()
+        runs = {self.verify(1)}
+        first.command(f"cd ~ && printf %s {self.token} > saved && "
+                      "mkdir -p package/DEBIAN package/usr/bin installed/var/lib/dpkg")
+        first.command(r"printf '%s\n' 'Package: sbx-probe' 'Version: 1' 'Architecture: all' "
+                      "'Maintainer: Tester <test@example.invalid>' 'Description: Disk probe' > package/DEBIAN/control")
+        first.command(r"printf '%s\n' '#!/bin/sh' 'printf installed' > package/usr/bin/sbx-probe && "
+                      "chmod +x package/usr/bin/sbx-probe")
+        first.command('dpkg-deb --build package probe.deb && '
+                      'dpkg --force-not-root --root="$HOME/installed" -i probe.deb')
+        first.exit()
+        self.verify(0)
+
+        inputs, data = self.home / "inputs", self.home / "data"
+        inputs.mkdir()
+        data.mkdir()
+        (inputs / "one").write_text("original")
+        (inputs / "two").write_text("replacement")
+        (data / "item").write_text("content")
+        for source, mode in (("one", "ro"), ("one", "rw"), ("one", "ro"),
+                             (None, None), ("one", "ro"), ("two", "ro")):
+            entries = [
+                {"source": f"~/inputs/{source}", "target": "/mnt/note", "writable": mode == "rw"},
+                {"source": "~/data", "target": "/mnt/data", "writable": mode == "rw"},
+            ] if source else []
+            self.config.write_text(DEFAULTS + f"share: {json.dumps(entries)}\n")
+            shares = capture_shares({"share": entries}, ["bash"], self.workspace, use_config=True)
+            self.expected_shares = persistent.share_record(shares)
+            shell = Terminal(self)
+            if source == "two":
+                prompt = shell.expect(rb"\[y/N\]")
+                for text in (self.disk, "replacement", str(inputs / source), "/mnt/note", "read-only"):
+                    self.assertIn(text, prompt)
+                self.verify(0)
+                shell.send("y")
+            shell.shell()
+            run_id = self.verify(1)
+            self.assertNotIn(run_id, runs)
+            runs.add(run_id)
+            shell.command(f'test "$(< ~/saved)" = {self.token}')
+            shell.command('test "$(~/installed/usr/bin/sbx-probe)" = installed')
+            shell.command('status=$(dpkg-query --admindir="$HOME/installed/var/lib/dpkg" '
+                          "-W -f='${Status}' sbx-probe) && test \"$status\" = 'install ok installed'")
+            if source:
+                shell.command("test -f /mnt/note && test -d /mnt/data")
+                for target, path, host in (("/mnt/note", "/mnt/note", inputs / source),
+                                           ("/mnt/data", "/mnt/data/item", data / "item")):
+                    shell.command(f"awk -v target={target} -v mode={mode} "
+                                  "'$5 == target {n++; "
+                                  'if ($(NF-2) == "virtiofs" && index("," $6 ",", "," mode ",")) ok++} '
+                                  "END {exit !(n == 1 && ok)}' /proc/self/mountinfo")
+                    shell.command(f'test "$(< {path})" = {shlex.quote(host.read_text())}')
+                    if mode == "ro":
+                        shell.command(f"{CHECK_READ_ONLY} {path}")
+                    else:
+                        updated = f"{self.token}-{host.name}"
+                        shell.command(f"printf %s {updated} > {path}")
+                        self.assertEqual(host.read_text(), updated)
+            else:
+                shell.command('''awk '$5 == "/mnt/note" || $5 == "/mnt/data" {exit 1}' /proc/self/mountinfo''')
+                shell.command("test ! -s /mnt/note && test ! -e /mnt/data/item")
+            shell.exit()
+            self.verify(0)
 
     def test_linked_known_hosts_on_retained_disk(self):
         source = self.home / "hosts"
@@ -561,10 +664,9 @@ read -r && exit 37'''
         link.parent.mkdir(mode=0o700)
         link.symlink_to("../hosts")
         destination = "/home/sandbox/.ssh/known_hosts"
-        identity = source.stat()
-        self.expected_shares = persistent.share_record(Shares(
-            (BindMount(str(source), destination, "file"),), ((identity.st_dev, identity.st_ino),),
-        ))
+        shares = capture_shares({}, ["bash"], self.workspace, use_config=True)
+        self.assertEqual(shares.mounts, (BindMount(str(source), destination, "file"),))
+        self.expected_shares = persistent.share_record(shares)
 
         first = Terminal(self).shell()
         self.verify(1)
@@ -579,12 +681,18 @@ read -r && exit 37'''
         link.symlink_to(other)
         refused = run(*CLI, cwd=self.workspace, check=False)
         self.assertGreater(refused.returncode, 0)
-        self.assertIn(f"stale shares on {self.disk}", refused.stderr)
+        self.assertIn("replacement", refused.stderr)
         self.assertEqual(self.verify(0), original)
 
         link.unlink()
         link.symlink_to(source)
-        resumed = Terminal(self).shell()
+        current = capture_shares({}, ["bash"], self.workspace, use_config=True)
+        self.assertEqual(current.mounts, shares.mounts)
+        self.expected_shares = persistent.share_record(current)
+        resumed = Terminal(self)
+        self.assertIn("replac", resumed.expect(rb"\[y/N\]"))
+        resumed.send("y")
+        resumed.shell()
         self.verify(1)
         resumed.command(f'cmp ~/saved {destination} && test "$(< ~/saved)" = {self.token}')
         resumed.exit()
@@ -728,6 +836,139 @@ cp SKILL.md workspace/probe
         self.reverse(restart, self.second, True)
         self.closed(port, guest_listening=True)
         restart.exit()
+        self.verify(0)
+
+    def test_disk_restart_reviews_project_mount_and_port_with_two_sessions(self):
+        source = self.home / "note"
+        source.write_text("shared")
+        first = Terminal(self).shell()
+        first.command(f"printf %s {self.token} > ~/saved")
+        original = self.verify(1)
+        peer = Terminal(self).shell()
+        self.assertEqual(self.verify(2), original)
+        port = self.first.server_port
+        project = self.workspace / ".sbx/config.yaml"
+        settings = f"share: [~/note]\nnetwork: {{reverse: [{port}]}}\n"
+        project.write_text(settings)
+        changes = ("+Mac file (read-only)", str(source), "/home/sandbox/note", f"+Reverse TCP {port}")
+        current = self.changed(2, changes=changes)
+        current.send("2")
+        current.shell()
+        self.assertEqual(self.verify(3), original)
+        current.command("test ! -e ~/note")
+        self.reverse(current, self.first, False)
+        current.exit()
+
+        def review():
+            terminal = self.changed(2, changes=changes)
+            terminal.send("1")
+            prompt = self.warning(terminal, 2, "Restart sandbox and grant this access until the VM stops? [y/N]")
+            for text in (self.disk, "one new session", "read-only", str(source),
+                         "/home/sandbox/note", f"Reverse TCP {port}"):
+                self.assertIn(text, prompt)
+            self.assertEqual(self.verify(2), original)
+            return terminal
+
+        review().reject()
+        self.assertEqual(self.verify(2), original)
+        first.command("test ! -e ~/note")
+        self.reverse(peer, self.first, False)
+        restart = review()
+        restart.send("y")
+        restart.shell()
+        first.finish()
+        peer.finish()
+        shares = capture_shares({"share": ["~/note"]}, ["bash"], self.workspace, use_config=True)
+        self.expected_shares = persistent.share_record(shares)
+        new_run = self.verify(1)
+        self.assertNotEqual(new_run, original)
+        restart.command(f'test "$(< ~/saved)" = {self.token} && test "$(< ~/note)" = shared')
+        restart.command(f"{CHECK_READ_ONLY} ~/note")
+        self.reverse(restart, self.first, True)
+
+        project.write_text("share: []\n")
+        revoked = Terminal(self)
+        prompt = revoked.expect(rb"Choice \[3\]:")
+        self.assertIn("-Mac file (read-only)", prompt)
+        self.assertNotIn("Continue with current settings", prompt)
+        revoked.reject("2")
+        self.assertEqual(self.verify(1), new_run)
+        restart.exit()
+        self.verify(0)
+        project.write_text(settings)
+        reopen = Terminal(self)
+        prompt = reopen.expect(rb"Allow this access until the VM stops\? \[y/N\]")
+        self.assertIn(str(source), prompt)
+        self.assertIn(f"Reverse TCP {port}", prompt)
+        reopen.reject()
+        self.verify(0)
+
+    def test_disk_rejects_occupied_and_aliased_targets_without_losing_data(self):
+        (self.home / "note").write_text("host")
+        first = Terminal(self).shell()
+        original = self.verify(1)
+        first.command(f"printf %s {self.token} > ~/note && ln -s /mnt/pending ~/alias")
+        self.config.write_text(DEFAULTS + "share: [~/note]\n")
+        restart = self.changed(1, changes=("+Mac file (read-only)", "/home/sandbox/note"))
+        restart.send("1")
+        self.warning(restart, 1, "Restart sandbox and apply changes? [y/N]")
+        self.assertEqual(self.verify(1), original)
+        restart.send("y")
+        self.assertGreater(restart.finish(), 0)
+        for message in (b"guest data", b"previous sessions ended", b"guest disk", b"sbx ls"):
+            self.assertIn(message, restart.output)
+        first.finish()
+        self.verify(0)
+
+        self.config.write_text(DEFAULTS + "share: [{source: ~/note, target: /mnt/pending}]\n")
+        refused = run(*CLI, cwd=self.workspace, check=False)
+        self.assertGreater(refused.returncode, 0)
+        self.assertIn("guest link", refused.stderr)
+        self.verify(0)
+        self.config.write_text(DEFAULTS)
+        resumed = Terminal(self).shell()
+        self.assertNotEqual(self.verify(1), original)
+        resumed.command(f'test "$(< ~/note)" = {self.token}')
+        resumed.command('test "$(readlink ~/alias)" = /mnt/pending && test ! -e ~/alias')
+        resumed.exit()
+        self.verify(0)
+
+    def test_disk_recovery_and_exclusion_before_attachment(self):
+        def refused(reason):
+            with self.prevent_vm_changes():
+                attempt = run(*CLI, cwd=self.workspace, check=False)
+            self.assertGreater(attempt.returncode, 0)
+            self.assertIn(reason, attempt.stderr)
+
+        shell = Terminal(self).shell()
+        original = self.verify(1)
+        shell.command(f"printf %s {self.token} > ~/saved")
+        shell.process.terminate()
+        shell.finish(143)
+        listing = run(*CLI, "ls", cwd=self.workspace).stdout.split(maxsplit=6)
+        self.assertEqual(listing[:6], [self.disk, "ubuntu", "off", "rw", "running", "unknown"])
+        refused(f"sbx stop --recover {self.disk}")
+        self.assertEqual(self.target(), ("running", 1, original))
+        recover = Terminal(self, "stop", "--recover", self.disk)
+        prompt = recover.expect(f"Type {self.disk} to confirm:".encode())
+        self.assertIn("unseen jobs", prompt)
+        self.assertEqual(self.target(), ("running", 1, original))
+        recover.send(self.disk)
+        recover.finish(0)
+        self.verify(0)
+
+        lock = f"disk-{self.identity.st_dev}-{self.identity.st_ino}"
+        with state_lock(lock, wait=False):
+            refused(f"cannot lock ~/.sbx/state/{lock}")
+        self.verify(0)
+        resumed = Terminal(self).shell()
+        self.assertNotEqual(self.verify(1), original)
+        resumed.command(f'test "$(< ~/saved)" = {self.token}')
+        resumed.exit()
+        self.verify(0)
+        remove = Terminal(self, "rm", self.disk)
+        remove.expect(f"Type {self.disk} to confirm:".encode())
+        remove.reject()
         self.verify(0)
 
     def test_force_stop_keeps_disk_and_last_exit_releases_forward(self):
@@ -878,4 +1119,4 @@ cp SKILL.md workspace/probe
         self.closed(override)
         self.approval(Terminal(self, "-e", "-f", override), None, ports).reject()
         self.verify(0)
-        self.assertEqual(self.workspace_ids(), [self.disk])
+        self.assertFalse(self.workspace_ids())

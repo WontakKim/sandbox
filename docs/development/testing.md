@@ -1,6 +1,6 @@
 # Test the checkout
 
-Run the standard checks to verify the CLI, network helper, and builder without launching VMs. Use the optional integration suites only when you need to exercise Apple Container itself.
+Run the standard checks to verify the CLI, network helper, builder, and disk helper without launching VMs. Use the optional integration suites only when you need to exercise Apple Container itself.
 
 ## Run the standard checks
 
@@ -27,7 +27,7 @@ The steps below match the [pull request workflow](../../.github/workflows/test.y
    go -C src/network vet -mod=readonly ./...
    ```
 
-4. **Run the Swift builder tests:**
+4. **Run the Swift tests for `sbx-builder` and `sbx-runtime`:**
 
    ```sh
    swift test \
@@ -84,7 +84,14 @@ If a prerequisite check fails, fix the reported prerequisite before retrying. A 
 
 ## Test CLI networking with real VMs
 
-Use this opt-in suite to check `-f`, `-r`, [project port approvals](../reference/configuration.md#project-port-requests), and [network changes across sessions](../reference/setting-lifetimes.md#review-a-network-change). It also checks that Bash receives separate arguments after `--` in disposable and shared VMs. The suite drives the checkout's `sbx` in terminals, including confirmed restarts, forced stops, and permanent removal of test disks.
+Use this opt-in suite to check persistent disks, `-f`, `-r`, [project port approvals](../reference/configuration.md#project-port-requests), and [changes to a running VM](../reference/setting-lifetimes.md#review-changes-to-a-running-vm). It also checks that Bash receives separate arguments after `--` in disposable and shared VMs. The suite drives the checkout's `sbx` in terminals, including confirmed restarts, forced stops, and permanent removal of test disks.
+
+When a persistent sandbox restarts, the VM must have a fresh run ID while the sandbox ID and the disk file’s device and inode stay the same. The suite checks that stopping the VM detaches the disk and that confirmed `sbx rm` deletes it.
+
+- **Mount changes:** The guest builds and installs a small Debian package under its own home without root or downloads. Its command, package record, and a guest-only file must survive adding, removing, and restoring file and directory shares, changing access modes, and switching sources. The suite checks the live mount options in `/proc/self/mountinfo` and writes through to the Mac only when permitted.
+- **Shared restart:** With two sessions open, continuing with current settings or declining a restart must leave a new project share and reverse port unavailable. Confirming applies both to one new session.
+- **Conflicting targets:** An occupied target can prevent startup after the old sessions end. The suite also checks that `sbx` rejects a target aliased by a guest link. Reopening without those shares must leave the guest file and link intact.
+- **[Recovery](../how-tos/recover-a-session.md):** The suite interrupts its own launcher and confirms `sbx stop --recover` before reopening the disk. It checks that an uncertain session or a held disk lock blocks another launch. The runner intercepts VM changes during those attempts so it never tests exclusion by attaching the disk twice.
 
 With no network settings in the Mac file, the suite checks that `default: deny` in the workspace blocks TCP connections to gateway DNS. Adding a rule to allow the gateway takes effect only after a confirmed restart. The test sends no DNS query.
 
@@ -92,20 +99,22 @@ The suite also checks host mounts with synthetic files. Opening a read-only shar
 
 - **[Additional host paths](../reference/configuration.md#additional-host-paths):** Approve a workspace `share` list, join the VM, and write through to a Mac directory. After the VM stops, replace the read-only file and approve it again. The guest must see the new contents and retain a guest-only copy of the original on the same disk.
 - **Workspace settings:** A disposable `--no-config` launch starts with no `.sbx` directory. A persistent launch reads Git-tracked settings through a join, restart, and reopen. The guest must be able to write source files but not create, edit, delete, rename, or replace settings. After a Mac edit, a second shell in the same VM must receive the new merged environment and Git identity without changing the first shell's defaults or dirtying the tracked file.
-- **Linked `known_hosts` file:** The CLI can reopen a retained disk after switching from a relative link to an absolute link to the same file at the same path. A different target triggers `stale shares` even with identical contents.
+- **Linked `known_hosts` file:** Retargeting the link requires explicit review, even if the new file has identical contents. Replacing a link to reach the same file also requires review.
 - **Linked skill:** A separate disposable Ubuntu VM mounts a skill selected by `sbx` without running Claude. Links inside the skill resolve in the guest: they can reach the writable workspace but not an unshared Mac file.
 
 **Use a trusted Mac and image.** Other local clients can reach the test listeners on Mac loopback. Guest processes can reach the granted Mac ports. Each test uses a private home and a new writable workspace. Configured CLI launches deny outbound traffic by default. The `--no-config` test skips that policy and only checks local files. The skill test runs without a network gateway. The suite doesn't mount the checkout or use your Mac `sbx` defaults.
 
 Before running the suite:
 
-- Run the standard Python and Go checks above. Use a regular user account with Apple Container 1.8.0 running, its default kernel installed, and `ghcr.io/apple/containerization/vminit:0.60.1` selected and cached.
+- Run the standard Python and Go checks above. Use a regular user account with Apple Container 1.8.0 running and its default kernel installed. [Check the VM init image](../how-tos/install.md#check-the-vm-init-image): the suite requires `ghcr.io/apple/containerization/vminit:0.60.1` selected and cached for `linux/arm64`.
 - Have a trusted [managed Ubuntu build](../how-tos/build-an-image.md#check-the-image-inventory) available. The suite reads only `~/.sbx/state/image-ubuntu.json` from your `sbx` state, then verifies `sbx/ubuntu:latest` and its recorded generation in isolation. A `built` status alone isn't enough. Don't rebuild, retag, prune images, or change Container services during the run.
-- Allow disk space for temporary archives of the managed image and the stopped test guest filesystem.
-- Build both network helpers from the same trusted checkout you're testing. Don't reuse older binaries from `PATH`. Run each command separately from the checkout root and stop on error. These commands put the two helpers in a fresh directory instead of replacing installed binaries:
+- Keep the temporary home on the same APFS volume as Apple Container’s image snapshots. Allow disk space for the private test root and temporary archives of the image and stopped filesystem.
+- Build `sbx-runtime` and both network helpers from the trusted checkout. Don’t reuse older binaries from `PATH`. Run each command separately from the checkout root and stop on error:
 
 ```sh
 helpers=$(mktemp -d)
+swift build --package-path src/builder --force-resolved-versions -c release --product sbx-runtime
+cp src/builder/.build/release/sbx-runtime "$helpers/"
 go -C src/network build -mod=readonly -o "$helpers/sbx-network" .
 CGO_ENABLED=0 GOOS=linux GOARCH=arm64 \
   go -C src/network build -mod=readonly -o "$helpers/sbx-network-guest" ./guest
@@ -120,7 +129,17 @@ PATH="$helpers:$PATH" uv run --offline --frozen \
 
 Expect `OK` after the test VMs and their disks are gone. If cleanup can't be confirmed, keep the reported temporary directory. Never remove a VM by guessing from its name or creation time.
 
-- **Persistent disk:** Set `HOME` to `<reported-directory>/home` for `sbx ls` and any [disk management commands](../how-tos/manage-disks.md#identify-the-disk). Your usual home doesn't contain the test disk's ownership record.
+- **Persistent disk:** Keep the helpers and use the suite's checkout and Python environment. Don't run `uv` with the temporary `HOME` or use a system-wide `sbx`. From the checkout root, set `test_root` to the reported absolute path. Its `home` holds the ownership record; its `bin` contains the guarded `container` command and links to the helpers. With the default `uv` environment, run:
+
+  ```sh
+  test_root='/absolute/path/to/reported-directory'
+  env -i HOME="$test_root/home" CFFIXED_USER_HOME="$test_root/home" \
+    PATH="$test_root/bin:/usr/bin:/bin" TMPDIR="$test_root" \
+    .venv/bin/python -I -B .venv/bin/sbx ls
+  ```
+
+  Match the workspace to `$test_root/workspace` and verify the disk ID. For [disk management](../how-tos/manage-disks.md#decide-what-to-do), repeat the same command with only `ls` replaced by the appropriate subcommand and arguments.
+
 - **Disposable VM (`-e` or the skill test):** It won't appear in `sbx ls`. [Check the disposable guest](../how-tos/manage-disks.md#check-a-disposable-guest) in Apple Container. Confirm the exact ID, ownership, and mount from `<reported-directory>/workspace` before taking action.
 
 ## Test the standalone network helper

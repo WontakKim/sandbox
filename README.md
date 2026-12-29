@@ -12,7 +12,9 @@ Run Bash, Claude Code, or Codex inside a Linux ARM64 VM while you edit the same 
 ## Requirements
 
 - An Apple Silicon Mac running macOS 26 or later.
-- [Apple Container](https://github.com/apple/container/releases) **1.8.0**, which is required for image builds (including automatic first-use builds).
+- [Apple Container](https://github.com/apple/container/releases) **1.8.0** for image builds and the `sbx-runtime` disk helper.
+- For persistent VM starts and restarts, Container's configured `vminit` image must be cached locally for `linux/arm64`.
+- For new persistent disks, keep `~/.sbx/state` on the same APFS volume as Apple Container's image snapshots.
 - Internet access for initial image downloads.
 
 ## Installation
@@ -88,7 +90,7 @@ Before launching, review [what the guest can access](docs/explanations/host-acce
 
 Only the selected workspace's top-level `.sbx` gets read-only protection. Nested copies and `.git` remain writable. Additional project [host paths](docs/reference/configuration.md#additional-host-paths) (`share`) and [ports](docs/reference/configuration.md#project-port-requests) beyond your Mac grants require approval in a Mac terminal each time the VM starts. Writable shares let the guest change your Mac files even with `-e`. Press Enter at `[y/N]` to cancel.
 
-1. **On the Mac**, open an Ubuntu shell. The first launch may start Container services, install a kernel, and build images; [session network rules](docs/reference/configuration.md#outbound-network-rules) don't restrict image builds.
+1. **On the Mac**, [check the VM init image](docs/how-tos/install.md#check-the-vm-init-image), then open an Ubuntu shell. The first launch may start Container services, install a kernel, and build images; [session network rules](docs/reference/configuration.md#outbound-network-rules) don't restrict image builds.
 
    ```sh
    sbx ubuntu -w ~/Projects/example
@@ -154,6 +156,10 @@ Depending on what happens when a session starts or exits, your terminal may show
 - `Stopped`: The VM **and its background jobs** stopped, for example after the last confirmed exit. Guest files remain on disk.
 - `Removed`: The disposable VM was removed, though Container services and caches can remain on the Mac.
 
+Each boot creates a new VM on the same private guest disk. When the VM stops, `sbx` removes it. The next start can use different shares and network settings without losing guest files or installed tools.
+
+If the VM is running, [review mount and network changes together](docs/reference/setting-lifetimes.md#review-changes-to-a-running-vm) in a Mac terminal. Cancel by default, or continue without applying changes if the current host access is still valid and authorized. **Confirming a restart ends all sessions and background jobs.** Save your work first. A replacement source needs approval, and the new VM won’t start if a mount would hide guest data.
+
 Run `sbx ls` on the Mac to [inspect or manage a disk](docs/how-tos/manage-disks.md). Use `sbx stop ID` for an idle VM. To [end all active sessions and background jobs](docs/how-tos/manage-disks.md#stop-an-active-vm), save your work first, then use `sbx stop ID --force` and confirm the full ID in a terminal. Both commands keep the guest disk.
 
 If `SESSIONS` shows `?`, don't assume the VM is idle or try to force a stop. [Check whether recovery is safe](docs/how-tos/recover-a-session.md) first.
@@ -166,27 +172,31 @@ If `SESSIONS` shows `?`, don't assume the VM is idle or try to force a stop. [Ch
 
 Seeing `Monitoring` next to a forwarded port only means `sbx` is watching for a service—not that forwarding is active. If the Mac port is already in use, `sbx` warns and retries without replacing the existing service. **Don't open `http://127.0.0.1:<PORT>` yet**, because your browser could send cookies to the wrong local service.
 
-1. **On the Mac**, start a VM with forwarding. If the VM is running with different settings, [review the change](docs/reference/setting-lifetimes.md#review-a-network-change). Save your work before confirming a restart: it ends all sessions and background jobs.
+1. **On the Mac**, note the terminal path printed by `tty`, then start a persistent session with forwarding. If the VM is running with different settings, [review the change](docs/reference/setting-lifetimes.md#review-a-network-change). Save your work before confirming a restart: it ends all sessions and background jobs.
 
    ```sh
+   tty
    sbx ubuntu --forward 3000 -w ~/Projects/example
    ```
 
 2. **In the guest**, start your HTTP server on port `3000`, bound to localhost or a wildcard address.
 
-3. **In another Mac terminal**, list the process listening on port `3000`:
+3. **In another Mac terminal**, replace `TTY` with the path from step 1 (for example, `/dev/ttys003`). Keep the output private: command lines can include sensitive arguments.
 
    ```sh
+   ps -ww -t TTY -o pid,ppid,command
    lsof -nP -iTCP:3000 -sTCP:LISTEN
    ```
 
-4. **On the Mac**, verify that the `127.0.0.1:3000` listener belongs to your `sbx` launch by substituting its PID. For a persistent VM, look for the detached Python monitor with the full sandbox ID, not a particular terminal:
+   Find the `container exec -it` process whose `PPID` matches your `sbx` launcher's `PID`. Note the full `sbx-r-…` VM ID after any `--env NAME` pairs. `sbx ls` shows the disk ID, not this VM ID.
+
+4. **On the Mac**, replace `PID` with the PID that `lsof` shows for the `127.0.0.1:3000` listener:
 
    ```sh
-   ps -ww -p PID -o tty,command
+   ps -ww -x -p PID -o tty,command
    ```
 
-   If you can't confirm ownership, wait and check again, or choose another port for both the server and `--forward`.
+   Look for a detached Python process that imports and calls `run_monitor` from `sbx.session.publish`. Check for the **exact VM ID from step 3** followed by a port list containing `3000`. If you can't confirm the match, don't connect. Check again later or choose another port for both the server and `--forward`.
 
 5. **On the Mac**, inspect the response without sending browser cookies:
 
@@ -229,7 +239,7 @@ Use TCP ports `1024`–`65535`. You can combine and repeat the flags, for exampl
 
 A new terminal inherits running ports for directions it omits.
 
-If you request different ports or change outbound rules, [review the changes in a terminal](docs/reference/setting-lifetimes.md#review-a-network-change). You can cancel (the default), continue with the running settings, or confirm a restart on the same disk. **Restarting ends all sessions and background jobs.** Save your work first and repeat any port flags you still need.
+If you request different ports or change outbound rules, [review the changes in a terminal](docs/reference/setting-lifetimes.md#review-a-network-change). **Restarting ends all sessions and background jobs.** Save your work first and repeat any port flags you still need, even if you’re restarting only to change a mount.
 
 ## Documentation
 

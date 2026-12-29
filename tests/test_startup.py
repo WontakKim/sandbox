@@ -33,7 +33,9 @@ if is_system or sys.argv[1:3] == ["exec", "-it"]:
 if not is_system:
     sys.path.insert(0, tests)
     from session_runtime import Container
-    result = Container()(["/fake/" + Path(sys.argv[0]).name, *sys.argv[1:]], cwd=Path.cwd())
+    name = Path(sys.argv[0]).name
+    options = {"input": sys.stdin.buffer.read()} if name == "sbx-runtime" else {"cwd": Path.cwd()}
+    result = Container()(["/fake/" + name, *sys.argv[1:]], **options)
     sys.stdout.buffer.write(result.stdout or b"")
     sys.stderr.buffer.write(result.stderr or b"")
     sys.exit(result.returncode)
@@ -60,6 +62,7 @@ class StartupTests(unittest.TestCase):
         executable.write_text(f"#!{sys.executable} -I\ntests = {str(Path(__file__).parent)!r}\n" + CONTAINER)
         executable.chmod(0o755)
         (self.root / "sbx-builder").symlink_to(executable)
+        (self.root / "sbx-runtime").symlink_to(executable)
         install_launch_helpers(self.root)
 
     def launch(self, project, *options):

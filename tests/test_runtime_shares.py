@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import patch
 
 from sbx.runtime.container import BindMount, Instance
-from sbx.session.persistent import make_instance, replaced_files, share_record
+from sbx.session.persistent import make_instance, share_record
 from sbx.session.shares import ShareGrant, Shares
 from sbx.session.verification import verify_session_mounts
 from session_runtime import MOUNTINFO
@@ -68,7 +68,8 @@ class RuntimeSharesTests(unittest.TestCase):
                 selected = Shares((*builtins.mounts, data), (*builtins.mount_ids, (5, 6)),
                                   additional_sources=("~/data",), additional_hops=(((7, 8), (9, 10)),))
             with self.subTest(access=access):
-                saved = {"id": "vm", "generation": GENERATION, "project": {"workspace": "/project"},
+                saved = {"instance": {"id": "disk", "generation": GENERATION, "project": {"workspace": "/project"}},
+                         "disk": {"device": 1, "inode": 4}, "run_id": "vm",
                          "shares": share_record(selected)}
                 instance = make_instance(json.loads(json.dumps(saved)))
                 self.assertEqual(instance.mounts, selected.mounts)
@@ -78,22 +79,25 @@ class RuntimeSharesTests(unittest.TestCase):
                 if access is not None:
                     self.assertIs(instance.mounts[2].is_writable, access)
 
-    def test_retained_grants_allow_only_an_additional_file_leaf_to_be_reapproved(self):
+    def test_retained_grants_require_review_of_replaced_roots_and_routes(self):
+        from sbx.session.persistent import replacement_grants, source_identities
+
         known = BindMount("/host/.ssh/known_hosts", "/home/sandbox/.ssh/known_hosts", "file")
         data = BindMount("/host/data", "/mnt/data", "file", writable=False)
         hops = ((1, 1), (1, 2), (1, 3))
-        selected = Shares((known, data), ((1, 4), (1, 5)), additional_sources=("~/link",), additional_hops=(hops,))
-        record = {"instance": {"id": "vm", "shares": share_record(selected)}}
-        self.assertEqual(replaced_files(record, selected), ())
+        selected = Shares((known, data), ((1, 4), (1, 5)), additional_sources=("~/link",),
+                          additional_hops=(hops,), builtin_hops=((),))
+        record = source_identities(selected)
+        self.assertEqual(replacement_grants(record, selected), ())
         changed = replace(selected, mount_ids=((1, 4), (1, 6)))
-        self.assertEqual(replaced_files(record, changed), (ShareGrant("~/link", data, (1, 6), hops),))
+        self.assertEqual(replacement_grants(record, changed), (ShareGrant("~/link", data, (1, 6), hops),))
         for stale in (
             replace(selected, mount_ids=((1, 7), (1, 5))),
             replace(selected, additional_sources=("/host/link",)),
             replace(selected, additional_hops=(((1, 1), (1, 2), (1, 8)),)),
         ):
-            with self.subTest(stale=stale), self.assertRaisesRegex(SystemExit, "stale shares"):
-                replaced_files(record, stale)
+            with self.subTest(stale=stale):
+                self.assertTrue(replacement_grants(record, stale))
 
     def test_workspace_settings_use_read_only_path_inside_writable_mount(self):
         instance = Instance("vm", "token", Path("/project,readonly"), GENERATION)
@@ -360,11 +364,34 @@ class RuntimeSharesTests(unittest.TestCase):
                   BindMount("/data", "/references", "directory", writable=False))
         entries = (b"52 47 0:29 /share/hosts /home/sandbox/.ssh/known_hosts ro - virtiofs virtiofs rw\n"
                    b"53 47 0:29 /other /references ro - virtiofs virtiofs rw\n")
-        self.observe_mounts(entries, b"41ed")
+        self.observe_mounts(entries, b"81a4", b"41ed")
         verify_session_mounts(CONTAINER, "vm", mounts)
-        self.observe_mounts(entries + b"54 47 0:29 /data /mnt/unapproved rw - virtiofs virtiofs rw\n", b"41ed")
+        self.observe_mounts(entries + b"54 47 0:29 /data /mnt/unapproved rw - virtiofs virtiofs rw\n", b"81a4", b"41ed")
         with self.assertRaisesRegex(SystemExit, "mount"):
             verify_session_mounts(CONTAINER, "vm", mounts)
+
+    def test_live_builtin_mode_type_and_absence_after_removal(self):
+        mount = BindMount("/hosts", "/home/sandbox/.ssh/known_hosts", "file")
+        line = b"52 47 0:29 /share/hosts /home/sandbox/.ssh/known_hosts ro - virtiofs virtiofs rw\n"
+        for entries, mode, mounts in ((line, b"81a4", ()), (line.replace(b" ro ", b" rw "), b"81a4", (mount,)),
+                                      (b"", b"81a4", (mount,)), (line, b"41ed", (mount,))):
+            self.observe_mounts(entries, mode)
+            with self.subTest(entries=entries, mounts=mounts), self.assertRaisesRegex(SystemExit, "mount"):
+                verify_session_mounts(CONTAINER, "vm", mounts)
+
+    def test_standalone_create_never_constructs_a_persistent_run_without_a_disk(self):
+        run = Instance("sbx-r-" + "0" * 32, "a" * 64, Path("/project,readonly"), GENERATION, project="b" * 64)
+        self.run_command.side_effect = AssertionError("attempted standalone creation of a persistent run")
+        with self.assertRaisesRegex(ValueError, "disk"):
+            run.create(CONTAINER)
+        self.run_command.assert_not_called()
+
+    def test_live_workspace_and_settings_require_exact_virtiofs_modes(self):
+        for invalid in (MOUNTINFO.splitlines(keepends=True)[1], MOUNTINFO.replace(b"workspace rw", b"workspace ro"),
+                        MOUNTINFO.replace(b"virtiofs", b"tmpfs"), MOUNTINFO + MOUNTINFO.splitlines(keepends=True)[0]):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(SystemExit, "mount"):
+                self.run_command.return_value = subprocess.CompletedProcess([], 0, invalid, b"")
+                verify_session_mounts(CONTAINER, "vm", ())
 
     def test_live_mount_paths_match_linux_escaping_and_utf8_exactly(self):
         mount = BindMount("/host", "/mnt/report 'α';true", "file", writable=False)

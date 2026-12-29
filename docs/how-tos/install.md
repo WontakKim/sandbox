@@ -8,19 +8,31 @@ Choose which version of `sbx` you want to run before installing. You need an App
 | Run local edits without reinstalling the CLI | [Run from a checkout](#run-from-a-checkout) |
 | Install the published version | [Install Homebrew stable](#install-homebrew-stable) |
 
-The checkout instructions require the current CLI together with matching `sbx-builder`, `sbx-network`, and `sbx-network-guest` helpers.
+Use matching `sbx-builder`, `sbx-runtime`, `sbx-network`, and `sbx-network-guest` helpers with the checkout. The `sbx-runtime` helper requires Apple Container 1.8.0 and creates new persistent disks by cloning local image snapshots. Keep `~/.sbx/state` on the same APFS volume as those snapshots.
 
 In the procedures below, run each step separately and stop to fix any error before continuing.
 
+## Check the VM init image
+
+Before starting or restarting a persistent VM, make sure Apple Container's configured `vminit` image is cached locally for `linux/arm64`. It's separate from your `sbx` image. `sbx-runtime` checks the local cache before requesting a VM and won't pull a missing init image.
+
+With the Apple Container 1.8.0 server running, check the reference on your Mac:
+
+1. Run `container system property list`. Find the `image` value under `[vminit]`.
+2. Replace `REFERENCE` with that value and run `container image inspect REFERENCE`. Check the exit status immediately with `echo $?`.
+
+An exit status of `0` means Container found the reference locally. It can print `[]` on success because it hides infrastructure images. This check **doesn't verify the platform**. If the lookup fails or the platform is uncertain, don't launch until you've confirmed the cache includes the matching Linux ARM64 image. A failed boot can leave the disk in [`unresolved-create`](recover-a-session.md#1-identify-the-disk) even if no VM exists.
+
 ## Before you switch
 
-**Back up important guest files before closing sessions or switching installations.** Check [which disks can be reopened](manage-disks.md#reopen-a-retained-disk).
+**Back up important guest files before closing sessions.**
 
 Check which executables your shell currently resolves. Both installations list the same three packaged images, so `sbx images` alone won't tell you which installation is active:
 
 - `command -v sbx`
 - `command -v sbx-network`
 - `command -v sbx-builder`
+- `command -v sbx-runtime`
 
 After verifying your backups, close all running sessions before replacing any binaries. Both Homebrew installations share the same `sbx` keg, so [remove the old installation](#remove-a-homebrew-installation) before switching taps. Once you've switched, repeat the `command -v` checks above.
 
@@ -42,23 +54,23 @@ The steps below install or replace binaries under `~/.local/bin`. **Run each ste
    mkdir -p "$HOME/.local/bin"
    ```
 
-2. **Build `sbx-builder`:**
+2. **Build both Swift helpers:**
 
    ```sh
    swift build \
      --package-path src/builder \
      --scratch-path dist/builder \
      --force-resolved-versions \
-     -c release \
-     --product sbx-builder
+     -c release
    ```
 
-3. **Install `sbx-builder`** only after the build above succeeds:
+3. **Install `sbx-builder` and `sbx-runtime`** only after the build above succeeds:
 
    ```sh
    install -m 755 \
      dist/builder/release/sbx-builder \
-     "$HOME/.local/bin/sbx-builder"
+     dist/builder/release/sbx-runtime \
+     "$HOME/.local/bin/"
    ```
 
 4. **Build and install `sbx-network`:**
@@ -100,6 +112,7 @@ Keep `container` on `PATH` as well. Run these checks to verify your setup (none 
 
    - `command -v sbx-network`
    - `command -v sbx-builder`
+   - `command -v sbx-runtime`
 
 3. **List the packaged image definitions.** Expect `ubuntu`, `claude`, and `codex` with source `packaged`:
 
@@ -205,7 +218,7 @@ Before updating, review the new local `main` commit and its formula. In an inter
 
 ## Remove a Homebrew installation
 
-If you're [switching installations](#before-you-switch), back up important guest files before closing sessions. Close all running sessions, then follow **only** the steps for the tap you installed. These commands keep dependencies, `~/.sbx`, images, and guest disks; to [permanently remove a guest disk](manage-disks.md#remove-a-stopped-disk), do that separately before uninstalling the CLI.
+Back up important guest files and close all running sessions, then follow **only** the steps for the tap you installed. These commands keep dependencies, `~/.sbx`, images, and guest disks; to [permanently remove a guest disk](manage-disks.md#remove-a-stopped-disk), do that separately before uninstalling the CLI.
 
 **Local build:**
 
