@@ -15,6 +15,7 @@ from sbx.image.generations import image_identity
 from sbx.session import persistent
 from sbx.state import state_lock
 from session_runtime import install_guest_tools
+from test_startup import CONTAINER
 
 
 class IntegrationGuardTests(unittest.TestCase):
@@ -44,8 +45,9 @@ class IntegrationGuardTests(unittest.TestCase):
         self.runner.prepare_tools(self.tools, self.source / "sbx-network")
 
     def test_unowned_mutations_never_reach_either_executable(self):
+        entry = self.runner.home / "entry"
         for name in ("container", "sbx-runtime"):
-            (self.source / name).write_text("#!/bin/sh\nprintf reached\n")
+            (self.source / name).write_text('#!/bin/sh\n: > "$HOME/entry"\nprintf reached\n')
         self.prepare()
         other = "sbx-r-" + "b" * 32
         attempts = [("start", other), ("stop", other), ("delete", other), ("delete", "--force", other),
@@ -56,34 +58,24 @@ class IntegrationGuardTests(unittest.TestCase):
                 result = network.run("container", *args, check=False)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertNotIn("reached", result.stdout)
+                self.assertFalse(entry.exists())
         for action in ("workspace-provision", "workspace-create", "workspace-invoke", "other"):
             with self.subTest(action=action):
                 result = network.run("sbx-runtime", action, check=False)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertNotIn("reached", result.stdout)
+                self.assertFalse(entry.exists())
 
-    def test_only_the_reserved_disk_and_recorded_run_can_reach_native_create(self):
-        self.runner.container.write_text(f'''#!/bin/sh
-case "$1" in
-    inspect) printf 'Error: container not found: %s\\n' "$2" >&2; exit 1 ;;
-    image) printf '%s' '{json.dumps([image(self.stage)])}' ;;
-    list) printf '[]' ;;
-    *) exit 1 ;;
-esac
-''')
-        (self.source / "sbx-runtime").write_text(f'''#!{sys.executable} -I
-import json, sys
+    def test_only_the_reserved_disk_and_recorded_run_can_reach_native_mutations(self):
+        (self.runner.home / ("tag-" + self.stage.replace("/", "-"))).write_text(json.dumps(image(self.stage)))
+        header = f"#!{sys.executable} -I\ntests = {str(Path(__file__).parent)!r}\n"
+        self.runner.container.write_text(header + CONTAINER)
+        (self.source / "sbx-runtime").write_text(header + '''
+import sys
 from pathlib import Path
-request = json.load(sys.stdin)
-with (Path.home() / "calls").open("a") as calls:
-    print(sys.argv[1], file=calls)
-if sys.argv[1] == "workspace-provision":
-    path = Path.home() / ".sbx/state" / (request["sandbox"] + ".ext4")
-    path.touch(mode=0o600, exist_ok=False)
-    print(json.dumps({{"device": path.stat().st_dev, "inode": path.stat().st_ino}}))
-else:
-    print('{{"state":"stopped"}}')
-''')
+with (Path.home() / "runtime-entries").open("a") as entries:
+    print(sys.argv[1], file=entries)
+''' + CONTAINER)
         self.prepare()
         key, project = persistent.project_identity(self.runner.workspace)
         info = self.runner.workspace.stat()
@@ -93,33 +85,51 @@ else:
         slot = {"image": "ubuntu", "generation": self.runner.generation, "use_config": True, "trust": None, "history": {}}
         record = {"instance": instance, "slots": {"d" * 32: slot}, "tasks": {}, "processes": {}, "accepted": {},
                   "run_id": None}
-        request = {"sandbox": name, "generation": self.runner.generation}
-        calls = self.runner.home / "calls"
+        entries = self.runner.home / "runtime-entries"
+        entries.touch()
 
-        def invoke(action, **fields):
-            return subprocess.run(["sbx-runtime", action], input=json.dumps({**request, **fields}),
+        def invoke(action, request):
+            return subprocess.run(["sbx-runtime", action], input=json.dumps(request),
                                   text=True, capture_output=True, timeout=10)
+
+        def check_ownership(action, request, mismatches):
+            before = entries.read_text().splitlines()
+            for fields in mismatches:
+                with self.subTest(action=action, fields=fields):
+                    rejected = invoke(action, request | fields)
+                    self.assertNotEqual(rejected.returncode, 0)
+                    self.assertNotIn("Traceback", rejected.stderr)
+                    self.assertEqual(entries.read_text().splitlines(), before)
+            accepted = invoke(action, request)
+            self.assertEqual(accepted.returncode, 0, accepted.stderr)
+            self.assertEqual(entries.read_text().splitlines(), [*before, action])
+            return json.loads(accepted.stdout)
 
         with state_lock(key) as state:
             persistent.reserve_id(state, key, instance)
             persistent.begin(state, key, record, "provision")
-            result = invoke("workspace-provision")
-            self.assertEqual(result.returncode, 0, result.stderr)
-            disk = json.loads(result.stdout)
+            request = {"sandbox": name, "generation": self.runner.generation}
+            foreign = {"sandbox": "sbx-p-" + "f" * 32}
+            disk = check_ownership("workspace-provision", request, [foreign])
             record.update(disk=disk, run_id="sbx-r-" + "e" * 32, shares={}, network={}, share_approvals={},
                           use_config=True, phase="starting", tools=["bash"])
             persistent.begin(state, key, record, "create")
             vm = persistent.make_instance(record)
             run = {"id": vm.name, "token": vm.token, "project": vm.project}
-            request.update(disk=disk, workspace=str(self.runner.workspace), mounts=[], ssh=False, run=run)
-            for fields in ({"run": {**run, "id": "sbx-r-" + "f" * 32}}, {"run": {**run, "project": "0" * 64}},
-                           {"disk": {**disk, "inode": disk["inode"] + 1}}, {"workspace": str(self.runner.home)}):
-                with self.subTest(fields=fields):
-                    self.assertNotEqual(invoke("workspace-create", **fields).returncode, 0)
-                    self.assertEqual(calls.read_text().splitlines(), ["workspace-provision"])
-            accepted = invoke("workspace-create")
-            self.assertEqual(accepted.returncode, 0, accepted.stderr)
-            self.assertEqual(calls.read_text().splitlines(), ["workspace-provision", "workspace-create"])
+            request.update(disk=disk, run=run)
+            mismatches = [foreign, {"run": {**run, "id": "sbx-r-" + "f" * 32}}, {"run": {**run, "project": "0" * 64}},
+                          {"run": {**run, "token": "0" * 64}}, {"disk": {**disk, "inode": disk["inode"] + 1}}]
+            create = {**request, "workspace": str(self.runner.workspace), "mounts": [], "ssh": False}
+            check_ownership("workspace-create", create, [*mismatches, {"workspace": str(self.runner.home)}])
+
+            persistent.begin(state, key, record, "start")
+            network.run("container", "start", vm.name)
+            operation = persistent.begin(state, key, record, "bootstrap")
+            (self.runner.home / ("network-" + vm.name)).touch()
+            packet = {"action": "bootstrap", "generation": vm.name.removeprefix("sbx-r-"), "mounts": [], "ssh": False}
+            (self.runner.home / (operation + ".json")).write_text(json.dumps(packet))
+            result = check_ownership("workspace-invoke", {**request, "operation": operation}, mismatches)
+            self.assertEqual(result, {"state": "completed"})
 
     def test_save_only_to_new_private_exports_of_the_pinned_stage(self):
         def publish(number):
