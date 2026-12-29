@@ -2,15 +2,10 @@ class Sbx < Formula
   include Language::Python::Virtualenv
 
   desc "Run project sandboxes in Linux VMs on Apple Silicon"
-  # Begin stable release (scripts/bottle.py)
+  # Begin stable release (scripts/release.py)
   url "https://github.com/WontakKim/sandbox/archive/6cc2364eaea8f6d60bf8b64bd3ca71250b088c8e.tar.gz"
   version "0.5.0"
   sha256 "61ce56ae8edc5021e42594888ebf2002e351013ff7030d3dec327788dcdf1654"
-
-  bottle do
-    root_url "https://github.com/WontakKim/sandbox/releases/download/v0.5.0"
-    sha256 cellar: :any_skip_relocation, arm64_tahoe: "48e96ba567265af6644aefe16ce03d0b00db4215af44b5e00ccbac84da7cb479"
-  end
   # End stable release
   head "file://#{File.dirname(__dir__)}", using: :git, branch: "main"
 
@@ -95,9 +90,13 @@ class Sbx < Formula
 
     cd "src/builder" do
       system "swift", "build", *std_swift_args, "--force-resolved-versions"
-      libexec.install ".build/release/sbx-builder", ".build/release/sbx-runtime"
+      libexec.install ".build/release/sbx-builder"
+      if build.head? || version >= Version.new("0.6.0")
+        libexec.install ".build/release/sbx-runtime"
+        bin.install_symlink libexec/"sbx-runtime"
+      end
     end
-    bin.install_symlink libexec/"sbx-network", libexec/"sbx-builder", libexec/"sbx-runtime"
+    bin.install_symlink libexec/"sbx-network", libexec/"sbx-builder"
   end
 
   test do
@@ -126,7 +125,9 @@ class Sbx < Formula
 
     assert_match "usage: sbx-network", shell_output("#{bin}/sbx-network 2>&1", 1)
     assert_match "expected a private builder invocation", shell_output("#{bin}/sbx-builder 2>&1", 1)
-    assert_match "expected a private runtime invocation", shell_output("#{bin}/sbx-runtime 2>&1", 1)
+    if build.head? || version >= Version.new("0.6.0")
+      assert_match "expected a private runtime invocation", shell_output("#{bin}/sbx-runtime 2>&1", 1)
+    end
     guest = (bin/"sbx-network").realpath.dirname/"sbx-network-guest"
     assert_predicate guest, :executable?
     refute_path_exists bin/"sbx-network-guest"

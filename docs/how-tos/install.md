@@ -8,7 +8,7 @@ Choose which version of `sbx` you want to run before installing. You need an App
 | Run local edits without reinstalling the CLI | [Run from a checkout](#run-from-a-checkout) |
 | Install the published version | [Install Homebrew stable](#install-homebrew-stable) |
 
-For the Workspace runtime described here, use this checkout and its matching helpers. The local Homebrew build works only if your **committed `main` includes these changes**. Neither an unrelated `main` nor a published bottle supplies helpers for a feature branch. `sbx-runtime` requires Apple Container 1.8.0 and formats a private ext4 data disk for each persistent Workspace. Allow space for the disk, image exports, and writable Snapshots.
+For the Workspace runtime described here, use this checkout and its matching helpers. The local Homebrew build works only if your **committed `main` includes these changes**. Neither an unrelated `main` nor a stable release supplies helpers for a feature branch. `sbx-runtime` requires Apple Container 1.8.0 and formats a private ext4 data disk for each persistent Workspace. Allow space for the disk, image exports, and writable Snapshots.
 
 In the procedures below, run each step separately and stop to fix any error before continuing.
 
@@ -36,7 +36,7 @@ Check which executables your shell currently resolves. Both installations list t
 
 After verifying your backups, exit all guest commands and [check that the VMs have stopped](manage-disks.md#decide-what-to-do) before replacing any binaries. Both Homebrew installations share the same `sbx` keg, so [remove the old installation](#remove-a-homebrew-installation) before switching taps. Once you've switched, repeat the `command -v` checks above.
 
-Use Homebrew 7 for either tap. Homebrew installs Python 3.14 and Container, but **doesn't pin Container to 1.8.0**. Review the dependency plan **before installing or upgrading**: if Homebrew would replace Container 1.8.0 with an incompatible version, stop and follow the checkout instructions with compatible helpers instead.
+Use Homebrew 7 for either tap. Both taps build from source, so select Xcode 26 or later before installing or upgrading. Homebrew installs Go for the build, Python 3.14 and Container, but **doesn't pin Container to 1.8.0**. Review the dependency plan **before installing or upgrading**: if Homebrew would replace Container 1.8.0 with an incompatible version, stop and follow the checkout instructions with compatible helpers instead.
 
 ## Run from a checkout
 
@@ -136,7 +136,7 @@ If you want a standalone Python command, `uv tool install .` installs **only the
 
 **Check the [formula](../../Formula/sbx.rb) in the tap before installing.** `sbx` reads [Mac defaults and workspace settings](../reference/configuration.md) from `~/.sbx/config.yaml` and `.sbx/config.yaml`, respectively.
 
-The bottle targets Apple Silicon on macOS 26 (`arm64_tahoe`), and a source build requires Xcode 26 or later. The repository doubles as the tap:
+Homebrew compiles the stable release on your Mac. Install the full Xcode app and run `xcodebuild -version` to confirm that Xcode 26 or later is selected. The standalone Command Line Tools aren’t enough. The repository doubles as the tap:
 
 1. **Add the tap** using the explicit repository URL:
 
@@ -177,7 +177,7 @@ The bottle targets Apple Silicon on macOS 26 (`arm64_tahoe`), and a source build
    sbx images
    ```
 
-Follow the quick start for the published version. These checkout instructions describe the Workspace runtime, not the contents of an earlier bottle.
+Follow the quick start for the published version. Earlier releases may not include the Workspace runtime described in this checkout.
 
 ## Update a Homebrew installation
 
