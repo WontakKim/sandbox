@@ -7,6 +7,45 @@ import Testing
 
 private let sandbox = "sbx-p-" + String(repeating: "1", count: 32)
 
+@Test func workspaceDiskIsEmptySparseAndNeverReplaced() throws {
+    let manager = FileManager.default
+    let home = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let state = home.appendingPathComponent(".sbx/state")
+    try manager.createDirectory(at: state, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    defer { try? manager.removeItem(at: home) }
+    let disk = try Disk(home: home.path, sandbox: sandbox)
+    let path = state.appendingPathComponent(sandbox + ".ext4")
+    let unknown = home.appendingPathComponent("unknown")
+    let marker = Data("keep this disk".utf8)
+    try marker.write(to: unknown)
+    try manager.createSymbolicLink(at: path, withDestinationURL: unknown)
+    #expect(throws: RuntimeError.self) { try disk.provisionWorkspace() }
+    #expect(try Data(contentsOf: unknown) == marker)
+    try manager.removeItem(at: path)
+    let identity = try disk.provisionWorkspace()
+    var info = stat()
+    try #require(lstat(path.path, &info) == 0)
+    #expect(info.st_mode == S_IFREG | 0o600)
+    #expect(info.st_uid == geteuid() && info.st_nlink == 1)
+    #expect(DiskIdentity(info) == identity)
+    #expect(info.st_size >= VolumeStorage.defaultVolumeSizeBytes)
+    #expect(info.st_blocks * 512 < info.st_size)
+    let reader = try EXT4.EXT4Reader(blockDevice: .init(path.path))
+    #expect(reader.superBlock.journalInum != 0)
+    #expect(try reader.listDirectory("/").allSatisfy { $0 == "lost+found" })
+    try marker.write(to: path)
+    #expect(throws: RuntimeError.self) { try disk.provisionWorkspace() }
+    #expect(try Data(contentsOf: path) == marker)
+    try disk.verify(identity)
+    try manager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: state.path)
+    #expect(throws: RuntimeError.disk) { try disk.verify(identity) }
+    try manager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: state.path)
+    let moved = home.appendingPathComponent("moved")
+    try manager.moveItem(at: state, to: moved)
+    try manager.createSymbolicLink(at: state, withDestinationURL: moved)
+    #expect(throws: RuntimeError.disk) { try disk.verify(identity) }
+}
+
 @Test func diskIsPrivateIndependentAndNeverReplaced() throws {
     let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     let state = home.appendingPathComponent(".sbx/state")
