@@ -91,7 +91,9 @@ def _open(state: int, scope: Scope, process_id: str) -> Iterator[tuple[int, dict
             raise OSError("foreground lease belongs to another process or VM")
         token = lease.read(64)
         terminal = lease.read(64)
-        if not re.fullmatch(rb"[0-9a-f]{64}", token) or not re.fullmatch(rb"(\d{1,20}:\d{1,20}:\d{1,20})?", terminal):
+        # Python 3.11 can report a negative st_dev for a Darwin PTY slave.
+        if (not re.fullmatch(rb"[0-9a-f]{64}", token)
+                or not re.fullmatch(rb"((?:\d{1,20}|-[1-9]\d{0,18}):\d{1,20}:\d{1,20})?", terminal)):
             raise OSError("invalid foreground lease")
         yield fd, _proof(fd, token, terminal)
 
