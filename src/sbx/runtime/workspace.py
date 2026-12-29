@@ -1,4 +1,4 @@
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from dataclasses import dataclass
 import hashlib
 import json
@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 import stat
 import subprocess
-from tempfile import TemporaryDirectory
+from tempfile import mkdtemp
 
 from ..image.definitions import FILE_NAME
 from ..image.generations import image_identity
@@ -255,8 +255,20 @@ class Workspace:
         return state
 
     def _transfer_image(self, operation: str, stage: str, identity: dict) -> None:
-        with TemporaryDirectory(dir=get_private_root() / "state") as directory:
+        with ExitStack() as handles:
+            directory = mkdtemp(dir=get_private_root() / "state")
+            folder = os.open(directory, os.O_DIRECTORY | os.O_NOFOLLOW)
+            handles.callback(os.close, folder)
             path = Path(directory) / "image.tar"
+
+            def remove_export():
+                with suppress(FileNotFoundError):
+                    os.unlink(path.name, dir_fd=folder)
+                if not os.path.samestat(os.fstat(folder), os.lstat(directory)):
+                    raise OSError
+                os.rmdir(directory)
+
+            handles.callback(remove_export)
             self._run("image", "save", "--platform", "linux/arm64", "--output", path, stage, timeout=300,
                       env={"TMPDIR": directory}, umask=0o077, stdin=subprocess.DEVNULL)
             raw = self._run("image", "inspect", stage, stdin=subprocess.DEVNULL)
@@ -268,13 +280,21 @@ class Workspace:
                     raise ValueError
             except (KeyError, TypeError, ValueError, RecursionError):
                 raise SystemExit("sbx: cannot verify the exported image generation") from None
-            with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as file:
-                check_private_file(file.fileno())
-                size = os.fstat(file.fileno()).st_size
-                if not size:
-                    raise OSError
-                # The guest verifies the pinned manifest, config and layer bytes before unpacking.
-                self._root(_UPLOAD, f"/opt/sbx/{operation}.tar", str(size), stdin=file, timeout=300)
+            staging = os.fstat(folder)
+            if staging.st_uid != os.geteuid() or stat.S_IMODE(staging.st_mode) != 0o700:
+                raise OSError
+            fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
+            file = handles.enter_context(os.fdopen(fd, "rb"))
+            info = os.fstat(fd)
+            if not info.st_size:
+                raise OSError
+            # Apple Container's service can create a 0644 archive despite the CLI's umask.
+            if (stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o644
+                    and info.st_uid == os.geteuid() and info.st_nlink == 1):
+                os.fchmod(fd, 0o600)
+            check_private_file(fd)
+            # The guest verifies the pinned manifest, config and layer bytes before unpacking.
+            self._root(_UPLOAD, f"/opt/sbx/{operation}.tar", str(info.st_size), stdin=file, timeout=300)
 
     def _submit(self, operation: str, action: str, *, stage: str | None = None, **fields) -> dict:
         if not _token(operation):

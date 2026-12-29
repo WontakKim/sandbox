@@ -2,6 +2,7 @@ from dataclasses import replace
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 from tempfile import TemporaryDirectory
 import unittest
@@ -399,6 +400,12 @@ class WorkspaceTests(unittest.TestCase):
         self.assertFalse(self.command.called)
 
     def test_create_exports_pinned_local_arm64_image_to_private_staging_and_rechecks_before_upload(self):
+        self.assert_private_export(0o600)
+
+    def test_service_created_image_is_private_before_upload(self):
+        self.assert_private_export(0o644)
+
+    def assert_private_export(self, mode):
         vm = self.guest(response(UNIT | {"state": "running"}))
         generation = IMAGE | {"stage": "sbx/sbx-trust:" + "a" * 64 + "-" + "b" * 32}
         stage = generation["stage"]
@@ -420,13 +427,14 @@ class WorkspaceTests(unittest.TestCase):
                 self.assertEqual(kwargs["umask"], 0o077)
                 self.assertEqual(command[7:], [stage])
                 self.assertGreater(kwargs["timeout"], 0)
-                path.touch(mode=0o600)
                 path.write_bytes(archive)
+                path.chmod(mode)
                 saved.append(path)
                 return response({})
             if command[1] == "exec" and f"/opt/sbx/{OP}.tar" in command:
                 self.assertEqual(command[2:8], ["-i", "--user", "0:0", "--workdir", "/", ANCHOR.name])
                 self.assertGreater(kwargs["timeout"], 0)
+                self.assertEqual(os.fstat(kwargs["stdin"].fileno()).st_mode, stat.S_IFREG | 0o600)
                 transfers.append(kwargs["stdin"].read())
                 self.assertFalse(self.invocations)
                 return response({})
@@ -443,6 +451,9 @@ class WorkspaceTests(unittest.TestCase):
                                          "kind": "directory", "writable": True}], "ssh": True, "create": True, "previous": {}}])
 
     def test_failed_unsafe_or_retagged_export_never_reaches_anchor(self):
+        source = Path.home() / "source.tar"
+        source.write_bytes(b"unrelated")
+        source.chmod(0o644)
         saved = []
 
         def export(command, **kwargs):
@@ -452,10 +463,22 @@ class WorkspaceTests(unittest.TestCase):
                 path = Path(command[6])
                 saved.append(path)
                 if scenario == "link":
-                    path.symlink_to(self.path)
+                    path.symlink_to(source)
+                elif scenario == "hardlink":
+                    path.hardlink_to(source)
+                elif scenario in ("replaced", "exposed"):
+                    if scenario == "replaced":
+                        path.parent.rename(path.parent.with_name("original"))
+                        path.parent.mkdir(mode=0o700)
+                    else:
+                        path.parent.chmod(0o755)
+                    path.write_bytes(b"unrelated")
+                    path.chmod(0o644)
                 else:
                     path.touch(mode=0o600)
                     path.write_bytes(b"partial")
+                    if scenario == "writable":
+                        path.chmod(0o664)
                 if scenario == "failed":
                     return subprocess.CompletedProcess([], 1, b"", b"sensitive")
                 return response({})
@@ -463,7 +486,7 @@ class WorkspaceTests(unittest.TestCase):
                 self.fail("transferred an unchecked image")
             return self.rpc(command, **kwargs)
 
-        for scenario in ("retag", "failed", "link"):
+        for scenario in ("retag", "failed", "link", "hardlink", "writable", "replaced", "exposed"):
             vm = self.guest(response(UNIT | {"state": "running"}))
             self.command.side_effect = export
             with self.subTest(scenario=scenario):
@@ -471,7 +494,14 @@ class WorkspaceTests(unittest.TestCase):
                     vm.ensure(OP, TASK, SLOT, IMAGE, mounts=(), ssh=False, create=True, previous={})
                 self.assertNotIn("sensitive", str(failure.exception))
                 self.assertFalse(self.invocations)
+                if scenario == "replaced":
+                    replacement = saved.pop()
+                    self.assertTrue(replacement.exists())
+                    self.assertEqual(stat.S_IMODE(replacement.stat().st_mode), 0o644)
+                    self.assertEqual(replacement.read_bytes(), b"unrelated")
                 self.assertFalse(any(path.parent.exists() for path in saved))
+                self.assertEqual(stat.S_IMODE(source.stat().st_mode), 0o644)
+                self.assertEqual(source.read_bytes(), b"unrelated")
 
     def assert_guarded(self):
         commands = [c.args[0][1] for c in self.command.call_args_list[:-1]]
