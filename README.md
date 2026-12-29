@@ -25,7 +25,7 @@ Run Bash, Claude Code, or Codex inside a Linux ARM64 VM while you edit the same 
 | Follow this guide with an installed `sbx` command | Build with Homebrew below **only if your committed `main` includes the Workspace runtime**. |
 | Use the published version | [Install Homebrew stable](docs/how-tos/install.md#install-homebrew-stable) and follow the instructions for that version. |
 
-Homebrew builds both stable and `--HEAD` from source on your Mac. Use Homebrew 7 and select Xcode 26 or later before installing or upgrading. The standalone Command Line Tools aren’t enough. If you already have `sbx` installed, [check how to switch installations](docs/how-tos/install.md#before-you-switch) first. Homebrew installs Python 3.14, Go (for the build), and Container, but **doesn't pin Container to 1.8.0**.
+Homebrew 7 builds both stable and `--HEAD` from source on your Mac. You need Swift 6.2 or later. The standalone Command Line Tools are sufficient for the build. If they’re missing, run `xcode-select --install`, then check `swift --version`. If you already have `sbx` installed, [check how to switch installations](docs/how-tos/install.md#before-you-switch) first. Homebrew installs Python 3.14, Go (for the build), and Container, but **doesn't pin Container to 1.8.0**.
 
 Before installing from a trusted `sbx` checkout:
 

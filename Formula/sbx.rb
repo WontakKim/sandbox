@@ -10,7 +10,6 @@ class Sbx < Formula
   head "file://#{File.dirname(__dir__)}", using: :git, branch: "main"
 
   depends_on "go" => :build
-  depends_on xcode: ["26.0", :build]
   depends_on arch: :arm64
   depends_on macos: :tahoe
   depends_on "container"

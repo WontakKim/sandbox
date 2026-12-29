@@ -1,6 +1,6 @@
 # Publish a release
 
-Use the [Release workflow](../../.github/workflows/release.yml) to publish a source release and update Homebrew stable. Both jobs run on Ubuntu. Homebrew builds `sbx` on the user’s Mac with Xcode 26 or later.
+Use the [Release workflow](../../.github/workflows/release.yml) to publish a source release and update Homebrew stable. Both jobs run on Ubuntu. Homebrew builds `sbx` on the user’s Mac with Swift 6.2 or later from the Command Line Tools or Xcode.
 
 ## Before you release
 

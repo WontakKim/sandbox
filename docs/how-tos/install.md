@@ -36,7 +36,7 @@ Check which executables your shell currently resolves. Both installations list t
 
 After verifying your backups, exit all guest commands and [check that the VMs have stopped](manage-disks.md#decide-what-to-do) before replacing any binaries. Both Homebrew installations share the same `sbx` keg, so [remove the old installation](#remove-a-homebrew-installation) before switching taps. Once you've switched, repeat the `command -v` checks above.
 
-Use Homebrew 7 for either tap. Both taps build from source, so select Xcode 26 or later before installing or upgrading. Homebrew installs Go for the build, Python 3.14 and Container, but **doesn't pin Container to 1.8.0**. Review the dependency plan **before installing or upgrading**: if Homebrew would replace Container 1.8.0 with an incompatible version, stop and follow the checkout instructions with compatible helpers instead.
+Use Homebrew 7 for either tap. Both taps build from source, so check that `swift --version` reports Swift 6.2 or later before installing or upgrading. Homebrew installs Go for the build, Python 3.14 and Container, but **doesn't pin Container to 1.8.0**. Review the dependency plan **before installing or upgrading**: if Homebrew would replace Container 1.8.0 with an incompatible version, stop and follow the checkout instructions with compatible helpers instead.
 
 ## Run from a checkout
 
@@ -44,7 +44,7 @@ Use a trusted `sbx` checkout, [uv](https://docs.astral.sh/uv/), and Python 3.11 
 
 ### Install matching helpers
 
-Skip this section only if matching Homebrew helpers are already first on `PATH`. Otherwise, use Xcode 26 or later with Swift 6.2 or later, Go 1.26 and internet access for dependencies and pinned Linux tools.
+Skip this section only if matching Homebrew helpers are already first on `PATH`. Otherwise, use Swift 6.2 or later from the Command Line Tools or Xcode, Go 1.26 or later and internet access for dependencies and pinned Linux tools.
 
 - Put only the Mac helpers `sbx-builder`, `sbx-runtime` and `sbx-network` on your Mac’s `PATH`. Image builds and default host CA checks require `sbx-builder`, even for a cached image.
 - Every launch needs `sbx-network-guest` beside the **resolved** `sbx-network` executable. Persistent launches also need four static Linux ARM64 tools beside the **resolved** `sbx-runtime`: `sbx-guest`, `containerd`, `containerd-shim-runc-v2` and `runc`. Keep all Linux tools off the Mac’s `PATH`.
@@ -136,7 +136,7 @@ If you want a standalone Python command, `uv tool install .` installs **only the
 
 **Check the [formula](../../Formula/sbx.rb) in the tap before installing.** `sbx` reads [Mac defaults and workspace settings](../reference/configuration.md) from `~/.sbx/config.yaml` and `.sbx/config.yaml`, respectively.
 
-Homebrew compiles the stable release on your Mac. Install the full Xcode app and run `xcodebuild -version` to confirm that Xcode 26 or later is selected. The standalone Command Line Tools aren’t enough. The repository doubles as the tap:
+Homebrew compiles the stable release on your Mac. The full Xcode app is optional. If you don’t have Apple’s developer tools, run `xcode-select --install` and finish the installation. Confirm that `swift --version` reports Swift 6.2 or later. The repository doubles as the tap:
 
 1. **Add the tap** using the explicit repository URL:
 

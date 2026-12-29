@@ -160,7 +160,7 @@ class Release:
             "-f", f"ref=refs/tags/{self.tag}", "-f", f"sha={self.commit}", env=credentials)
         self.check_refs(created=True)
         run("gh", "release", "create", self.tag, "--repo", self.repository, "--verify-tag", "--title", self.tag,
-            "--notes", f"Homebrew builds sbx from source. Requires Xcode 26 or later.\n\n"
+            "--notes", "Homebrew builds sbx from source with Swift 6.2 or later from the Command Line Tools or Xcode.\n\n"
             f"Source: {self.source_url}\n\nSHA-256: `{digest}`", env=credentials)
         self.check_refs(created=True)
         run("git", "-c", "credential.helper=!gh auth git-credential", "push", "origin", "HEAD:refs/heads/main",
