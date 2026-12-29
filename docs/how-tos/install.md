@@ -8,7 +8,7 @@ Choose which version of `sbx` you want to run before installing. You need an App
 | Run local edits without reinstalling the CLI | [Run from a checkout](#run-from-a-checkout) |
 | Install the published version | [Install Homebrew stable](#install-homebrew-stable) |
 
-Use matching `sbx-builder`, `sbx-runtime`, `sbx-network`, and `sbx-network-guest` helpers with the checkout. The `sbx-runtime` helper requires Apple Container 1.8.0 and creates new persistent disks by cloning local image snapshots. Keep `~/.sbx/state` on the same APFS volume as those snapshots.
+For the Workspace runtime described here, use this checkout and its matching helpers. The local Homebrew build works only if your **committed `main` includes these changes**. Neither an unrelated `main` nor a published bottle supplies helpers for a feature branch. `sbx-runtime` requires Apple Container 1.8.0 and formats a private ext4 data disk for each persistent Workspace. Allow space for the disk, image exports, and writable Snapshots.
 
 In the procedures below, run each step separately and stop to fix any error before continuing.
 
@@ -25,7 +25,7 @@ An exit status of `0` means Container found the reference locally. It can print 
 
 ## Before you switch
 
-**Back up important guest files before closing sessions.**
+**Back up important guest files from every Image and mode before switching.** If you can’t verify a disk, preserve it and its state. Don’t delete records to make an installation accept it.
 
 Check which executables your shell currently resolves. Both installations list the same three packaged images, so `sbx images` alone won't tell you which installation is active:
 
@@ -34,7 +34,7 @@ Check which executables your shell currently resolves. Both installations list t
 - `command -v sbx-builder`
 - `command -v sbx-runtime`
 
-After verifying your backups, close all running sessions before replacing any binaries. Both Homebrew installations share the same `sbx` keg, so [remove the old installation](#remove-a-homebrew-installation) before switching taps. Once you've switched, repeat the `command -v` checks above.
+After verifying your backups, exit all guest commands and [check that the VMs have stopped](manage-disks.md#decide-what-to-do) before replacing any binaries. Both Homebrew installations share the same `sbx` keg, so [remove the old installation](#remove-a-homebrew-installation) before switching taps. Once you've switched, repeat the `command -v` checks above.
 
 Use Homebrew 7 for either tap. Homebrew installs Python 3.14 and Container, but **doesn't pin Container to 1.8.0**. Review the dependency plan **before installing or upgrading**: if Homebrew would replace Container 1.8.0 with an incompatible version, stop and follow the checkout instructions with compatible helpers instead.
 
@@ -44,17 +44,23 @@ Use a trusted `sbx` checkout, [uv](https://docs.astral.sh/uv/), and Python 3.11 
 
 ### Install matching helpers
 
-Skip this section if matching Homebrew helpers are already first on `PATH`. Otherwise, install Swift 6.2 or later and Go 1.26. Every launch requires `sbx-network` and the Linux ARM64 `sbx-network-guest` binary beside it. Image builds and default host CA checks also require `sbx-builder`, even for a cached image.
+Skip this section only if matching Homebrew helpers are already first on `PATH`. Otherwise, use Xcode 26 or later with Swift 6.2 or later, Go 1.26 and internet access for dependencies and pinned Linux tools.
 
-The steps below install or replace binaries under `~/.local/bin`. **Run each step separately, and stop if any command fails.** If a later step fails, earlier helpers may already have been replaced, leaving a partial or mismatched set. Fix the error and complete every step cleanly before launching. Never install an older binary left in `dist/`.
+- Put only the Mac helpers `sbx-builder`, `sbx-runtime` and `sbx-network` on your Mac’s `PATH`. Image builds and default host CA checks require `sbx-builder`, even for a cached image.
+- Every launch needs `sbx-network-guest` beside the **resolved** `sbx-network` executable. Persistent launches also need four static Linux ARM64 tools beside the **resolved** `sbx-runtime`: `sbx-guest`, `containerd`, `containerd-shim-runc-v2` and `runc`. Keep all Linux tools off the Mac’s `PATH`.
+- Use real, nonempty files for those four tools, not symlinks. You or root must own them and their containing directory. Neither the directory nor the files may be group- or world-writable. Use mode `0755` for the tools.
 
-1. **Create `~/.local/bin`** if it doesn't exist yet:
+**Run each command separately in the same shell. Stop on any error.** Don’t activate a partial build or reuse older files from `dist/`.
+
+1. **Create a fresh private directory** outside your workspaces. Save the path printed by `printf` for future shells:
 
    ```sh
-   mkdir -p "$HOME/.local/bin"
+   helpers=$(mktemp -d "$HOME/sbx-helpers.XXXXXXXX")
+   printf '%s\n' "$helpers"
+   mkdir -m 700 "$helpers/bin" "$helpers/libexec"
    ```
 
-2. **Build both Swift helpers:**
+2. **Build and stage both Swift helpers:**
 
    ```sh
    swift build \
@@ -62,42 +68,40 @@ The steps below install or replace binaries under `~/.local/bin`. **Run each ste
      --scratch-path dist/builder \
      --force-resolved-versions \
      -c release
-   ```
-
-3. **Install `sbx-builder` and `sbx-runtime`** only after the build above succeeds:
-
-   ```sh
    install -m 755 \
      dist/builder/release/sbx-builder \
      dist/builder/release/sbx-runtime \
-     "$HOME/.local/bin/"
+     "$helpers/libexec/"
    ```
 
-4. **Build and install `sbx-network`:**
+3. **Stage the four Workspace tools.** The [build script](../../src/guest/build.sh) builds `sbx-guest` and verifies the downloaded containerd archive and `runc` binary against pinned SHA-256 checksums:
 
    ```sh
-   go -C src/network build \
-     -mod=readonly \
-     -o "$HOME/.local/bin/sbx-network" \
-     .
+   bash src/guest/build.sh "$helpers/libexec"
    ```
 
-5. **Build and install `sbx-network-guest`** for Linux ARM64 beside `sbx-network`:
+4. **Build both network helpers:**
 
    ```sh
+   go -C src/network build -mod=readonly -o "$helpers/libexec/sbx-network" .
    CGO_ENABLED=0 GOOS=linux GOARCH=arm64 \
-     go -C src/network build \
-     -mod=readonly \
-     -o "$HOME/.local/bin/sbx-network-guest" \
-     ./guest
+     go -C src/network build -mod=readonly -o "$helpers/libexec/sbx-network-guest" ./guest
+   ```
+
+5. **Link only the Mac helpers** into the directory you’ll add to `PATH`:
+
+   ```sh
+   ln -s ../libexec/sbx-builder "$helpers/bin/sbx-builder"
+   ln -s ../libexec/sbx-runtime "$helpers/bin/sbx-runtime"
+   ln -s ../libexec/sbx-network "$helpers/bin/sbx-network"
    ```
 
 ### Check the installation
 
-If you built the helpers above, prepend `~/.local/bin` to `PATH` in each Mac shell you use:
+If you built the helpers above, use the same shell or set `helpers` to the saved absolute path. Prepend only its `bin` directory in each Mac shell you use:
 
 ```sh
-export PATH="$HOME/.local/bin:$PATH"
+export PATH="$helpers/bin:$PATH"
 ```
 
 Keep `container` on `PATH` as well. Run these checks to verify your setup (none of them launch a VM):
@@ -113,6 +117,8 @@ Keep `container` on `PATH` as well. Run these checks to verify your setup (none 
    - `command -v sbx-network`
    - `command -v sbx-builder`
    - `command -v sbx-runtime`
+
+   Follow any symlinks and check the Linux companions in the [matching helper layout](#install-matching-helpers). `sbx images` alone doesn’t check them.
 
 3. **List the packaged image definitions.** Expect `ubuntu`, `claude`, and `codex` with source `packaged`:
 
@@ -171,11 +177,11 @@ The bottle targets Apple Silicon on macOS 26 (`arm64_tahoe`), and a source build
    sbx images
    ```
 
-Follow the [quick start](../../README.md#quick-start) to open an Ubuntu shell.
+Follow the quick start for the published version. These checkout instructions describe the Workspace runtime, not the contents of an earlier bottle.
 
 ## Update a Homebrew installation
 
-Close all running sessions before updating. Homebrew links the CLI and host helpers, while the guest binary stays beside `sbx-network` rather than on `PATH`. After either update path below, run `container --version` and `sbx images` again to verify the installation.
+Exit all guest commands and verify that the VMs have stopped before updating. Homebrew links the CLI and Mac helpers, keeping Linux tools off `PATH`. After either update path below, run `container --version` and `sbx images` again to verify the installation.
 
 ### Local build
 
@@ -218,7 +224,7 @@ Before updating, review the new local `main` commit and its formula. In an inter
 
 ## Remove a Homebrew installation
 
-Back up important guest files and close all running sessions, then follow **only** the steps for the tap you installed. These commands keep dependencies, `~/.sbx`, images, and guest disks; to [permanently remove a guest disk](manage-disks.md#remove-a-stopped-disk), do that separately before uninstalling the CLI.
+Back up important guest files, exit all guest commands and verify that the VMs have stopped. Follow **only** the steps for the tap you installed. These commands keep dependencies, `~/.sbx`, images, and guest disks; to [permanently remove a guest disk](manage-disks.md#remove-a-stopped-disk), do that separately before uninstalling the CLI.
 
 **Local build:**
 

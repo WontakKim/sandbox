@@ -41,7 +41,7 @@ If any recipe or record is invalid, `sbx images` prints a diagnostic and exits n
 
 ## Add Java to Codex
 
-**Use only trusted recipes.** Builds run in a separate VM with a privileged builder, no host mounts, and no SSH forwarding. [Session network rules](../reference/configuration.md#outbound-network-rules) do not restrict builds, and the private build cache can retain copied files and certificates, so keep credentials out of the image directory.
+**Use only trusted recipes.** Builds run in a separate VM with a privileged builder, no host mounts, and no SSH forwarding. [VM network rules](../reference/configuration.md#outbound-network-rules) do not restrict builds, and the private build cache can retain copied files and certificates, so keep credentials out of the image directory.
 
 1. **Create the image directory.** You must own every input file and each directory from `~/.sbx` down, with no links, special files, or group or other write access.
 
@@ -81,13 +81,13 @@ If any recipe or record is invalid, `sbx images` prints a diagnostic and exits n
 
    Expect Codex rather than a Bash prompt, because the image inherits the Codex startup command.
 
-6. **Start a persistent session** when you are ready to keep a disk. Exit the disposable VM and run the command without `-e`:
+6. **Keep guest changes in a writable Snapshot.** Exit the disposable VM, then start a new Process without `-e`. This doesn’t copy changes out of the disposable VM:
 
    ```sh
    sbx codex-java -w ~/Projects/example
    ```
 
-   If a disk already exists for this image and project, it keeps its original build. [Test the new build and back up guest files before replacing that disk](manage-disks.md#replace-a-disk-safely).
+   If this Image and configuration mode already have a slot on the Workspace disk, the slot keeps its original build. [Back up every Snapshot before replacing that disk](manage-disks.md#replace-a-disk-safely).
 
 ## Choose a parent
 
@@ -128,6 +128,7 @@ Only the validated recipe and the files named by its `COPY` instructions enter t
 The built image must meet these runtime requirements:
 
 - Linux ARM64 architecture with `HOME=/home/sandbox`, a writable `/tmp`, an absolute `PATH`, and no `ENTRYPOINT`.
+- For persistent launches, a `sandbox` account in `/etc/passwd` with nonzero user and group IDs and home `/home/sandbox`. The Process runs without root privileges. Install system packages in the recipe’s `USER root` steps, not from the interactive shell.
 - Startup executable and every `PATH` directory located outside `/workspace`.
 - Ubuntu-compatible Bash, coreutils (including `/usr/bin/sleep`), and `/usr/bin/setpriv`.
 

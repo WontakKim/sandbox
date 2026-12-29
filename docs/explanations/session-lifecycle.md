@@ -1,52 +1,42 @@
-# How sessions share a VM
+# How Processes share a VM
 
-Launching the same persistent sandbox from a second terminal attaches a new shell to the running VM instead of starting another one. Both shells can reach the same servers on guest `localhost`, and exiting one shell leaves the other running.
+Open two shells in the same project and each starts in `/workspace`, even if you changed directories in the first shell. They can reach each other’s servers on guest `localhost`. Whether they also share a guest home depends on the Image and configuration mode.
 
-| What a launch uses | What happens when a shell exits |
+| What you choose | What you share |
 | --- | --- |
-| **Session** — one terminal's guest command, working directory, environment, and exit status | That guest process ends. A later session starts a new process rather than reattaching or resuming an agent conversation. |
-| **VM** — the running Linux system, its services, [network settings](../reference/setting-lifetimes.md#running-vm), and background jobs | A normal exit leaves other sessions running. The last confirmed exit stops the VM, including background jobs. A [forced stop](../how-tos/manage-disks.md#stop-an-active-vm) ends them all at once. |
-| **Persistent disk** — the guest filesystem, including `/home/sandbox` and saved credentials | Stopping the VM preserves the disk. The next matching launch starts a fresh process on the same filesystem. |
+| **Workspace** — the resolved Mac directory selected with `-w` or the current directory | One persistent data disk and at most one running VM. All Images in that VM share the [network and ports](../reference/setting-lifetimes.md#running-vm). |
+| **Image** — a named build such as `ubuntu` or `codex` | Each Image name has a slot on the disk for each mode you use: configured or `--no-config`. Each slot pins an [image generation](image-generations.md) and keeps its own writable **Snapshot**, including `/home/sandbox`. |
+| **Container** — the running environment for one slot | Processes using the same Image and mode share its guest files, saved credentials and eligible mounts. Different Images run in separate Containers in the same VM. Only one configuration mode can run at a time. |
+| **Process** — one foreground command started by `sbx` | Each launch has its own terminal I/O, working directory, [arguments and environment](../reference/setting-lifetimes.md#new-process), exit status and descendants. A new launch never reattaches to an earlier Process. |
 
-Every shell runs as `sandbox` and sees the same guest files. Your [Mac workspace](host-access.md#files-and-credentials) is a separate live read-write mount, so even VMs with different persistent disks can modify the same project files.
+The [Mac workspace](host-access.md#files-and-credentials) is a live read-write mount, **not part of the Snapshot**. Even a different Image or disposable VM can change those same files. Only `/workspace/.sbx` is mounted read-only within the workspace.
 
 ## Disk selection
 
-A persistent launch looks up its disk using four inputs: the image name, the resolved workspace path, workspace access (currently always read-write), and whether configuration is enabled. Passing an explicit image overrides [`default_image`](../reference/configuration.md#defaults-and-precedence); if neither is set, `sbx` selects `ubuntu`.
-
-Starting from `sbx ubuntu -w ~/Projects/example`, here's how each change affects the next launch:
+Starting from `sbx ubuntu -w ~/Projects/example`, here’s how each change affects the next launch:
 
 | Change | Result |
 | --- | --- |
 | Use a symlink to the same directory | The resolved path selects the same disk. |
-| Replace the directory at that path | If the directory's device or inode differs, `sbx` refuses to launch instead of attaching the replacement directory. |
-| Choose `codex` | `codex` gets its own persistent disk and guest home. Use separate copies of the project if you need independent workspace edits. |
-| Add `--no-config` | `sbx` selects a separate disk even when the config file is empty, and skips configured network restrictions. |
-| Add `-e` or `--ephemeral` | Each launch starts a fresh VM that `sbx` tries to remove on exit, leaving the persistent disk untouched. |
+| Replace the directory at that path | If the device or inode differs, `sbx` refuses to use the replacement. |
+| Choose `codex` | Use the Codex slot on the same disk. If Codex needs additional mounts, [review the changes](../reference/setting-lifetimes.md#review-changes-to-a-running-vm). |
+| Add `--no-config` | Use another Ubuntu slot on the same disk, even with empty config files. Switching modes on a running VM requires a confirmed restart. This mode skips configured network restrictions. |
+| Add `-e` or `--ephemeral` | Start a separate disposable VM. It doesn’t use the persistent disk or join the running VM. `sbx` tries to remove it on exit. |
 
-`sbx` keeps a private root filesystem separate from Apple Container. It provisions the disk once from the verified [image generation](image-generations.md). Each boot creates a new VM with the same root. A normal stop removes that VM and verifies release of the disk. Only confirmed `sbx rm ID` deletes the detached disk.
-
-Before joining or starting a VM, `sbx` checks the workspace directory’s device and inode, the recorded disk, ownership labels, image, mounts, and network settings. It verifies that `/workspace/.sbx` is mounted read-only in the guest before opening each session. [Changed settings](../reference/setting-lifetimes.md) can block a join or restart.
+The first persistent launch creates a private ext4 data disk. Each boot starts a VM from a verified managed Ubuntu image, called the **anchor**, and attaches the disk as storage. Your command runs as `sandbox` in the selected Image’s Container, not in the anchor. Stopping the VM keeps every Snapshot. Only confirmed [disk removal](../how-tos/manage-disks.md#remove-a-stopped-disk) deletes them all.
 
 ## Concurrent launches and exits
 
-A project lock serializes session record changes. A separate lock keyed by the disk file’s device and inode and checks of Apple Container’s attachments prevent reuse while another VM owns the disk. Each launcher holds its own **lease** lock for the lifetime of its session.
+`sbx` serializes changes to a Workspace and checks the disk’s identity and attachment before reuse. Two launches that race to create the same Workspace don’t get independent disks. A new launch can join a verified running VM or start a new one after the previous VM releases the disk.
 
-If two terminals request the same new persistent disk at once, only one launcher creates it. The other launcher discovers the disk either on its initial lookup or when it rechecks during setup, and verifies the disk before joining.
-
-When a new session arrives as the last active session exits, order determines what happens:
-
-- If the new session registers before the stop begins, the VM stays running.
-- If the stop has already begun, the new launcher waits and restarts the VM on the same disk only after the stop is confirmed.
-
-An [unresolved `create`, `start`, `stop`, or `delete` request](../how-tos/manage-disks.md#decide-what-to-do) blocks reuse even if the VM appears to be running or stopped, because the pending request could still take effect.
+**Keep a server’s owning Process open while you need the server.** When the foreground command exits, `sbx` cleans up its descendants, including background jobs, even if another shell is still open. Other Processes keep running. After confirmed cleanup of the last Process in a Container, `sbx` retires that Container. When the last Container is gone, `sbx` normally stops and removes the VM.
 
 ## Why an exit can be uncertain
 
-A guest command can exit with status `1`, and Apple Container can also return `1` when the connection fails. From that exit code alone, the host can't tell whether the command actually finished.
+Each Mac launcher owns one Process and its terminal I/O. It holds a private lock, called a lease, for that Process. A separate monitor checks ownership and the guest command’s status. `sbx` uses the guest’s exit status, not the terminal connection’s return code. A child holding the output open doesn’t keep the foreground command alive.
 
-To remove that ambiguity in persistent sessions, a guest observer writes the command's exit status to a session-specific **receipt**. `sbx` accepts that exit status only when `container exec` completes cleanly and the receipt is valid and matches the session. A **start marker** indicates only that the guest received the launch request, not that the command finished.
+A verified launcher loss or terminal hangup can trigger cleanup of that Process and its descendants without ending a live peer. Silence, end of input or a broken monitor connection alone doesn’t prove loss. If ownership is unknown, `sbx` won’t treat it as lost.
 
-If a launcher process disappears unexpectedly, its lease can end while its session record remains, leaving an uncertain session. A stop request sent before a launcher disappears can also take effect afterward. Because those cases need different responses, [check the VM state and session count before recovering](../how-tos/recover-a-session.md).
+Cleanup isn’t guaranteed. A stalled lock holder can delay checks, and a request that timed out may still take effect. `sbx` can block reuse or shutdown rather than replay an operation or assume it failed. [Check all rows for the disk before recovering](../how-tos/recover-a-session.md).
 
 To see the normal lifecycle in practice, [open two terminals on one project](../tutorials/two-terminals.md).

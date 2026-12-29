@@ -1,12 +1,12 @@
 # Use one sandbox from two terminals
 
-Open two Ubuntu shells for the same project to see how `sbx` shares a single VM. You'll attach two sessions to one persistent disk, watch the second shell keep running after the first exits, and reopen the same disk after the VM stops.
+Open two Ubuntu shells for the same project. You’ll see two foreground Processes share one Container, exit one without interrupting the other, and reopen the same writable Snapshot after the VM stops.
 
 ## Before you start
 
-Install the [current CLI and matching helpers](../how-tos/install.md) on your Mac. If you're running from a [source checkout](../how-tos/install.md#run-from-a-checkout), replace `sbx` with `uv run --locked sbx` and run all Mac commands from the `sbx` checkout root. On first launch, `sbx` may start Apple Container, install a kernel, and download and build images.
+Install the [current CLI and matching helpers](../how-tos/install.md) and [check the VM init image](../how-tos/install.md#check-the-vm-init-image) on your Mac. From a [source checkout](../how-tos/install.md#run-from-a-checkout), replace `sbx` with `uv run --locked sbx` and run Mac commands from the trusted `sbx` checkout root. On first launch, `sbx` may start Apple Container, install a kernel, and download and build images.
 
-Choose an existing project directory that has no secrets or active sessions, and replace `~/Projects/example` with its path throughout this tutorial. **Both guest shells can modify or delete your original Mac files.** Don't share the `sbx` checkout, and review [what else the guest can access](../explanations/host-access.md) before starting.
+Choose a trusted, writable project directory without secrets or a running VM. Replace `~/Projects/example` with its path throughout this tutorial. **Both guest shells can modify or delete your original Mac files.** Don’t share the `sbx` checkout. Review `.sbx/config.yaml` and [what else the guest can access](../explanations/host-access.md) before starting. Leave the settings unchanged during the exercise.
 
 These steps assume the packaged `ubuntu` image starts Bash in `/workspace` and that your shell startup scripts don't change directories.
 
@@ -37,9 +37,9 @@ Open three Mac terminal tabs:
    sbx ls
    ```
 
-   Because one project path can have more than one `ubuntu` disk (for example, a configured disk and a `--no-config` disk), find the row for your project showing `STATE` `running` and `SESSIONS` `1`. Note its `ID` and follow that same `ID` in every later check.
+   Find your Workspace’s `ubuntu` row with `TRUST` `host` or `off`, `STATE` `running` and `PROCESSES` `1`. Note the `ID`. Other Images or a `bare` Ubuntu slot can have the same ID and state but their own counts. Follow the **same row** throughout.
 
-If `SESSIONS` shows `?` for the disk you're using, [check for an uncertain session](../how-tos/recover-a-session.md) before continuing.
+If `PROCESSES` shows `?`, [check whether recovery is safe](../how-tos/recover-a-session.md) before continuing.
 
 ## 2. Join from another terminal
 
@@ -49,7 +49,7 @@ If `SESSIONS` shows `?` for the disk you're using, [check for an uncertain sessi
    sbx ubuntu -w ~/Projects/example
    ```
 
-   On a terminal, the startup progress may show `Reused` because tab B joins the running VM instead of starting a new one.
+   Startup progress may show `Reused` because tab B joins the running VM instead of starting a new one. If you’re asked to restart, cancel and [review what changed](../reference/setting-lifetimes.md#review-changes-to-a-running-vm). Restarting would end tab A’s Process.
 
 2. **B · Guest** — Print the working directory:
 
@@ -57,13 +57,13 @@ If `SESSIONS` shows `?` for the disk you're using, [check for an uncertain sessi
    pwd
    ```
 
-   Expect `/workspace`, not `/tmp`. Both shells share one VM and disk, but each session has its own working directory and shell process.
+   Expect `/workspace`, not `/tmp`. The two shells share the same guest home and filesystem but have separate working directories.
 
-3. **C · Mac** — Run `sbx ls` again. The same disk ID should now show `STATE` `running` and `SESSIONS` `2`, rather than two separate disks.
+3. **C · Mac** — Run `sbx ls` again. The same row should now show `running` and `2`, not two separate disks.
 
 ## 3. Exit one shell at a time
 
-**The last confirmed exit stops the VM, including any background jobs.** Keep tab B open until any work you need has finished.
+**Exiting either shell ends its own background jobs**, even while the other shell is open. Wait for any work you need in that shell to finish first.
 
 1. **A · Guest** — Exit the first shell:
 
@@ -71,9 +71,9 @@ If `SESSIONS` shows `?` for the disk you're using, [check for an uncertain sessi
    exit
    ```
 
-   On a terminal, the exit progress may show `Detached` because another session is still active.
+   Exit progress may show `Detached` because another Process remains. You can’t reconnect to the exited shell.
 
-2. **C · Mac** — Run `sbx ls`. Expect the same disk ID with `STATE` `running` and `SESSIONS` `1`.
+2. **C · Mac** — Run `sbx ls`. Expect `running` and `1`.
 
 3. **B · Guest** — Run `pwd` to confirm the second shell is still active in `/workspace`.
 
@@ -83,9 +83,9 @@ If `SESSIONS` shows `?` for the disk you're using, [check for an uncertain sessi
    exit
    ```
 
-   Because this is the last session, the exit progress may show `Stopped`.
+   This is the last Process in the only active Container, so exit progress may show `Stopped`.
 
-5. **C · Mac** — Run `sbx ls`. Expect the same disk ID with `STATE` `stopped` and `SESSIONS` `0`.
+5. **C · Mac** — Run `sbx ls`. After cleanup, expect `stopped` and `0` for every row with that ID.
 
 ## 4. Reopen the project
 
@@ -95,13 +95,13 @@ If `SESSIONS` shows `?` for the disk you're using, [check for an uncertain sessi
    sbx ubuntu -w ~/Projects/example
    ```
 
-2. **A · Guest** — Run `pwd`. Expect `/workspace` rather than `/tmp`—you started a fresh shell process on the retained disk rather than resuming the earlier shell.
+2. **A · Guest** — Run `pwd`. Expect `/workspace` rather than `/tmp`—you started a fresh shell on the retained Snapshot instead of resuming the earlier shell.
 
-3. **C · Mac** — Run `sbx ls`. Expect the same disk ID from step 1, now back to `STATE` `running` and `SESSIONS` `1`.
+3. **C · Mac** — Run `sbx ls`. Expect the original Ubuntu row, now back to `running` and `1`.
 
 Compare the row in tab C against the full sequence:
 
-| Action | `STATE` | `SESSIONS` |
+| Action | `STATE` | `PROCESSES` |
 | --- | --- | --- |
 | Open A | `running` | `1` |
 | Open B | `running` | `2` |
@@ -109,4 +109,4 @@ Compare the row in tab C against the full sequence:
 | Exit B | `stopped` | `0` |
 | Reopen A with the same command | `running` | `1` |
 
-Run `exit` in **A · Guest** to stop the VM again. From here, you can [keep or discard the disk](../how-tos/manage-disks.md) or read [how sessions share a VM](../explanations/session-lifecycle.md).
+Run `exit` in **A · Guest** to stop the VM again. From here, you can [keep or discard the disk](../how-tos/manage-disks.md) or read [how Processes share a VM](../explanations/session-lifecycle.md).

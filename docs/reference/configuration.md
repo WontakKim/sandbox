@@ -13,7 +13,7 @@ In your Mac terminal, `sbx` asks you to approve additional project [shares](#add
 | [`ssh`](#ssh-and-tool-sharing) | Share `~/.ssh/known_hosts` when present; don't forward the SSH agent. |
 | [`claude`](#ssh-and-tool-sharing) | Share available instructions, rules, agents, and skills; don't share settings or [project history](#claude-project-history). |
 | [`codex`](#ssh-and-tool-sharing) | Share available instructions and skills. |
-| [`env`](#session-variables) | Pass no additional session variables. |
+| [`env`](#process-variables) | Pass no additional variables to the Process. |
 | [`git.user`](#git-identity) | Read your Mac's global Git name and email when available. |
 | [`network`](#outbound-network-rules) | Allow outbound IPv4 TCP and UDP subject to [built-in exclusions](#built-in-exclusions). No [forward or reverse ports](#tcp-ports). |
 | [`trust_host_cas`](#host-ca-trust) | `true`: import eligible macOS root certificates. |
@@ -32,15 +32,15 @@ chmod 600 ~/.sbx/config.yaml
 
 **Workspace settings.** `sbx` looks only in the directory selected with `-w` or, by default, the current directory. It doesn't search parent directories or locate the Git root. At launch it creates the top-level `.sbx` directory if missing, not the file. The directory must be a real directory, not a symbolic link.
 
-Edit the file on your Mac. The guest can read `/workspace/.sbx` but can't write through this mount, even with `-e` or `--no-config`. If `sbx` can't verify the read-only mount, it refuses the session. Keep the directory in place while the VM runs. Only this path is protected: `.git` and nested directories such as `/workspace/child/.sbx` remain writable. [Review the limits of read-only mounts](../explanations/host-access.md#files-and-credentials).
+Edit the file on your Mac. The guest can read `/workspace/.sbx` but can't write through this mount, even with `-e` or `--no-config`. If `sbx` can't verify the read-only mount, it refuses to start the command. Keep the directory in place while the VM runs. Only this path is protected: `.git` and nested directories such as `/workspace/child/.sbx` remain writable. [Review the limits of read-only mounts](../explanations/host-access.md#files-and-credentials).
 
 ## Defaults and precedence
 
 For both persistent and disposable launches, the first applicable value wins: **command-line image or port flags → workspace file → Mac file → built-in default**. Launches validate both files before applying overrides. Invalid settings block launch even when another file or a flag would replace them. If settings change during setup or confirmation, review both files and retry.
 
-- The image name selects the persistent disk. For a [custom image](../how-tos/build-an-image.md), specify its local name and build it before first use.
+- The resolved Workspace selects the persistent disk. The Image name and configuration mode select a [writable Snapshot on that disk](../explanations/session-lifecycle.md#disk-selection). For a [custom image](../how-tos/build-an-image.md), specify its local name and build it before first use.
 - `ssh`, `claude`, `codex`, `git`, and `network` inherit each omitted field. An empty mapping (`{}`) inherits everything. Explicit `false` overrides `true`, including for `trust_host_cas`. Keep [Git name and email](#git-identity) together.
-- Each list of shares, skills, outbound rules, or ports replaces its inherited list. Use `[]` to clear it. At VM start, [port flags](#tcp-ports) override only their direction. [Session variables](#session-variables) merge by name instead.
+- Each list of shares, skills, outbound rules, or ports replaces its inherited list. Use `[]` to clear it. At VM start, [port flags](#tcp-ports) override only their direction. [Process variables](#process-variables) merge by name instead.
 
 For example, suppose `~/.sbx/config.yaml` specifies these defaults, including a [required skill](#ssh-and-tool-sharing) named `review`:
 
@@ -61,9 +61,9 @@ env: [MODE=test]
 
 From this workspace, `sbx` and `sbx -e` open Bash with `MODE=test` and `REGION=local`, without sharing `known_hosts`. `sbx codex` selects Codex without sharing instructions or skills.
 
-- `sbx build IMAGE` validates only the Mac file. It builds the image you name without looking up or mounting share sources or importing session variables or Git identity.
-- **`--no-config` skips configured network restrictions too.** It bypasses Mac and project configuration, additional and built-in host shares, Git defaults, and host CA import. A persistent launch with `--no-config` selects a separate disk, while `/workspace` remains writable and [built-in network exclusions](#built-in-exclusions) still apply.
-- Help, inventory, and disk management don't require valid launch defaults. `sbx ls` checks trust for each configured disk against its recorded workspace without importing session variables or creating a workspace `.sbx` directory. If verification fails, it marks that disk [`stale-trust`](../how-tos/manage-disks.md#replace-a-disk-safely).
+- `sbx build IMAGE` validates only the Mac file. It builds the image you name without looking up or mounting share sources or importing Process variables or Git identity.
+- **`--no-config` skips configured network restrictions too.** It bypasses Mac and project configuration, additional and built-in host shares, Git defaults, and host CA import. A persistent launch with `--no-config` selects a separate slot on the same disk. Switching modes on a running VM requires a [confirmed restart](setting-lifetimes.md#review-changes-to-a-running-vm). `/workspace` remains writable and [built-in network exclusions](#built-in-exclusions) still apply.
+- Help, inventory, and disk management don't require valid launch defaults. `sbx ls` checks trust for each configured slot against its recorded Workspace without importing Process variables or creating a workspace `.sbx` directory. If verification fails, it marks that row [`stale-trust`](../how-tos/manage-disks.md#replace-a-disk-safely).
 
 ## Additional host paths
 
@@ -89,15 +89,15 @@ share:
 
 Each selected Mac source must exist and be a regular file or directory. Follow the [ownership, permission, and link rules](#ssh-and-tool-sharing) below. Writable sources must also be writable by you, use their canonical paths, and contain no symbolic links anywhere in the path or directory tree.
 
-Keep sources and targets distinct. Don't repeat or nest them, including through aliases or across built-in shares. Keep sources separate from the workspace, `~/.sbx`, and shared project history. Files from the same Mac directory must use the same access mode. If a path overlaps a writable mount on another sandbox, close the conflicting sessions and retry. Two VMs can share the same additional directory.
+Keep sources and targets distinct. Don't repeat or nest them, including through aliases or across built-in shares. Keep sources separate from the workspace, `~/.sbx`, and shared project history. Files from the same Mac directory must use the same access mode. If a path overlaps a writable mount on another sandbox, wait for the conflicting VM to stop and retry. Two VMs can share the same additional directory.
 
-Use a new path below `/mnt` or `/home/sandbox`, or exactly `/datasets` or `/references`. Avoid protected locations such as `~/.ssh`, tool credentials and managed settings, shell startup files, the image command, and runtime search paths. `sbx` checks for redirects and refuses to hide guest data. Even an entry removed in a later image layer can block the target. These checks need time and temporary disk space for an image archive on creation or a guest filesystem archive on a stopped disk.
+Use a new path below `/mnt` or `/home/sandbox`, or exactly `/datasets` or `/references`. Avoid protected locations such as `~/.ssh`, tool credentials and managed settings, shell startup files, the image command, and runtime search paths. `sbx` checks for redirects and refuses to hide guest data. Even an entry removed in a later image layer can block the target. Allow time and temporary space for image archives. `sbx` also checks mount targets in the selected [retained Snapshot](setting-lifetimes.md#retained-disk) before starting its Container.
 
 ### Project share approval
 
 At each VM start, including `-e` and restarts, review the requested files and directories alongside [project ports](#project-port-requests) in your Mac terminal. Check the resolved Mac source, file type, guest path, and access before answering `y`. Pressing Enter cancels. If approval is required, both standard input and standard error must be terminals.
 
-A Mac entry covers a project request for the same verified file or directory at the same guest path with equal or greater access. A read-only Mac entry never authorizes writes. A different target requires approval even for the same file. Project approval lasts only until this VM stops.
+A Mac entry covers a project request for the same verified file or directory at the same guest path with equal or greater access. A read-only Mac entry never authorizes writes. A different target requires approval even for the same file. Project approval lasts only until this VM stops. Joining requires a current Mac grant or approval for that same share from this VM start. Choosing to continue with current settings doesn’t grant a new mount.
 
 Even with a Mac grant, replacing a file, directory, or link in a share path requires [explicit approval](../how-tos/manage-disks.md#reapprove-a-replaced-file) when restarting the VM or reopening the disk. For a running VM, [review share and network changes together](setting-lifetimes.md#review-changes-to-a-running-vm).
 
@@ -138,7 +138,7 @@ For all read-only sources, including optional Claude settings:
 - `HOME` and its ancestors must be real directories. Below `HOME`, links in the selected Mac source path can be relative, absolute, or chained. Targets can be outside your home directory.
 - You must own the links, files, and directories you share. Files and directories must be readable. Neither they nor their user-owned parent directories may grant write access to the group or others. Hard-linked files and special files block launch.
 - Keep sources separate from the writable workspace and any [shared project history](#claude-project-history). Even passing through one of those directories while resolving a source path blocks launch. `sbx` checks intermediate directories, including those before `..`.
-- In-place edits on your Mac can reach running sessions. Changing the resolved source path or replacing a mounted file or directory can [require review before reopening](../how-tos/manage-disks.md#reapprove-a-replaced-file).
+- In-place edits on your Mac can reach running Processes. Changing the resolved source path or replacing a mounted file or directory can [require review before reopening](../how-tos/manage-disks.md#reapprove-a-replaced-file).
 
 **Symbolic links inside a read-only directory stay links.** When scanning the directory, `sbx` doesn't follow or rewrite links, copy their targets, or mount additional Mac paths. Apart from the `SKILL.md` check above, broken and looping links inside the directory don't block launch. Linux resolves links in the guest, where a target such as `/workspace` remains writable.
 
@@ -163,9 +163,9 @@ For writable project history, `sbx` blocks launch if it finds symbolic links in 
 
 Because different paths can map to the same directory name, `sbx` blocks sharing if it finds conflicting workspace bindings or conflicting `cwd` values within the first 64 KiB of top-level `.jsonl` files. Missing metadata or a `cwd` of `/workspace` can't establish ownership, so don't rely on this check for isolation.
 
-Opening a session doesn't resume a conversation automatically. An offline check with Claude Code 2.1.352 reopened synthetic history by UUID with `--resume`, but didn't verify interactive selection or authenticated chat.
+`claude.sessions` controls Claude Code transcript sharing only. It doesn’t keep a Process alive, reconnect a terminal, or resume a conversation automatically.
 
-## Session variables
+## Process variables
 
 Pass only values that the guest may read and use. There is no separate `secrets` key, and the guest doesn't inherit your entire Mac shell environment. Check [variable names and reserved words](#variable-names-and-reserved-words) before adding entries.
 
@@ -186,7 +186,7 @@ env:
 
 These values override matching image `ENV` entries for the new process, including when you join a running VM, while existing processes keep their values. Tools inside the guest can override them again, including through Claude's own `env` settings.
 
-`sbx` passes values through process environments rather than command arguments, diagnostics, inventory, or saved state. Processes with sufficient access can still read them, and variable names can appear in arguments and error messages. Guest programs can also print or save values, and `sbx` doesn't redact their output.
+For a persistent launch, `sbx` sends the values in a private guest request and sets them in the new Process’s environment. It doesn’t put the values in command arguments or `sbx ls`. Processes with sufficient access can still read them, and variable names can appear in arguments and error messages. Guest programs can also print or save values, and `sbx` doesn't redact their output.
 
 ### Variable names and reserved words
 
@@ -246,7 +246,7 @@ With the Mac defaults above, this project forwards only `5173` and disables reve
 
 ## Outbound network rules
 
-**These rules apply to sessions, not image builds or [forward or reverse ports](#tcp-ports).** Automatic first-use builds also bypass them, and `--no-config` skips configured rules. If the gateway fails to start, `sbx` stops the launch rather than falling back to Apple Container's default network.
+**These rules apply to the entire running VM, not image builds or [forward or reverse ports](#tcp-ports).** Automatic first-use builds also bypass them, and `--no-config` skips configured rules. If the gateway fails to start, `sbx` stops the launch rather than falling back to Apple Container's default network.
 
 Set the following fields in either file. **The Mac policy isn't a hard limit.** For example, if your Mac sets `default: deny` and allows a server, a workspace that sets only `rules: []` removes that exception but keeps `deny`. A workspace that sets only `default: allow` keeps the Mac rules but allows unmatched destinations without a separate prompt.
 
@@ -277,7 +277,7 @@ network:
     - deny: '10.20.30.40'
 ```
 
-Changing the policy doesn't restrict a running VM. On your next persistent launch, [review the change in a terminal](setting-lifetimes.md#review-a-network-change). Only a restart applies the new policy. Continuing keeps the old rules for every session.
+Changing the policy doesn't restrict a running VM. On your next persistent launch, [review the change in a terminal](setting-lifetimes.md#review-a-network-change). Only a restart applies the new policy. Continuing keeps the old rules for every Container.
 
 ### Built-in exclusions
 
@@ -296,5 +296,5 @@ By default, `sbx-builder` reads macOS user and administrator trust settings, eve
 
 - Set `trust_host_cas: false` to skip CA import while keeping other defaults. Passing `--no-config` skips configuration files and automatic host imports for one launch or build.
 - If no roots are eligible, a new guest uses the ordinary image. When import is enabled, a missing helper or unreadable trust settings stop the launch rather than silently disabling trust.
-- `sbx` records a fingerprint of eligible roots—not certificate contents—in disk metadata and rechecks trust before running your command. A changed root set or trust setting can require [replacing the disk](../how-tos/manage-disks.md#replace-a-disk-safely).
+- `sbx` records a fingerprint of eligible roots—not certificate contents—for each configured Image slot with import enabled. A changed root set or trust setting can block reuse of that slot. Restore the recorded trust if appropriate, or [review the consequences of replacing the entire disk](../how-tos/manage-disks.md#replace-a-disk-safely).
 - Imported roots are added to the image's existing trust store; `sbx` doesn't reproduce macOS trust policy or remove other roots. Disabling import doesn't erase certificates from existing disks, images, or build caches. See [how builds use host CAs](../how-tos/build-an-image.md#how-builds-use-host-cas).
