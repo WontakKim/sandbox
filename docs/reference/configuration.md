@@ -38,7 +38,7 @@ Edit the file on your Mac. The guest can read `/workspace/.sbx` but can't write 
 
 For both persistent and disposable launches, the first applicable value wins: **command-line image or port flags → workspace file → Mac file → built-in default**. Launches validate both files before applying overrides. Invalid settings block launch even when another file or a flag would replace them. If settings change during setup or confirmation, review both files and retry.
 
-- The resolved Workspace selects the persistent disk. The Image name and configuration mode select a [writable Snapshot on that disk](../explanations/session-lifecycle.md#disk-selection). For a [custom image](../how-tos/build-an-image.md), specify its local name and build it before first use.
+- The resolved Workspace selects the persistent disk. The Image name and configuration mode select a [writable Snapshot on that disk](../explanations/workspace-lifecycle.md#disk-selection). For a [custom image](../how-tos/build-an-image.md), specify its local name and build it before first use.
 - `ssh`, `claude`, `codex`, `git`, and `network` inherit each omitted field. An empty mapping (`{}`) inherits everything. Explicit `false` overrides `true`, including for `trust_host_cas`. Keep [Git name and email](#git-identity) together.
 - Each list of shares, skills, outbound rules, or ports replaces its inherited list. Use `[]` to clear it. At VM start, [port flags](#tcp-ports) override only their direction. [Process variables](#process-variables) merge by name instead.
 

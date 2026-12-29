@@ -14,7 +14,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from sbx.runtime.container import Instance, cleanup_disposable
-from sbx.session.publish import forward_ports
+from sbx.workspace.publish import forward_ports
 from integration_network import Terminal, WorkspaceTestCase
 
 

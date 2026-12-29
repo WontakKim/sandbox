@@ -26,7 +26,7 @@ import sys
 from unittest.mock import patch
 
 sys.path.insert(0, sys.argv.pop(1))
-from session_runtime import isolated_foreground, Container
+from workspace_runtime import isolated_foreground, Container
 from sbx import main
 
 runtime = Container()
@@ -333,7 +333,7 @@ def run_client(command, **options):
         print("cleanup blocking:", is_blocking, file=sys.stderr)
     return result
 
-with patch("subprocess.run", run_client), patch("sbx.session.launch.prepare_runtime"):
+with patch("subprocess.run", run_client), patch("sbx.workspace.launch.prepare_runtime"):
     sys.argv = ["sbx", "--ephemeral", "-w", "work"]
     raise SystemExit(main())
 """

@@ -1,6 +1,6 @@
 # Recover after losing a terminal
 
-If a terminal or launcher disappears, first check whether `sbx` has already cleaned up its foreground Process. A verified loss can end that Process and its descendants while other Processes keep running. A quiet terminal or broken connection alone [doesn’t prove that the owner is gone](../explanations/session-lifecycle.md#why-an-exit-can-be-uncertain).
+If a terminal or launcher disappears, first check whether `sbx` has already cleaned up its foreground Process. A verified loss can end that Process and its descendants while other Processes keep running. A quiet terminal or broken connection alone [doesn’t prove that the owner is gone](../explanations/workspace-lifecycle.md#why-an-exit-can-be-uncertain).
 
 **`sbx stop --recover` stops the entire Workspace VM and may kill unseen jobs in any Container.** It keeps all Snapshots but doesn’t restore a terminal or resume a command. Don’t use `--force` to bypass unknown ownership. Never use `sbx rm` for recovery: it deletes every Snapshot on the disk.
 

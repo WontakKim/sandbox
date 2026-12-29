@@ -38,7 +38,7 @@ from .admission import admit_mounts
 from .publish import report_conflicts, start_monitor
 from .shares import ShareGrant, Shares
 from .targets import target_kinds
-from .verification import verify_created_generation, verify_image_runtime, verify_session_mounts, verify_share_image
+from .verification import verify_created_generation, verify_image_runtime, verify_guest_mounts, verify_share_image
 
 
 FULL_ID = re.compile(r"sbx-p-(?P<short>[0-9a-f]{12})[0-9a-f]{20}")
@@ -1238,7 +1238,7 @@ def launch(
             with admit_mounts(container, running, shares, action="join"):
                 check_settings()
             if running.mounts or changes or is_restart:
-                verify_session_mounts(container, running.name, running.mounts)
+                verify_guest_mounts(container, running.name, running.mounts)
             check_running()
 
         is_restart = False
@@ -1377,7 +1377,7 @@ def launch(
             run = Run(container, state, key, record)
             with admit_mounts(container, run.vm.instance, physical, action="join"):
                 check_settings()
-            verify_session_mounts(container, record["run_id"], run.vm.instance.mounts)
+            verify_guest_mounts(container, record["run_id"], run.vm.instance.mounts)
             check_running()
         else:
             if not is_new:
@@ -1413,7 +1413,7 @@ def launch(
                 progress.operation("Network  gateway", "Starting", "Ready")
                 start_gateway(network, container, state, run_id, policy, ports)
                 check_running()
-                verify_session_mounts(container, run_id, run.vm.instance.mounts)
+                verify_guest_mounts(container, run_id, run.vm.instance.mounts)
                 check_running()
                 run.vm.install()
                 run.check()

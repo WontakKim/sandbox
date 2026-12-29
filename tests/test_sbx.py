@@ -8,7 +8,7 @@ import sys
 import tempfile
 import unittest
 
-from session_runtime import NETWORK
+from workspace_runtime import NETWORK
 
 
 SYSTEM_STATUS = ["system", "status", "--format", "json"]
@@ -65,7 +65,7 @@ if arguments == ["list", "--all", "--format", "json"]:
     sys.exit()
 if arguments[0] == "exec" and arguments[1] != "-it" and arguments[-1] == "/proc/self/mountinfo":
     sys.path.insert(0, tests)
-    from session_runtime import MOUNTINFO
+    from workspace_runtime import MOUNTINFO
     sys.stdout.buffer.write(MOUNTINFO)
     sys.exit()
 launched = any(call[:2] == ["exec", "-it"] for call in calls)
@@ -139,7 +139,7 @@ if arguments[0] == "delete":
 IMAGE_STUB = """
 if arguments[0] in ("image", "build"):
     sys.path.insert(0, tests)
-    from session_runtime import Container
+    from workspace_runtime import Container
     result = Container()(["/fake/" + Path(sys.argv[0]).name, *arguments])
     if arguments[0] == "image" and arguments[1] in ("inspect", "list"):
         sys.stdout.buffer.write(result.stdout or b"")
@@ -169,7 +169,7 @@ from sbx import main
 
 error = termios.error(errno.ENOTTY, "Not a tty")
 with (
-    patch("sbx.session.launch.prepare_runtime"),
+    patch("sbx.workspace.launch.prepare_runtime"),
     patch("os.isatty", return_value=True),
     patch("termios.tcgetattr", side_effect=error if sys.argv[1] == "read" else None),
     patch("termios.tcsetattr", side_effect=error),
@@ -220,7 +220,7 @@ class SandboxTests(unittest.TestCase):
         log = self.root / "calls"
         return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
 
-    def session_actions(self, calls):
+    def launch_actions(self, calls):
         inventory = ["list", "--all", "--format", "json"]
         previous = 0
         for index, call in enumerate(calls):
@@ -291,7 +291,7 @@ class SandboxTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         start, *calls = self.get_actions_after_status()
         self.assertEqual(start, SYSTEM_START)
-        self.assert_session_cleanup(calls)
+        self.assert_ephemeral_cleanup(calls)
 
     def test_kernel_install_failure_prevents_launch(self):
         self.install_container()
@@ -307,7 +307,7 @@ class SandboxTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         install, *calls = self.get_actions_after_status()
         self.assertEqual(install, INSTALL_KERNEL)
-        self.assert_session_cleanup(calls)
+        self.assert_ephemeral_cleanup(calls)
 
     def test_default_ubuntu_ignores_parent_and_environment_settings(self):
         self.install_container()
@@ -317,7 +317,7 @@ class SandboxTests(unittest.TestCase):
         config.chmod(0o600)
         result = self.launch("--ephemeral", "-w", self.workspace, SBX_DEFAULT_IMAGE="claude")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assert_session_cleanup(self.get_actions_after_status()[1:])
+        self.assert_ephemeral_cleanup(self.get_actions_after_status()[1:])
 
     def test_disposable_refuses_missing_or_broken_gateway_without_a_fallback(self):
         self.install_container()
@@ -330,7 +330,7 @@ class SandboxTests(unittest.TestCase):
         result = self.launch("--ephemeral", "-w", ".", NETWORK_REPLY="NO\n")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("network", result.stderr)
-        _, create, *actions = self.session_actions(self.get_actions_after_status())
+        _, create, *actions = self.launch_actions(self.get_actions_after_status())
         name = self.assert_sandbox_run(create)["--name"]
         actions = self.after_inspections(actions, name)
         self.assertEqual(actions[:2], [["start", name], ["inspect", name]])
@@ -344,7 +344,7 @@ class SandboxTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn("network", result.stderr)
                 helpers = [json.loads(line) for line in (self.home / "calls").read_text().splitlines()]
-                self.assertEqual(self.session_actions(helpers), [])
+                self.assertEqual(self.launch_actions(helpers), [])
                 self.assertFalse(any(args[0] in ("run", "exec") for args in self.calls()))
 
     def test_unsafe_private_root_is_not_reported_as_bad_yaml(self):
@@ -489,8 +489,8 @@ class SandboxTests(unittest.TestCase):
                 self.assert_workspace_mount(result, self.get_actions_after_status(), directory)
 
     def assert_workspace_mount(self, result, calls, directory):
-        self.assert_session_cleanup(calls)
-        options = self.assert_sandbox_run(self.session_actions(calls)[0])
+        self.assert_ephemeral_cleanup(calls)
+        options = self.assert_sandbox_run(self.launch_actions(calls)[0])
         fields = options["--mount"].split(",")
         mount = dict(field.split("=", 1) for field in fields)
         self.assertEqual(len(mount), len(fields), fields)
@@ -512,8 +512,8 @@ class SandboxTests(unittest.TestCase):
             actions = actions[1:]
         return actions
 
-    def assert_session(self, calls):
-        run, *actions = self.session_actions(calls)
+    def assert_ephemeral_launch(self, calls):
+        run, *actions = self.launch_actions(calls)
         options = self.assert_sandbox_run(run)
         name = options.get("--name")
         self.assertTrue(name)
@@ -537,12 +537,12 @@ class SandboxTests(unittest.TestCase):
         for call in cleanup[2:]:
             self.assertEqual(call, ["inspect", name])
 
-    def assert_session_cleanup(self, calls):
-        name, token, cleanup = self.assert_session(calls)
+    def assert_ephemeral_cleanup(self, calls):
+        name, token, cleanup = self.assert_ephemeral_launch(calls)
         self.assert_owned_deletion(cleanup, name)
         return name, token
 
-    def test_termination_cleans_up_only_the_affected_session(self):
+    def test_termination_cleans_up_only_the_affected_vm(self):
         self.install_container()
         names = set()
         tokens = set()
@@ -552,7 +552,7 @@ class SandboxTests(unittest.TestCase):
             self.assertEqual(result.stderr, "")
             install, *calls = self.get_actions_after_status()
             self.assertEqual(install, INSTALL_KERNEL)
-            name, token = self.assert_session_cleanup(calls)
+            name, token = self.assert_ephemeral_cleanup(calls)
             names.add(name)
             tokens.add(token)
         self.assertEqual(len(names), 3)
@@ -564,7 +564,7 @@ class SandboxTests(unittest.TestCase):
         self.assertNotIn("Traceback", result.stderr)
         install, *calls = self.get_actions_after_status()
         self.assertEqual(install, INSTALL_KERNEL)
-        name, _, cleanup = self.assert_session(calls)
+        name, _, cleanup = self.assert_ephemeral_launch(calls)
         return name, cleanup, result.stderr
 
     def test_unverified_container_is_never_deleted(self):
@@ -630,11 +630,11 @@ class SandboxTests(unittest.TestCase):
             if stderr == subprocess.PIPE:
                 self.assertIn("restore terminal", result.stderr)
                 self.assertNotIn("Traceback", result.stderr)
-            self.assert_session_cleanup(self.calls())
+            self.assert_ephemeral_cleanup(self.calls())
 
         result = self.launch_with_terminal_loss("restore", disconnected, DISAPPEAR_AFTER="inspect")
         self.assertEqual(result.returncode, 137)
-        name, _, cleanup = self.assert_session(self.calls())
+        name, _, cleanup = self.assert_ephemeral_launch(self.calls())
         self.assertEqual(cleanup, [["inspect", name]])
 
     def test_broken_container_reports_launch_error(self):

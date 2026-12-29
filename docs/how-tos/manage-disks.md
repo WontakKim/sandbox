@@ -10,7 +10,7 @@ Use the [current CLI](install.md) on your Mac. From a source checkout, replace `
 sbx ls
 ```
 
-Find your `WORKSPACE` and check **every row with the same `ID`**. Each row represents a recorded [Image and configuration mode](../explanations/session-lifecycle.md#disk-selection), also called a slot. `STATE` describes the whole VM or disk operation. `PROCESSES` counts foreground Processes for **that slot only**, not background jobs. For example:
+Find your `WORKSPACE` and check **every row with the same `ID`**. Each row represents a recorded [Image and configuration mode](../explanations/workspace-lifecycle.md#disk-selection), also called a slot. `STATE` describes the whole VM or disk operation. `PROCESSES` counts foreground Processes for **that slot only**, not background jobs. For example:
 
 ```text
 ID            IMAGE   TRUST  STATE    PROCESSES  WORKSPACE
@@ -37,11 +37,11 @@ Check diagnostics and `STATE` before counting Processes. `sbx stop` and `sbx rm`
 
 | What you see | Next action |
 | --- | --- |
-| `unknown` or `missing` under `STATE` | Check the diagnostic. For an unexpected VM stop, [check recovery](recover-a-session.md). Never substitute a disk or guess a VM ID. |
+| `unknown` or `missing` under `STATE` | Check the diagnostic. For an unexpected VM stop, [check recovery](recover-a-workspace.md). Never substitute a disk or guess a VM ID. |
 | `unresolved-provision` | Disk creation is uncertain. Preserve `~/.sbx/state` and seek operator assistance. |
 | `unresolved-remove` | Disk removal was interrupted. Only if you still intend to delete **all slots**, repeat `sbx rm ID` and confirm the same full ID. |
-| Other `unresolved-…` states | A VM or guest operation is unconfirmed. [Check whether recovery is possible](recover-a-session.md#1-identify-the-disk). |
-| `?` under `PROCESSES` (`unknown` in redirected output) | Don’t assume the VM is idle. [Check Process ownership and recovery](recover-a-session.md). |
+| Other `unresolved-…` states | A VM or guest operation is unconfirmed. [Check whether recovery is possible](recover-a-workspace.md#1-identify-the-disk). |
+| `?` under `PROCESSES` (`unknown` in redirected output) | Don’t assume the VM is idle. [Check Process ownership and recovery](recover-a-workspace.md). |
 | `running` with known counts and at least one Process | Exit the commands normally, or [stop the active VM](#stop-an-active-vm) to end all of them. |
 | `running` with `0` on every row | [Stop the idle VM](#stop-an-idle-vm) if any remaining work can safely end. |
 | `stopped` with `0` on every row | [Reopen a retained slot](#reopen-a-retained-disk) or [remove the entire disk](#remove-a-stopped-disk). |
@@ -50,7 +50,7 @@ If `sbx ls` reports unsupported or invalid state, it can skip a record and exit 
 
 ## Stop an idle VM
 
-**Stopping the VM ends any remaining jobs inside it.** A normal stop requires no active or uncertain Processes across all Images. If a Process blocks `sbx stop`, exit live commands normally or follow the [recovery procedure](recover-a-session.md).
+**Stopping the VM ends any remaining jobs inside it.** A normal stop requires no active or uncertain Processes across all Images. If a Process blocks `sbx stop`, exit live commands normally or follow the [recovery procedure](recover-a-workspace.md).
 
 1. On your Mac, run `sbx stop ID`.
 2. Run `sbx ls`. Expect every row for that ID to show `stopped` and `0` unless someone already reopened it.
@@ -59,7 +59,7 @@ If `sbx ls` reports unsupported or invalid state, it can skip a record and exit 
 
 **A forced stop ends every Process and its descendants across all Containers. You can lose unsaved work.** `sbx` keeps the disk. Changes already written to your Mac remain in place.
 
-Use `--force` only for a verified `running` VM with known counts. If ownership is uncertain, [check recovery](recover-a-session.md) instead. You can’t combine `--force` with `--recover`.
+Use `--force` only for a verified `running` VM with known counts. If ownership is uncertain, [check recovery](recover-a-workspace.md) instead. You can’t combine `--force` with `--recover`.
 
 1. **On your Mac**, run the following command with both stdin and stderr attached to a terminal:
 
@@ -100,7 +100,7 @@ An editor may replace a file rather than edit it in place. The same review appli
 
 1. Check the replacement on your Mac. The guest can copy shared data, change writable sources, and request signatures from a forwarded agent. If you don’t trust the replacement, decline or disable that grant.
 2. To avoid interrupting others, wait for all Processes to end and [reopen the stopped disk](#reopen-a-retained-disk). To apply the replacement while the VM is running, save everyone’s work first. **Restarting ends all Processes and their descendants, even if the new launch fails.** Repeat any port flags you still need and [review the changes](../reference/setting-lifetimes.md#review-changes-to-a-running-vm). Choose **Restart sandbox and apply changes** to see the confirmation prompt.
-3. In your Mac terminal, check the disk ID, replacement sources, resolved paths, guest targets, and access modes. The same prompt covers any extra project shares and ports. Press Enter to cancel or answer `y` to accept the replacements for this disk and grant project access for this VM run. If verification fails, check `sbx ls` and [resolve any uncertainty](recover-a-session.md) before retrying.
+3. In your Mac terminal, check the disk ID, replacement sources, resolved paths, guest targets, and access modes. The same prompt covers any extra project shares and ports. Press Enter to cancel or answer `y` to accept the replacements for this disk and grant project access for this VM run. If verification fails, check `sbx ls` and [resolve any uncertainty](recover-a-workspace.md) before retrying.
 
 ## Remove a stopped disk
 

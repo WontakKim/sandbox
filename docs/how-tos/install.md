@@ -21,7 +21,7 @@ With the Apple Container 1.8.0 server running, check the reference on your Mac:
 1. Run `container system property list`. Find the `image` value under `[vminit]`.
 2. Replace `REFERENCE` with that value and run `container image inspect REFERENCE`. Check the exit status immediately with `echo $?`.
 
-An exit status of `0` means Container found the reference locally. It can print `[]` on success because it hides infrastructure images. This check **doesn't verify the platform**. If the lookup fails or the platform is uncertain, don't launch until you've confirmed the cache includes the matching Linux ARM64 image. A failed boot can leave the disk in [`unresolved-create`](recover-a-session.md#1-identify-the-disk) even if no VM exists.
+An exit status of `0` means Container found the reference locally. It can print `[]` on success because it hides infrastructure images. This check **doesn't verify the platform**. If the lookup fails or the platform is uncertain, don't launch until you've confirmed the cache includes the matching Linux ARM64 image. A failed boot can leave the disk in [`unresolved-create`](recover-a-workspace.md#1-identify-the-disk) even if no VM exists.
 
 ## Before you switch
 

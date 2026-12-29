@@ -9,9 +9,9 @@ import unittest
 from unittest.mock import patch
 
 from sbx.runtime.container import BindMount
-from sbx.session.targets import verify_image_targets
+from sbx.workspace.targets import verify_image_targets
 from sbx.state import state_lock
-from session_runtime import Container, archive
+from workspace_runtime import Container, archive
 from test_disk import CONTAINER, GENERATION, INSTANCE
 
 

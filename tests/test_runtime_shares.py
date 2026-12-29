@@ -6,10 +6,10 @@ import unittest
 from unittest.mock import patch
 
 from sbx.runtime.container import BindMount, Instance
-from sbx.session.persistent import make_instance, share_record
-from sbx.session.shares import ShareGrant, Shares
-from sbx.session.verification import verify_session_mounts
-from session_runtime import MOUNTINFO
+from sbx.workspace.persistent import make_instance, share_record
+from sbx.workspace.shares import ShareGrant, Shares
+from sbx.workspace.verification import verify_guest_mounts
+from workspace_runtime import MOUNTINFO
 
 
 CONTAINER = Path("/fake/container")
@@ -80,7 +80,7 @@ class RuntimeSharesTests(unittest.TestCase):
                     self.assertIs(instance.mounts[2].is_writable, access)
 
     def test_retained_grants_require_review_of_replaced_roots_and_routes(self):
-        from sbx.session.persistent import replacement_grants, source_identities
+        from sbx.workspace.persistent import replacement_grants, source_identities
 
         known = BindMount("/host/.ssh/known_hosts", "/home/sandbox/.ssh/known_hosts", "file")
         data = BindMount("/host/data", "/mnt/data", "file", writable=False)
@@ -354,10 +354,10 @@ class RuntimeSharesTests(unittest.TestCase):
             ):
                 with self.subTest(access=access, evidence=evidence), self.assertRaisesRegex(SystemExit, "mount"):
                     self.observe_mounts(evidence, b"41ed")
-                    verify_session_mounts(CONTAINER, "vm", (mount,))
+                    verify_guest_mounts(CONTAINER, "vm", (mount,))
             with self.subTest(access=access, evidence=expected):
                 self.observe_mounts(expected, b"41ed")
-                verify_session_mounts(CONTAINER, "vm", (mount,))
+                verify_guest_mounts(CONTAINER, "vm", (mount,))
 
     def test_live_additional_mounts_distinguish_builtin_shares_from_unapproved_virtiofs(self):
         mounts = (BindMount("/hosts", "/home/sandbox/.ssh/known_hosts", "file"),
@@ -365,10 +365,10 @@ class RuntimeSharesTests(unittest.TestCase):
         entries = (b"52 47 0:29 /share/hosts /home/sandbox/.ssh/known_hosts ro - virtiofs virtiofs rw\n"
                    b"53 47 0:29 /other /references ro - virtiofs virtiofs rw\n")
         self.observe_mounts(entries, b"81a4", b"41ed")
-        verify_session_mounts(CONTAINER, "vm", mounts)
+        verify_guest_mounts(CONTAINER, "vm", mounts)
         self.observe_mounts(entries + b"54 47 0:29 /data /mnt/unapproved rw - virtiofs virtiofs rw\n", b"81a4", b"41ed")
         with self.assertRaisesRegex(SystemExit, "mount"):
-            verify_session_mounts(CONTAINER, "vm", mounts)
+            verify_guest_mounts(CONTAINER, "vm", mounts)
 
     def test_live_builtin_mode_type_and_absence_after_removal(self):
         mount = BindMount("/hosts", "/home/sandbox/.ssh/known_hosts", "file")
@@ -377,7 +377,7 @@ class RuntimeSharesTests(unittest.TestCase):
                                       (b"", b"81a4", (mount,)), (line, b"41ed", (mount,))):
             self.observe_mounts(entries, mode)
             with self.subTest(entries=entries, mounts=mounts), self.assertRaisesRegex(SystemExit, "mount"):
-                verify_session_mounts(CONTAINER, "vm", mounts)
+                verify_guest_mounts(CONTAINER, "vm", mounts)
 
     def test_standalone_create_never_constructs_a_persistent_run_without_a_disk(self):
         run = Instance("sbx-r-" + "0" * 32, "a" * 64, Path("/project,readonly"), GENERATION, project="b" * 64)
@@ -391,13 +391,13 @@ class RuntimeSharesTests(unittest.TestCase):
                         MOUNTINFO.replace(b"virtiofs", b"tmpfs"), MOUNTINFO + MOUNTINFO.splitlines(keepends=True)[0]):
             with self.subTest(invalid=invalid), self.assertRaisesRegex(SystemExit, "mount"):
                 self.run_command.return_value = subprocess.CompletedProcess([], 0, invalid, b"")
-                verify_session_mounts(CONTAINER, "vm", ())
+                verify_guest_mounts(CONTAINER, "vm", ())
 
     def test_live_mount_paths_match_linux_escaping_and_utf8_exactly(self):
         mount = BindMount("/host", "/mnt/report 'α';true", "file", writable=False)
         line = "52 47 0:29 /share/file /mnt/report\\040'α';true ro,relatime - virtiofs virtiofs rw\n".encode()
         self.observe_mounts(line, b"81a4")
-        verify_session_mounts(CONTAINER, "vm", (mount,))
+        verify_guest_mounts(CONTAINER, "vm", (mount,))
         probe = self.run_command.call_args.args[0]
         self.assertEqual(probe[-1], mount.destination)
         self.assertNotIn(mount.destination, " ".join(map(str, probe[:-1])))
@@ -409,12 +409,12 @@ class RuntimeSharesTests(unittest.TestCase):
         data = (b"52 47 0:29 /share /mnt/data rw,relatime - virtiofs virtiofs rw\n"
                 b"53 47 0:29 /share/index /mnt/index ro,relatime - virtiofs virtiofs rw\n")
         self.observe_mounts(data, b"41ed", b"8180")
-        verify_session_mounts(CONTAINER, "vm", mounts)
+        verify_guest_mounts(CONTAINER, "vm", mounts)
         for directory, file in ((b"81a4", b"81a4"), (b"41ed", b"41ed"), (b"41ed", b"a1ff"), (b"a1ff", b"81a4"),
                                 (b"41ed", b""), (b"41ed", b"junk"), (b"41ed", b"81a4\n41ed"), (b"41ed", None)):
             self.observe_mounts(data, directory, file)
             with self.subTest(directory=directory, file=file), self.assertRaises(SystemExit):
-                verify_session_mounts(CONTAINER, "vm", mounts)
+                verify_guest_mounts(CONTAINER, "vm", mounts)
 
     def test_agent_requires_an_explicit_managed_grant(self):
         for generation, flag in [(None, True), (GENERATION, 1), (GENERATION, "false")]:

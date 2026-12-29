@@ -288,7 +288,7 @@ def start_monitor(container: Path, name: str, ports: list[int], gateway: int, le
     # The Homebrew package lives directly under libexec, outside site-packages.
     program = (
         "import sys; sys.path.insert(0, sys.argv.pop(1)); "
-        "from sbx.session.publish import run_monitor; run_monitor()"
+        "from sbx.workspace.publish import run_monitor; run_monitor()"
     )
     worker = subprocess.Popen(
         [sys.executable, "-I", "-c", program, Path(__file__).resolve().parents[2], container, name, *map(str, ports)],

@@ -15,7 +15,7 @@ from rich.console import Console
 from rich.text import Text
 
 import sbx
-from session_runtime import interrupt_second_status, isolated_foreground, Container
+from workspace_runtime import interrupt_second_status, isolated_foreground, Container
 from test_launch import LaunchCase, redirect_descriptor
 
 
@@ -216,7 +216,7 @@ class LifecycleTests(unittest.TestCase):
     def test_unavailable_worker_thread_does_not_strand_a_persistent_gateway(self):
         (self.home / "listening").write_text("")
 
-        for module, attempt in (("session.publish", 1), ("session.publish", 2), ("runtime.network", 1)):
+        for module, attempt in (("workspace.publish", 1), ("workspace.publish", 2), ("runtime.network", 1)):
             starts = 0
             self.workspace = self.home / f"{module}-{attempt}"
             self.workspace.mkdir()
@@ -246,7 +246,7 @@ class LifecycleTests(unittest.TestCase):
                 startup_attempted.set()
                 raise unavailable
 
-        with patch("sbx.session.publish.threading", wraps=threading, Thread=UnavailableWorker):
+        with patch("sbx.workspace.publish.threading", wraps=threading, Thread=UnavailableWorker):
             with self.assertRaisesRegex(SystemExit, str(unavailable)):
                 self.launch("-e", "--forward", "3000")
         self.assertEqual(list(self.home.glob("vm-*")), [])
@@ -255,7 +255,7 @@ class LifecycleTests(unittest.TestCase):
         self.assertNotIn("Monitoring", receipt)
         self.assertRegex(receipt, r"✘ Port +monitor +Failed")
 
-    def test_join_reuses_live_sandbox_and_detaches_with_remaining_session_count(self):
+    def test_join_reuses_live_sandbox_and_detaches_with_remaining_process_count(self):
         joined = []
 
         def join(args):

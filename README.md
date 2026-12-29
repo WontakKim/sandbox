@@ -157,7 +157,7 @@ If the VM is running, [review mount, mode and network changes together](docs/ref
 
 Run `sbx ls` on the Mac to [inspect a disk](docs/how-tos/manage-disks.md). One ID can appear on multiple rows. `PROCESSES` counts only that Image and mode, but `sbx stop ID` targets the whole idle VM. **Save everyone’s work before using `sbx stop ID --force`.** A [confirmed forced stop](docs/how-tos/manage-disks.md#stop-an-active-vm) ends all active Processes and keeps the disk. **`sbx rm ID` permanently deletes the stopped disk and every Snapshot.** Both destructive commands require the full ID to confirm.
 
-If `PROCESSES` shows `?`, don’t assume the VM is idle or force a stop. [Check whether recovery is safe](docs/how-tos/recover-a-session.md) first.
+If `PROCESSES` shows `?`, don’t assume the VM is idle or force a stop. [Check whether recovery is safe](docs/how-tos/recover-a-workspace.md) first.
 
 ### Reach a development server from your Mac
 
@@ -191,7 +191,7 @@ Seeing `Monitoring` next to a forwarded port only means `sbx` is watching for a 
    ps -ww -x -p PID -o tty,command
    ```
 
-   Look for a detached Python process that imports and calls `run_monitor` from `sbx.session.publish`. Check for the **exact VM ID from step 3** followed by a port list containing `3000`. If you can't confirm the match, don't connect. Check again later or choose another port for both the server and `--forward`.
+   Look for a detached Python process that imports and calls `run_monitor` from `sbx.workspace.publish`. Check for the **exact VM ID from step 3** followed by a port list containing `3000`. If you can't confirm the match, don't connect. Check again later or choose another port for both the server and `--forward`.
 
 5. **On the Mac**, inspect the response without sending browser cookies:
 
@@ -241,8 +241,8 @@ If you request different ports or change outbound rules, [review the changes in 
 | I want to… | Guides |
 | --- | --- |
 | Install or update `sbx` | [Install, update, or remove sbx](docs/how-tos/install.md) |
-| Work in multiple terminals | [Use one sandbox from two terminals](docs/tutorials/two-terminals.md) · [How Processes share a VM](docs/explanations/session-lifecycle.md) |
-| Manage a sandbox | [Inspect and manage disks](docs/how-tos/manage-disks.md) · [Recover after losing a terminal](docs/how-tos/recover-a-session.md) |
+| Work in multiple terminals | [Use one sandbox from two terminals](docs/tutorials/two-terminals.md) · [How Processes share a VM](docs/explanations/workspace-lifecycle.md) |
+| Manage a sandbox | [Inspect and manage disks](docs/how-tos/manage-disks.md) · [Recover after losing a terminal](docs/how-tos/recover-a-workspace.md) |
 | Configure access | [Local configuration](docs/reference/configuration.md) · [What the guest can access](docs/explanations/host-access.md) · [When settings take effect](docs/reference/setting-lifetimes.md) |
 | Customize an image | [Inspect and build images](docs/how-tos/build-an-image.md) · [Why a rebuild leaves your disk unchanged](docs/explanations/image-generations.md) |
 | Test or release `sbx` | [Test the checkout](docs/development/testing.md) · [Publish a release](docs/development/release.md) |

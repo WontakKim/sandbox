@@ -41,7 +41,7 @@ def inspect_image(container: Path, reference: str) -> dict | None:
     raise SystemExit(f"sbx: inconsistent image information for {reference}")
 
 
-def get_session_command(startup: dict, name: str) -> list[str]:
+def get_image_command(startup: dict, name: str) -> list[str]:
     env = startup["Env"]
     if not isinstance(env, list) or any("=" not in item or "\0" in item for item in env):
         raise ValueError
@@ -82,7 +82,7 @@ def image_identity(row: dict | None, reference: str, name: str) -> dict:
         for platform in (variant["platform"], config):
             if platform["architecture"] != "arm64" or platform["os"] != "linux":
                 raise ValueError
-        command = get_session_command(startup, name)
+        command = get_image_command(startup, name)
         return {"index": index, "manifest": manifest, "layers": layers, "command": command}
     except (KeyError, TypeError, AttributeError, ValueError):
         image = f"Linux ARM64 sandbox image: {reference}"

@@ -9,8 +9,8 @@ from .diagnostics import format_diagnostic, is_terminal as is_terminal_stream, w
 from .host_cas import get_host_cas
 from .image.inventory import get_image_inventory
 from .image.selection import build_selected_image, load_build_definition
-from .session import persistent
-from .session.launch import get_container, get_defaults, launch, prepare_container
+from .workspace import persistent
+from .workspace.launch import get_container, get_defaults, launch, prepare_container
 from .settings import BUILTIN_IMAGES, validate_user_name
 from .state import get_private_root, state_lock
 from .terminal import print_table

@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from sbx.runtime.container import BindMount, Instance
-from sbx.session.shares import capture_shares, require_shares, validate_share_settings
+from sbx.workspace.shares import capture_shares, require_shares, validate_share_settings
 from sbx.settings import merge_launch_defaults, parse_yaml
 from fixtures import simulate_owner
 
