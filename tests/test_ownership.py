@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -121,6 +122,34 @@ class LeaseTests(unittest.TestCase):
             path.chmod(0o600)
             path.write_bytes(b"damaged")
         self.assertIs(check_lease(self.state, RUN, FIRST, proof), Ownership.UNKNOWN)
+
+    def test_signed_device_preserves_terminal_identity(self):
+        master, slave = os.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        fstat = os.fstat
+        terminal = SimpleNamespace(st_dev=-23, st_ino=17, st_rdev=5)
+
+        def terminal_stat(fd):
+            return terminal if fd == slave else fstat(fd)
+
+        with patch.object(os, "fstat", terminal_stat), ownership._lease(self.state, RUN, FIRST, slave) as proof:
+            self.assertIs(check_lease(self.state, RUN, FIRST, proof), Ownership.LIVE)
+            terminal.st_dev = 23
+            with ownership._lease(self.state, RUN, SECOND, slave) as other:
+                self.assertNotEqual(proof["terminal"], other["terminal"])
+
+    def test_malformed_terminal_cannot_prove_ownership(self):
+        with ownership._lease(self.state, RUN, FIRST) as proof:
+            path = self.home / ".sbx/state" / ownership._name(FIRST)
+            prefix = path.read_bytes()
+            for terminal in ("-0:2:3", "-01:2:3", "+1:2:3", "1:-2:3", "1:2:-3", "-1:2:3x"):
+                with self.subTest(terminal=terminal):
+                    path.write_bytes(prefix + terminal.encode())
+                    invalid = {**proof, "terminal": terminal}
+                    self.assertIs(check_lease(self.state, RUN, FIRST, invalid), Ownership.UNKNOWN)
+                    with self.assertRaises(OSError):
+                        discard(self.state, RUN, FIRST, invalid)
 
     def test_failed_lease_persistence_leaves_no_unpublished_owner(self):
         with patch.object(os, "fsync", side_effect=OSError("lease not durable")):
