@@ -33,6 +33,8 @@ let package = Package(
             .product(name: "ContainerResource", package: "container"),
             .product(name: "ContainerizationOCI", package: "containerization"),
             .product(name: "ContainerizationEXT4", package: "containerization"),
+            .product(name: "Containerization", package: "containerization"),
+            .product(name: "NIOPosix", package: "swift-nio"),
         ], path: "Runtime"),
         .testTarget(name: "SandboxBuilderTests", dependencies: ["SandboxBuilder", "SandboxRuntime"], path: "Tests"),
     ]

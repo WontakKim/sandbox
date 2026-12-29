@@ -17,6 +17,11 @@ struct Generation: Decodable {
     let stage: String
     let identity: Identity
 
+    var isWorkspaceAnchor: Bool {
+        stage.wholeMatch(of: #/sbx/ubuntu:[0-9a-f]{32}/#) != nil
+            && identity.command == ["/bin/bash"] && identity.manifest.wholeMatch(of: /sha256:[0-9a-f]{64}/) != nil
+    }
+
     func matches(_ image: ImageDescription) -> Bool {
         stage.wholeMatch(of: #/sbx/(?:(?!sbx-)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?:|sbx-trust:[a-f0-9]{64}-)[0-9a-f]{32}/#) != nil
             && (image.reference == stage || image.reference == "docker.io/" + stage)
@@ -68,6 +73,21 @@ struct Launch: Decodable {
     let mounts: [Mount]
     let ssh: Bool
 
+    static let anchorEnvironment = ["HOME=/home/sandbox", "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"]
+
+    func creation(owner: Owner, disk: Disk, image: ImageDescription, startup: ImageConfig,
+                  system: ContainerSystemConfig) throws -> (ContainerConfiguration, ContainerCreateOptions) {
+        try disk.validateSources(self)
+        var config = try configuration(run: owner.run, image: image, startup: startup, system: system)
+        if owner.isWorkspace {
+            config.initProcess.environment = Self.anchorEnvironment
+            config.stopSignal = nil
+            config.mounts.append(.block(format: "ext4", source: disk.path, destination: "/run/sbx-data", options: []))
+            return (config, .init(autoRemove: false))
+        }
+        return (config, .init(autoRemove: false, rootFsOverride: disk.root))
+    }
+
     func configuration(run: Run, image: ImageDescription, startup: ImageConfig,
                        system: ContainerSystemConfig) throws -> ContainerConfiguration {
         try run.validate()
@@ -90,6 +110,11 @@ struct Launch: Decodable {
         return config
     }
 
+    static func allowsShare(at target: String) -> Bool {
+        isAbsolutePath(target) && (target.hasPrefix("/home/sandbox/") || target.hasPrefix("/mnt/")
+            || ["/datasets", "/references"].contains(target))
+    }
+
     private func filesystems() throws -> [Filesystem] {
         var files: [Filesystem] = []
         var directories: [Filesystem] = []
@@ -100,8 +125,7 @@ struct Launch: Decodable {
         for mount in mounts {
             let target = mount.destination
             let isFile = mount.kind == .file
-            guard isAbsolutePath(mount.source), isAbsolutePath(target),
-                  target.hasPrefix("/home/sandbox/") || target.hasPrefix("/mnt/") || ["/datasets", "/references"].contains(target),
+            guard isAbsolutePath(mount.source), Self.allowsShare(at: target),
                   lstat(mount.source, &info) == 0, info.st_mode & S_IFMT == (isFile ? S_IFREG : S_IFDIR) else {
                 throw RuntimeError.launch
             }

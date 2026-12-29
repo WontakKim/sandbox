@@ -34,6 +34,30 @@ private let startup = ImageConfig(user: "sandbox", env: ["HOME=/home/sandbox", "
     try decode("verify", fields)
     try decode("detached", disk)
     try decode("provision", ["sandbox": sandbox, "generation": generationFields])
+    try decode("workspace-provision", ["sandbox": sandbox, "generation": generationFields])
+    try decode("workspace-detached", disk)
+    #expect(throws: RuntimeError.request) { try decode("workspace-provision", fields) }
+    #expect(throws: RuntimeError.request) { try decode("workspace-detached", fields) }
+    var custom = generationFields
+    custom["stage"] = "sbx/custom:" + String(repeating: "a", count: 32)
+    #expect(throws: RuntimeError.request) { try decode("workspace-provision", ["sandbox": sandbox, "generation": custom]) }
+    let verify = try Request(operation: "workspace-verify", data: JSONSerialization.data(withJSONObject: fields))
+    guard case .verify(_, let owner?) = verify.action, owner.isWorkspace else { throw RuntimeError.inventory }
+    var invalid = fields
+    invalid["generation"] = custom
+    #expect(throws: RuntimeError.request) { try decode("workspace-verify", invalid) }
+    #expect(throws: RuntimeError.request) { try decode("workspace-create", fields) }
+    #expect(throws: RuntimeError.request) { try decode("workspace-invoke", fields) }
+    var invoke = fields
+    let operation = String(repeating: "a", count: 32)
+    for bad in ["", operation.uppercased(), operation + "0", "../" + operation] {
+        invoke["operation"] = bad
+        #expect(throws: RuntimeError.request) { try decode("workspace-invoke", invoke) }
+    }
+    invoke["operation"] = operation
+    try decode("workspace-invoke", invoke)
+    invoke["args"] = ["/bin/sh"]
+    #expect(throws: RuntimeError.request) { try decode("workspace-invoke", invoke) }
     #expect(throws: RuntimeError.self) { try decode("delete", disk) }
     #expect(throws: RuntimeError.self) { try decode("verify", disk) }
     #expect(throws: RuntimeError.self) { try decode("create", fields) }
@@ -42,7 +66,10 @@ private let startup = ImageConfig(user: "sandbox", env: ["HOME=/home/sandbox", "
     fields["mounts"] = []
     fields["ssh"] = false
     try decode("create", fields)
+    let create = try Request(operation: "workspace-create", data: JSONSerialization.data(withJSONObject: fields))
+    guard case .create(_, let anchor, _) = create.action, anchor.isWorkspace else { throw RuntimeError.inventory }
     fields["rootFsOverride"] = "/arbitrary/file"
+    #expect(throws: RuntimeError.request) { try decode("workspace-create", fields) }
     #expect(throws: RuntimeError.self) { try decode("create", fields) }
     fields["rootFsOverride"] = nil
     for key in ["id", "token", "project"] {
@@ -50,6 +77,56 @@ private let startup = ImageConfig(user: "sandbox", env: ["HOME=/home/sandbox", "
         invalid[key] = "foreign"
         fields["run"] = invalid
         #expect(throws: RuntimeError.self) { try decode("create", fields) }
+    }
+}
+
+@Test func workspaceLaunchUsesAnIndependentAnchorAndDataBlock() throws {
+    let manager = FileManager.default
+    let home = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let state = home.appendingPathComponent(".sbx/state")
+    try manager.createDirectory(at: state, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    defer { try? manager.removeItem(at: home) }
+    let workspace = home.appendingPathComponent("project")
+    try manager.createDirectory(at: workspace, withIntermediateDirectories: false)
+    let note = home.appendingPathComponent("note")
+    try Data().write(to: note)
+    let sandbox = "sbx-p-" + String(repeating: "a", count: 32)
+    let disk = try Disk(home: home.path, sandbox: sandbox)
+    let owner = Owner(generation: generation, run: run, isWorkspace: true)
+    let launch = Launch(workspace: workspace.path, mounts: [
+        .init(source: workspace.path, destination: "/mnt/data", kind: .directory, writable: false),
+        .init(source: note.path, destination: "/home/sandbox/note", kind: .file, writable: true),
+    ], ssh: true)
+    let input = ImageConfig(env: ["PATH=/workspace", "LD_PRELOAD=/workspace/inject"], stopSignal: "SIGKILL")
+    let (config, options) = try launch.creation(owner: owner, disk: disk, image: image, startup: input, system: .init())
+    #expect(options.rootFsOverride == nil && !options.autoRemove)
+    #expect(config.image.digest == generation.identity.index && config.labels == run.labels)
+    #expect(config.networks.isEmpty && config.publishedPorts.isEmpty && config.publishedSockets.isEmpty)
+    #expect(config.dns?.nameservers == ["192.168.127.1"] && config.capAdd == ["CAP_NET_ADMIN"] && config.capDrop.isEmpty)
+    #expect(config.useInit && config.ssh && !config.readOnly && config.stopSignal == nil)
+    #expect(config.readonlyPaths?.contains("/workspace/.sbx") == true)
+    #expect(config.initProcess.user == .raw(userString: "sandbox") && config.initProcess.workingDirectory == "/workspace")
+    #expect(config.initProcess.executable == "/usr/bin/sleep" && config.initProcess.arguments == ["infinity"])
+    #expect(config.initProcess.environment == ["HOME=/home/sandbox", "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"])
+    #expect(config.mounts.map(\.destination) == ["/home/sandbox/note", "/workspace", "/mnt/data", "/run/sbx-data"])
+    #expect(config.mounts.dropLast().map(\.options) == [[], [], ["ro"]])
+    let block = try #require(config.mounts.last)
+    let actual = try JSONSerialization.jsonObject(with: JSONEncoder().encode(block)) as? NSDictionary
+    let directory = try #require(realpath(state.path, nil))
+    defer { free(directory) }
+    let expected: NSDictionary = [
+        "type": ["block": ["format": "ext4", "cache": ["on": [:]], "sync": ["fsync": [:]]] as [String: Any]],
+        "source": String(cString: directory) + "/" + sandbox + ".ext4",
+        "destination": "/run/sbx-data", "options": [],
+    ]
+    #expect(actual == expected)
+    for target in ["/opt", "/opt/sbx", "/run/sbx-data", "/mnt/../opt/sbx"] {
+        let unsafe = Launch(workspace: workspace.path, mounts: [
+            .init(source: workspace.path, destination: target, kind: .directory, writable: true),
+        ], ssh: false)
+        #expect(throws: RuntimeError.launch) {
+            try unsafe.creation(owner: owner, disk: disk, image: image, startup: input, system: .init())
+        }
     }
 }
 
@@ -144,6 +221,131 @@ private let startup = ImageConfig(user: "sandbox", env: ["HOME=/home/sandbox", "
     foreign.configuration.mounts = []
     try Data("corrupt".utf8).write(to: bundle.appendingPathComponent("rootfs.json"))
     #expect(throws: (any Error).self) { try verify([snapshot, foreign]) }
+}
+
+@Test func workspaceRequiresExclusiveDataAndAnIndependentImageRoot() throws {
+    let manager = FileManager.default
+    let home = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let state = home.appendingPathComponent(".sbx/state")
+    try manager.createDirectory(at: state, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    defer { try? manager.removeItem(at: home) }
+    let disk = try Disk(home: home.path, sandbox: "sbx-p-" + String(repeating: "a", count: 32))
+    let identity = try disk.provisionWorkspace()
+    let owner = Owner(generation: generation, run: run, isWorkspace: true)
+    let containers = home.appendingPathComponent("containers")
+    try manager.createDirectory(at: containers, withIntermediateDirectories: false)
+    func verify(_ snapshots: [ContainerSnapshot], as expected: Owner? = owner) throws -> String {
+        try disk.attachment(identity, owner: expected, inventory: snapshots, containers: containers)
+    }
+    #expect(try verify([]) == "absent")
+    let path = containers.appendingPathComponent(run.id)
+    try manager.createDirectory(at: path, withIntermediateDirectories: false)
+    let bundle = ContainerResource.Bundle(path: path)
+    let snapshot = home.appendingPathComponent("snapshots/" + String(repeating: "c", count: 64) + "/snapshot")
+    try manager.createDirectory(at: snapshot.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try Data("anchor".utf8).write(to: snapshot)
+    let root = Filesystem.block(format: "ext4", source: snapshot.path, destination: "/", options: [])
+    let block = Filesystem.block(format: "ext4", source: disk.path, destination: "/run/sbx-data", options: [])
+    let workspace = Filesystem.virtiofs(source: home.appendingPathComponent("project").path, destination: "/workspace", options: [])
+    var config = ContainerConfiguration(id: run.id, image: image, process: .init(
+        executable: "/usr/bin/sleep", arguments: ["infinity"],
+        environment: ["HOME=/home/sandbox", "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"],
+        workingDirectory: "/workspace", user: .raw(userString: "sandbox")))
+    config.labels = run.labels
+    config.platform = arm
+    config.mounts = [workspace, block]
+    config.useInit = true
+    config.capAdd = ["CAP_NET_ADMIN"]
+    config.readonlyPaths = ["/workspace/.sbx"]
+    config.dns = .init(nameservers: ["192.168.127.1"])
+    let stopped = ContainerSnapshot(configuration: config, status: .stopped, networks: [])
+    var running = stopped
+    running.status = .running
+    let options = ContainerCreateOptions(autoRemove: false)
+    let override = ContainerCreateOptions(autoRemove: false, rootFsOverride: disk.root)
+    func store(_ row: ContainerSnapshot, imageRoot: Filesystem = root, using creation: ContainerCreateOptions = options) throws {
+        let directory = containers.appendingPathComponent(row.id)
+        let encoder = JSONEncoder()
+        let runtime = ["path": directory.absoluteString,
+                       "containerConfiguration": try JSONSerialization.jsonObject(with: encoder.encode(row.configuration)),
+                       "containerRootFilesystem": try JSONSerialization.jsonObject(with: encoder.encode(imageRoot)),
+                       "options": try JSONSerialization.jsonObject(with: encoder.encode(creation))]
+        try JSONSerialization.data(withJSONObject: runtime).write(to: directory.appendingPathComponent("runtime-configuration.json"))
+    }
+    try store(stopped, using: override)
+    #expect(throws: RuntimeError.inventory) { try verify([stopped]) }
+    try store(stopped, imageRoot: disk.root)
+    #expect(throws: RuntimeError.inventory) { try verify([stopped]) }
+    try store(stopped)
+    #expect(try verify([stopped]) == "stopped")
+    #expect(throws: RuntimeError.inventory) { try verify([stopped], as: nil) }
+    #expect(throws: RuntimeError.inventory) { try verify([running]) }
+    try bundle.set(configuration: config)
+    try bundle.write(filename: "options.json", value: options)
+    try bundle.setContainerRootFs(fs: disk.root)
+    #expect(throws: RuntimeError.inventory) { try verify([running]) }
+    try bundle.setContainerRootFs(fs: root)
+    #expect(throws: RuntimeError.inventory) { try verify([running]) }
+    let clone = Filesystem.block(format: "ext4", source: bundle.containerRootfsBlock.path, destination: "/", options: [])
+    try bundle.setContainerRootFs(fs: clone)
+    try manager.createSymbolicLink(atPath: clone.source, withDestinationPath: disk.path)
+    #expect(throws: RuntimeError.inventory) { try verify([running]) }
+    try manager.removeItem(atPath: clone.source)
+    try bundle.cloneContainerRootFs(cloning: root)
+    try manager.removeItem(at: snapshot)
+    #expect(try verify([running]) == "running")
+    #expect(try verify([stopped]) == "stopped")
+    try bundle.write(filename: "options.json", value: override)
+    #expect(throws: RuntimeError.inventory) { try verify([running]) }
+    try bundle.write(filename: "options.json", value: options)
+    var readOnly = block
+    readOnly.options = ["ro"]
+    var hidden = workspace
+    hidden.destination = "/opt/sbx"
+    let link = home.appendingPathComponent("private")
+    try manager.createSymbolicLink(at: link, withDestinationURL: state)
+    let exposure = Filesystem.virtiofs(source: link.path, destination: "/mnt/files", options: [])
+    for mounts in [[workspace], [workspace, block, block], [workspace, readOnly], [workspace, hidden, block],
+                   [workspace, exposure, block]] {
+        var invalid = running
+        invalid.configuration.mounts = mounts
+        try store(invalid)
+        try bundle.set(configuration: invalid.configuration)
+        #expect(throws: RuntimeError.inventory) { try verify([invalid]) }
+    }
+    var unsafe = running
+    unsafe.configuration.capAdd = ["ALL"]
+    try store(unsafe)
+    try bundle.set(configuration: unsafe.configuration)
+    #expect(throws: RuntimeError.inventory) { try verify([unsafe]) }
+    unsafe = running
+    unsafe.configuration.initProcess.environment.append("LD_PRELOAD=/workspace/inject")
+    try store(unsafe)
+    try bundle.set(configuration: unsafe.configuration)
+    #expect(throws: RuntimeError.inventory) { try verify([unsafe]) }
+    try store(running)
+    try bundle.set(configuration: config)
+    var peer = stopped
+    peer.configuration.id = "peer"
+    peer.configuration.labels = [:]
+    peer.configuration.mounts = []
+    let peerPath = containers.appendingPathComponent(peer.id)
+    try manager.createDirectory(at: peerPath, withIntermediateDirectories: false)
+    try store(peer)
+    #expect(try verify([peer, running]) == "running")
+    let alias = home.appendingPathComponent("alias")
+    try manager.createSymbolicLink(atPath: alias.path, withDestinationPath: disk.path)
+    var stale = peer
+    stale.configuration.mounts = [.block(format: "ext4", source: alias.path, destination: "/data", options: [])]
+    #expect(throws: RuntimeError.inventory) { try verify([stale, running]) }
+    try store(stale)
+    #expect(throws: RuntimeError.inventory) { try verify([peer, running]) }
+    try store(peer)
+    let peerBundle = ContainerResource.Bundle(path: peerPath)
+    try peerBundle.write(filename: "options.json", value: options)
+    try peerBundle.setContainerRootFs(fs: clone)
+    try peerBundle.set(configuration: stale.configuration)
+    #expect(throws: RuntimeError.inventory) { try verify([peer, running]) }
 }
 
 @Test func runRequiresPinnedLocalGeneration() throws {
