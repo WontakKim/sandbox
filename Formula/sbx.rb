@@ -59,7 +59,7 @@ class Sbx < Formula
     end
   end
   head(&guest_resources)
-  stable(&guest_resources) if stable.version && stable.version >= Version.new("0.6.0")
+  stable(&guest_resources) if stable.version && stable.version >= Version.new("0.7.0")
 
   def install
     ENV["PIP_NO_INDEX"] = "1"
@@ -88,7 +88,7 @@ class Sbx < Formula
       system go, "build", *std_go_args(output: libexec/"sbx-network-guest"), "./guest"
     end
 
-    if build.head? || version >= Version.new("0.6.0")
+    if build.head? || version >= Version.new("0.7.0")
       system "bash", "src/guest/build.sh", libexec,
              resource("containerd-static").cached_download, resource("runc").cached_download
     end
