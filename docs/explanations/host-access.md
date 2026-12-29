@@ -16,12 +16,14 @@ Where a file lives determines which guest changes reach your Mac and what surviv
 | --- | --- |
 | `/workspace/notes.txt` | Edits and deletions affect your Mac immediately, even with `-e`. |
 | `/workspace/.sbx/` | The guest can read [workspace settings](../reference/configuration.md#configuration-file), not edit or replace them through this mount. This applies even with `--no-config`. |
-| `/home/sandbox/notes.txt` | Ordinary guest files survive a persistent VM stop, and removing the guest disk deletes that copy. |
+| `/home/sandbox/notes.txt` (not mounted) | Processes in the same Container share this file. It survives a persistent VM stop in that Image and mode’s writable Snapshot. Removing the disk deletes all Snapshots. |
 | Any shared Mac file or directory | Live host mount, not a copy. Discarding a guest doesn't roll back changes made through writable mounts. |
 
 By default, `sbx` mounts your Mac's `~/.ssh/known_hosts` and [selected tool files](../reference/configuration.md#ssh-and-tool-sharing) read-only when present. Tool selection follows the verified executable rather than the image name—for example, a custom image running `/opt/tools/claude` uses the Claude defaults regardless of what you name the image.
 
-[Additional shares](../reference/configuration.md#additional-host-paths) can expose files and entire directories outside your home. All guest processes with sufficient permissions can use these mounts, not just the tool you intended. Review every file, even for a read-only share. Don't share credentials or let a guest write to scripts or configuration your Mac will run later.
+Each Container gets only the running VM mounts that apply to its command. A Claude settings mount doesn’t automatically appear in an Ubuntu shell. If a new Image needs extra mounts, [review the changes](../reference/setting-lifetimes.md#review-changes-to-a-running-vm) before restarting. **A restart ends every Process in the VM.**
+
+[Additional shares](../reference/configuration.md#additional-host-paths) apply across Images and can expose files and entire directories outside your home. All guest processes with sufficient permissions can use these mounts, not just the tool you intended. Review every file, even for a read-only share. Don't share credentials or let a guest write to scripts or configuration your Mac will run later.
 
 **Choose the workspace root carefully.** Only its top-level `.sbx` directory gets read-only protection. If you share a parent folder, `/workspace/project/.sbx` remains writable. Git can read tracked settings, but operations that need to update them in the working tree must run on your Mac. The guest can still modify `.git`, including the index.
 
@@ -33,7 +35,7 @@ Read-only mounts prevent writes through the mount, not copying or disclosure. In
 
 By default, the guest can also receive your Mac's global Git name and email. `sbx` reads those fields without following includes; they identify the commit author but don't authenticate you. Set [`git.user`](../reference/configuration.md#git-identity) to supply a different name and email without reading your Mac's Git configuration.
 
-The guest doesn't inherit your entire Mac shell environment, but it can read, print, and save any [variables you pass](../reference/configuration.md#session-variables).
+The guest doesn't inherit your entire Mac shell environment, but it can read, print, and save any [variables you pass](../reference/configuration.md#process-variables).
 
 The following permissions are off by default:
 
@@ -51,7 +53,7 @@ Three separate decisions affect an outbound HTTPS request:
 2. **Connection.** The gateway filters IPv4 TCP and UDP by [exact destination address](../reference/configuration.md#outbound-network-rules). It [checks your Mac's interface addresses](../reference/configuration.md#built-in-exclusions) before forwarding TCP SYN packets and UDP datagrams, not when opening a socket. This doesn't guarantee your Mac is unreachable, and other reachable private networks are allowed by default.
 3. **Certificate verification.** [Host CA trust](../reference/configuration.md#host-ca-trust) adds eligible public roots to a separate guest image variant. It can't fix DNS failures or refused connections, and clients that use their own trust stores may need separate configuration.
 
-Session network policies don't restrict image builds, including automatic first-use builds. Only the [packaged agent download steps](../how-tos/build-an-image.md#how-builds-use-host-cas) receive eligible roots as a temporary build secret.
+All Containers in a persistent Workspace share `localhost` and one outbound policy. A service listening only on guest loopback can still be reachable from other Images in that VM. VM network policies don't restrict image builds, including automatic first-use builds. Only the [packaged agent download steps](../how-tos/build-an-image.md#how-builds-use-host-cas) receive eligible roots as a temporary build secret.
 
 [TCP port access](../reference/configuration.md#tcp-ports) is separate from outbound filtering and off by default. Grants apply to the entire running VM, not just one terminal or application:
 
@@ -60,6 +62,6 @@ Session network policies don't restrict image builds, including automatic first-
 
 ## Disposable guests and host defaults
 
-`-e` (or `--ephemeral`) starts a fresh VM and tries to discard it on exit, rather than reusing a persistent disk. It doesn't disable shared Mac files or configured settings. By contrast, `--no-config` skips additional and built-in host shares, Git defaults, host CA trust, and configured settings—**including outbound network rules**—while the gateway's [built-in exclusions](../reference/configuration.md#built-in-exclusions) still apply. Neither option makes `/workspace` read-only.
+`-e` (or `--ephemeral`) starts a fresh VM and tries to discard it on exit, rather than reusing a persistent disk. It doesn't disable shared Mac files or configured settings. By contrast, `--no-config` skips additional and built-in host shares, Git defaults, host CA trust, and configured settings—**including outbound network rules**—while the gateway's [built-in exclusions](../reference/configuration.md#built-in-exclusions) still apply. Neither option makes `/workspace` read-only. For persistent launches, `--no-config` selects a separate Snapshot on the same disk. Switching modes while the VM runs requires a confirmed restart, not a second VM.
 
 Before changing a running project, check [when each setting takes effect](../reference/setting-lifetimes.md).

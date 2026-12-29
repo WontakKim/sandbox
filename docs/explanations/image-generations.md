@@ -1,19 +1,20 @@
 # Why a rebuild leaves your disk unchanged
 
-An **image** supplies the base filesystem and default command for a new guest disk, while a **generation** identifies one particular verified build of that image. Once a persistent disk is created, it keeps its original generation and command even when `:latest` moves to a newer build. Pinning each disk this way prevents a rebuild from overwriting tools you installed or credentials you saved inside the guest.
+An **Image** supplies a base filesystem and default command. A **generation** identifies one verified build of that Image. Each [Workspace](session-lifecycle.md#disk-selection) has one persistent data disk with a slot for each Image name and configuration mode you use. Each slot pins a generation and keeps a writable **Snapshot**. Moving `:latest` doesn’t overwrite installed tools, guest files or credentials in that Snapshot.
 
 ## A rebuild in practice
 
-Suppose you exit a persistent Codex sandbox and rebuild the `codex` image. If the rebuild produces a different verified image identity, the next launch depends on whether you reopen the persistent disk or start a disposable VM:
+Suppose you exit a persistent Codex Process and rebuild `codex`. If the rebuild produces a different verified identity, the next launch depends on which slot you choose:
 
 | Launch | Build used |
 | --- | --- |
-| Reopen the persistent sandbox | The original generation and startup command recorded for that disk. |
-| Start a disposable sandbox with `-e` | The current verified build for the selected settings. |
+| Reopen the same slot | The original generation and startup command recorded for that Image and mode. |
+| Use an Image and mode for the first time on this disk | The current verified build for those settings, in a new slot. |
+| Start a disposable VM with `-e` | The current verified build for the selected settings, without using a persistent Snapshot. |
 
 A build's verified identity consists of the digests of its image index, manifest, and filesystem layers, together with its startup command. If a rebuilt ordinary image has the **same** verified identity, `sbx` reuses the current generation rather than publishing a new one.
 
-Keep in mind that a disposable VM still has read-write access to the same Mac project directory; use a separate copy of the project if you want to make independent edits. To adopt a newer build for a persistent sandbox, [test the new build and save guest files before replacing the disk](../how-tos/manage-disks.md#replace-a-disk-safely).
+A disposable VM still has read-write access to the same Mac project directory. Use a separate copy of the project for independent edits. To adopt a newer build in an existing slot, [test the new build and save guest files before replacing the disk](../how-tos/manage-disks.md#replace-a-disk-safely). **Replacing the disk discards every Snapshot, not just Codex’s.**
 
 ## How a new disk gets its image
 
@@ -21,13 +22,13 @@ Keep in mind that a disposable VM still has read-write access to the same Mac pr
 
 When [host trust](../reference/configuration.md#host-ca-trust) is enabled and eligible Mac root certificates are present, `sbx` selects or builds a separate CA variant on top of the selected image. That variant adds the certificates only to the selected build; it leaves the ordinary `:latest` tag unchanged and does not add those roots to parent images.
 
-While a new disk is being created, an image lock prevents another `sbx` build from changing the selection underneath it. Under that lock, the launcher verifies the chosen generation and saves its identity and startup command in the disk's record, then releases the lock before the interactive session begins.
+A new Workspace also pins a managed Ubuntu generation to boot the VM, even if your command runs in a custom Image. The VM attaches a separate data disk. To create a Snapshot, `sbx` verifies and transfers the selected local Linux ARM64 build into the VM. A later launch reuses the Snapshot rather than importing a replacement. Keep both the VM’s Ubuntu generation and the selected slot’s generation available locally. If the slot pins a host CA variant, also keep the exact ordinary generation it was built from.
 
 ## Why the inventories differ
 
 Because `sbx images` and `sbx ls` inspect different layers of state, their statuses do not always match:
 
-- **[`sbx images`](../how-tos/build-an-image.md#check-the-image-inventory) reports ordinary tags.** Seeing `built` means only that the `sbx/<name>:latest` tag exists. It does not prove ownership, list host CA variants, or guarantee that a retained disk's original generation is still present and launchable.
-- **[`sbx ls`](../how-tos/manage-disks.md#identify-the-disk) reports retained disks.** Seeing `update` means a different ordinary build or host CA variant is now recorded for that image. The existing disk can still launch as long as its own recorded generation and [access settings](../reference/setting-lifetimes.md#retained-disk) pass verification.
+- **[`sbx images`](../how-tos/build-an-image.md#check-the-image-inventory) reports ordinary tags.** Seeing `built` means only that the `sbx/<name>:latest` tag exists. It does not prove ownership, list host CA variants, or guarantee that a retained generation is still present and launchable.
+- **[`sbx ls`](../how-tos/manage-disks.md#identify-the-disk) reports slots on retained disks.** An `update` notice means a different ordinary build or host CA variant is now recorded for that Image. The notice alone doesn’t block launch or change the slot’s generation or [access settings](../reference/setting-lifetimes.md#retained-disk).
 
 If verification fails, `sbx` stops instead of silently substituting the latest image. Read the verification error to see which image or generation failed, since `sbx images` alone cannot tell you whether a retained generation is missing. Never delete generation tags or state records to clear a verification error.

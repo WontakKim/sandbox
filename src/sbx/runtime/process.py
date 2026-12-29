@@ -49,15 +49,20 @@ def prepare_guest_exec(
     container: Path, name: str, prefix: list[str], command: list[str], *,
     environment: dict[str, str] | None = None, git_user: dict[str, str] | None = None,
 ) -> tuple[list, dict[str, str] | None]:
-    args = [container, "exec", "-it"]
-    if not environment and not git_user:
-        return [*args, name, *prefix, *command], None
-    host = os.environ.copy()
+    command, carriers = prepare_command(command, environment=environment, git_user=git_user)
+    flags = [part for key in carriers for part in ("--env", key)]
+    args = [container, "exec", "-it", *flags, name, *prefix, *command]
+    return args, {**os.environ, **carriers} if carriers else None
+
+
+def prepare_command(
+    command: list[str], *, environment: dict[str, str] | None = None, git_user: dict[str, str] | None = None,
+) -> tuple[list[str], dict[str, str]]:
+    carriers = {}
 
     def forward(value: str) -> str:
         carrier = f"SBX_EXEC_{uuid4().hex}"
-        host[carrier] = value
-        args.extend(["--env", carrier])
+        carriers[carrier] = value
         return carrier
 
     bash = ["/bin/bash", "--noprofile", "--norc", "-p", "-c"]
@@ -69,7 +74,7 @@ def prepare_guest_exec(
         command = [*bash, EXEC_ENVIRONMENT, "environment", *pairs, "--", *command]
     if git_user and "GIT_CONFIG_SYSTEM" not in (environment or {}):
         command = [*bash, EXEC_GIT, "git", forward(build_git_config(git_user)), *command]
-    return [*args, name, *prefix, *command], host
+    return command, carriers
 
 
 def check_status(status: int) -> None:

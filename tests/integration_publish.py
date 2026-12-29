@@ -14,8 +14,8 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from sbx.runtime.container import Instance, cleanup_disposable
-from sbx.session import client
 from sbx.session.publish import forward_ports
+from integration_network import Terminal, WorkspaceTestCase
 
 
 # Send a greeting before reading and a binary reply only after client EOF.
@@ -32,7 +32,15 @@ print $client scalar reverse($request);
 '''
 
 
-class PublishIntegrationTests(unittest.TestCase):
+class PublishIntegrationTests(WorkspaceTestCase):
+    def test_guest_receipt(self):
+        script = '[[ -t 0 && -t 1 && $PWD == /workspace ]] && test "$(id -u)" -ne 0 && exit 37'
+        Terminal(self, "ubuntu", "--", "-c", script).finish(37, timeout=180)
+        self.verify(0)
+        self.assertFalse(list(self.state.glob("exit-*.json")))
+
+
+class ListenerIntegrationTests(unittest.TestCase):
     def connect(self, address):
         deadline = time.monotonic() + 8
         while True:
@@ -80,34 +88,6 @@ class PublishIntegrationTests(unittest.TestCase):
         subprocess.run([container, "start", vm.name], stdin=subprocess.DEVNULL, check=True)
         self.assertEqual(vm.inspect(container, for_launch=True), "running")
         return container, vm
-
-    def test_guest_receipt(self):
-        container, vm = self.start_vm()
-        nonce = uuid4().hex
-        command = ["/bin/sh", "-c", "exit 37"]
-        instance = {"id": vm.name, "generation": {"identity": {"command": command}}}
-        spawn = subprocess.Popen
-
-        # The test runner may have no terminal. Only drop the interactive exec flags.
-        def noninteractive(args, **options):
-            if args[1:3] == ["exec", "-it"]:
-                args = [*args[:2], *args[3:]]
-                options["stdin"] = subprocess.DEVNULL
-            return spawn(args, **options)
-
-        with patch("subprocess.Popen", noninteractive):
-            status = client.run_guest(container, instance, nonce, (None, os.get_blocking(0)))
-        self.assertEqual(status, 37)
-        client.verify_started(container, vm.name, [nonce])
-        client.remove_receipt(container, vm.name, nonce)
-        client.observe(container, vm.name, '[[ ! -e $1 && ! -L $1 ]]', "cleanup", f"/tmp/result-{nonce}")
-        with self.assertRaises(SystemExit):
-            client.verify_started(container, vm.name, [nonce])
-
-        # Recovery needs proof of delivery even if the observer never published an exit status.
-        pending = uuid4().hex
-        client.observe(container, vm.name, '/bin/mkdir -m 700 -- "$1"', "marker", f"/tmp/result-{pending}")
-        client.verify_started(container, vm.name, [pending])
 
     def test_guest_listener_restart_and_binary_half_close(self):
         container, vm = self.start_vm()

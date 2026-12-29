@@ -1,6 +1,6 @@
 # sbx
 
-Run Bash, Claude Code, or Codex inside a Linux ARM64 VM while you edit the same project on your Mac. You can open a second terminal in the same VM to run tests alongside a dev server. When the last session exits normally, the VM stops.
+Run Bash, Claude Code, or Codex inside a Linux ARM64 VM while you edit the same project on your Mac. By default, one Workspace shares one VM and one data disk across Images. Keep a dev server open in one terminal and run tests against it on guest `localhost` from another.
 
 **The guest can change your original files.** `sbx` mounts your project read-write at `/workspace`, including `.git` and `.env`. Even a disposable VM can edit or delete those files, and removing the VM doesn't undo those changes. The exception is `/workspace/.sbx`: `sbx` creates this directory on your Mac if missing and mounts it read-only in every mode.
 
@@ -14,15 +14,15 @@ Run Bash, Claude Code, or Codex inside a Linux ARM64 VM while you edit the same 
 - An Apple Silicon Mac running macOS 26 or later.
 - [Apple Container](https://github.com/apple/container/releases) **1.8.0** for image builds and the `sbx-runtime` disk helper.
 - For persistent VM starts and restarts, Container's configured `vminit` image must be cached locally for `linux/arm64`.
-- For new persistent disks, keep `~/.sbx/state` on the same APFS volume as Apple Container's image snapshots.
+- [Matching Mac helpers and Linux ARM64 tools](docs/how-tos/install.md#install-matching-helpers). Keep the Linux tools off your Mac’s `PATH`.
 - Internet access for initial image downloads.
 
 ## Installation
 
 | Goal | Installation |
 | --- | --- |
-| Follow this guide with an installed `sbx` command | Build your local `main` with Homebrew below. |
-| Run uncommitted changes | [Run from a checkout with `uv`](docs/how-tos/install.md#run-from-a-checkout). |
+| Run this branch or local edits | [Run from a checkout with `uv` and matching helpers](docs/how-tos/install.md#run-from-a-checkout). |
+| Follow this guide with an installed `sbx` command | Build with Homebrew below **only if your committed `main` includes the Workspace runtime**. |
 | Use the published version | [Install Homebrew stable](docs/how-tos/install.md#install-homebrew-stable) and follow the instructions for that version. |
 
 To build locally, use Homebrew 7 and have Xcode 26 or later selected. If you already have `sbx` installed, [check how to switch installations](docs/how-tos/install.md#before-you-switch) first. Homebrew installs Python 3.14, Go (for the build), and Container, but **doesn't pin Container to 1.8.0**.
@@ -82,7 +82,7 @@ Run each step separately. If a command fails, stop and resolve the error before 
 
 ## Quick start
 
-Choose an existing project without secrets, and replace `~/Projects/example` below with its path. Never share `~/.sbx`, anything inside it, or any parent directory containing it (including your home directory). Keep the `sbx` checkout, its `.venv`, and helper binaries outside the workspace; placing them inside would let the guest modify launcher or helper code that your Mac runs later.
+Choose an existing writable project without secrets or a running VM, and replace `~/Projects/example` below with its path. Never share `~/.sbx`, anything inside it, or any parent directory containing it (including your home directory). Keep the `sbx` checkout, its `.venv`, and helper binaries outside the workspace; placing them inside would let the guest modify launcher or helper code that your Mac runs later.
 
 Before launching, review [what the guest can access](docs/explanations/host-access.md). Even without a configuration file, the guest can read selected host files, **including the targets of symbolic links** in `~/.ssh/known_hosts` and [tool share paths](docs/reference/configuration.md#ssh-and-tool-sharing). The guest may also see your Git name and email and can trust eligible Mac root certificates for TLS connections.
 
@@ -90,7 +90,7 @@ Before launching, review [what the guest can access](docs/explanations/host-acce
 
 Only the selected workspace's top-level `.sbx` gets read-only protection. Nested copies and `.git` remain writable. Additional project [host paths](docs/reference/configuration.md#additional-host-paths) (`share`) and [ports](docs/reference/configuration.md#project-port-requests) beyond your Mac grants require approval in a Mac terminal each time the VM starts. Writable shares let the guest change your Mac files even with `-e`. Press Enter at `[y/N]` to cancel.
 
-1. **On the Mac**, [check the VM init image](docs/how-tos/install.md#check-the-vm-init-image), then open an Ubuntu shell. The first launch may start Container services, install a kernel, and build images; [session network rules](docs/reference/configuration.md#outbound-network-rules) don't restrict image builds.
+1. **On the Mac**, [check the VM init image](docs/how-tos/install.md#check-the-vm-init-image), then open an Ubuntu shell. The first launch may start Container services, install a kernel, and build images; [VM network rules](docs/reference/configuration.md#outbound-network-rules) don't restrict image builds.
 
    ```sh
    sbx ubuntu -w ~/Projects/example
@@ -105,7 +105,7 @@ Only the selected workspace's top-level `.sbx` gets read-only protection. Nested
 
    Expect `/workspace` from `pwd` and `sandbox` from `id -un`. Run `exit` to return to your Mac.
 
-3. **On the Mac**, run `sbx ls`. If this was the only session, expect `stopped` and `0` sessions for your project. Run the launch command again whenever you want to open a new shell on the same disk.
+3. **On the Mac**, run `sbx ls`. If this was the only Process, expect `STATE` `stopped` and `PROCESSES` `0` after cleanup. Run the launch command again to open a new shell with the same guest files.
 
 ## Usage
 
@@ -117,7 +117,7 @@ Only the selected workspace's top-level `.sbx` gets read-only protection. Nested
 sbx [OPTIONS] [IMAGE] [-- ARGS...]
 ```
 
-**Directories are no longer positional arguments.** Use `-w DIRECTORY` or `--workspace DIRECTORY` before or after the image name. For example, `sbx claude` runs Claude in the current directory even if a subdirectory named `claude` exists. Use `sbx -w claude` to open that subdirectory with your default image.
+**The positional argument is an Image, not a directory.** Use `-w DIRECTORY` or `--workspace DIRECTORY` before or after the image name. For example, `sbx claude` runs Claude in the current directory even if a subdirectory named `claude` exists. Use `sbx -w claude` to open that subdirectory with your default image.
 
 Both launch modes use `IMAGE` first, then [`default_image`](docs/reference/configuration.md#defaults-and-precedence) in the selected workspace, then your Mac default, then managed Ubuntu. `sbx` doesn't search parent directories or the Git root. If a packaged image isn't built yet, `sbx` can build it on first use. [Custom images](docs/how-tos/build-an-image.md) must be built explicitly. `sbx build IMAGE` ignores workspace settings.
 
@@ -125,21 +125,21 @@ Both launch modes use `IMAGE` first, then [`default_image`](docs/reference/confi
 
 | Command | Result |
 | --- | --- |
-| `sbx` or `sbx -w .` | Open a persistent session with your default image. |
-| `sbx claude` or `sbx codex` | Start the selected coding agent on its own project disk. |
+| `sbx` or `sbx -w .` | Start a foreground Process with your default Image. |
+| `sbx claude` or `sbx codex` | Start the selected agent in its Image’s Container on the same Workspace VM. |
 | `sbx -e ubuntu` | Start a separate VM with the configured shares and network rules. `sbx` tries to remove it on exit. |
-| `sbx --no-config` | Use a separate persistent Ubuntu disk, even with an empty config file. |
+| `sbx --no-config` | Use a separate writable Ubuntu Snapshot on the same disk. Switching modes on a running VM requires a confirmed restart that ends all Processes. |
 | `sbx --no-config -e` | Start a disposable Ubuntu VM without host defaults. |
 
 Note that coding-agent sign-in and authenticated API calls haven't been verified end to end.
 
-Use `sbx -w ls` for a directory named `ls` and `sbx ls` to list sandboxes. **`sbx -- ls` no longer selects that directory.** It shares the current directory read-write and passes `ls` to the default image command. With Ubuntu, Bash treats `ls` as a script name. For a directory name starting with a hyphen, use `=` as in `sbx --workspace=-e`.
+Use `sbx -w ls` for a directory named `ls` and `sbx ls` to list sandboxes. **`sbx -- ls` doesn’t select that directory.** It shares the current directory read-write and passes `ls` to the default image command. With Ubuntu, Bash treats `ls` as a script name. For a directory name starting with a hyphen, use `=` as in `sbx --workspace=-e`.
 
 ### Pass arguments to the guest
 
 **Don't pass secrets.** Arguments can appear in process listings, and the guest can read or save them. `sbx` still opens an interactive terminal (TTY); `--` doesn't enable a separate stdin or automation mode.
 
-Put all `sbx` options before the first standalone `--`. For this session only, `sbx` appends each following argument to the image's full `CMD`, including any arguments already in it. Quote spaces and shell metacharacters on your Mac. A trailing `--` alone adds nothing.
+Put all `sbx` options before the first standalone `--`. For this Process only, `sbx` appends each following argument to the image's full `CMD`, including any arguments already in it. Quote spaces and shell metacharacters on your Mac. A trailing `--` alone adds nothing.
 
 - `sbx --help` and `sbx claude --help` show `sbx` options and commands.
 - `sbx claude -- --help` passes `--help` to Claude.
@@ -147,32 +147,27 @@ Put all `sbx` options before the first standalone `--`. For this session only, `
 
 ### Keep a project sandbox
 
-By default, `sbx` keeps a persistent disk for each combination of project, image, and configuration mode (with or without `--no-config`). Run the same command without `-e` or `--ephemeral` in two terminals to share one VM, including its guest home directory, credentials, and running services. Each terminal starts a new process rather than resuming an existing conversation. [Try it with two shells](docs/tutorials/two-terminals.md).
+The resolved project directory selects a **Workspace**. Its persistent disk keeps a separate writable **Snapshot** for each Image name and configuration mode (configured or `--no-config`). Run the same command in two terminals without `-e` to share one **Container**, including its guest home and saved credentials. Each launch starts a new foreground **Process** rather than resuming an earlier command or conversation. [Try it with two shells](docs/tutorials/two-terminals.md).
 
-Depending on what happens when a session starts or exits, your terminal may show one of these progress labels:
+**Keep the owning Process open while you need its background jobs.** When the command exits, `sbx` cleans up its descendants even if another shell is open. Other Processes keep running. Normally the last Process in each Container stops that Container, and the last Container stops the VM. The disk and its Snapshots remain.
 
-- `Reused`: You joined an already running VM.
-- `Detached`: Your session exited, while another session is still using the VM.
-- `Stopped`: The VM **and its background jobs** stopped, for example after the last confirmed exit. Guest files remain on disk.
-- `Removed`: The disposable VM was removed, though Container services and caches can remain on the Mac.
+Your terminal may show `Reused` when joining a running VM, `Detached` when another Process remains, or `Stopped` after VM shutdown. `Detached` doesn’t mean you can reconnect. `Removed` on a disposable launch means the VM was removed; Container services and caches can remain on the Mac.
 
-Each boot creates a new VM on the same private guest disk. When the VM stops, `sbx` removes it. The next start can use different shares and network settings without losing guest files or installed tools.
+If the VM is running, [review mount, mode and network changes together](docs/reference/setting-lifetimes.md#review-changes-to-a-running-vm) in a Mac terminal. Cancel by default, or continue without adding access when offered. **Confirming a restart ends all Processes and their descendants, even if the new launch fails.** Save your work first. Replaced sources need approval, and a mount that would hide guest data can block launch.
 
-If the VM is running, [review mount and network changes together](docs/reference/setting-lifetimes.md#review-changes-to-a-running-vm) in a Mac terminal. Cancel by default, or continue without applying changes if the current host access is still valid and authorized. **Confirming a restart ends all sessions and background jobs.** Save your work first. A replacement source needs approval, and the new VM won’t start if a mount would hide guest data.
+Run `sbx ls` on the Mac to [inspect a disk](docs/how-tos/manage-disks.md). One ID can appear on multiple rows. `PROCESSES` counts only that Image and mode, but `sbx stop ID` targets the whole idle VM. **Save everyone’s work before using `sbx stop ID --force`.** A [confirmed forced stop](docs/how-tos/manage-disks.md#stop-an-active-vm) ends all active Processes and keeps the disk. **`sbx rm ID` permanently deletes the stopped disk and every Snapshot.** Both destructive commands require the full ID to confirm.
 
-Run `sbx ls` on the Mac to [inspect or manage a disk](docs/how-tos/manage-disks.md). Use `sbx stop ID` for an idle VM. To [end all active sessions and background jobs](docs/how-tos/manage-disks.md#stop-an-active-vm), save your work first, then use `sbx stop ID --force` and confirm the full ID in a terminal. Both commands keep the guest disk.
-
-If `SESSIONS` shows `?`, don't assume the VM is idle or try to force a stop. [Check whether recovery is safe](docs/how-tos/recover-a-session.md) first.
+If `PROCESSES` shows `?`, don’t assume the VM is idle or force a stop. [Check whether recovery is safe](docs/how-tos/recover-a-session.md) first.
 
 ### Reach a development server from your Mac
 
-`sbx` doesn't open any host ports by default. `--forward PORT` (`-f`) forwards a guest TCP port to the same port on `127.0.0.1` on your Mac. `--forward` replaces `--publish`, which `sbx` no longer accepts.
+`sbx` doesn't open any host ports by default. `--forward PORT` (`-f`) forwards a guest TCP port to the same port on `127.0.0.1` on your Mac.
 
-**Any local client on the Mac can connect, and any process in that VM can serve the port.** All sessions in the VM share the forwarding setting. Closing the terminal that requested it doesn't revoke access while the VM runs.
+**Any local client on the Mac can connect, and any process in that VM can serve the port.** All Containers in the VM share the forwarding setting. Closing the terminal that requested it doesn't revoke access while the VM runs.
 
 Seeing `Monitoring` next to a forwarded port only means `sbx` is watching for a service—not that forwarding is active. If the Mac port is already in use, `sbx` warns and retries without replacing the existing service. **Don't open `http://127.0.0.1:<PORT>` yet**, because your browser could send cookies to the wrong local service.
 
-1. **On the Mac**, note the terminal path printed by `tty`, then start a persistent session with forwarding. If the VM is running with different settings, [review the change](docs/reference/setting-lifetimes.md#review-a-network-change). Save your work before confirming a restart: it ends all sessions and background jobs.
+1. **On the Mac**, note the terminal path printed by `tty`, then open a persistent Ubuntu shell with forwarding. If the VM is running with different settings, [review the change](docs/reference/setting-lifetimes.md#review-a-network-change). Save your work before confirming a restart: it ends all Processes and their descendants.
 
    ```sh
    tty
@@ -188,7 +183,7 @@ Seeing `Monitoring` next to a forwarded port only means `sbx` is watching for a 
    lsof -nP -iTCP:3000 -sTCP:LISTEN
    ```
 
-   Find the `container exec -it` process whose `PPID` matches your `sbx` launcher's `PID`. Note the full `sbx-r-…` VM ID after any `--env NAME` pairs. `sbx ls` shows the disk ID, not this VM ID.
+   Find the `container exec -it` process whose `PPID` matches your `sbx` launcher's `PID`. Note the full `sbx-r-…` VM ID immediately before `/opt/sbx/sbx-guest attach`. `sbx ls` shows the disk ID, not this VM ID.
 
 4. **On the Mac**, replace `PID` with the PID that `lsof` shows for the `127.0.0.1:3000` listener:
 
@@ -211,13 +206,13 @@ Seeing `Monitoring` next to a forwarded port only means `sbx` is watching for a 
 
 These checks help catch port conflicts, but they don't authenticate the service: another process can imitate the response or take the port after you check. If forwarding stops or restarts, repeat steps 3 through 5 before opening or reloading the URL.
 
-Port forwarding requires `/usr/bin/perl` in the guest with the `Socket`, `IO::Handle`, and `IO::Select` modules. If port forwarding fails to start, launch can fail. If monitoring fails later, your shell continues without forwarding. Over a forwarded connection, blocked writes can time out, and a client that closes its sending side has up to 10 seconds to receive the remaining response.
+Port forwarding requires `/usr/bin/perl` with the `Socket`, `IO::Handle`, and `IO::Select` modules in the VM’s managed Ubuntu anchor, or in the selected Image for `-e`. If port forwarding fails to start, launch can fail. If monitoring fails later, your shell continues without forwarding. Over a forwarded connection, blocked writes can time out, and a client that closes its sending side has up to 10 seconds to receive the remaining response.
 
 ### Reach a Mac service from the guest
 
 **Only grant access to a service you trust every process in the VM to use.** `--reverse PORT` (`-r`) lets the guest connect through `host.sbx:PORT` to `127.0.0.1:PORT` on your Mac, even with outbound traffic denied. The grant applies to any service that takes over that port. Local services may trust loopback clients without authentication.
 
-All sessions in the VM share this grant. Closing the terminal that requested it doesn't revoke access while the VM runs.
+All Containers in the VM share this grant. Closing the terminal that requested it doesn't revoke access while the VM runs.
 
 For example, if your Mac serves a test HTTP endpoint on `127.0.0.1:8080`, start a VM on the Mac:
 
@@ -239,14 +234,14 @@ Use TCP ports `1024`–`65535`. You can combine and repeat the flags, for exampl
 
 A new terminal inherits running ports for directions it omits.
 
-If you request different ports or change outbound rules, [review the changes in a terminal](docs/reference/setting-lifetimes.md#review-a-network-change). **Restarting ends all sessions and background jobs.** Save your work first and repeat any port flags you still need, even if you’re restarting only to change a mount.
+If you request different ports or change outbound rules, [review the changes in a terminal](docs/reference/setting-lifetimes.md#review-a-network-change). **Restarting ends all Processes and their descendants.** Save your work first and repeat any port flags you still need, even if you’re restarting only to change a mount.
 
 ## Documentation
 
 | I want to… | Guides |
 | --- | --- |
 | Install or update `sbx` | [Install, update, or remove sbx](docs/how-tos/install.md) |
-| Work in multiple terminals | [Use one sandbox from two terminals](docs/tutorials/two-terminals.md) · [How sessions share a VM](docs/explanations/session-lifecycle.md) |
+| Work in multiple terminals | [Use one sandbox from two terminals](docs/tutorials/two-terminals.md) · [How Processes share a VM](docs/explanations/session-lifecycle.md) |
 | Manage a sandbox | [Inspect and manage disks](docs/how-tos/manage-disks.md) · [Recover after losing a terminal](docs/how-tos/recover-a-session.md) |
 | Configure access | [Local configuration](docs/reference/configuration.md) · [What the guest can access](docs/explanations/host-access.md) · [When settings take effect](docs/reference/setting-lifetimes.md) |
 | Customize an image | [Inspect and build images](docs/how-tos/build-an-image.md) · [Why a rebuild leaves your disk unchanged](docs/explanations/image-generations.md) |

@@ -32,5 +32,16 @@ jobs:
           go test -mod=readonly ./...
           go vet -mod=readonly ./...
 
+      - name: Check the workspace guest
+        working-directory: src/guest
+        run: |
+          go test -mod=readonly ./...
+          go vet -mod=readonly ./...
+          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go vet -mod=readonly ./...
+          bash build.sh "$RUNNER_TEMP/guest"
+          for helper in sbx-guest containerd containerd-shim-runc-v2 runc; do
+            test -x "$RUNNER_TEMP/guest/$helper"
+          done
+
       - name: Test the builder
         run: swift test --package-path src/builder --force-resolved-versions -c release

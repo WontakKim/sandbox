@@ -15,7 +15,7 @@ from rich.console import Console
 from rich.text import Text
 
 import sbx
-from session_runtime import Container
+from session_runtime import interrupt_second_status, isolated_foreground, Container
 from test_launch import LaunchCase, redirect_descriptor
 
 
@@ -28,6 +28,8 @@ class LifecycleTests(unittest.TestCase):
         self.enterContext(patch("shutil.which", side_effect=lambda name: f"/fake/{name}"))
         self.enterContext(patch("signal.signal"))
         self.container = Container()
+        self.enterContext(self.container.tools())
+        self.enterContext(patch("sbx.runtime.ownership.foreground", isolated_foreground))
         self.container.status = 37
         self.enterContext(patch("subprocess.run", side_effect=self.container))
         self.enterContext(patch("subprocess.Popen", self.container.client))
@@ -63,8 +65,8 @@ class LifecycleTests(unittest.TestCase):
         at_guest = []
 
         def observe(args):
-            if args[0] in ("create", "start"):
-                clock.return_value += 0.4 if args[0] == "create" else 0.7
+            if args[0] in ("workspace-create", "start"):
+                clock.return_value += 0.4 if args[0] == "workspace-create" else 0.7
             if args[:2] == ["exec", "-it"]:
                 at_guest.append(self.errors.getvalue())
 
@@ -95,7 +97,7 @@ class LifecycleTests(unittest.TestCase):
             return write(value)
 
         def wait_for_update(args):
-            if args[0] == "create":
+            if args[0] == "workspace-create":
                 clock.return_value += 1
                 self.assertTrue(refreshed.wait(3), "no elapsed update during creation")
                 self.assertNotIn("Created", self.errors.getvalue())
@@ -268,21 +270,22 @@ class LifecycleTests(unittest.TestCase):
         receipt, = joined
         self.assertRegex(receipt, r"(?s)\[\+\] Running 1/1.*✔ Sandbox +ubuntu +Reused")
         self.assertNotRegex(receipt, "Creat|Start|Stopp")
-        self.assertRegex(receipt, r"Detached.*1 session remaining")
+        self.assertRegex(receipt, r"Detached.*1 Process remaining")
         self.assertEqual(self.errors.getvalue().count("Stopped"), 1)
         self.assertEqual(len(self.container.guest_commands), 2)
 
     def test_uncertain_guest_neither_stops_nor_detaches(self):
         self.container.receipt = b"bad receipt"
         with tempfile.TemporaryFile() as error, redirect_descriptor(2, error.fileno()):
-            with self.assertRaisesRegex(SystemExit, "uncertain"):
+            with self.assertRaises(KeyboardInterrupt), patch.object(self.container, "before", interrupt_second_status()):
                 self.launch()
         self.assertNotRegex(self.errors.getvalue(), "Stopping|Stopped|Detached")
+        self.container.receipt = None
         name, = (disk.stem for disk in self.home.glob(".sbx/state/*.ext4"))
         state = self.home / ".sbx/state"
         key = json.loads((state / f"{name}.json").read_text())["key"]
-        nonce, = json.loads((state / f"{key}.json").read_text())["sessions"]
-        self.assertTrue((state / f"{nonce}.lease").is_file())
+        nonce, = json.loads((state / f"{key}.json").read_text())["processes"]
+        self.assertTrue((state / f"owner-{nonce}.lease").is_file())
 
     def manage(self, *args, answer=""):
         self.errors.seek(0)
@@ -293,9 +296,13 @@ class LifecycleTests(unittest.TestCase):
             return sbx.main()
 
     def test_management_recovery_stops_once(self):
-        self.container.transport = 1
-        with tempfile.TemporaryFile() as error, redirect_descriptor(2, error.fileno()), self.assertRaises(SystemExit):
+        self.container.receipt = b"bad status"
+        with (
+            tempfile.TemporaryFile() as error, redirect_descriptor(2, error.fileno()), self.assertRaises(KeyboardInterrupt),
+            patch.object(self.container, "before", interrupt_second_status()),
+        ):
             self.launch()
+        self.container.receipt = None
         name, = (disk.stem for disk in self.home.glob(".sbx/state/*.ext4"))
         self.assertEqual(self.manage("stop", "--recover", name, answer=name), 0)
         self.assertRegex(self.errors.getvalue(), r"(?s)\[\+\] Stopping 1/1.*✔ Sandbox +ubuntu +Stopped")
@@ -312,9 +319,10 @@ class LifecycleTests(unittest.TestCase):
         self.assertRegex(self.errors.getvalue(), r"(?s)\[\+\] Removing 1/1.*✔ Sandbox +ubuntu +Removed")
 
     def test_management_stop_failure_is_not_reported_as_stopped(self):
-        self.container.transport = 1
-        with self.assertRaises(SystemExit):
+        self.container.receipt = b"bad status"
+        with self.assertRaises(KeyboardInterrupt), patch.object(self.container, "before", interrupt_second_status()):
             self.launch()
+        self.container.receipt = None
         name, = (disk.stem for disk in self.home.glob(".sbx/state/*.ext4"))
         self.container.failed_stop_state = "stopped"
         with self.assertRaises(SystemExit) as failure:
@@ -326,20 +334,20 @@ class LifecycleTests(unittest.TestCase):
     def test_failed_inspection_does_not_confirm_create_or_start(self):
         def unavailable(args):
             nonlocal pending
-            if args[0] in ("create", "start"):
+            if args[0] in ("workspace-create", "start"):
                 pending = args[0]
             if args[0] == "inspect" and pending == phase:
                 raise OSError("inspection unavailable")
 
         self.container.before = unavailable
-        for phase, result, count in (("create", "Created", "0/1"), ("start", "Started", "1/2")):
+        for phase, result, count in (("workspace-create", "Created", "0/1"), ("start", "Started", "1/2")):
             pending = None
             self.workspace = self.home / phase
             self.workspace.mkdir()
             self.errors.seek(0)
             self.errors.truncate()
             with self.subTest(phase=phase):
-                with self.assertRaisesRegex(SystemExit, "cannot verify container"):
+                with self.assertRaisesRegex(SystemExit, "cannot verify the workspace VM"):
                     self.launch()
                 text = self.errors.getvalue()
                 self.assertIn(f"[+] Running {count}", text)

@@ -144,6 +144,31 @@ def archive(entries, *, mode="w"):
     return data.getvalue()
 
 
+def interrupt_second_status():
+    observed = False
+
+    def interrupt(event):
+        nonlocal observed
+        if event[0] == "status":
+            if observed:
+                raise KeyboardInterrupt
+            observed = True
+
+    return interrupt
+
+
+def isolated_foreground(state, scope, process, *, terminal, entrypoint, executables):
+    # Exercise CLI recovery with the actual lease but no competing Reaper.
+    # Executable startup tests use the installed entry point and both real helpers.
+    from sbx.runtime.ownership import _lease
+    return _lease(state, scope, process, terminal)
+
+
+def install_guest_tools(directory):
+    for tool in ("sbx-guest", "containerd", "containerd-shim-runc-v2", "runc"):
+        (directory / tool).write_bytes(b"synthetic")
+
+
 class Container:
     def __init__(self):
         self.root = Path.home()
@@ -163,7 +188,8 @@ class Container:
         self.writable_files = set()
         self.mount_modes = {}
         self.manifest = None
-        self.exported_disk = ...
+        self.guest_error = None
+        self.mutate = lambda action, reply: reply
 
     def set_image_layers(self, *layers):
         blobs = []
@@ -177,7 +203,139 @@ class Container:
         self.manifest = add_blob(json.dumps({"layers": descriptors}).encode())
         self.saved_image = archive(blobs)
 
+    def tools(self):
+        from unittest.mock import patch
+        directory = self.root / "bin"
+        directory.mkdir(exist_ok=True)
+        install_guest_tools(directory)
+        (directory / "sbx-runtime").touch()
+        return patch("sbx.runtime.workspace.runtime_executable", return_value=directory / "sbx-runtime")
+
+    def transfer(self, args, options):
+        path = next((self.root / Path(arg).name for arg in args if arg.startswith("/opt/sbx/")), None)
+        data = b""
+        if path and path.suffix == ".json":
+            path.write_bytes(options["input"])
+        if path and path.suffix == ".reply":
+            if "rm -f" in args[-3]:
+                path.unlink()
+            elif path.exists():
+                data = path.read_bytes()
+                if data == b"hang":
+                    assert 0 < options["timeout"] <= 160
+                    raise subprocess.TimeoutExpired(args, options["timeout"])
+            else:
+                return subprocess.CompletedProcess(args, 1, b"", b"")
+        return subprocess.CompletedProcess(args, 0, data, b"")
+
+    def guest(self, request):
+        op = request["operation"]
+        packet = self.root / (op + ".json")
+        fields = json.loads(packet.read_text())
+        packet.unlink()
+        action = fields.pop("action")
+        name = request["run"]["id"]
+        assert fields.pop("generation") == name[6:]
+        event = [action, {key: value for key, value in fields.items() if key not in ("args", "env")}]
+        if action == "bootstrap":
+            event[1]["run"] = name
+        with (self.root / "calls").open("a") as log:
+            print(json.dumps(event), file=log)
+        self.before(event)
+        database = self.root / ("guest-" + request["sandbox"])
+        db = json.loads(database.read_text()) if database.exists() else {"slots": {}, "tasks": {}, "processes": {}}
+        tasks, slots, processes = db["tasks"], db["slots"], db["processes"]
+        task = fields.get("container")
+        process = fields.get("process")
+        if self.guest_error == action:
+            result = {"state": "error", "error": "workspace mount or target does not match the reviewed grants"}
+        elif action == "bootstrap":
+            assert (self.root / ("network-" + name)).exists()
+            result = {"state": "ready"}
+        elif action == "inventory":
+            result = {"state": "ready", "slots": list(slots.values()), "containers": list(tasks.values())}
+        elif action == "ensure":
+            slot = fields["slot"]
+            assert fields["create"] == (slot not in slots)
+            identity = fields["identity"]
+            parent, *layers = identity["layers"]
+            for layer in layers:
+                parent = "sha256:" + sha256(f"{parent} {layer}".encode()).hexdigest()
+            if fields["create"]:
+                slots[slot] = {"slot": slot, "identity": identity, "parent": parent}
+            assert slots[slot]["identity"] == identity
+            result = {"container": task, "slot": slot, "parent": parent, "pid": 100 + int(task[:6], 16), "start": "42"}
+            tasks[task] = {**result, "processes": []}
+            result["state"] = "running"
+        elif action == "prepare":
+            processes[process] = {"state": "prepared"}
+            tasks[task]["processes"].append(process)
+            self.command = fields["args"], fields["env"]
+            result = {"state": "prepared"}
+        elif action == "release":
+            self.released = process
+            processes[process] = {"state": "running"}
+            result = {"state": "running", "pid": 456, "start": "67"}
+        elif action in ("status", "clean"):
+            receipt = self.root / process
+            if receipt.exists():
+                processes[process] = {"state": "exited", "exit": int(receipt.read_text())}
+            result = processes.get(process, {}) if action == "clean" else processes[process]
+            if action == "clean":
+                result = {"state": "clean", "exit": result.get("exit", 125)}
+                processes[process] = result
+                if process in tasks[task]["processes"]:
+                    tasks[task]["processes"].remove(process)
+                receipt.unlink(missing_ok=True)
+        elif action == "retire":
+            assert not tasks.pop(task)["processes"]
+            result = {"state": "retired"}
+        else:
+            assert action == "shutdown" and not tasks
+            result = {"state": "stopped"}
+        database.write_text(json.dumps(db))
+        response = self.root / (op + ".reply")
+        if action == "status" and self.receipt is not None:
+            response.write_bytes(self.receipt)
+        else:
+            response.write_text(json.dumps(self.mutate(action, result)))
+
+    def attach(self, command):
+        _, *args = map(str, command)
+        name, process = args[6], args[-1]
+        with (self.root / "calls").open("a") as log:
+            print(json.dumps(args), file=log)
+        self.before(["attach", process])
+        cmd, carriers = self.command
+        done = False
+
+        def poll():
+            nonlocal done
+            if not done:
+                if getattr(self, "released", None) != process:
+                    return 1
+                done = True
+                self.before(args)
+                self.guest_commands.append((name, cmd))
+                status = self.status
+                if self.on_guest:
+                    vm = json.loads((self.root / ("vm-" + name)).read_text())
+                    db = json.loads((self.root / ("guest-" + vm["sandbox"])).read_text())
+                    task, = (row for row in db["tasks"].values() if process in row["processes"])
+                    digest = db["slots"][task["slot"]]["identity"]["index"]
+                    row = next(row for tag in self.root.glob("tag-*") if
+                               (row := json.loads(tag.read_text()))["configuration"]["descriptor"]["digest"] == digest)
+                    entries = row["variants"][0]["config"]["config"]["Env"]
+                    status = self.on_guest(cmd, dict(entry.split("=", 1) for entry in entries) | carriers)
+                self.after_guest()
+                (self.root / process).write_text(str(status))
+            return self.transport
+
+        return SimpleNamespace(wait=lambda timeout=None: poll(), poll=poll, kill=lambda: None)
+
     def client(self, command, **options):
+        if command[1:4] == ["exec", "-it", "--user"]:
+            return self.attach(command)
         if command[0] == sys.executable:
             executable = self.root / "container"
             executable.write_text(f"#!{sys.executable} -I\nWATCH = {WATCH!r}\nRELAY = {RELAY!r}\n" + PORT_CLIENT)
@@ -212,43 +370,36 @@ class Container:
             return subprocess.CompletedProcess(command, 1, b"", b"private-marker")
 
         path = self.root / ".sbx/state" / (request["sandbox"] + ".ext4")
-        if operation == "provision":
+        if operation == "workspace-provision":
             with path.open("xb") as root:
                 path.chmod(0o600)
                 root.write(b"private root")
         info = path.stat()
         identity = {"device": info.st_dev, "inode": info.st_ino}
-        if operation == "provision":
+        if operation == "workspace-provision":
             return reply(identity)
         if request["disk"] != identity:
             return failure()
         rows = [json.loads(vm.read_text()) for vm in self.root.glob("vm-*")]
         owners = [row for row in rows if row.get("disk") == identity]
-        if operation == "detached":
+        if operation == "workspace-detached":
             return failure() if owners else reply({"state": "absent"})
-        if operation == "export":
-            if owners or self.exported_disk is None:
-                return failure()
-            data = self.exported_disk
-            if data is ...:
-                paths = json.loads((self.root / ("targets-" + request["sandbox"])).read_text())
-                data = archive((target, tarfile.REGTYPE, b"") if kind == "file" else (target, tarfile.DIRTYPE, "")
-                               for target, kind in paths.items())
-            options["stdout"].write(data)
-            return reply(None)
+        if operation == "workspace-invoke":
+            self.guest(request)
+            return reply({"state": "completed"})
         run = request["run"]
         name = run["id"]
         labels = {"sbx.instance": run["token"], "sbx.project": run["project"]}
         matches = [row for row in rows if row["id"] == name
                    or row["configuration"]["labels"].get("sbx.project") == run["project"]]
-        if operation == "verify":
+        if operation == "workspace-verify":
             if not owners and not matches:
                 return reply({"state": "absent"})
             if (len(owners) != 1 or owners != matches or owners[0]["id"] != name
                     or owners[0]["configuration"]["labels"] != labels):
                 return failure()
             return reply({"state": owners[0]["status"]["state"]})
-        assert operation == "create"
+        assert operation == "workspace-create"
         if owners or matches:
             return failure()
         stage = request["generation"]["stage"]
@@ -264,14 +415,19 @@ class Container:
             "id": name, "labels": labels, "useInit": True,
             "initProcess": {"executable": "/usr/bin/sleep", "arguments": ["infinity"], "terminal": False,
                             "workingDirectory": "/workspace", "user": {"raw": {"userString": "sandbox"}},
-                            "environment": image_row["variants"][0]["config"]["config"]["Env"]},
-            "platform": {"os": "linux", "architecture": "arm64"}, "readOnly": False,
+                            "environment": ["HOME=/home/sandbox",
+                                            "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"]},
+            "platform": {"os": "linux", "architecture": "arm64", "variant": "v8"}, "readOnly": False,
             "ssh": request["ssh"], "publishedSockets": [], "publishedPorts": [],
             "networks": [], "capAdd": ["CAP_NET_ADMIN"], "capDrop": [],
             "dns": {"nameservers": ["192.168.127.1"], "options": [], "searchDomains": []},
             "image": {"reference": source["name"], "descriptor": source["descriptor"]},
             "mounts": [*files, workspace, *directories], "readonlyPaths": ["/workspace/.sbx"],
         }
+        config["mounts"].append({
+            "type": {"block": {"format": "ext4", "cache": {"on": {}}, "sync": {"fsync": {}}}},
+            "source": str(path.resolve()), "destination": "/run/sbx-data", "options": [],
+        })
         with (self.root / ("vm-" + name)).open("x") as file:
             json.dump({"id": name, "configuration": config, "disk": identity, "sandbox": request["sandbox"],
                        "status": {"state": "stopped", "networks": []}}, file)
@@ -279,6 +435,8 @@ class Container:
 
     def __call__(self, command, **options):
         executable, *args = map(str, command)
+        if args[:3] == ["exec", "-i", "--user"]:
+            return self.transfer(args, options)
         if executable == "/fake/sbx-runtime":
             return self.runtime(command, options)
         if executable == "git":
@@ -325,6 +483,7 @@ class Container:
             else:
                 assert variant["digest"] == self.manifest
             Path(option("--output")).write_bytes(self.saved_image)
+            Path(option("--output")).chmod(0o600)
             return result(None)
         if args[0] == "build":
             stage = option("--tag")
@@ -426,16 +585,6 @@ class Container:
             path = self.root / ("vm-" + name)
             row = json.loads(path.read_text())
             assert row["status"]["state"] == ("running" if action == "stop" else "stopped")
-            if action == "start" and "sandbox" in row:
-                targets = self.root / ("targets-" + row["sandbox"])
-                paths = json.loads(targets.read_text()) if targets.exists() else {}
-                for mount in row["configuration"]["mounts"]:
-                    target = Path(mount["destination"][1:])
-                    for parent in target.parents:
-                        if parent.parts:
-                            paths[str(parent)] = "directory"
-                    paths[str(target)] = "file" if Path(mount["source"]).is_file() else "directory"
-                targets.write_text(json.dumps(paths))
             if action == "stop" and self.failed_stop_state is not None:
                 row["status"]["state"] = self.failed_stop_state
                 path.write_text(json.dumps(row))
@@ -460,11 +609,6 @@ class Container:
             assert row["status"]["state"] == "running"
             assert target[:3] == ["/usr/bin/setpriv", "--no-new-privs", "--"]
             guest_command = target[3:]
-            is_persistent = name.startswith("sbx-r-")
-            if is_persistent:
-                nonce, *guest_command = target[target.index("-c") + 3:]
-                assert nonce.isalnum()
-                self.guest_commands.append((name, guest_command))
             status = self.status
             if self.on_guest:
                 entries = row["configuration"]["initProcess"]["environment"]
@@ -476,14 +620,9 @@ class Container:
                 status = self.on_guest(guest_command, environment)
             else:
                 assert not flags
-                if not is_persistent:
-                    stage = row["configuration"]["image"]["reference"].removeprefix("docker.io/")
-                    assert guest_command == json.loads(tag(stage).read_text())["variants"][0]["config"]["config"]["Cmd"]
-            if not is_persistent:
-                return subprocess.CompletedProcess(command, status)
-            (self.root / nonce).write_text(f"{nonce} {status}\n")
-            self.after_guest()
-            return subprocess.CompletedProcess(command, self.transport)
+                stage = row["configuration"]["image"]["reference"].removeprefix("docker.io/")
+                assert guest_command == json.loads(tag(stage).read_text())["variants"][0]["config"]["config"]["Cmd"]
+            return subprocess.CompletedProcess(command, status)
         if args[0] == "exec" and args[-1] == "/proc/self/mountinfo":
             row = json.loads((self.root / ("vm-" + args[1])).read_text())
             assert row["status"]["state"] == "running"
@@ -492,7 +631,7 @@ class Container:
             data = self.mountinfo
             for mount in row["configuration"]["mounts"]:
                 target = mount["destination"]
-                if target != "/workspace" and target not in self.mount_modes:
+                if target not in ("/workspace", "/run/sbx-data") and target not in self.mount_modes:
                     access = "ro" if mount["options"] else "rw"
                     data += f"54 47 0:29 /share {target} {access} - virtiofs virtiofs rw\n".encode()
             return subprocess.CompletedProcess(command, 0, data, b"")
@@ -502,23 +641,6 @@ class Container:
             source, = [Path(m["source"]) for m in row["configuration"]["mounts"] if m["destination"] == args[-1]]
             mode = self.mount_modes.get(args[-1], b"8180" if source.is_file() else b"41ed")
             return subprocess.CompletedProcess(command, 0, mode, b"")
-        if args[0] == "exec" and args[-2] == "receipt":
-            nonce = Path(args[-1]).parent.name.removeprefix("result-")
-            data = (self.root / nonce).read_bytes() if self.receipt is None else self.receipt
-            if data == b"hang":
-                assert options.get("timeout"), "unbounded read of a guest-supplied file"
-                raise subprocess.TimeoutExpired(command, options["timeout"])
-            return subprocess.CompletedProcess(command, 0, data, b"")
-        if args[0] == "exec" and args[-2] == "cleanup":
-            nonce = Path(args[-1]).name.removeprefix("result-")
-            assert nonce.isalnum()
-            (self.root / nonce).unlink()
-            return subprocess.CompletedProcess(command, 0, b"", b"")
-        if args[0] == "exec" and args[-2] == "start":
-            starts = [p.name for p in self.root.iterdir() if len(p.name) == 32 and p.name.startswith(args[-1])]
-            assert not any(nonce in " ".join(args) for nonce in starts)
-            paths = b"".join(f"/tmp/result-{nonce}".encode() for nonce in starts)
-            return subprocess.CompletedProcess(command, 0, paths, b"")
         raise AssertionError(args)
 
 
@@ -531,6 +653,8 @@ def run_cli():
     runtime = Container()
     runtime.status = int(os.environ.get("STATUS", 0))
     runtime.transport = int(os.environ.get("TRANSPORT", 0))
+    if "NO_STATUS" in os.environ:
+        runtime.receipt = b"unknown"
 
     def before(args):
         if args[0] in os.environ.get("WAIT", "").split() and (args[0] != "exec" or args[1] == "-it"):
@@ -563,6 +687,7 @@ def run_cli():
     runtime.after_guest = lambda: before(["guest"])
     missing_tool = os.environ.get("MISSING_TOOL")
     with (
+        runtime.tools(), patch("sbx.runtime.ownership.foreground", isolated_foreground),
         patch("fcntl.flock", observe_contention) if project_lock else nullcontext(),
         patch("shutil.which", side_effect=lambda name: None if name == missing_tool else f"/fake/{name}"),
         patch("subprocess.run", side_effect=runtime), patch("subprocess.Popen", runtime.client),

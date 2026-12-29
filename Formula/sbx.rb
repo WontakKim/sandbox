@@ -46,11 +46,28 @@ class Sbx < Formula
     sha256 "33bd4ef74232fb73fe9279a257718407f169c09b78a87ad3d296f548e27de0bb"
   end
 
+  guest_resources = proc do
+    resource "containerd-static" do
+      url "https://github.com/containerd/containerd/releases/download/v2.2.10/containerd-static-2.2.10-linux-arm64.tar.gz",
+          using: :nounzip
+      sha256 "6070f675c85cc24434d8e27979e6dba28650a5ebe3173573cf45256477496986"
+    end
+
+    resource "runc" do
+      url "https://github.com/opencontainers/runc/releases/download/v1.6.1/runc.arm64", using: :nounzip
+      sha256 "ee5749fa3e7478e8579c4c74db8d83f1a3636ce89f9527a83b573b468ab6eca5"
+    end
+  end
+  head(&guest_resources)
+  stable(&guest_resources) if stable.version && stable.version >= Version.new("0.7.0")
+
   def install
     ENV["PIP_NO_INDEX"] = "1"
     venv = virtualenv_create(libexec, "python3.14", system_site_packages: false)
     # Homebrew infers the wheel filename only for universal wheels, not PyYAML's arm64 wheel.
     resources.each do |wheel|
+      next if %w[containerd-static runc].include?(wheel.name)
+
       wheel.stage { venv.pip_install Pathname.pwd/wheel.downloader.basename }
     end
     libexec.install "src/sbx"
@@ -69,6 +86,11 @@ class Sbx < Formula
       ENV["GOOS"] = "linux"
       ENV["GOARCH"] = "arm64"
       system go, "build", *std_go_args(output: libexec/"sbx-network-guest"), "./guest"
+    end
+
+    if build.head? || version >= Version.new("0.7.0")
+      system "bash", "src/guest/build.sh", libexec,
+             resource("containerd-static").cached_download, resource("runc").cached_download
     end
 
     cd "src/builder" do
@@ -108,5 +130,13 @@ class Sbx < Formula
     guest = (bin/"sbx-network").realpath.dirname/"sbx-network-guest"
     assert_predicate guest, :executable?
     refute_path_exists bin/"sbx-network-guest"
+    if (libexec/"sbx/runtime/workspace.py").file?
+      %w[sbx-guest containerd containerd-shim-runc-v2 runc].each do |name|
+        helper = (bin/"sbx-runtime").realpath.dirname/name
+        assert_predicate helper, :executable?
+        assert_equal "\x7FELF", helper.binread(4)
+        refute_path_exists bin/name
+      end
+    end
   end
 end

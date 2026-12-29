@@ -26,7 +26,7 @@ def _overlap(path: Path, route: list, peer: Path, saved: list, *, allow_equal_di
     root = route[0]
     other = _identity(peer)
     if saved and saved[0] != other:
-        raise SystemExit("sbx: cannot verify share overlap after a mounted host path changed; close affected sessions")
+        raise SystemExit("sbx: cannot verify share overlap after a mounted host path changed; close affected Processes")
     if root == other:
         return not (allow_equal_directory and stat.S_ISDIR(path.stat().st_mode))
     return (root in saved or other in route or any(root == _identity(parent) for parent in peer.parents)
@@ -68,7 +68,7 @@ def admit_mounts(
                             continue
                         if _overlap(path, route, Path(mount["source"]), saved, allow_equal_directory=additional and other):
                             raise SystemExit("sbx: share overlaps a writable host path on another sandbox; "
-                                             "close conflicting sessions and retry")
+                                             "close conflicting Processes and retry")
         except (AttributeError, KeyError, TypeError, ValueError, OSError):
             raise SystemExit("sbx: cannot verify active sandbox share paths; check running sandboxes") from None
         if action == "start":

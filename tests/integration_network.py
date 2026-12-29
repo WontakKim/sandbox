@@ -1,7 +1,8 @@
 """Opt-in network, consent and mount checks with the checkout's sbx and Apple Container."""
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import errno
+from hashlib import sha256
 import http.server
 import json
 import os
@@ -26,6 +27,7 @@ from unittest.mock import patch
 
 import sbx
 from sbx.image.generations import current_image
+from sbx.runtime import ownership
 from sbx.runtime.container import BindMount, Instance, cleanup_disposable
 from sbx.session import persistent
 from sbx.session.shares import capture_shares
@@ -98,8 +100,8 @@ class Terminal:
         data = (line + "\n").encode()
         self.test.assertEqual(os.write(self.master, data), len(data))
 
-    def finish(self, expected=None):
-        deadline = time.monotonic() + 45
+    def finish(self, expected=None, *, timeout=45):
+        deadline = time.monotonic() + timeout
         while self.read(deadline):
             pass
         code = self.process.wait(timeout=5)
@@ -199,7 +201,7 @@ def free_port():
         return probe.getsockname()[1]
 
 
-class NetworkIntegrationTests(unittest.TestCase):
+class WorkspaceTestCase(unittest.TestCase):
     def setUp(self):
         self.assertEqual(os.getuid(), os.geteuid())
         self.assertNotEqual(os.getuid(), 0, "run as a regular user")
@@ -232,38 +234,47 @@ class NetworkIntegrationTests(unittest.TestCase):
             write_state(state, "image-ubuntu", record)
             self.generation = current_image(self.container, state, "ubuntu")
             self.assertIsNotNone(self.generation)
+        self.before = {row["id"] for row in self.inventory()}
         (tools / "sbx-runtime").symlink_to(Path(runtime).resolve(strict=True))
         self.prepare_tools(tools, Path(helper).resolve(strict=True))
         self.config = self.home / ".sbx/config.yaml"
         self.config.touch(mode=0o600)
         self.config.write_text(DEFAULTS)
         self.state = self.home / ".sbx/state"
-        self.before = {row["id"] for row in self.inventory()}
-        self.first, self.second = self.endpoint(), self.endpoint()
-        self.token = secrets.token_hex(16)
         self.disk = None
         self.disposable = None
         self.expected_shares = {}
         self.addCleanup(self.remove_disk)
 
     def prepare_tools(self, tools, helper):
+        runtime = (tools / "sbx-runtime").resolve(strict=True)
+        directory = runtime.parent.stat()
+        self.assertEqual(directory.st_uid, os.geteuid())
+        self.assertEqual(stat.S_IMODE(directory.st_mode), 0o700, "use a private directory for the runtime helpers")
+        guests = ("sbx-guest", "containerd", "containerd-shim-runc-v2", "runc")
+        for name in guests:
+            info = runtime.with_name(name).lstat()
+            self.assertTrue(stat.S_ISREG(info.st_mode) and info.st_size and not info.st_mode & 0o7022, name)
+            self.assertEqual(info.st_uid, os.geteuid(), name)
+        # Workspace.install reads these files next to the resolved runtime, here the private guard.
+        for name in guests:
+            shutil.copyfile(runtime.with_name(name), tools / name)
+            (tools / name).chmod(0o600)
         guest = helper.with_name("sbx-network-guest")
         self.assertTrue(guest.is_file() and os.access(guest, os.X_OK), "build sbx-network-guest beside sbx-network")
         (tools / "sbx-network").symlink_to(helper)
         # A disappearing prerequisite must not turn a launch or cleanup into system setup.
-        guard = tools / "container"
-        guard.write_text(f'''#!/bin/sh
-case "$1:$2" in
-    system:status|image:inspect|image:list) ;;
-    image:save)
-        [ "$#" = 7 ] && [ "$3:$4:$5" = --platform:linux/arm64:--output ] &&
-        [ "$6" = "$TMPDIR/archive.tar" ] && [ "$7" = {shlex.quote(self.generation['stage'])} ] || exit 1 ;;
-    list:*|inspect:*|create:*|start:*|exec:*|stop:*|delete:*) ;;
-    *) exit 1 ;;
-esac
-exec {shlex.quote(str(self.container))} "$@"
-''')
-        guard.chmod(0o700)
+        identity = self.workspace.lstat()
+        settings = {"container": str(self.container), "runtime": str(runtime), "generation": self.generation,
+                    "workspace": [identity.st_dev, identity.st_ino],
+                    "before": [sha256(name.encode()).hexdigest() for name in self.before]}
+        (tools / "guard.json").write_text(json.dumps(settings))
+        for name in ("container", "sbx-runtime"):
+            guard = tools / "guard"
+            command = shlex.join([sys.executable, "-I", "-B", str(ROOT / "tests/integration_guard.py"), str(tools / name)])
+            guard.write_text(f'#!/bin/sh\nexec {command} "$@"\n')
+            guard.chmod(0o700)
+            guard.replace(tools / name)
 
     @contextmanager
     def prevent_vm_changes(self):
@@ -271,7 +282,7 @@ exec {shlex.quote(str(self.container))} "$@"
         with tempfile.TemporaryDirectory() as tools:
             blocked = Path(tools) / "mutation"
             for name, allowed in (("container", "system:status|list:*|inspect:*|image:inspect|image:list"),
-                                  ("sbx-runtime", "verify:*|detached:*")):
+                                  ("sbx-runtime", "workspace-verify:|workspace-detached:")):
                 executable = shutil.which(name)
                 self.assertIsNotNone(executable)
                 guard = Path(tools) / name
@@ -293,10 +304,24 @@ esac
         return [row["id"] for row in self.inventory() if any(
             mount.get("source") == str(self.workspace) for mount in row["configuration"]["mounts"])]
 
-    def target(self):
-        key, project = persistent.project_identity("ubuntu", self.workspace, True)
-        # Observe only stable CLI boundaries, including prompts where a lock regression could hang the runner.
-        with open_private_directory(self.state, check_entries=False) as state:
+    @contextmanager
+    def project_lock(self, key):
+        # Wait for a Reaper poll, but bound the wait in case a CLI holds the lock across a prompt.
+        deadline = time.monotonic() + 30
+        with ExitStack() as stack:
+            while True:
+                try:
+                    state = stack.enter_context(state_lock(key, wait=False))
+                    break
+                except SystemExit as error:
+                    if not isinstance(error.__context__, BlockingIOError) or time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.05)
+            yield state
+
+    def target(self, *, for_cleanup=False):
+        key, project = persistent.project_identity(self.workspace)
+        with self.project_lock(key) as state:
             record = persistent.read_project(state, key)
             if record is None:
                 return None
@@ -306,11 +331,24 @@ esac
             self.assertFalse(name in self.before, "refusing a pre-existing ID")
             self.assertEqual(instance["project"], project)
             self.assertEqual(instance["generation"], self.generation)
-            self.assertIsNone(instance["trust"])
+            self.assertTrue(record["slots"])
+            self.modes = {"off" if slot["use_config"] else "bare" for slot in record["slots"].values()}
+            self.active_mode = "off" if record.get("use_config") else "bare"
+            for slot in record["slots"].values():
+                self.assertEqual(slot["image"], "ubuntu")
+                self.assertEqual(slot["generation"], self.generation)
+                self.assertIsNone(slot["trust"])
             self.assertIsNone(record["intent"])
             identity = self.workspace.lstat()
             self.assertEqual((instance["device"], instance["inode"]), (identity.st_dev, identity.st_ino))
             run_id = record["run_id"]
+            if for_cleanup:
+                pins = self.home.parent / "bin"
+                self.assertTrue(json.loads((pins / "disk").read_text()) == [instance, record["disk"]],
+                                "refusing to clean up an unverified disk")
+                if run_id:
+                    self.assertTrue((pins / run_id).read_text() == persistent.make_instance(record).token,
+                                    "refusing to clean up an unverified VM")
             if run_id is not None:
                 self.assertRegex(run_id, r"^sbx-r-[0-9a-f]{32}$")
                 self.assertNotIn(run_id, self.before, "refusing a pre-existing run")
@@ -320,24 +358,33 @@ esac
                 self.assertFalse(self.workspace_ids())
             with persistent.lock_disk(state, record) as fd:
                 info = os.fstat(fd)
-                status = persistent.inspect(self.container, record, for_launch=True)
+                status = persistent.inspect(self.container, record)
                 self.assertEqual(status, "running" if run_id else "stopped")
             if self.disk is None:
                 self.disk = name
                 self.identity = info
             self.assertTrue(os.path.samestat(self.identity, info))
             self.assertEqual(name, self.disk)
-            return status, len(record["sessions"]), run_id
+            return status, len(record["processes"]), run_id
 
     def verify(self, count):
         status = "running" if count else "stopped"
-        actual, sessions, run_id = self.target()
-        self.assertEqual((actual, sessions), (status, count))
-        listing = run(*CLI, "ls", cwd=self.workspace).stdout.split(maxsplit=6)
-        self.assertEqual(listing[:6], [self.disk, "ubuntu", "off", "rw", status, str(count)])
+        actual, processes, run_id = self.target()
+        self.assertEqual((actual, processes), (status, count))
+        self.verify_rows(status, count)
         if not count:
             self.assertFalse(list(self.state.glob("*.lease")))
         return run_id
+
+    def verify_rows(self, status, count):
+        # Every persistent scenario starts configured, even when it later adds a bare Snapshot.
+        self.assertIn("off", self.modes)
+        rows = run(*CLI, "ls", cwd=self.workspace).stdout.splitlines()
+        expected = []
+        for mode in self.modes:
+            total = count if mode == self.active_mode else 0
+            expected.append([self.disk, "ubuntu", mode, "rw", status, str(total), json.dumps(str(self.workspace))])
+        self.assertCountEqual([row.split(maxsplit=6) for row in rows], expected)
 
     def remove_directory(self, root):
         if self.keep:
@@ -348,18 +395,19 @@ esac
         self.keep = True
         vm = self.disposable
         if vm is not None and vm.inspect(self.container, for_launch=True) is not None:
-            self.assertTrue(cleanup_disposable(self.container, vm))
+            self.assertTrue(cleanup_disposable(self.home.parent / "bin/container", vm))
             self.assertIsNone(vm.inspect(self.container))
-        target = self.target()
+        target = self.target(for_cleanup=True)
         if target:
             if target[:2] == ("running", 0):
                 run(*CLI, "stop", self.disk, cwd=self.workspace)
-                target = self.target()
+                target = self.target(for_cleanup=True)
             self.assertEqual(target[:2], ("stopped", 0))
             delete = Terminal(self, "rm", self.disk)
             prompt = delete.expect(f"Type {self.disk} to confirm:".encode())
-            self.assertIn("permanently deletes the guest disk", prompt.lower())
-            self.assertEqual(self.target(), target)
+            for warning in ("permanently deletes the guest disk", "all Snapshots", "every Image", "both config modes"):
+                self.assertIn(warning, prompt)
+            self.assertEqual(self.target(for_cleanup=True), target)
             delete.send(self.disk)
             delete.finish(0)
         self.assertFalse(self.workspace_ids())
@@ -367,6 +415,13 @@ esac
         self.assertFalse(list(self.state.glob("project-*.json")))
         self.assertFalse(list(self.state.glob("*.lease")))
         self.keep = False
+
+
+class NetworkIntegrationTests(WorkspaceTestCase):
+    def setUp(self):
+        super().setUp()
+        self.first, self.second = self.endpoint(), self.endpoint()
+        self.token = secrets.token_hex(16)
 
     def endpoint(self):
         server = self.enterContext(Endpoint())
@@ -431,14 +486,14 @@ esac
         terminal = Terminal(self, *args)
         prompt = terminal.expect(rb"Choice \[3\]:")
         self.assertIn(self.disk, prompt)
-        self.assertIn(f"Active sessions: {count}", prompt)
+        self.assertIn(f"Active Processes: {count}", prompt)
         for text in ("1. Restart sandbox", "2. Continue with current settings", "3. Cancel", *changes):
             self.assertIn(text, prompt)
         return terminal
 
     def warning(self, terminal, count, question):
         prompt = terminal.expect(re.escape(question.encode()))
-        for text in (f"Active sessions: {count}", "end all sessions", "background processes",
+        for text in (f"Active Processes: {count}", "end all Processes", "background processes",
                      "unsaved work", "keep the guest disk"):
             self.assertIn(text, prompt)
         return prompt
@@ -534,6 +589,43 @@ read -r && exit 37'''
         first.command('[[ $# == 1 && $1 == first ]]')
         first.exit()
         self.verify(0)
+
+    def test_config_modes_retain_distinct_writable_homes_on_one_disk(self):
+        first = Terminal(self).shell()
+        runs = {self.verify(1)}
+        self.assertEqual(self.modes, {"off"})
+        first.command(f"printf %s {self.token}-off > ~/saved")
+
+        bare = Terminal(self, "--no-config")
+        prompt = bare.expect(rb"Choice \[3\]:")
+        for detail in (self.disk, "Active Processes: 1", "Switch from configured access to --no-config", "3. Cancel"):
+            self.assertIn(detail, prompt)
+        self.assertNotIn("Continue with current settings", prompt)
+        bare.send("1")
+        self.warning(bare, 1, "Restart sandbox and apply changes? [y/N]")
+        self.assertIn(self.verify(1), runs)
+        bare.send("y")
+        bare.shell()
+        first.finish()
+        run_id = self.verify(1)
+        self.assertNotIn(run_id, runs)
+        runs.add(run_id)
+        self.assertEqual(self.active_mode, "bare")
+        self.assertEqual(self.modes, {"off", "bare"})
+        bare.command(f"test ! -e ~/saved && printf %s {self.token}-bare > ~/saved")
+        bare.exit()
+        self.verify(0)
+
+        for mode, flags in (("off", ()), ("bare", ("--no-config",))):
+            shell = Terminal(self, *flags).shell()
+            run_id = self.verify(1)
+            self.assertNotIn(run_id, runs)
+            runs.add(run_id)
+            self.assertEqual(self.active_mode, mode)
+            self.assertEqual(self.modes, {"off", "bare"})
+            shell.command(f'test "$(< ~/saved)" = {self.token}-{mode}')
+            shell.exit()
+            self.verify(0)
 
     def test_additional_shares_and_file_replacement_on_retained_disk(self):
         script = self.home / ".claude/statusline.sh"
@@ -724,8 +816,9 @@ read -r && exit 37'''
         self.assertNotIn(vm.name, self.before)
         self.assertIsNone(vm.inspect(self.container))
         self.disposable = vm
-        vm.create(self.container)
-        run(self.container, "start", vm.name)
+        guarded = self.home.parent / "bin/container"
+        vm.create(guarded)
+        run(guarded, "start", vm.name)
         self.assertEqual(vm.inspect(self.container, for_launch=True), "running")
 
         script = f'''
@@ -737,7 +830,7 @@ test ! -e external
 cp SKILL.md workspace/probe
 {CHECK_READ_ONLY} SKILL.md
 '''
-        probe = run(self.container, "exec", "--user", "sandbox", vm.name,
+        probe = run(guarded, "exec", "--user", "sandbox", vm.name,
                     "/bin/bash", "-eux", "-c", script, check=False)
         self.assertEqual(probe.returncode, 0, probe.stderr)
         self.assertEqual((self.workspace / "probe").read_text(), self.token)
@@ -863,7 +956,7 @@ cp SKILL.md workspace/probe
             terminal = self.changed(2, changes=changes)
             terminal.send("1")
             prompt = self.warning(terminal, 2, "Restart sandbox and grant this access until the VM stops? [y/N]")
-            for text in (self.disk, "one new session", "read-only", str(source),
+            for text in (self.disk, "one new Process", "read-only", str(source),
                          "/home/sandbox/note", f"Reverse TCP {port}"):
                 self.assertIn(text, prompt)
             self.assertEqual(self.verify(2), original)
@@ -915,7 +1008,8 @@ cp SKILL.md workspace/probe
         self.assertEqual(self.verify(1), original)
         restart.send("y")
         self.assertGreater(restart.finish(), 0)
-        for message in (b"guest data", b"previous sessions ended", b"guest disk", b"sbx ls"):
+        conflict = "workspace mount or target does not match the reviewed grants"
+        for message in (conflict.encode(), b"previous Processes ended", b"guest disk", b"sbx ls"):
             self.assertIn(message, restart.output)
         first.finish()
         self.verify(0)
@@ -923,7 +1017,7 @@ cp SKILL.md workspace/probe
         self.config.write_text(DEFAULTS + "share: [{source: ~/note, target: /mnt/pending}]\n")
         refused = run(*CLI, cwd=self.workspace, check=False)
         self.assertGreater(refused.returncode, 0)
-        self.assertIn("guest link", refused.stderr)
+        self.assertIn(conflict, refused.stderr)
         self.verify(0)
         self.config.write_text(DEFAULTS)
         resumed = Terminal(self).shell()
@@ -932,6 +1026,44 @@ cp SKILL.md workspace/probe
         resumed.command('test "$(readlink ~/alias)" = /mnt/pending && test ! -e ~/alias')
         resumed.exit()
         self.verify(0)
+
+    def test_cli_death_cleans_descendants_without_stopping_the_peer(self):
+        first = Terminal(self).shell()
+        original = self.verify(1)
+        first.command('nohup sleep 300 </dev/null >/dev/null 2>&1 & printf "%s\\n" "$!" > ~/child.pid')
+        peer = Terminal(self).shell()
+        self.assertEqual(self.verify(2), original)
+        peer.command('read -r child < ~/child.pid && kill -0 "$child"')
+        first.process.kill()
+        first.finish(-9)
+        self.assertTrue(self.wait_for_owner_cleanup(original, peer=True))
+        self.assertEqual(self.verify(1), original)
+        peer.command('! kill -0 "$child" 2>/dev/null && test ! -e "/proc/$child"')
+        peer.exit()
+        self.verify(0)
+
+    def wait_for_owner_cleanup(self, original, *, peer=False):
+        key, _ = persistent.project_identity(self.workspace)
+        deadline = time.monotonic() + 60
+        while True:
+            with self.project_lock(key) as state:
+                record = persistent.read_project(state, key)
+                self.assertEqual(record["instance"]["id"], self.disk)
+                if not peer and not record["run_id"]:
+                    self.assertEqual(record["last_run"], original)
+                    return True
+                self.assertEqual(record["run_id"], original)
+                if peer:
+                    if len(record["processes"]) == 1:
+                        persistent.require_live(state, record)
+                        return True
+                elif not any(ownership._running(state, f"{role}-{original}") for role in ("watch", "reap")):
+                    self.assertEqual(len(record["processes"]), 1)
+                    persistent.require_lost(state, record)
+                    return False
+            if time.monotonic() >= deadline:
+                self.fail("the foreground monitor did not finish cleanup")
+            time.sleep(0.1)
 
     def test_disk_recovery_and_exclusion_before_attachment(self):
         def refused(reason):
@@ -944,17 +1076,19 @@ cp SKILL.md workspace/probe
         original = self.verify(1)
         shell.command(f"printf %s {self.token} > ~/saved")
         shell.process.terminate()
+        self.assertEqual(shell.process.wait(timeout=15), 143)
+        if not self.wait_for_owner_cleanup(original):
+            self.assertEqual(self.target(), ("running", 1, original))
+            self.verify_rows("running", "unknown")
+            refused(f"sbx stop --recover {self.disk}")
+            self.assertEqual(self.target(), ("running", 1, original))
+            recover = Terminal(self, "stop", "--recover", self.disk)
+            prompt = recover.expect(f"Type {self.disk} to confirm:".encode())
+            self.assertIn("unseen jobs", prompt)
+            self.assertEqual(self.target(), ("running", 1, original))
+            recover.send(self.disk)
+            recover.finish(0)
         shell.finish(143)
-        listing = run(*CLI, "ls", cwd=self.workspace).stdout.split(maxsplit=6)
-        self.assertEqual(listing[:6], [self.disk, "ubuntu", "off", "rw", "running", "unknown"])
-        refused(f"sbx stop --recover {self.disk}")
-        self.assertEqual(self.target(), ("running", 1, original))
-        recover = Terminal(self, "stop", "--recover", self.disk)
-        prompt = recover.expect(f"Type {self.disk} to confirm:".encode())
-        self.assertIn("unseen jobs", prompt)
-        self.assertEqual(self.target(), ("running", 1, original))
-        recover.send(self.disk)
-        recover.finish(0)
         self.verify(0)
 
         lock = f"disk-{self.identity.st_dev}-{self.identity.st_ino}"
@@ -983,8 +1117,8 @@ cp SKILL.md workspace/probe
         self.reverse(peer, self.first, True)
         refused = run(*CLI, "stop", self.disk, cwd=self.workspace, check=False)
         self.assertGreater(refused.returncode, 0)
-        self.assertIn("active sessions", refused.stderr)
-        self.assertIn("--force", refused.stderr)
+        self.assertIn("active Processes", refused.stderr)
+        self.assertIn(f"sbx stop {self.disk} --force", refused.stderr)
         self.force_stop(2).reject(self.disk[:-1])
         self.assertEqual(self.verify(2), original)
         first.command("true")

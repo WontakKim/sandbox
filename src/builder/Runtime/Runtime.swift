@@ -6,12 +6,11 @@ enum RuntimeError: String, Error {
     case request = "expected a private runtime invocation from sbx"
     case generation = "cannot verify the pinned local Linux ARM64 image"
     case launch = "cannot verify the requested sandbox mounts"
-    case export = "cannot verify the stopped disk; check for occupied or unsafe mount points and free disk space"
     case inventory = "cannot verify exclusive disk ownership; check the Apple Container inventory"
+    case invoke = "cannot confirm the workspace operation; verify the running VM before retrying"
     case service = "check that Apple Container 1.8.0 is running and its kernel and init image are available locally"
     case create = "cannot confirm creation of a stopped sandbox VM; verify the run before retrying"
     case disk = "cannot verify the private sandbox disk or its state directory"
-    case clone = "cannot clone the disk; check for an existing disk and free space on the same APFS volume"
 }
 
 @main
@@ -22,6 +21,11 @@ struct Runtime {
             guard CommandLine.arguments.count == 2 else { throw RuntimeError.request }
             let data = try FileHandle.standardInput.readToEnd() ?? Data()
             let request = try Request(operation: CommandLine.arguments[1], data: data)
+            // Only waitProcess has an SDK deadline. Bound the entire one-shot RPC, including dial and cleanup.
+            if case .invoke = request.action {
+                signal(SIGALRM, SIG_DFL)
+                alarm(150)
+            }
             let disk = try Disk(home: ProcessInfo.processInfo.environment["HOME"] ?? "", sandbox: request.sandbox)
             failure = .service
             let service = try await ClientHealthCheck.ping(timeout: .seconds(8))
@@ -37,15 +41,15 @@ struct Runtime {
             switch request.action {
             case .provision(let generation):
                 failure = .generation
-                let (image, _) = try await generation.localImage()
-                let snapshot = try await image.getCreateSnapshot(platform: platform)
-                let identity = try disk.provision(snapshot)
+                _ = try await generation.localImage()
+                failure = .disk
+                let identity = try disk.provisionWorkspace()
                 failure = .inventory
                 _ = try await attachment(identity)
                 try output.write(contentsOf: encoder.encode(identity))
             case .create(let identity, let owner, let launch):
                 failure = .generation
-                let (image, startup) = try await owner.generation.localImage()
+                let image = try await owner.generation.localImage()
                 failure = .service
                 let system = try await ClientHealthCheck.loadContainerSystemConfig()
                 let kernel = try await ClientKernel.getDefaultKernel(for: .current)
@@ -54,11 +58,9 @@ struct Runtime {
                 _ = try await initial.config(for: .current)
                 failure = .inventory
                 guard try await attachment(identity, owner) == "absent" else { throw RuntimeError.inventory }
-                try disk.validateSources(launch)
-                let config = try launch.configuration(run: owner.run, image: image.description, startup: startup, system: system)
+                let (config, options) = try launch.creation(run: owner.run, disk: disk, image: image, system: system)
                 failure = .create
-                try await client.create(configuration: config, options: .init(autoRemove: false, rootFsOverride: disk.root),
-                                        kernel: kernel, initImage: system.vminit.image)
+                try await client.create(configuration: config, options: options, kernel: kernel, initImage: system.vminit.image)
                 let created = try await client.get(id: config.id)
                 guard created.networks.isEmpty, try encoder.encode(created.configuration) == encoder.encode(config),
                       try await attachment(identity, owner) == "stopped" else { throw RuntimeError.create }
@@ -67,13 +69,14 @@ struct Runtime {
                 failure = .inventory
                 let state = try await attachment(identity, owner)
                 try output.write(contentsOf: encoder.encode(["state": state]))
-            case .export(let identity, let targets):
+            case .invoke(let identity, let owner, let operation):
                 failure = .inventory
-                _ = try await attachment(identity)
-                failure = .export
-                try disk.export(identity, targets: targets, output: output)
+                let state = try await attachment(identity, owner)
+                failure = .invoke
+                try await owner.run.invoke(operation: operation, state: state) { try await owner.run.connect(client) }
                 failure = .inventory
-                _ = try await attachment(identity)
+                guard try await attachment(identity, owner) == "running" else { throw RuntimeError.inventory }
+                try output.write(contentsOf: encoder.encode(["state": "completed"]))
             }
         } catch {
             let message = (error as? RuntimeError) ?? failure
@@ -88,7 +91,7 @@ struct Request {
         case provision(Generation)
         case create(DiskIdentity, Owner, Launch)
         case verify(DiskIdentity, Owner?)
-        case export(DiskIdentity, [String])
+        case invoke(DiskIdentity, Owner, String)
     }
 
     private struct Fields: Decodable {
@@ -96,7 +99,7 @@ struct Request {
         let generation: Generation?
         let disk: DiskIdentity?
         let run: Run?
-        let targets: [String]?
+        let operation: String?
     }
 
     let sandbox: String
@@ -108,26 +111,28 @@ struct Request {
         let keys = Set(object.keys)
         let fields = try decoder.decode(Fields.self, from: data)
         sandbox = fields.sandbox
+        if operation != "workspace-detached" && fields.generation?.isWorkspaceAnchor != true {
+            throw RuntimeError.request
+        }
         switch operation {
-        case "provision":
+        case "workspace-provision":
             guard keys == ["sandbox", "generation"], let generation = fields.generation else { throw RuntimeError.request }
             action = .provision(generation)
-        case "detached":
+        case "workspace-detached":
             guard keys == ["sandbox", "disk"], let disk = fields.disk else { throw RuntimeError.request }
             action = .verify(disk, nil)
-        case "export":
-            guard keys == ["sandbox", "disk", "targets"], let disk = fields.disk, let targets = fields.targets else {
-                throw RuntimeError.request
-            }
-            action = .export(disk, targets)
-        case "create", "verify":
+        case "workspace-create", "workspace-verify", "workspace-invoke":
             guard let disk = fields.disk, let generation = fields.generation, let run = fields.run else { throw RuntimeError.request }
             try run.validate()
             let owner = Owner(generation: generation, run: run)
             let required: Set<String> = ["sandbox", "disk", "generation", "run"]
-            if operation == "create" {
+            if operation == "workspace-create" {
                 guard keys == required.union(["workspace", "mounts", "ssh"]) else { throw RuntimeError.request }
                 action = .create(disk, owner, try decoder.decode(Launch.self, from: data))
+            } else if operation == "workspace-invoke" {
+                guard keys == required.union(["operation"]), let id = fields.operation,
+                      id.wholeMatch(of: /[0-9a-f]{32}/) != nil else { throw RuntimeError.request }
+                action = .invoke(disk, owner, id)
             } else {
                 guard keys == required else { throw RuntimeError.request }
                 action = .verify(disk, owner)

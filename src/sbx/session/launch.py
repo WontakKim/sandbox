@@ -44,6 +44,12 @@ def launch(
 ) -> int:
     workspace, identity = resolve_workspace(directory, on_error)
 
+    def check_writable() -> None:
+        if not is_ephemeral and not os.access(workspace, os.W_OK):
+            on_error("choose a writable workspace directory")
+
+    check_writable()
+
     def get_project_defaults() -> dict:
         try:
             return load_project_defaults(workspace, identity) if use_config else {}
@@ -99,8 +105,9 @@ def launch(
 
     share_request = capture_share_request(host, project, identity)
 
-    def checked_shares(generation: dict, prepare_history: bool = True) -> Shares:
-        shares = require_shares(defaults, generation, workspace, use_config=use_config, prepare_history=prepare_history)
+    def checked_shares(generation: dict, prepare_history: bool = True, tools: tuple[str, ...] = ()) -> Shares:
+        shares = require_shares(defaults, generation, workspace, use_config=use_config,
+                                prepare_history=prepare_history, tools=tools)
         if shares.additional != share_request.selected:
             raise SystemExit("sbx: host shares changed during launch; review the changes and retry")
         if not share_request.authorized:
@@ -112,6 +119,7 @@ def launch(
 
     def checked_workspace() -> Path:
         current = recheck_workspace(directory, workspace, identity, on_error)
+        check_writable()
         ensure_workspace_settings_directory(current, identity, settings_directory)
         if get_project_defaults() != project or get_defaults(use_config, on_error) != host:
             raise SystemExit("sbx: settings changed during launch; review the changes and retry")

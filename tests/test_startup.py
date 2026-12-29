@@ -1,6 +1,9 @@
+from contextlib import ExitStack
 import fcntl
+import json
 import os
 from pathlib import Path
+import secrets
 import select
 import shutil
 import stat
@@ -8,16 +11,20 @@ import subprocess
 import sys
 import tempfile
 import time
+import tty
 import unittest
 from unittest.mock import patch
 
 from sbx.state import state_lock
+from session_runtime import install_guest_tools
 from test_sbx import install_launch_helpers
 
 
 CONTAINER = """
 import json
+import os
 from pathlib import Path
+import signal
 import sys
 
 if sys.argv[1:] == ["host-cas"] and Path(sys.argv[0]).name == "sbx-builder":
@@ -28,14 +35,50 @@ kernel = root / "kernels/default.kernel-arm64"
 is_system = sys.argv[1] == "system"
 action = sys.argv[2] if is_system else sys.argv[1]
 if is_system or sys.argv[1:3] == ["exec", "-it"]:
+    if not is_system and (root / "early-eof").is_fifo():
+        # Only the attach process owns this writer. The kernel closes it on exit.
+        lifetime = os.open(root / "early-eof", os.O_WRONLY | os.O_NONBLOCK)
     print(action, file=sys.stderr, flush=True)
     sys.stdin.readline()
 if not is_system:
     sys.path.insert(0, tests)
     from session_runtime import Container
     name = Path(sys.argv[0]).name
-    options = {"input": sys.stdin.buffer.read()} if name == "sbx-runtime" else {"cwd": Path.cwd()}
-    result = Container()(["/fake/" + name, *sys.argv[1:]], **options)
+    if sys.argv[1:4] == ["exec", "-it", "--user"]:
+        if os.isatty(0):
+            import secrets
+            child = secrets.token_hex(16)
+            for line in sys.stdin:
+                if line.strip() == "exit":
+                    break
+                print("attach", os.getppid(), child, line.strip(), flush=True)
+        if not (root / "early-eof").exists():
+            (Path.home() / sys.argv[-1]).write_text(str(37 if (root / "nonzero").exists() else 0))
+        if (root / "hold-stream").exists():
+            import time
+            time.sleep(30)
+        sys.exit(9)
+    upload = name == "sbx-runtime" or sys.argv[1:3] == ["exec", "-i"]
+    options = {"input": sys.stdin.buffer.read()} if upload else {"cwd": Path.cwd()}
+    runtime = Container()
+    running = root / "running"
+    if action == "workspace-invoke" and running.is_dir():
+        def observe(operation, reply):
+            if operation != "status" or reply["state"] != "running":
+                return reply
+            parent = os.getppid()
+            if 1 < parent == os.getsid(0) == os.getpgrp():
+                # The synchronous helper pins its Reaper's process group against PID reuse.
+                (running / f"reaper-{parent}").touch()
+                interrupt = root / f"interrupt-reaper-{parent}"
+                if interrupt.exists() and os.getppid() == parent:
+                    os.kill(parent, signal.SIGKILL)
+                    interrupt.unlink()
+            else:
+                (running / "cli").touch()
+            return reply
+        runtime.mutate = observe
+    result = runtime(["/fake/" + name, *sys.argv[1:]], **options)
     sys.stdout.buffer.write(result.stdout or b"")
     sys.stderr.buffer.write(result.stderr or b"")
     sys.exit(result.returncode)
@@ -64,14 +107,16 @@ class StartupTests(unittest.TestCase):
         (self.root / "sbx-builder").symlink_to(executable)
         (self.root / "sbx-runtime").symlink_to(executable)
         install_launch_helpers(self.root)
+        install_guest_tools(self.root)
 
-    def launch(self, project, *options):
+    def launch(self, project, *options, terminal=None):
         workspace = self.root / project
         workspace.mkdir()
         process = self.enterContext(subprocess.Popen(
             [shutil.which("sbx"), "-w", ".", *options], cwd=workspace,
             env={"HOME": str(self.home), "PATH": str(self.root), "TMPDIR": str(self.root)},
-            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+            stdin=subprocess.PIPE if terminal is None else terminal,
+            stdout=subprocess.DEVNULL if terminal is None else terminal, stderr=subprocess.PIPE, text=True,
         ))
         self.addCleanup(process.kill)
         return process
@@ -152,9 +197,9 @@ class StartupTests(unittest.TestCase):
         self.assertIn("regular file", self.assert_unsafe_state())
         self.assertTrue(self.lock.is_fifo())
 
-    def expect_action(self, process, action):
+    def expect_action(self, process, action, master=None):
         # First use invokes a fresh CLI process per build, verification and VM operation.
-        deadline = time.monotonic() + (15 if action == "exec" else 5)
+        deadline = time.monotonic() + (40 if action == "exec" else 5)
         while True:
             timeout = deadline - time.monotonic()
             self.assertTrue(timeout > 0 and select.select([process.stderr], [], [], timeout)[0], f"waiting for {action}")
@@ -162,7 +207,10 @@ class StartupTests(unittest.TestCase):
             if action != "exec" or observed != "status":
                 self.assertEqual(observed, action)
                 return
-            self.proceed(process)
+            if master is None:
+                self.proceed(process)
+            else:
+                os.write(master, b"\n")
 
     def assert_waiting(self, process):
         if select.select([process.stderr], [], [], 0.2)[0]:
@@ -171,6 +219,119 @@ class StartupTests(unittest.TestCase):
     def proceed(self, process):
         process.stdin.write("\n")
         process.stdin.flush()
+
+    def ready_guest(self, master=None, slave=None):
+        (self.root / "kernels").mkdir()
+        (self.root / "kernels/default.kernel-arm64").touch()
+        guest = self.launch("sample", "--no-config", terminal=slave)
+        self.expect_action(guest, "exec", master)
+        self.wait_until(lambda: self.guest_calls("release"))
+        return guest
+
+    def guest_calls(self, action):
+        return [event for line in (self.home / "calls").read_text().splitlines()
+                if (event := json.loads(line))[0] == action]
+
+    def wait_until(self, observed):
+        deadline = time.monotonic() + 40
+        while not observed():
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.05)
+
+    def wait_for_retirement(self):
+        project, = self.state.glob("project-*.json")
+        self.wait_until(lambda: json.loads(project.read_text())["run_id"] is None)
+        self.assertEqual(len(self.guest_calls("delete")), 1)
+        self.assertFalse(list(self.state.glob("*.lease")))
+
+    def test_real_watcher_cleans_cli_loss_and_retires_the_vm(self):
+        (self.root / "early-eof").touch()
+        guest = self.ready_guest()
+        guest.kill()
+        guest.communicate(timeout=10)
+        self.wait_for_retirement()
+        for action in ("clean", "retire", "shutdown", "stop"):
+            self.assertEqual(len(self.guest_calls(action)), 1, action)
+        self.assertEqual(len(list(self.state.glob("*.ext4"))), 1)
+
+    def test_live_cli_exits_on_primary_status_without_waiting_for_client_streams(self):
+        (self.root / "nonzero").touch()
+        (self.root / "hold-stream").touch()
+        guest = self.ready_guest()
+        self.proceed(guest)
+        self.assertEqual(guest.wait(timeout=25), 37)
+        self.wait_for_retirement()
+        self.assertEqual(len(self.guest_calls("clean")), 1)
+        self.assertFalse(list(self.state.glob("exit-*")))
+
+    def test_foreground_io_survives_reaper_replacement(self):
+        retirement = self.enterContext(ExitStack())
+        master, slave = os.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        tty.setraw(slave)
+        (self.root / "nonzero").touch()
+        guest = self.ready_guest(master, slave)
+        retirement.callback(self.wait_for_retirement)
+
+        def exchange():
+            challenge = secrets.token_hex(16)
+            os.write(master, (challenge + "\n").encode())
+            reply = b""
+            deadline = time.monotonic() + 5
+            while b"attach " not in reply or not reply.endswith(b"\n"):
+                timeout = deadline - time.monotonic()
+                self.assertTrue(timeout > 0 and select.select([master], [], [], timeout)[0], "no attach reply")
+                reply += os.read(master, 1024)
+            parent, child, response = reply.decode().partition("attach ")[2].split()
+            self.assertEqual((parent, response), (str(guest.pid), challenge))
+            self.assertIsNone(guest.poll())
+            return child
+
+        os.write(master, b"\n")
+        child = exchange()
+        running = self.root / "running"
+        running.mkdir()
+
+        def reapers():
+            return set(running.glob("reaper-*")) - {running / f"reaper-{guest.pid}"}
+
+        self.wait_until(reapers)
+        first, = reapers()
+        interrupt = self.root / f"interrupt-{first.name}"
+        interrupt.touch()
+        self.wait_until(lambda: not interrupt.exists() and reapers() - {first})
+        self.assertEqual(exchange(), child)
+        self.assertFalse(self.guest_calls("clean"))
+        os.write(master, b"exit\n")
+        self.assertEqual(guest.wait(timeout=30), 37)
+
+    def test_early_attach_eof_does_not_terminate_a_running_process(self):
+        retirement = self.enterContext(ExitStack())
+        lifetime = self.root / "early-eof"
+        os.mkfifo(lifetime)
+        reader = os.open(lifetime, os.O_RDONLY | os.O_NONBLOCK)
+        self.addCleanup(os.close, reader)
+        guest = self.ready_guest()
+        retirement.callback(self.wait_for_retirement)
+        with self.assertRaises(BlockingIOError):
+            os.read(reader, 1)
+        self.proceed(guest)
+        self.assertTrue(select.select([reader], [], [], 5)[0], "attach helper did not exit")
+        self.assertEqual(os.read(reader, 1), b"")
+        running = self.root / "running"
+        project, = self.state.glob("project-*.json")
+        with patch.dict(os.environ, HOME=str(self.home)):
+            # Fence out any status request already in flight when the writer closed.
+            with state_lock(project.stem):
+                running.mkdir()
+            self.wait_until(lambda: any(running.iterdir()))
+            with state_lock(project.stem):
+                self.assertFalse(self.guest_calls("clean"))
+                self.assertIsNone(guest.poll())
+                process = self.guest_calls("release")[0][1]["process"]
+                (self.home / process).write_text("37")
+        self.assertEqual(guest.wait(timeout=30), 37)
 
     def test_concurrent_launches_start_service_once(self):
         self.assert_serialized_setup("start")
@@ -214,4 +375,4 @@ class StartupTests(unittest.TestCase):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         for guest in (first, second):
             self.proceed(guest)
-            self.assertEqual(guest.wait(timeout=5), 0)
+            self.assertEqual(guest.wait(timeout=30), 0)

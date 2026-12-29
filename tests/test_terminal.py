@@ -26,7 +26,7 @@ import sys
 from unittest.mock import patch
 
 sys.path.insert(0, sys.argv.pop(1))
-from session_runtime import Container
+from session_runtime import isolated_foreground, Container
 from sbx import main
 
 runtime = Container()
@@ -34,6 +34,7 @@ if "GATEWAY_TIMEOUT" in os.environ:
     patch("select.select", return_value=([], [], [])).start()
 with (
     patch("shutil.which", side_effect=lambda name: None if name == os.getenv("MISSING") else f"/fake/{name}"),
+    runtime.tools(), patch("sbx.runtime.ownership.foreground", isolated_foreground),
     patch("subprocess.run", side_effect=runtime), patch("subprocess.Popen", runtime.client),
 ):
     sys.exit(main())
