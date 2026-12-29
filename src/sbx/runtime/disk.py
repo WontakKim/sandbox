@@ -38,9 +38,9 @@ class Disk:
         except (OSError, ValueError):
             raise SystemExit("sbx: cannot verify the private sandbox disk") from None
 
-    def _request(self, operation: str, **fields) -> dict:
+    def _request(self, action: str, **fields) -> dict:
         self.verify_file()
-        result = _invoke(operation, self.sandbox, disk=self.identity, **fields)
+        result = _invoke(action, self.sandbox, disk=self.identity, **fields)
         self.verify_file()
         return result
 
@@ -53,10 +53,7 @@ class Disk:
             yield output
 
     def create(self, container: Path, instance: Instance) -> None:
-        mounts = [{"source": mount.source, "destination": mount.destination, "kind": mount.kind,
-                   "writable": mount.is_writable} for mount in instance.mounts]
-        reply = self._request("create", **_owner(instance), workspace=str(instance.workspace),
-                              mounts=mounts, ssh=instance.forward_agent)
+        reply = self._request("create", **_owner(instance), **_launch(instance))
         if reply != {"state": "stopped"} or self.inspect(container, instance, for_launch=True) != "stopped":
             raise SystemExit("sbx: cannot confirm creation of a stopped sandbox VM")
 
@@ -76,6 +73,12 @@ class Disk:
     def require_detached(self) -> None:
         if self._request("detached") != {"state": "absent"}:
             raise SystemExit("sbx: cannot confirm release of the sandbox disk")
+
+
+def _launch(instance: Instance) -> dict:
+    mounts = [{"source": mount.source, "destination": mount.destination, "kind": mount.kind,
+               "writable": mount.is_writable} for mount in instance.mounts]
+    return {"workspace": str(instance.workspace), "mounts": mounts, "ssh": instance.forward_agent}
 
 
 def _owner(instance: Instance) -> dict:
@@ -111,23 +114,27 @@ def is_generation(generation: dict) -> bool:
             and generation["identity"].keys() == {"index", "manifest", "layers", "command"})
 
 
-def _invoke(operation: str, sandbox: str, *, output: BinaryIO | None = None, **fields) -> dict:
+def _invoke(action: str, sandbox: str, *, output: BinaryIO | None = None, **fields) -> dict:
     if "generation" in fields and not is_generation(fields["generation"]):
         raise SystemExit("sbx: invalid sandbox image generation")
-    runtime = runtime_executable(provisioning=operation == "provision")
+    provisioning = action in ("provision", "workspace-provision")
+    runtime = runtime_executable(provisioning=provisioning)
     try:
         result = subprocess.run(
-            [runtime, operation], input=json.dumps({"sandbox": sandbox, **fields}).encode(),
+            [runtime, action], input=json.dumps({"sandbox": sandbox, **fields}).encode(),
             env={"HOME": str(Path.home())}, stdout=output or subprocess.PIPE, stderr=subprocess.DEVNULL,
+            timeout=160 if action.startswith("workspace-") else None,
         )
+    except subprocess.TimeoutExpired:
+        raise SystemExit(f"sbx: sbx-runtime {action} timed out; action not confirmed") from None
     except OSError:
         raise SystemExit("sbx: cannot run sbx-runtime; check the installation") from None
     if result.returncode:
-        if operation == "export":
+        if action == "export":
             raise SystemExit("sbx: cannot verify the stopped disk; check for occupied share targets, "
                              "available disk space and Apple Container 1.8.0")
-        error = ProvisionRejected if operation == "provision" and result.returncode > 0 else SystemExit
-        raise error(f"sbx: cannot confirm sbx-runtime {operation}; check Apple Container 1.8.0 and disk access")
+        error = ProvisionRejected if provisioning and result.returncode > 0 else SystemExit
+        raise error(f"sbx: cannot confirm sbx-runtime {action}; check Apple Container 1.8.0 and disk access")
     if output is not None:
         return {}
     try:
@@ -136,12 +143,16 @@ def _invoke(operation: str, sandbox: str, *, output: BinaryIO | None = None, **f
             raise ValueError
         return reply
     except (ValueError, RecursionError):
-        raise SystemExit(f"sbx: invalid sbx-runtime {operation} response") from None
+        raise SystemExit(f"sbx: invalid sbx-runtime {action} response") from None
 
 
 def provision(sandbox: str, generation: dict) -> Disk:
+    return _provision("provision", sandbox, generation)
+
+
+def _provision(action: str, sandbox: str, generation: dict) -> Disk:
     _validate_sandbox(sandbox)
-    result = _invoke("provision", sandbox, generation=generation)
+    result = _invoke(action, sandbox, generation=generation)
     try:
         disk = Disk(sandbox, **result)
     except TypeError:

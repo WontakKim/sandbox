@@ -70,8 +70,8 @@ def require_unique_keys(pairs: list[tuple[str, object]]) -> dict:
     return fields
 
 
-def _inspect_container(container: Path, name: str) -> subprocess.CompletedProcess | None:
-    result = subprocess.run([container, "inspect", name], stdin=subprocess.DEVNULL, capture_output=True)
+def _inspect_container(container: Path, name: str, *, timeout: int | None = None) -> subprocess.CompletedProcess | None:
+    result = subprocess.run([container, "inspect", name], stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout)
     missing = f"Error: container not found: {name}\n".encode()
     if result.returncode == 1 and not result.stdout and result.stderr == missing:
         return None
@@ -249,8 +249,8 @@ class Instance:
         if len(destinations) != len(self.mounts) or any(destinations.intersection(p.parents) for p in destinations):
             raise ValueError("overlapping bind mount destinations")
 
-    def inspect(self, container: Path, *, for_launch: bool = False) -> str | None:
-        result = _inspect_container(container, self.name)
+    def inspect(self, container: Path, *, for_launch: bool = False, data_disk: Path | None = None) -> str | None:
+        result = _inspect_container(container, self.name, timeout=30 if data_disk else None)
         if result is None:
             return None
         if result.returncode < 0:
@@ -260,7 +260,7 @@ class Instance:
         try:
             instance, = json.loads(result.stdout, object_pairs_hook=require_unique_keys)
             state = instance["status"]["state"]
-            if state not in ("running", "stopped") or not self.matches(instance):
+            if state not in ("running", "stopped") or not self.matches(instance, data_disk=data_disk):
                 raise ValueError
             config = instance["configuration"]
             if for_launch and any(mount.is_additional for mount in self.mounts):
@@ -334,7 +334,7 @@ class Instance:
         if result.returncode:
             raise SystemExit(f"sbx: cannot prepare forwarded SSH agent on {self.name}")
 
-    def matches(self, instance: dict) -> bool:
+    def matches(self, instance: dict, *, data_disk: Path | None = None) -> bool:
         config = instance["configuration"]
         labels = {"sbx.instance": self.token}
         if self.project is not None:
@@ -354,6 +354,14 @@ class Instance:
         if not isinstance(entries, list):
             return False
         environment = dict(item.split("=", 1) for item in entries)
+        blocks = []
+        if data_disk is not None:
+            if (entries != ["HOME=/home/sandbox", "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"]
+                    or platform.get("variant") != "v8" or config.get("stopSignal") is not None):
+                return False
+            block = {"format": "ext4", "cache": {"on": {}}, "sync": {"fsync": {}}}
+            blocks.append({"type": {"block": block}, "source": str(data_disk),
+                           "destination": "/run/sbx-data", "options": []})
         return (
             instance["id"] == config["id"] == self.name and config["labels"] == labels
             and platform["os"] == "linux" and platform["architecture"] == "arm64"
@@ -368,6 +376,7 @@ class Instance:
                 *(mount.configuration() for mount in self.mounts if mount.kind == "file"),
                 {"type": {"virtiofs": {}}, "source": str(self.workspace), "destination": "/workspace", "options": []},
                 *(mount.configuration() for mount in self.mounts if mount.kind != "file"),
+                *blocks,
             ]
             and config["ssh"] is self.forward_agent and config["publishedSockets"] == [] and config["publishedPorts"] == []
         )
