@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from contextlib import ExitStack, suppress
 from dataclasses import dataclass
 import hashlib
@@ -299,7 +300,10 @@ class Workspace:
             # The guest verifies the pinned manifest, config and layer bytes before unpacking.
             self._root(_UPLOAD, f"/opt/sbx/{operation}.tar", str(info.st_size), stdin=file, timeout=300)
 
-    def _submit(self, operation: str, action: str, *, stage: str | None = None, **fields) -> dict:
+    def _submit(
+        self, operation: str, action: str, *, stage: str | None = None,
+        before_invoke: Callable[[], None] | None = None, **fields,
+    ) -> dict:
         if not _token(operation):
             raise NotSubmitted("sbx: invalid operation token")
         if "container" in fields and not _token(fields["container"]):
@@ -318,6 +322,8 @@ class Workspace:
                 self._transfer_image(operation, stage, fields["identity"])
             self._root(_UPLOAD, f"/opt/sbx/{operation}.json", str(len(payload)), input=payload)
             self._require_running()
+            if before_invoke:
+                before_invoke()
         except OSError:
             raise NotSubmitted("sbx: cannot stage the local image; check disk space and permissions") from None
         except SystemExit as error:
@@ -407,8 +413,10 @@ cat "$1"
             "/opt/sbx/sbx-guest", "attach", process,
         ], env={"HOME": str(Path.home())})
 
-    def release(self, operation: str, container: str, process: str) -> dict:
-        return self._submit(operation, "release", container=container, process=process)
+    def release(
+        self, operation: str, container: str, process: str, *, before_invoke: Callable[[], None] | None = None,
+    ) -> dict:
+        return self._submit(operation, "release", container=container, process=process, before_invoke=before_invoke)
 
     def status(self, operation: str, container: str, process: str) -> dict:
         return self._submit(operation, "status", container=container, process=process)

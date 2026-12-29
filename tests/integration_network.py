@@ -521,7 +521,7 @@ class NetworkIntegrationTests(WorkspaceTestCase):
         return terminal
 
     def open_argument_probe(self, *flags):
-        script = '''[[ -t 0 && -t 1 && $PWD == /workspace ]] || exit 1
+        script = '''[[ -t 0 && -t 1 && $PWD == /workspace && $(stty size) == '40 160' ]] || exit 1
 printf '<%s>' "$#" "$@"
 read -r && exit 37'''
         terminal = Terminal(self, *flags, "-w", self.workspace, "--", "-c", script, "probe",

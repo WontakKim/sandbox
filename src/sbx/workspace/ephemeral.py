@@ -85,6 +85,8 @@ def launch(
             environment=defaults.get("env"), git_user=defaults["git_user"],
         )
         with forward_ports(container, instance.name, ports, on_monitoring=progress.monitoring):
+            if not guest_args:
+                progress.clear_for_guest()
             status = run_interactive(command, workspace, terminal, client_env=client_env)
     except OSError as error:
         raise SystemExit(f"sbx: cannot launch container: {error}") from None

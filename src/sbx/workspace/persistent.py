@@ -1348,7 +1348,8 @@ def launch(
         workload = Instance("", "", workspace, generation, mounts=selected.mounts, forward_agent=selected.forward_agent)
         verify_share_image(container, image, workload)
         check_settings()
-        progress = locks.enter_context(Lifecycle("Running", has_ports=bool(ports), reverse=effective["reverse"]))
+        startup = resources.enter_context(ExitStack())
+        progress = startup.enter_context(Lifecycle("Running", has_ports=bool(ports), reverse=effective["reverse"]))
         if is_new:
             progress.operation(sandbox, "Creating", "Created")
             plan = Instance(name, "", workspace, instance["generation"], fingerprint(project), shares.mounts,
@@ -1474,7 +1475,17 @@ def launch(
                 record["share_approvals"] = share_approvals(record["run_id"], grants)
                 record["accepted"].update(source_identities(physical))
                 run.save()
-            run.mutate("release", lambda op: run.vm.release(op, task, process), container=task, process=process)
+
+            def finish_startup() -> None:
+                # The guest can write before release returns. Keep the locks until its reply is recorded.
+                startup.close()
+                if ports:
+                    progress.monitoring(ports)
+                if not guest_args:
+                    progress.clear_for_guest()
+
+            run.mutate("release", lambda op: run.vm.release(op, task, process, before_invoke=finish_startup),
+                       container=task, process=process)
         except (SystemExit, OSError):
             progress.has_failed = True
             if not record["intent"]:
@@ -1484,8 +1495,6 @@ def launch(
                 run.drain()
             raise
         locks.close()
-        if ports:
-            progress.monitoring(ports)
         code = wait_for_exit(container, key, run.scope, process, run.binding(process, proof), image, child, reports)
     return code or int(not restored)
 

@@ -8,6 +8,7 @@ from time import monotonic
 from rich.console import Console
 from rich.text import Text
 
+from .diagnostics import is_terminal
 from .terminal import escape_controls
 
 
@@ -150,6 +151,11 @@ class Lifecycle(Progress):
         self.reverse = reverse or []
         self.is_ephemeral = is_ephemeral
         self.has_failed = False
+
+    def clear_for_guest(self) -> None:
+        if os.environ.get("TERM") == "dumb" or not all(map(is_terminal, (sys.stdin, sys.stdout, self.file))):
+            return
+        self._write("\x1b[2J\x1b[H")
 
     def resume(self) -> None:
         # The guest may have left an unterminated line on the same terminal.
