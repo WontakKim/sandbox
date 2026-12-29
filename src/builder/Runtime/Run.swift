@@ -23,8 +23,7 @@ struct Generation: Decodable {
     }
 
     func matches(_ image: ImageDescription) -> Bool {
-        stage.wholeMatch(of: #/sbx/(?:(?!sbx-)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?:|sbx-trust:[a-f0-9]{64}-)[0-9a-f]{32}/#) != nil
-            && (image.reference == stage || image.reference == "docker.io/" + stage)
+        isWorkspaceAnchor && (image.reference == stage || image.reference == "docker.io/" + stage)
             && identity.index.wholeMatch(of: /sha256:[0-9a-f]{64}/) != nil && image.digest == identity.index
     }
 
@@ -36,13 +35,12 @@ struct Generation: Decodable {
               startup.cmd == identity.command, startup.entrypoint?.isEmpty != false else { throw RuntimeError.generation }
     }
 
-    func localImage() async throws -> (ClientImage, ImageConfig) {
+    func localImage() async throws -> ImageDescription {
         let candidates = try await ClientImage.list().filter { $0.reference == stage || $0.reference == "docker.io/" + stage }
         guard candidates.count == 1, let image = candidates.first, matches(image.description) else { throw RuntimeError.generation }
         let metadata = try await image.config(for: platform)
         try await verify(image.description, manifests: image.index().manifests, metadata: metadata)
-        guard let startup = metadata.config else { throw RuntimeError.generation }
-        return (image, startup)
+        return image.description
     }
 }
 
@@ -75,25 +73,12 @@ struct Launch: Decodable {
 
     static let anchorEnvironment = ["HOME=/home/sandbox", "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"]
 
-    func creation(owner: Owner, disk: Disk, image: ImageDescription, startup: ImageConfig,
+    func creation(run: Run, disk: Disk, image: ImageDescription,
                   system: ContainerSystemConfig) throws -> (ContainerConfiguration, ContainerCreateOptions) {
         try disk.validateSources(self)
-        var config = try configuration(run: owner.run, image: image, startup: startup, system: system)
-        if owner.isWorkspace {
-            config.initProcess.environment = Self.anchorEnvironment
-            config.stopSignal = nil
-            config.mounts.append(.block(format: "ext4", source: disk.path, destination: "/run/sbx-data", options: []))
-            return (config, .init(autoRemove: false))
-        }
-        return (config, .init(autoRemove: false, rootFsOverride: disk.root))
-    }
-
-    func configuration(run: Run, image: ImageDescription, startup: ImageConfig,
-                       system: ContainerSystemConfig) throws -> ContainerConfiguration {
         try run.validate()
         let process = ProcessConfiguration(
-            executable: "/usr/bin/sleep", arguments: ["infinity"],
-            environment: try Parser.allEnv(imageEnvs: startup.env ?? [], envFiles: [], envs: []),
+            executable: "/usr/bin/sleep", arguments: ["infinity"], environment: Self.anchorEnvironment,
             workingDirectory: "/workspace", user: .raw(userString: "sandbox"))
         var config = ContainerConfiguration(id: run.id, image: image, process: process)
         config.platform = platform
@@ -104,10 +89,10 @@ struct Launch: Decodable {
         config.capAdd = ["CAP_NET_ADMIN"]
         config.readonlyPaths = try Parser.readonlyPaths(["/workspace/.sbx"])
         config.useInit = true
-        config.stopSignal = startup.stopSignal
         config.ssh = ssh
         config.mounts = try filesystems()
-        return config
+        config.mounts.append(.block(format: "ext4", source: disk.path, destination: "/run/sbx-data", options: []))
+        return (config, .init(autoRemove: false))
     }
 
     static func allowsShare(at target: String) -> Bool {

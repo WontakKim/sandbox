@@ -6,13 +6,11 @@ enum RuntimeError: String, Error {
     case request = "expected a private runtime invocation from sbx"
     case generation = "cannot verify the pinned local Linux ARM64 image"
     case launch = "cannot verify the requested sandbox mounts"
-    case export = "cannot verify the stopped disk; check for occupied or unsafe mount points and free disk space"
     case inventory = "cannot verify exclusive disk ownership; check the Apple Container inventory"
     case invoke = "cannot confirm the workspace operation; verify the running VM before retrying"
     case service = "check that Apple Container 1.8.0 is running and its kernel and init image are available locally"
     case create = "cannot confirm creation of a stopped sandbox VM; verify the run before retrying"
     case disk = "cannot verify the private sandbox disk or its state directory"
-    case clone = "cannot clone the disk; check for an existing disk and free space on the same APFS volume"
 }
 
 @main
@@ -41,22 +39,17 @@ struct Runtime {
             let encoder = JSONEncoder()
             encoder.outputFormatting = .sortedKeys
             switch request.action {
-            case .provision(let generation, let isWorkspace):
+            case .provision(let generation):
                 failure = .generation
-                let (image, _) = try await generation.localImage()
-                let identity: DiskIdentity
-                if isWorkspace {
-                    failure = .disk
-                    identity = try disk.provisionWorkspace()
-                } else {
-                    identity = try await disk.provision(image.getCreateSnapshot(platform: platform))
-                }
+                _ = try await generation.localImage()
+                failure = .disk
+                let identity = try disk.provisionWorkspace()
                 failure = .inventory
                 _ = try await attachment(identity)
                 try output.write(contentsOf: encoder.encode(identity))
             case .create(let identity, let owner, let launch):
                 failure = .generation
-                let (image, startup) = try await owner.generation.localImage()
+                let image = try await owner.generation.localImage()
                 failure = .service
                 let system = try await ClientHealthCheck.loadContainerSystemConfig()
                 let kernel = try await ClientKernel.getDefaultKernel(for: .current)
@@ -65,8 +58,7 @@ struct Runtime {
                 _ = try await initial.config(for: .current)
                 failure = .inventory
                 guard try await attachment(identity, owner) == "absent" else { throw RuntimeError.inventory }
-                let (config, options) = try launch.creation(owner: owner, disk: disk, image: image.description,
-                                                            startup: startup, system: system)
+                let (config, options) = try launch.creation(run: owner.run, disk: disk, image: image, system: system)
                 failure = .create
                 try await client.create(configuration: config, options: options, kernel: kernel, initImage: system.vminit.image)
                 let created = try await client.get(id: config.id)
@@ -85,13 +77,6 @@ struct Runtime {
                 failure = .inventory
                 guard try await attachment(identity, owner) == "running" else { throw RuntimeError.inventory }
                 try output.write(contentsOf: encoder.encode(["state": "completed"]))
-            case .export(let identity, let targets):
-                failure = .inventory
-                _ = try await attachment(identity)
-                failure = .export
-                try disk.export(identity, targets: targets, output: output)
-                failure = .inventory
-                _ = try await attachment(identity)
             }
         } catch {
             let message = (error as? RuntimeError) ?? failure
@@ -103,11 +88,10 @@ struct Runtime {
 
 struct Request {
     enum Action {
-        case provision(Generation, isWorkspace: Bool)
+        case provision(Generation)
         case create(DiskIdentity, Owner, Launch)
         case verify(DiskIdentity, Owner?)
         case invoke(DiskIdentity, Owner, String)
-        case export(DiskIdentity, [String])
     }
 
     private struct Fields: Decodable {
@@ -116,7 +100,6 @@ struct Request {
         let disk: DiskIdentity?
         let run: Run?
         let operation: String?
-        let targets: [String]?
     }
 
     let sandbox: String
@@ -128,28 +111,22 @@ struct Request {
         let keys = Set(object.keys)
         let fields = try decoder.decode(Fields.self, from: data)
         sandbox = fields.sandbox
-        let isWorkspace = operation.hasPrefix("workspace-")
-        if isWorkspace && operation != "workspace-detached" && fields.generation?.isWorkspaceAnchor != true {
+        if operation != "workspace-detached" && fields.generation?.isWorkspaceAnchor != true {
             throw RuntimeError.request
         }
         switch operation {
-        case "provision", "workspace-provision":
+        case "workspace-provision":
             guard keys == ["sandbox", "generation"], let generation = fields.generation else { throw RuntimeError.request }
-            action = .provision(generation, isWorkspace: isWorkspace)
-        case "detached", "workspace-detached":
+            action = .provision(generation)
+        case "workspace-detached":
             guard keys == ["sandbox", "disk"], let disk = fields.disk else { throw RuntimeError.request }
             action = .verify(disk, nil)
-        case "export":
-            guard keys == ["sandbox", "disk", "targets"], let disk = fields.disk, let targets = fields.targets else {
-                throw RuntimeError.request
-            }
-            action = .export(disk, targets)
-        case "create", "verify", "workspace-create", "workspace-verify", "workspace-invoke":
+        case "workspace-create", "workspace-verify", "workspace-invoke":
             guard let disk = fields.disk, let generation = fields.generation, let run = fields.run else { throw RuntimeError.request }
             try run.validate()
-            let owner = Owner(generation: generation, run: run, isWorkspace: isWorkspace)
+            let owner = Owner(generation: generation, run: run)
             let required: Set<String> = ["sandbox", "disk", "generation", "run"]
-            if operation == "create" || operation == "workspace-create" {
+            if operation == "workspace-create" {
                 guard keys == required.union(["workspace", "mounts", "ssh"]) else { throw RuntimeError.request }
                 action = .create(disk, owner, try decoder.decode(Launch.self, from: data))
             } else if operation == "workspace-invoke" {
