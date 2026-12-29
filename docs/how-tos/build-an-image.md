@@ -129,6 +129,7 @@ The built image must meet these runtime requirements:
 
 - Linux ARM64 architecture with `HOME=/home/sandbox`, a writable `/tmp`, an absolute `PATH`, and no `ENTRYPOINT`.
 - For persistent launches, a `sandbox` account in `/etc/passwd` with nonzero user and group IDs and home `/home/sandbox`. The Process runs without root privileges. Install system packages in the recipe’s `USER root` steps, not from the interactive shell.
+- For [SSH agent forwarding](../reference/configuration.md#ssh-and-tool-sharing), give `sandbox` the same numeric UID and GID in every Image that shares the forwarded socket in one persistent VM. A mismatch can block launch.
 - Startup executable and every `PATH` directory located outside `/workspace`.
 - Ubuntu-compatible Bash, coreutils (including `/usr/bin/sleep`), and `/usr/bin/setpriv`.
 

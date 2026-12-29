@@ -152,7 +152,9 @@ codex: {instructions: false, skills: []}
 
 The following permissions are **off by default**:
 
-- **SSH agent:** The guest can request signatures from any key the agent makes available. Setting `ssh: {forward_agent: true}` requires `SSH_AUTH_SOCK` to point to a live Unix socket you own outside the workspace, with no symbolic links in its path. Forwarding itself doesn't mount your private keys or your host `~/.ssh` directory. Disable `known_hosts` sharing if you want the guest to manage its own file.
+- **SSH agent:** The guest can request signatures from any key the agent makes available. A persistent VM shares one forwarded socket. All Images that use it must have the same numeric UID and GID for `sandbox`, or launch can fail. If the IDs differ, leave forwarding off at VM start or wait for the current VM to stop before launching the other Image. Changing the setting [doesn’t revoke access in a running VM](setting-lifetimes.md#review-changes-to-a-running-vm).
+
+  Setting `ssh: {forward_agent: true}` requires `SSH_AUTH_SOCK` to point to a live Unix socket you own outside the workspace, with no symbolic links in its path. Forwarding itself doesn't mount your private keys or your host `~/.ssh` directory. Disable `known_hosts` sharing if you want the guest to manage its own file.
 - **Claude settings:** The guest can read credentials stored in the file, and hooks can run commands. Setting `claude: {settings: true}` mounts the entire `~/.claude/settings.json` file read-only. `sbx` doesn't separately import tool login files or Codex configuration.
 
 ## Claude project history

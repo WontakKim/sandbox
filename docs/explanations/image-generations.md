@@ -22,7 +22,7 @@ A disposable VM still has read-write access to the same Mac project directory. U
 
 When [host trust](../reference/configuration.md#host-ca-trust) is enabled and eligible Mac root certificates are present, `sbx` selects or builds a separate CA variant on top of the selected image. That variant adds the certificates only to the selected build; it leaves the ordinary `:latest` tag unchanged and does not add those roots to parent images.
 
-A new Workspace also pins a managed Ubuntu generation to boot the VM, even if your command runs in a custom Image. The VM attaches a separate data disk. To create a Snapshot, `sbx` verifies and transfers the selected local Linux ARM64 build into the VM. A later launch reuses the Snapshot rather than importing a replacement. Keep both the VM’s Ubuntu generation and the selected slot’s generation available locally.
+A new Workspace also pins a managed Ubuntu generation to boot the VM, even if your command runs in a custom Image. The VM attaches a separate data disk. To create a Snapshot, `sbx` verifies and transfers the selected local Linux ARM64 build into the VM. A later launch reuses the Snapshot rather than importing a replacement. Keep both the VM’s Ubuntu generation and the selected slot’s generation available locally. If the slot pins a host CA variant, also keep the exact ordinary generation it was built from.
 
 ## Why the inventories differ
 

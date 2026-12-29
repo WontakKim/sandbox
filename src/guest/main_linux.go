@@ -41,8 +41,8 @@ func main() {
 			os.Exit(attach(ctx, args[1]))
 		}
 	case "invoke":
-		// Vminitd waits 120 seconds. Bound filesystem calls as well as RPCs;
-		// the next operation reconciles ambiguous state under the same lock.
+		// Bound the whole invocation to 110s, short of Vminitd's 120s wait. A timeout doesn't
+		// prove a mutation failed; without its exact reply, the outcome may remain unresolved.
 		timer := time.AfterFunc(110*time.Second, func() { os.Exit(125) })
 		defer timer.Stop()
 		ctx, cancel := context.WithTimeout(ctx, 100*time.Second)
