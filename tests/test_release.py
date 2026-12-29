@@ -181,7 +181,8 @@ class ReleaseTests(unittest.TestCase):
         return self.initial.replace('  # End stable release', fields + '  # End stable release')
 
     def test_replaces_only_the_previous_stable_source(self):
-        self.formula.write_text(self.expected_formula().replace('1.2.9', '1.2.8').replace(self.digest, 'a' * 64))
+        previous = self.expected_formula().replace(self.tested_commit, 'b' * 40)
+        self.formula.write_text(previous.replace('1.2.9', '1.2.8').replace(self.digest, 'a' * 64))
         result = self.release('verify')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, self.expected_formula())
