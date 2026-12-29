@@ -59,7 +59,7 @@ class Sbx < Formula
     end
   end
   head(&guest_resources)
-  stable(&guest_resources) if stable.version && stable.version > Version.new("0.6.0")
+  stable(&guest_resources) if stable.version && stable.version >= Version.new("0.6.0")
 
   def install
     ENV["PIP_NO_INDEX"] = "1"
@@ -88,7 +88,7 @@ class Sbx < Formula
       system go, "build", *std_go_args(output: libexec/"sbx-network-guest"), "./guest"
     end
 
-    if build.head? || version > Version.new("0.6.0")
+    if build.head? || version >= Version.new("0.6.0")
       system "bash", "src/guest/build.sh", libexec,
              resource("containerd-static").cached_download, resource("runc").cached_download
     end
@@ -130,7 +130,7 @@ class Sbx < Formula
     guest = (bin/"sbx-network").realpath.dirname/"sbx-network-guest"
     assert_predicate guest, :executable?
     refute_path_exists bin/"sbx-network-guest"
-    if build.head? || version > Version.new("0.6.0")
+    if (libexec/"sbx/runtime/workspace.py").file?
       %w[sbx-guest containerd containerd-shim-runc-v2 runc].each do |name|
         helper = (bin/"sbx-runtime").realpath.dirname/name
         assert_predicate helper, :executable?
