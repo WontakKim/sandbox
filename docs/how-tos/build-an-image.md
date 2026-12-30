@@ -1,55 +1,84 @@
 # Inspect and build local images
 
-Build a custom image when you want to add tools without changing a packaged recipe. The walkthrough below adds Java 21 to Codex while keeping Codex as the startup command. If you only need Bash, Claude Code, or Codex, [launch the packaged image](../../README.md#choose-a-command) directly instead—`sbx` can build missing packaged images automatically on first use.
+Define tools in a Containerfile when you need them again after an Environment ends. Put the recipe in **`.sbx/Containerfile` for one project** or **`~/.sbx/images/NAME/Containerfile` for several projects**. If you only need Bash, Claude Code, Codex or Pi, [launch a builtin Image](../../README.md#choose-a-command) directly.
 
-Before you start, make sure you are running the [current CLI and matching helpers](install.md) on your Mac with Apple Container 1.8.0. If you run with `uv` from a trusted `sbx` checkout instead of an installed binary, replace `sbx` with `uv run --locked sbx` from the root of the `sbx` checkout.
+Use the [current CLI and matching helpers](install.md) with Apple Container 1.8.0, APFS storage and the [VM init image](install.md#check-the-vm-init-image). Run the examples on your Mac from a trusted project without secrets. From the `sbx` checkout, substitute `uv run --locked sbx` and pass `-w ~/Projects/example` before any `--` separator for launches, shells and project builds. Replace the example path with your project’s path. `sbx images` inspects the current directory only for a project recipe.
+
+**Review the recipe, parent and copied files before building or launching.** The privileged builder runs in a separate VM. It gets captured inputs, not your live project, home, SSH agent or tool logins. The Image and private build cache can retain copied files. Keep secrets out. Workspace [outbound rules](../reference/configuration.md#outbound-network-rules) don’t restrict builds, including automatic builds. Allow DNS, HTTP for Ubuntu packages and HTTPS for agent downloads. Apple Container may also contact registries directly.
 
 ## Check the image inventory
 
-List your local image definitions and ordinary tags without starting Container, downloading images, or changing state:
+List definitions and ordinary builds without starting Container, downloading Images or launching the project:
 
 ```sh
 sbx images
+sbx images --format json
 ```
 
-Example output:
-
-```text
-NAME    SOURCE    STATUS
-ubuntu  packaged  built
-claude  packaged  not built
-codex   packaged  not built
-```
-
-The `SOURCE` column shows where each entry comes from:
-
-- `packaged`: A built-in recipe shipped with `sbx`.
-- `user`: A local recipe in `~/.sbx/images/`.
-- `recorded`: A build record that no longer has a matching recipe.
-
-In a wide terminal, `sbx images` also shows the Linux ARM64 image size (in decimal units) and the age recorded in its image configuration rather than its download date. In those columns, `-` means no tag exists, and `?` means the metadata is unavailable or ambiguous.
+`SOURCE` is `builtin` for `ubuntu`, `claude`, `codex` and `pi`; `global` for named local Images; and `workspace` for the current project’s `.sbx/Containerfile`. The `workspace` label isn’t a name you pass to `sbx`. JSON returns an array with `image`, `source` and `status`.
 
 | `STATUS` | Meaning and next step |
 | --- | --- |
-| `built` | The `sbx/<name>:latest` tag exists. This does not prove ownership, freshness, or launchability. |
-| `not built` | No ordinary tag or build record exists. Launch a packaged image to build it on first use, or build a custom image explicitly. |
-| `missing` | The recorded tag is gone. Inspect your local images; `sbx` will not silently rebuild a missing recorded tag. |
-| `pending` | Publication or use as a parent has not been confirmed. Do not retag images or delete state to bypass the check. |
-| `unknown` | The lookup failed. Read the warning and check whether Apple Container is available. |
+| `not built` | No local tag or build record. Launch a builtin or workspace Image to build it automatically, or build a global Image explicitly. |
+| `ready` | The ordinary tag and immutable build match the record. Where a recipe is available, its checked inputs match. This doesn’t verify a host CA variant, disk cache or working application. |
+| `outdated` | Inputs changed. Launch to refresh a builtin or workspace build. Rebuild a global Image explicitly to apply its edits. |
+| `building` | A build is in progress. Check again after it finishes. |
+| `unknown` | `sbx` couldn’t verify the build. Check diagnostics, local Container availability, the recipe and managed tags. |
 
-If any recipe or record is invalid, `sbx images` prints a diagnostic and exits nonzero, while still showing valid entries. Generation tags and host CA variants do not count toward `built`, so a missing generation can still block a launch even when `:latest` is present. For details, see [why the inventories differ](../explanations/image-generations.md#why-the-inventories-differ).
+A wide terminal can also show the Linux ARM64 size and the age from the image configuration, not the download date. `-` means no tag and `?` means unavailable metadata. Check the command’s exit status and warnings: invalid entries can produce partial results, and an unavailable tag lookup can leave `unknown` rows. See [why the inventories differ](../explanations/image-generations.md#why-the-inventories-differ).
 
-## Add Java to Codex
+## Define the project environment
 
-**Use only trusted recipes.** Builds run in a separate VM with a privileged builder, no host mounts, and no SSH forwarding. [VM network rules](../reference/configuration.md#outbound-network-rules) do not restrict builds, and the private build cache can retain copied files and certificates, so keep credentials out of the image directory.
+1. In the project root, create `.sbx` if needed. You must own the project directory, `.sbx`, and the recipe and input paths below it. Don’t give group or others write access. Use regular files without symbolic or hard links.
 
-1. **Create the image directory.** You must own every input file and each directory from `~/.sbx` down, with no links, special files, or group or other write access.
+2. Save this recipe as `.sbx/Containerfile`. It adds Ruby to Ubuntu and inherits Bash as the default command.
+
+   ```dockerfile
+   FROM sbx/ubuntu:latest
+   USER root
+   RUN apt-get update \
+       && apt-get install -y --no-install-recommends ruby \
+       && rm -rf /var/lib/apt/lists/*
+   USER sandbox
+   RUN ruby --version
+   ```
+
+3. **Optional:** build and prepare the cache without opening a shell. `sbx build` requires the selected project’s Containerfile. Use `sbx build -w ~/Projects/example` from another directory.
+
+   ```sh
+   sbx build
+   ```
+
+4. Review [host access](../explanations/host-access.md) and `.sbx/config.yaml` first. **The guest can change your original project files.** Run the following from your project:
+
+   ```sh
+   sbx shell -- -c 'ruby --version'
+   ```
+
+   Expect Ruby’s version. Both `sbx shell` and `sbx` select the recipe ahead of either `default_image` and build it when needed. An explicit Image such as `sbx ubuntu` bypasses the project recipe, not its access settings. An invalid selected recipe or failed build stops launch rather than falling back to Ubuntu.
+
+**`COPY` sources are relative to the directory containing the Containerfile.** For example, create a non-secret file at `.sbx/tools/config` on your Mac. This alternative `.sbx/Containerfile` installs it in Ubuntu:
+
+```dockerfile
+FROM sbx/ubuntu:latest
+COPY tools/config /opt/tools/config
+```
+
+The `COPY` instruction reads `.sbx/tools/config`, **not** `tools/config` in the project root. Only named files enter the build context alongside the recipe. Changing a copied file can trigger an automatic rebuild. Editing unrelated project source doesn’t. See [when changes take effect](../explanations/image-generations.md#a-rebuild-in-practice).
+
+## Share an image between projects
+
+Global Images require an explicit build. A launch uses the verified published build, not your edits to the recipe. A global build can remain available even without its original definition. Rebuild intentionally after changing inputs.
+
+### Add Java to Codex
+
+1. Create the directory on your Mac. You must own each directory from `~/.sbx` down and each input file. Use no links or group or other write access.
 
    ```sh
    mkdir -p ~/.sbx/images/codex-java
    ```
 
-2. **Save the recipe** as `~/.sbx/images/codex-java/Containerfile`:
+2. Save the recipe as `~/.sbx/images/codex-java/Containerfile`:
 
    ```dockerfile
    FROM sbx/codex:latest
@@ -61,98 +90,52 @@ If any recipe or record is invalid, `sbx images` prints a diagnostic and exits n
    RUN javac -version 2>&1 | grep -E '^javac 21([.]|$)'
    ```
 
-3. **Confirm that `sbx` detects the recipe.** Expect `codex-java` with source `user`.
-
-   ```sh
-   sbx images
-   ```
-
-4. **Build the image.** The final `RUN` instruction checks the compiler as `sandbox` and fails the build unless `javac -version` reports Java 21.
+3. Run `sbx images`. Look for `codex-java` with source `global`. Build the Image and prepare its cache:
 
    ```sh
    sbx build codex-java
    ```
 
-5. **Test the image in a disposable VM.** Choose a trusted test project without secrets, and replace `~/Projects/example` with its path. **A disposable VM still has write access to the Mac project.** Review its `.sbx/config.yaml` before launching: `-e` applies [workspace overrides](../reference/configuration.md#defaults-and-precedence), including SSH and Codex shares.
+4. Check the project and its access settings before launching. **A shell in this Image can see its applicable Codex shares**, and the project stays writable. Substitute your project path:
 
    ```sh
-   sbx -e codex-java -w ~/Projects/example
+   sbx shell codex-java -w ~/Projects/example -- -c 'javac -version'
    ```
 
-   Expect Codex rather than a Bash prompt, because the image inherits the Codex startup command.
-
-6. **Keep guest changes in a writable Snapshot.** Exit the disposable VM, then start a new Process without `-e`. This doesn’t copy changes out of the disposable VM:
-
-   ```sh
-   sbx codex-java -w ~/Projects/example
-   ```
-
-   If this Image and configuration mode already have a slot on the Workspace disk, the slot keeps its original build. [Back up every Snapshot before replacing that disk](manage-disks.md#replace-a-disk-safely).
+   Expect Java 21. Run `sbx codex-java -w ~/Projects/example` to start Codex instead. Other projects can select the same Image without sharing its writable guest home.
 
 ## Choose a parent
 
-`sbx build IMAGE` always builds the image you name, not `default_image`. It reads only `~/.sbx/config.yaml`, not the workspace file. Automatic builds during launch use the [effective host CA setting](../reference/configuration.md#host-ca-trust) from both files. Run `sbx build --help` to see the available build options.
+`sbx build IMAGE` builds the named builtin or global Image. `sbx build` without a name builds the workspace recipe, **even with `--no-config`**. Explicit builds ignore `default_image` and workspace YAML. They use Mac settings for host CA trust unless you pass `--no-config`. Automatic builds during launch use the [effective setting](../reference/configuration.md#host-ca-trust) from both files.
 
-`sbx` builds only missing **packaged** parents automatically. If a custom recipe builds on a **user** parent such as `sbx/dev:latest`, build the ordinary parent without host trust first:
-
-```sh
-sbx build dev --no-config
-```
-
-Then build the child image with the settings you intend to use at launch.
-
-When a parent recipe changes, rebuild the parent before its children. For example, to refresh older packaged images for OpenSSH or writable tool directories, rebuild `ubuntu` first:
-
-```sh
-sbx build ubuntu
-```
-
-Then run `sbx build claude` or `sbx build codex` as needed.
+`sbx` resolves managed parents to verified generations and automatically builds builtin parents when needed. If a recipe uses `FROM sbx/dev:latest` and `dev` is global, build the parent explicitly first, for example `sbx build dev --no-config`. When updating a global parent, build it before its children. A child uses the ordinary parent build, not its host CA variant.
 
 ## Recipe requirements
 
-Place each custom recipe at `~/.sbx/images/NAME/Containerfile`. For `NAME`, use 1–63 lowercase ASCII letters, digits, and internal hyphens. Built-in image names, `images`, `profiles`, `build`, `ls`, `ps`, `shell`, `stop`, `rm`, and any name starting with `sbx-` are reserved.
+For global names, use 1–63 lowercase ASCII letters, digits and internal hyphens. Builtin names, `images`, `build`, `cache`, `ls`, `ps`, `shell`, `stop`, `workspace`, names starting with `sbx-` and `workspace-` followed by exactly 48 lowercase hexadecimal digits are reserved.
 
-Write the recipe in plain ASCII with uppercase instructions, starting with a single literal `FROM` line such as `ubuntu:24.04` or `sbx/<name>:latest`. Only the following instructions are supported:
+Use plain ASCII and uppercase instructions. Start with a single literal `FROM` line such as `FROM ubuntu:24.04` or `FROM sbx/ubuntu:latest`. Only these additional instructions are supported:
 
 | Instruction | Accepted form |
 | --- | --- |
-| `RUN` | A shell command. To split a command across lines, end a line with `\` and start the next line with an indented `&&` command, as in the example above. |
-| `USER` | `root` or `sandbox`. The recipe must finish as `sandbox`. |
+| `RUN` | A shell command. For a continuation, end the line with a space and `\`, then start the next line with an indented `&&` command. |
+| `USER` | `root` or `sandbox`. Finish as `sandbox`. |
 | `ENV` | A single simple assignment, such as `ENV MODE=dev`. |
-| `CMD` | A JSON argument list, such as `CMD ["/bin/bash"]`. Omit `CMD` to inherit the parent image's startup command. |
-| `COPY` | One regular file, such as `COPY tools/config /opt/tools/config`. The installed file receives mode `0644`. |
+| `CMD` | A JSON list of simple arguments, such as `CMD ["/bin/bash"]`. Omit it to inherit the parent command. |
+| `COPY` | One regular file and an absolute destination. The captured file gets mode `0644`. No hidden paths, `..`, globs, directories or external sources. |
 
-Only the validated recipe and the files named by its `COPY` instructions enter the build context. Hidden paths, globs, external sources, parser directives, extra build stages, and build mounts are not supported.
+Don’t copy the recipe or its ignore file. Parser directives, extra build stages and build mounts aren’t supported in custom recipes.
 
-The built image must meet these runtime requirements:
-
-- Linux ARM64 architecture with `HOME=/home/sandbox`, a writable `/tmp`, an absolute `PATH`, and no `ENTRYPOINT`.
-- For persistent launches, a `sandbox` account in `/etc/passwd` with nonzero user and group IDs and home `/home/sandbox`. The Process runs without root privileges. Install system packages in the recipe’s `USER root` steps, not from the interactive shell.
-- For [SSH agent forwarding](../reference/configuration.md#ssh-and-tool-sharing), give `sandbox` the same numeric UID and GID in every Image that shares the forwarded socket in one persistent VM. A mismatch can block launch.
-- Startup executable and every `PATH` directory located outside `/workspace`.
-- Ubuntu-compatible Bash, coreutils (including `/usr/bin/sleep`), and `/usr/bin/setpriv`.
-
-Passing metadata verification does not prove that the startup program works.
+Use a Linux ARM64 Image with no `ENTRYPOINT`, `HOME=/home/sandbox`, an absolute `PATH` and a writable `/tmp`. Provide a `sandbox` account in `/etc/passwd` with nonzero user and group IDs and home `/home/sandbox`. Use the same numeric IDs in Images sharing the [forwarded SSH socket](../reference/configuration.md#ssh-and-tool-sharing). Keep the command executable and `PATH` directories outside `/workspace`. Provide `/bin/bash` for `sbx shell` and variable injection. Git defaults also use `/usr/bin/mktemp` and `/bin/rm`. Metadata verification doesn’t prove that the application works.
 
 ## How builds use host CAs
 
-When [host trust](../reference/configuration.md#host-ca-trust) is enabled, only the pinned Claude Code and Codex download steps receive eligible Mac root certificates as a temporary build secret, and those steps still verify TLS and SHA-256. The same applies when `sbx` automatically builds a missing packaged parent. Ubuntu and user recipes never receive this secret.
+When [host trust](../reference/configuration.md#host-ca-trust) is enabled, only the pinned Claude Code, Codex and Pi download steps can receive eligible Mac roots as a temporary build secret. They still check TLS and SHA-256. The same applies when building a builtin parent. Ubuntu and custom recipes don’t receive this secret.
 
-When host trust is enabled and eligible Mac root certificates are present, `sbx` builds a separate host CA variant on top of the selected image rather than its parents so those certificates are available at runtime. Installing those certificates leaves the ordinary `:latest` tag unchanged. Custom images must include `update-ca-certificates` and OpenSSL for this step, and clients that ignore the system trust store may still need separate configuration.
-
-Because `sbx images` reports only ordinary tags, it can show `built` even when a new VM needs a host CA variant that has not been built for your custom image. **Enable host CA import in the Mac defaults before rebuilding that variant.** Enabling it only in the workspace doesn't affect `sbx build`. Substitute your image name for `codex-java`:
-
-```sh
-sbx build codex-java
-```
-
-Rebuilding creates the matching variant for new VMs without changing any existing disk.
+With eligible roots, `sbx` builds a separate variant of the selected Image for runtime trust. Custom Images need `update-ca-certificates` and OpenSSL for this step. The ordinary tag stays unchanged. For a global Image, enable `trust_host_cas` in **Mac defaults** and run `sbx build IMAGE` to supply a missing variant. Enabling it only in the project doesn’t affect the explicit build.
 
 ## Build progress and interruptions
 
-`sbx` runs one build at a time with a private cache per `~/.sbx`, using Apple's pinned 0.13.3 builder shim instead of the shared `container build` VM. Build steps reach the network through the gateway, and Apple Container may contact image registries directly. Allow DNS, HTTP for Ubuntu packages, and HTTPS for agent downloads; `sbx` never pushes images.
+`sbx` serializes builds under `~/.sbx` and uses a private builder cache. Explicit build progress goes to stderr; `REUSED` can mean a verified build or identical output. Automatic build progress appears only when stderr is a terminal. An Image build and disk preparation can fail separately. If the build succeeded but preparation failed, fix the reported problem and retry a launch in a new Workspace run. `sbx` can prepare the cache again from the verified Image. Repeating an explicit build requests another build.
 
-Build progress is written to stderr, where `REUSED` means `sbx` reused an existing verified image or an identical build output. Redirect stderr from `sbx build` if you want a numbered log. Automatic first-use builds display progress only when attached to a terminal. If a build or verification step fails, `sbx` stops the launch rather than falling back to stock Bash.
-
-If a build is killed, its builder container can remain running. Before stopping a leftover builder, confirm its exact ID, ownership, and that no build is active. Never remove containers by prefix, edit `~/.sbx/state/builder.json`, or prune generation tags to clear an error.
+If a build is interrupted, its builder VM can remain running. Don’t stop anything without confirming exact identity, ownership and that no build is active. Never remove containers by prefix, edit state or prune managed tags to clear an error.
