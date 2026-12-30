@@ -18,7 +18,17 @@ from .state import get_entry_info, get_private_root
 MAX_CONFIG_BYTES = 64 * 1024
 BUILTIN_AGENTS = ("claude", "codex", "pi")
 BUILTIN_IMAGES = ("ubuntu", *BUILTIN_AGENTS)
-MANAGEMENT_VERBS = ("images", "profiles", "build", "ls", "ps", "shell", "stop", "rm")
+MANAGEMENT_VERBS = ("images", "profiles", "build", "cache", "ls", "ps", "shell", "stop", "rm")
+
+
+def is_workspace_image(name: str) -> bool:
+    return re.fullmatch(r"workspace-[0-9a-f]{48}", name) is not None
+
+
+def image_source(name: str) -> str:
+    if name in BUILTIN_IMAGES:
+        return "builtin"
+    return "workspace" if is_workspace_image(name) else "global"
 
 
 def is_image_path(value: str) -> bool:
@@ -29,7 +39,8 @@ def is_image_path(value: str) -> bool:
 def validate_user_name(name: str) -> None:
     if not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", name):
         raise ValueError(f"invalid name {name!a}: use up to 63 lowercase letters, digits and internal hyphens")
-    if name in MANAGEMENT_VERBS or name in BUILTIN_IMAGES or name.startswith("sbx-"):
+    if (name in MANAGEMENT_VERBS or name in BUILTIN_IMAGES or name.startswith("sbx-")
+            or name == "workspace" or is_workspace_image(name)):
         raise ValueError(f"reserved name: {name!r}")
 
 

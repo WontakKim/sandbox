@@ -246,6 +246,36 @@ class WorkspaceTests(unittest.TestCase):
         self.finish(first, 0)
         self.assertNotIn("runtime_version", json.loads(project.read_text()))
 
+    def test_workspace_recipe_change_builds_but_never_replaces_a_running_environment(self):
+        directory = self.workspace / ".sbx"
+        directory.mkdir()
+        recipe = directory / "Containerfile"
+        recipe.write_text("FROM ubuntu:24.04\n")
+        first, release = self.hold_guest()
+        before = self.calls("build")
+        self.assertEqual(self.cli("-w", self.workspace), 0)
+        self.assertEqual(self.calls("build"), before)
+        recipe.write_text("FROM ubuntu:24.04\nRUN true\n")
+        for _ in range(2):
+            with self.assertRaisesRegex(SystemExit, r"(?i)generation.*(close|end|exit)"):
+                self.cli("-w", self.workspace)
+            self.assertEqual(len(self.calls("build")), len(before) + 1)
+            self.assertEqual(len(self.calls("ensure")), 1)
+            self.assertEqual(len(self.calls("prepare")), 2)
+            self.assertFalse(self.calls("retire", "shutdown", "stop"))
+        release.unlink()
+        self.finish(first, 0)
+
+    def test_explicit_rebuild_cannot_switch_an_active_builtin(self):
+        first, release = self.hold_guest()
+        self.assertEqual(self.cli("build", "ubuntu"), 0)
+        with self.assertRaisesRegex(SystemExit, r"(?i)generation.*(close|end|exit)"):
+            self.cli("ubuntu", "-w", self.workspace)
+        self.assertEqual(len(self.calls("prepare")), 1)
+        self.assertFalse(self.calls("retire", "shutdown", "stop"))
+        release.unlink()
+        self.finish(first, 0)
+
     def test_two_images_reuse_only_their_own_container_on_one_workspace_vm(self):
         first, release = self.hold_guest()
         self.assertEqual(self.cli("ubuntu", "-w", self.workspace), 0)
@@ -6419,6 +6449,25 @@ class WorkspaceTests(unittest.TestCase):
                 self.assertNotIn("private-marker", self.errors.getvalue())
                 self.assertNotIn("\x1b", self.errors.getvalue())
         self.run_container.assert_not_called()
+
+    def test_workspace_recipe_overrides_defaults_but_not_explicit_images_or_no_config(self):
+        self.share_settings("default_image: claude")
+        recipe = self.write_project_config("default_image: codex").with_name("Containerfile")
+        recipe.write_text("FROM ubuntu:24.04\n")
+        self.assertEqual(self.cli("-w", self.workspace), 0)
+        self.assertIn("workspace image", self.errors.getvalue().lower())
+        self.assertIn("trust", self.errors.getvalue().lower())
+        self.assertEqual(self.container.guest_commands[-1][1], ["/bin/bash"])
+        recipe.write_text("FROM $INVALID")
+        with self.assertRaises(SystemExit):
+            self.cli("-w", self.workspace)
+        self.assertIn(".sbx/Containerfile", self.errors.getvalue())
+        self.assertEqual(self.cli("claude", "-w", self.workspace), 0)
+        self.assertEqual(self.container.guest_commands[-1][1], ["claude"])
+        self.assertEqual(self.cli("--no-config", "-w", self.workspace), 0)
+        self.assertEqual(self.container.guest_commands[-1][1], ["/bin/bash"])
+        self.assertEqual(self.cli("--no-config", "codex", "-w", self.workspace), 0)
+        self.assertEqual(self.container.guest_commands[-1][1], ["codex"])
 
     def test_project_image_selects_the_disk_and_yields_to_cli_in_both_modes(self):
         self.share_settings("default_image: codex\nnetwork: {default: deny, reverse: [8000]}")

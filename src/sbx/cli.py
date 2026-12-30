@@ -1,5 +1,6 @@
 import argparse
 from gettext import gettext
+import json
 import os
 import shutil
 import sys
@@ -7,11 +8,13 @@ from typing import Never, TextIO
 
 from .diagnostics import format_diagnostic, is_terminal as is_terminal_stream, write_stderr
 from .host_cas import get_host_cas
+from .image.definitions import load_workspace_definition, workspace_image_name
 from .image.inventory import get_image_inventory
 from .image.selection import build_selected_image, load_build_definition
 from .workspace import persistent
 from .workspace.inventory import list_processes, list_projects
 from .workspace.launch import get_container, get_defaults, launch, prepare_container
+from .workspace.verification import resolve_workspace
 from .settings import BUILTIN_IMAGES, validate_user_name
 from .state import get_private_root, state_lock
 from .terminal import print_table
@@ -52,22 +55,25 @@ def parse_port(value: str) -> int:
 
 def add_selection_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--no-config", dest="use_config", action="store_false",
-                        help="skip configuration files, including legacy config.toml; disable trust_host_cas "
+                        help="skip configuration and automatic workspace image selection; disable trust_host_cas "
                              "(default: use eligible host roots for the guest and pinned agent downloads, "
                              "never as a secret for user recipes)")
 
 
-def list_images() -> int:
-    is_terminal = sys.stdout.isatty()
-    # Allow for a packaged name, "not built", "999.9 MB" and "59 minutes ago".
+def list_images(output_format: str = "table") -> int:
+    is_terminal = output_format == "table" and sys.stdout.isatty()
+    # Allow for a builtin name, "not built", "999.9 MB" and "59 minutes ago".
     show_metadata = is_terminal and shutil.get_terminal_size().columns >= 53
     rows, status = get_image_inventory(include_metadata=show_metadata)
-    headers = ("NAME", "SOURCE", "STATUS")
+    if output_format == "json":
+        print(json.dumps([{"image": name, "source": source, "status": state} for name, source, state in rows]))
+        return status
+    headers = ("IMAGE", "SOURCE", "STATUS")
     if is_terminal:
         if show_metadata:
             headers += ("SIZE", "CREATED")
         print_table(headers, rows, right_align=("SIZE",), status_colors={
-            "built": "green", "not built": "dim", "pending": "yellow", "missing": "red", "unknown": "yellow",
+            "ready": "green", "not built": "dim", "building": "yellow", "outdated": "red", "unknown": "yellow",
         })
         return status
     rows.insert(0, headers)
@@ -93,13 +99,13 @@ def main() -> int:
 def _run() -> int:
     verb = sys.argv[1] if len(sys.argv) > 1 else None
     if verb == "images":
-        parser = ArgumentParser(prog="sbx images", description=(
-            "List ordinary images. 'built' means the local sbx/<name>:latest tag exists, not that it can launch. "
-            "An absent tag is 'missing' for a recorded build or 'not built' otherwise. "
-            "'pending' means publication or use as a parent is unconfirmed. 'unknown' means the check failed."
+        parser = ArgumentParser(prog="sbx images", allow_abbrev=False, description=(
+            "List builtin, global and current workspace images. Ready means the local :latest tag and "
+            "immutable stage match the verified build. Changed inputs are outdated. Building marks an "
+            "active build; unknown means the image could not be verified. This does not check disk caches."
         ))
-        parser.parse_args(sys.argv[2:])
-        return list_images()
+        parser.add_argument("--format", choices=("table", "json"), default="table")
+        return list_images(parser.parse_args(sys.argv[2:]).format)
     if verb in ("ls", "ps", "stop", "rm"):
         parser = ArgumentParser(
             prog=f"sbx {verb}", allow_abbrev=False,
@@ -156,18 +162,32 @@ def _run() -> int:
         parser = ArgumentParser(
             prog="sbx build", allow_abbrev=False,
             description=(
-                "Build the named image, not default_image. Read ~/.sbx/config.yaml and ignore workspace settings."
+                "Build .sbx/Containerfile in a trusted workspace, or specify a builtin or global image. "
+                "Read ~/.sbx/config.yaml and ignore workspace settings and default_image."
             ),
         )
-        parser.add_argument("image", help="packaged or trusted local image name")
+        parser.add_argument("image", nargs="?", metavar="IMAGE", help="builtin or trusted global image name")
+        parser.add_argument("-w", "--workspace", metavar="DIRECTORY", help="workspace directory (default: .)")
         add_selection_options(parser)
         options = parser.parse_args(sys.argv[2:])
         image = options.image
         defaults = get_defaults(options.use_config, parser.error)
-        try:
-            definition = load_build_definition(image)
-        except (OSError, ValueError) as error:
-            parser.error(f"cannot load user image {image!r}: {error}")
+        if image is None or options.workspace is not None:
+            directory = options.workspace if options.workspace is not None else "."
+            workspace, identity = resolve_workspace(directory, parser.error)
+        if image is None:
+            image = workspace_image_name(workspace, identity.st_dev, identity.st_ino)
+            try:
+                definition = load_workspace_definition(workspace, identity)
+            except (OSError, ValueError) as error:
+                parser.error(f"cannot load .sbx/Containerfile: {error}")
+            if definition is None:
+                parser.error("no .sbx/Containerfile in the selected workspace; specify an image or use -w DIRECTORY")
+        else:
+            try:
+                definition = load_build_definition(image)
+            except (OSError, ValueError) as error:
+                parser.error(f"cannot load user image {image!r}: {error}")
         try:
             host_cas = get_host_cas(defaults, options.use_config)
         except (OSError, ValueError) as error:
@@ -219,13 +239,15 @@ def _run() -> int:
                 "Confirming a restart [y/N] will end all Processes and their descendants.\n"
                 "You can lose unsaved work even if the new Process fails to start.\n"
                 "To keep command-line ports, repeat their flags on restart.\n\n"
-                "Both launch modes use the command-line image first, then default_image\n"
-                "from the workspace, then ~/.sbx/config.yaml, then managed Ubuntu."
+                "Choose an image explicitly or review .sbx/Containerfile before launch.\n"
+                "Without an image name, sbx automatically builds that recipe when needed.\n"
+                "Otherwise sbx uses default_image from the workspace, then ~/.sbx/config.yaml,\n"
+                "then managed Ubuntu. --no-config skips the workspace recipe and defaults."
             ),
             epilog=(
                 "Commands:\n"
-                "  sbx images             List image sources and local tag status.\n"
-                "  sbx build IMAGE        Build a packaged or trusted user image.\n"
+                "  sbx images             List image sources and build status.\n"
+                "  sbx build [IMAGE]      Build .sbx/Containerfile or a named builtin or global image.\n"
                 "  sbx ls                 Show Workspace VMs and resources with short IDs\n"
                 "                         when unique. Use sbx ls ID for retained slots.\n"
                 "  sbx ps [ID]            Show Processes and Mac terminals across Workspaces or in one.\n"
@@ -264,7 +286,7 @@ def _run() -> int:
         )
         parser.add_argument(
             "image", nargs="?", metavar="IMAGE",
-            help=f"{', '.join(BUILTIN_IMAGES)} or a previously built user image",
+            help=f"{', '.join(BUILTIN_IMAGES)} or a previously built global image",
         )
         args = sys.argv[1:]
         separator = args.index("--") if "--" in args else len(args)

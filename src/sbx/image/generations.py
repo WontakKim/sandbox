@@ -7,7 +7,7 @@ from uuid import uuid4
 
 from ..diagnostics import DiagnosticError
 from ..runtime.process import check_status
-from ..settings import BUILTIN_AGENTS, BUILTIN_IMAGES, is_image_path, validate_user_name
+from ..settings import BUILTIN_AGENTS, BUILTIN_IMAGES, is_image_path, is_workspace_image, validate_user_name
 from ..state import get_private_root, read_state, write_state
 from .definitions import FILE_NAME, Definition
 
@@ -124,52 +124,63 @@ def has_user_image_record(name: str) -> bool:
     return (get_private_root() / "state" / f"image-{name}.json").is_file()
 
 
-def read_image_status(state: int, name: str) -> str:
-    match read_state(state, f"image-{name}"):
-        case {"candidate": {"stage": str(), "identity": dict()}}:
-            return "pending"
-        case {"current": {"stage": str(), "identity": dict()}} as record:
-            return "pending" if "consumer" in record else "current"
-        case _:
-            raise ValueError("invalid image record")
-
-
 def has_image_update(state: int, name: str, base: dict) -> bool:
     record = read_state(state, "image-" + name) or {}
     return record.get("current", base) != base
 
 
+def read_image_record(state: int, name: str) -> dict | None:
+    record = read_state(state, f"image-{name}")
+    if record is None:
+        return None
+    inputs = record.get("inputs")
+    if not isinstance(inputs, str) or not re.fullmatch(r"[0-9a-f]{64}", inputs):
+        raise SystemExit(f"sbx: invalid build identity for {name}")
+    if set(record) == {"previous", "candidate", "id", "inputs"}:
+        if isinstance(record["id"], str) and re.fullmatch(r"[0-9a-f]{32}", record["id"]):
+            return record
+    elif set(record) in ({"current", "inputs"}, {"current", "inputs", "consumer"}):
+        if isinstance(record["current"], dict):
+            return record
+    raise SystemExit(f"sbx: invalid ownership record for sbx/{name}:latest")
+
+
+def get_build_identity(state: int, name: str) -> str:
+    record = read_image_record(state, name)
+    if record is None:
+        raise SystemExit(f"sbx: missing build identity for {name}")
+    return record["inputs"]
+
+
 def record_consumer(state: int, name: str, generation: dict, stage: str) -> None:
-    write_state(state, f"image-{name}", {"current": generation, "consumer": stage})
+    inputs = get_build_identity(state, name)
+    write_state(state, f"image-{name}", {"current": generation, "consumer": stage, "inputs": inputs})
 
 
-def record_current(state: int, name: str, generation: dict) -> None:
-    write_state(state, f"image-{name}", {"current": generation})
+def record_current(state: int, name: str, generation: dict, inputs: str) -> None:
+    write_state(state, f"image-{name}", {"current": generation, "inputs": inputs})
 
 
-def begin_publication(state: int, name: str, previous: dict | None, stage: str, identity: dict) -> dict:
+def begin_publication(
+    state: int, name: str, previous: dict | None, stage: str, identity: dict, inputs: str,
+) -> dict:
     candidate = {"stage": stage, "identity": identity}
     key = f"image-{name}"
-    write_state(state, key, {"previous": previous, "candidate": candidate, "id": uuid4().hex})
+    write_state(state, key, {"previous": previous, "candidate": candidate, "id": uuid4().hex, "inputs": inputs})
     return candidate
 
 
 def current_image(container: Path, state: int, name: str) -> dict | None:
     """Verify ownership and reconcile completed transitions under the image lock."""
     latest = f"sbx/{name}:latest"
-    record = read_state(state, f"image-{name}")
+    record = read_image_record(state, name)
     row = inspect_image(container, latest)
     if record is None:
         if row is not None:
             raise SystemExit(f"sbx: refusing to overwrite unowned image {latest}")
         return None
-    pending = set(record) == {"previous", "candidate", "id"}
-    if pending and re.fullmatch(r"[0-9a-f]{32}", str(record["id"])):
-        current = record["candidate"]
-    elif set(record) in ({"current"}, {"current", "consumer"}):
-        current = record["current"]
-    else:
-        raise SystemExit(f"sbx: invalid ownership record for {latest}")
+    pending = "candidate" in record
+    current = record["candidate"] if pending else record["current"]
     identity = image_identity(row, latest, name)
     if verify_generation(container, name, current) != identity:
         raise SystemExit(f"sbx: cannot verify ownership of {latest}")
@@ -186,11 +197,12 @@ def current_image(container: Path, state: int, name: str) -> dict | None:
             raise SystemExit(f"sbx: invalid consumer of {latest}")
         if name != "ubuntu" or match[1] not in BUILTIN_AGENTS:
             try:
-                validate_user_name(match[1])
+                if not is_workspace_image(match[1]):
+                    validate_user_name(match[1])
             except ValueError:
                 raise SystemExit(f"sbx: invalid consumer of {latest}") from None
         output = image_identity(inspect_image(container, child), child, match[1])
         verify_layers(identity, output, child)
     if pending or "consumer" in record:
-        record_current(state, name, current)
+        record_current(state, name, current, record["inputs"])
     return current

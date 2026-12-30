@@ -26,6 +26,7 @@ import unittest
 from unittest.mock import patch
 
 import sbx
+from sbx.image.definitions import load_builtin
 from sbx.image.generations import current_image
 from sbx.runtime import ownership
 from sbx.runtime.container import BindMount, Instance, cleanup_disposable
@@ -55,8 +56,10 @@ def read_ubuntu_record():
         if stat.S_IMODE(os.fstat(state).st_mode) != 0o700:
             raise PermissionError("expected private state with mode 0700")
         record = read_state(state, "image-ubuntu")
-    if not record or set(record) != {"current"}:
-        raise RuntimeError("need a completed, managed sbx/ubuntu:latest build")
+    # A stale definition would trigger an automatic rebuild during the live checks.
+    if (not record or set(record) != {"current", "inputs"} or not isinstance(record["current"], dict)
+            or record["inputs"] != load_builtin("ubuntu").build_identity("ubuntu", None)):
+        raise RuntimeError("need a completed, managed sbx/ubuntu:latest build matching this checkout")
     return record
 
 

@@ -273,7 +273,7 @@ if arguments[0] == os.environ.get("FAIL_ACTION"):
         ):
             self.assertEqual(sbx.main(), 0)
         self.assertIn("WARNING:", "".join(flush_attempts))
-        self.assertRegex(output.getvalue(), r"ubuntu\s+packaged\s+unknown")
+        self.assertRegex(output.getvalue(), r"ubuntu\s+builtin\s+unknown")
 
     def test_missing_tools_report_container_on_stderr_only(self):
         self.assertIn(b"ERROR: container not found on PATH", self.cli("ls", NO_COLOR="1"))

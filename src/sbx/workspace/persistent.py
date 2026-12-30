@@ -17,6 +17,7 @@ from ..diagnostics import (
     DiagnosticError, format_diagnostic, is_terminal as is_terminal_stream, write_diagnostic, write_stderr,
 )
 from ..host_cas import HostCAs, has_current_host_cas
+from ..image.definitions import Definition, workspace_image_name
 from ..image.generations import verify_generation
 from ..image.selection import missing_build, resolve_generation
 from ..image.trust import variant_key, verify_variant
@@ -198,7 +199,10 @@ def read_project(state: int, key: str) -> dict | None:
         logical = set()
         for slot, data in record["slots"].items():
             pair = (data["image"], data["use_config"])
-            if pair[0] not in BUILTIN_IMAGES:
+            if pair[0] == workspace_image_name(Path(project["workspace"]), instance["device"], instance["inode"]):
+                if not pair[1]:
+                    raise ValueError
+            elif pair[0] not in BUILTIN_IMAGES:
                 validate_user_name(pair[0])
             if (not _token(slot) or pair in logical or not isinstance(pair[0], str) or type(pair[1]) is not bool
                     or data.keys() - {"image", "use_config", "generation", "trust", "base", "history", "parent"}
@@ -1060,7 +1064,7 @@ def runtime_records(directory: int) -> dict[str, dict]:
 def launch(
     container: Path, image: str, host_cas: HostCAs | None, identity: os.stat_result,
     checked_workspace: Callable[[], Path], request: NetworkRequest, policy: bytes | None, grants: tuple[ShareGrant, ...],
-    *, guest_args: tuple[str, ...], defaults: dict, use_config: bool,
+    *, definition: Definition | None, guest_args: tuple[str, ...], defaults: dict, use_config: bool,
     checked_shares: Callable[[dict, bool, tuple[str, ...]], Shares],
 ) -> int:
     runtime_version = get_version()
@@ -1125,7 +1129,7 @@ def launch(
         state = locks.enter_context(state_lock(key))
         record = read_project(state, key)
         slot = find_slot(record, image, use_config) if record else None
-        if not slot:
+        if not slot or record["run_id"] or definition is not None:
             locks.close()
             if record is None and access:
                 checked_workspace()
@@ -1135,11 +1139,18 @@ def launch(
             with state_lock(key) as state:
                 current = read_project(state, key)
                 slot = find_slot(current, image, use_config) if current else None
-            if not slot:
-                selection = resolve_generation(container, images, image, host_cas)
+            if not slot or current["run_id"] or definition is not None:
+                if slot and current["slots"][slot]["trust"] != trust:
+                    raise stale_trust(current["instance"])
+                selection = resolve_generation(container, images, image, host_cas, definition)
                 if selection is None:
                     raise SystemExit(f"sbx: {missing_build(image, use_config)}")
                 base, generation = selection
+                if slot:
+                    active = current["slots"][slot]
+                    if active["generation"] != generation or active.get("base", generation) != base:
+                        raise SystemExit("sbx: a new image generation is ready but has not been applied; "
+                                         "close the existing Workspace processes and retry")
                 if current is None:
                     anchor = resolve_generation(container, images, "ubuntu", None)[1]
             state = locks.enter_context(state_lock(key))

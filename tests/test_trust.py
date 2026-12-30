@@ -10,8 +10,9 @@ from subprocess import DEVNULL, run
 from unittest.mock import patch
 
 from sbx.image import trust
-from sbx.image.definitions import Definition, _iter_instructions
+from sbx.image.definitions import Definition, _iter_instructions, load_workspace_definition, workspace_image_name
 from sbx.image.generations import current_image
+from sbx.image.selection import build_selected_image, resolve_generation
 from sbx.host_cas import capture_host_cas
 from sbx.progress import Progress
 from sbx.state import state_lock
@@ -66,6 +67,26 @@ class TrustTests(TrustCase):
         if command[1] == "system":
             self.host_cas = b"replaced"
         return self.container(command, **options)
+
+    def test_workspace_build_returns_the_verified_generation_pair_for_preparation(self):
+        workspace = self.home / "project"
+        (workspace / ".sbx").mkdir(parents=True)
+        (workspace / ".sbx/Containerfile").write_bytes(USER_RECIPE)
+        definition = load_workspace_definition(workspace, workspace.stat())
+        name = workspace_image_name(workspace, workspace.stat().st_dev, workspace.stat().st_ino)
+        container = Path("/fake/container")
+        with state_lock("images") as state:
+            roots = capture_host_cas()
+            pair = build_selected_image(container, state, name, definition, roots)
+            base = current_image(container, state, name)
+            selected = trust.current_variant(container, state, name, base, roots)
+            self.assertEqual(pair, (base, selected))
+            self.assertIsNotNone(selected)
+            self.assertEqual(resolve_generation(container, state, name, roots, definition), pair)
+            self.assertEqual(resolve_generation(container, state, name, None, definition), (base, base))
+            self.assertEqual(len(self.builds), 2)
+            self.assertEqual(list(self.contexts[1][1].values()), [CA])
+            self.assertFalse(self.contexts[0][1])
 
     def test_derived_build_uses_only_captured_bytes_and_retained_ordinary_parent(self):
         self.host_cas = OTHER_CA + CA
@@ -228,7 +249,10 @@ class TrustTests(TrustCase):
             if name not in recipes:
                 self.set_variant_metadata(stage)
                 return
-            self.assertEqual(self.builds[-1][1], recipes[name])
+            expected = recipes[name]
+            for parent, alias in self.tags:
+                expected = expected.replace(alias.encode(), parent.encode())
+            self.assertEqual(self.builds[-1][1], expected)
             if name == "extension":
                 self.tag("sbx/claude:latest", stage)
 

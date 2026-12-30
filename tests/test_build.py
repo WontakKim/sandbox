@@ -1,4 +1,4 @@
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import ExitStack, chdir, redirect_stderr, redirect_stdout
 import fcntl
 import io
 import json
@@ -12,9 +12,12 @@ import unittest
 from unittest.mock import patch
 
 import sbx
+from sbx.image.definitions import load_workspace_definition, workspace_image_name
 from sbx.image.generations import current_image, image_identity
+from sbx.image.selection import resolve_generation
 from sbx.state import state_lock
 from image_fixture import image
+from integration_network import read_ubuntu_record
 
 
 UBUNTU = "sbx/ubuntu:latest"
@@ -107,7 +110,7 @@ class BuildCase(unittest.TestCase):
                 return subprocess.CompletedProcess(command, self.build_status)
             self.images[stage] = image(stage, len(self.builds))
             for agent in ("claude", "codex", "pi"):
-                if recipe.read_bytes() == (RECIPES / agent / "Containerfile").read_bytes():
+                if stage.startswith(f"sbx/{agent}:"):
                     parent = self.images[UBUNTU]["variants"][0]["config"]
                     child = self.images[stage]["variants"][0]["config"]
                     child["rootfs"]["diff_ids"] = parent["rootfs"]["diff_ids"] + ["sha256:" + "e" * 64]
@@ -151,6 +154,126 @@ class BuildCase(unittest.TestCase):
 
 
 class BuildTests(BuildCase):
+    def test_workspace_build_uses_captured_inputs_and_isolates_identical_definitions(self):
+        workspaces = [self.home / name for name in ("one", "two")]
+        recipe = USER_RECIPE + b"COPY data /tmp/data\n"
+        self.expected_files = {"data": b"declared"}
+        for path in workspaces:
+            directory = path / ".sbx"
+            directory.mkdir(parents=True)
+            (directory / "Containerfile").write_bytes(recipe)
+            (directory / "data").write_bytes(b"declared")
+            (directory / "unrelated").write_text("excluded")
+            (path / "data").write_text("excluded")
+
+        def replace(command, **options):
+            if command[1] == "system":
+                (workspaces[0] / ".sbx/data").write_text("changed")
+            return self.container(command, **options)
+
+        with chdir(workspaces[0]), patch("subprocess.run", side_effect=replace):
+            self.assertEqual(self.build(), 0)
+            self.assertEqual(self.build("-w", str(workspaces[1])), 0)
+        self.assertEqual([data for _, data in self.builds], [recipe, recipe])
+        self.assertEqual(len({stage.split(":")[0] for stage, _ in self.builds}), 2)
+        self.assertTrue(all(not Path(call[-1]).exists() for call in self.builder_calls))
+        self.expected_files = {}
+        self.write_recipe("dev")
+        self.assertEqual(self.build("dev", "-w", str(workspaces[0])), 0)
+        self.assertEqual(self.builds[-1][1], USER_RECIPE)
+
+    def test_workspace_reuse_tracks_copy_contents_and_pinned_global_parent_only(self):
+        project = self.home / "project"
+        directory = project / ".sbx"
+        directory.mkdir(parents=True)
+        recipe = directory / "Containerfile"
+        recipe.write_text("FROM sbx/base:latest\nCOPY lock /tmp/lock\n")
+        source = directory / "lock"
+        source.write_bytes(b"one")
+        name = workspace_image_name(project, project.stat().st_dev, project.stat().st_ino)
+
+        def resolve():
+            definition = load_workspace_definition(project, project.stat())
+            with state_lock("images") as state:
+                return resolve_generation(Path("/fake/container"), state, name, None, definition)[1]
+
+        def inherit(stage):
+            if not stage.startswith("sbx/base:"):
+                child = self.images[stage]["variants"][0]["config"]
+                parent = self.images["sbx/base:latest"]["variants"][0]["config"]
+                child["rootfs"]["diff_ids"] = parent["rootfs"]["diff_ids"] + child["rootfs"]["diff_ids"]
+
+        self.on_build = inherit
+        base = self.write_recipe("base")
+        with self.assertRaisesRegex(SystemExit, "sbx build base"):
+            resolve()
+        self.assertFalse(self.builds)
+        self.assertEqual(self.build("base"), 0)
+        self.expected_files = {"lock": b"one"}
+        first = resolve()
+        self.assertEqual(self.builds[-1][1].splitlines()[0], f"FROM {self.builds[0][0]}".encode())
+        (project / "README").touch()
+        (directory / "other").touch()
+        source.touch()
+        base.write_bytes(USER_RECIPE + b"# not published\n")
+        self.assertEqual(resolve(), first)
+        self.assertEqual(len(self.builds), 2)
+        source.write_bytes(b"two")
+        self.expected_files = {"lock": b"two"}
+        second = resolve()
+        self.assertNotEqual(second, first)
+        self.expected_files = {}
+        self.assertEqual(self.build("base"), 0)
+        self.expected_files = {"lock": b"two"}
+        third = resolve()
+        self.assertNotEqual(third, second)
+        self.assertEqual(self.builds[-1][1].splitlines()[0], f"FROM {self.builds[-2][0]}".encode())
+        recipe.write_text(recipe.read_text() + "# changed\n")
+        self.build_status = 19
+        with self.assertRaises(SystemExit) as failure:
+            resolve()
+        self.assertEqual(failure.exception.code, 19)
+        self.build_status = 0
+        self.assertNotEqual(resolve(), third)
+
+    def test_builtin_reuse_tracks_recipe_and_verified_parent_generation(self):
+        for name in ("ubuntu", "codex"):
+            (self.home / name).mkdir()
+            recipe = (RECIPES / name / "Containerfile").read_bytes()
+            (self.home / name / "Containerfile").write_bytes(recipe)
+        with patch("sbx.image.definitions.PACKAGED", self.home):
+            def resolve():
+                with state_lock("images") as state:
+                    return resolve_generation(Path("/fake/container"), state, "codex", None)[1]
+
+            original = resolve()
+            self.assertEqual(resolve(), original)
+            self.assertEqual(len(self.builds), 2)
+            path = self.home / "codex/Containerfile"
+            path.write_bytes(path.read_bytes() + b"\n# changed agent\n")
+            selected = resolve()
+            self.assertEqual(selected["stage"], self.builds[-1][0])
+            self.assertEqual(len(self.builds), 3)
+            self.assertEqual(self.build("ubuntu"), 0)
+            selected = resolve()
+            self.assertEqual(selected["stage"], self.builds[-1][0])
+            self.assertEqual(len(self.builds), 5)
+            self.assertEqual(self.builds[-1][1].splitlines()[0], f"FROM {self.builds[-2][0]}".encode())
+            path = self.home / "ubuntu/Containerfile"
+            path.write_bytes(path.read_bytes() + b"\n# changed parent\n")
+            selected = resolve()
+            self.assertEqual(selected["stage"], self.builds[-1][0])
+            self.assertEqual(len(self.builds), 7)
+
+    def test_workspace_build_requires_a_definition_not_a_default(self):
+        project = self.home / "project"
+        (project / ".sbx").mkdir(parents=True)
+        (project / ".sbx/config.yaml").write_text("default_image: ubuntu")
+        with redirect_stderr(io.StringIO()) as error, self.assertRaises(SystemExit):
+            self.build("-w", str(project))
+        self.assertIn(".sbx/Containerfile", error.getvalue())
+        self.assertEqual(self.calls, [])
+
     def test_builds_use_a_private_builder_with_no_host_secrets(self):
         self.assertEqual(self.build("ubuntu"), 0)
         self.assertEqual(self.build("ubuntu"), 0)
@@ -285,14 +408,15 @@ class BuildTests(BuildCase):
 
     def test_user_child_consumes_only_the_verified_user_parent(self):
         self.write_recipe("base")
-        recipe = b"FROM sbx/base:latest\n"
+        recipe = b"# FROM sbx/base:latest\n  FROM sbx/base:latest\r\n"
         self.write_recipe("child", recipe)
         parent = "sbx/base:latest"
         self.assertEqual(self.build("base"), 0)
 
         def inherit_parent(stage):
-            self.assertEqual(self.builds[-1][1], recipe)
-            self.tag(parent, stage)
+            pinned = self.tags[0][0]
+            self.assertEqual(self.builds[-1][1], f"# FROM sbx/base:latest\n  FROM {pinned}\r\n".encode())
+            self.tag(pinned, stage)
 
         self.on_build = inherit_parent
         self.assertEqual(self.build("child"), 0)
@@ -308,8 +432,9 @@ class BuildTests(BuildCase):
 
         def inherit_agent(stage):
             if stage.startswith("sbx/java:"):
-                self.assertEqual(self.builds[-1][1], recipe)
-                self.tag("sbx/codex:latest", stage)
+                pinned = self.tags[1][0]
+                self.assertEqual(self.builds[-1][1], f"FROM {pinned}\nENV LANGUAGE=java\n".encode())
+                self.tag(pinned, stage)
 
         self.on_build = inherit_agent
         self.assertEqual(self.build("java"), 0)
@@ -342,7 +467,7 @@ class BuildTests(BuildCase):
             self.build("child")
         self.on_build = lambda stage: None
         stage = self.builds[-1][0]
-        self.assertIn(["base", "user", "pending"], self.inventory())
+        self.assertIn(["base", "global", "unknown"], self.inventory())
         with self.assertRaisesRegex(SystemExit, stage):
             self.build("base")
         self.images[stage] = image(stage, 99)
@@ -362,6 +487,69 @@ class BuildTests(BuildCase):
             self.assertEqual(self.calls, [["image", "list", "--format", "json"]])
         return [line.split(maxsplit=2) for line in output.getvalue().splitlines()]
 
+    def test_images_json_checks_current_workspace_and_global_build_inputs_without_mutation(self):
+        def statuses():
+            self.calls.clear()
+            before = {path: path.read_bytes() for path in self.state.iterdir()}
+            with patch("sys.argv", ["sbx", "images", "--format", "json"]), redirect_stdout(io.StringIO()) as output:
+                self.assertEqual(sbx.main(), 0)
+            self.assertEqual(self.calls, [["image", "list", "--format", "json"]])
+            self.assertEqual({path: path.read_bytes() for path in self.state.iterdir()}, before)
+            return {row["image"]: (row["source"], row["status"]) for row in json.loads(output.getvalue())}
+
+        project = self.home / "project"
+        directory = project / ".sbx"
+        directory.mkdir(parents=True)
+        recipe = directory / "Containerfile"
+        recipe.write_bytes(USER_RECIPE + b"COPY data /tmp/data\n")
+        source = directory / "data"
+        source.write_bytes(b"one")
+        global_recipe = self.write_recipe("base")
+        self.assertEqual(self.build("base"), 0)
+        with chdir(project):
+            self.assertEqual(statuses()["workspace"], ("workspace", "not built"))
+            self.expected_files = {"data": b"one"}
+            self.assertEqual(self.build(), 0)
+            self.assertEqual(statuses()["workspace"], ("workspace", "ready"))
+            self.assertEqual(statuses()["base"], ("global", "ready"))
+            source.write_bytes(b"two")
+            global_recipe.write_bytes(USER_RECIPE + b"# changed\n")
+            self.assertEqual(statuses()["workspace"], ("workspace", "outdated"))
+            self.assertEqual(statuses()["base"], ("global", "outdated"))
+            self.images[self.builds[-1][0]]["variants"][0]["digest"] = "sha256:" + "f" * 64
+            self.assertEqual(statuses()["workspace"], ("workspace", "unknown"))
+        self.assertEqual(set(statuses()), {"ubuntu", "claude", "codex", "pi", "base"})
+
+    def test_inventory_distinguishes_a_live_build_from_an_unconfirmed_publication(self):
+        self.on_build = lambda stage: self.assertIn(["ubuntu", "builtin", "building"], self.inventory())
+
+        def interrupt(stage, alias):
+            self.assertIn(["ubuntu", "builtin", "building"], self.inventory())
+            return 19
+
+        self.on_tag = interrupt
+        with self.assertRaises(SystemExit) as failure:
+            self.build("ubuntu")
+        self.assertEqual(failure.exception.code, 19)
+        self.assertIn(["ubuntu", "builtin", "unknown"], self.inventory())
+
+    def test_inventory_rejects_a_cycle_in_the_builtin_parent_chain(self):
+        self.assertEqual(self.build("ubuntu"), 0)
+        recipe = self.home / "ubuntu/Containerfile"
+        recipe.parent.mkdir()
+        recipe.write_text("FROM sbx/ubuntu:latest\n")
+        with (patch("sbx.image.definitions.PACKAGED", self.home), patch("sys.argv", ["sbx", "images"]),
+              redirect_stderr(io.StringIO()) as errors, redirect_stdout(io.StringIO()) as output):
+            self.assertEqual(sbx.main(), 1)
+        self.assertIn("ubuntu", errors.getvalue())
+        self.assertNotIn("ubuntu", output.getvalue())
+
+    def test_inventory_marks_a_builtin_child_outdated_after_its_parent_is_republished(self):
+        self.assertEqual(self.build("codex"), 0)
+        self.assertIn(["codex", "builtin", "ready"], self.inventory())
+        self.assertEqual(self.build("ubuntu"), 0)
+        self.assertIn(["codex", "builtin", "outdated"], self.inventory())
+
     def test_inventory_combines_definitions_and_records_with_actual_latest_tags(self):
         self.write_recipe("dev")
         self.write_recipe("unbuilt")
@@ -371,16 +559,16 @@ class BuildTests(BuildCase):
         (self.state / "images.lock").unlink()
         del self.images[UBUNTU]
         self.assertEqual(self.inventory(), [
-            ["NAME", "SOURCE", "STATUS"],
-            ["ubuntu", "packaged", "missing"],
-            ["claude", "packaged", "not built"],
-            ["codex", "packaged", "not built"],
-            ["pi", "packaged", "not built"],
-            ["dev", "user", "built"],
-            ["unbuilt", "user", "not built"],
+            ["IMAGE", "SOURCE", "STATUS"],
+            ["ubuntu", "builtin", "unknown"],
+            ["claude", "builtin", "not built"],
+            ["codex", "builtin", "not built"],
+            ["pi", "builtin", "not built"],
+            ["dev", "global", "ready"],
+            ["unbuilt", "global", "not built"],
         ])
         self.images.clear()
-        self.assertIn(["dev", "user", "missing"], self.inventory())
+        self.assertIn(["dev", "global", "unknown"], self.inventory())
 
     def test_inventory_timeout_leaves_recorded_images_unknown(self):
         self.assertEqual(self.build("ubuntu"), 0)
@@ -393,7 +581,7 @@ class BuildTests(BuildCase):
               redirect_stderr(io.StringIO()) as errors, redirect_stdout(io.StringIO()) as output):
             self.assertEqual(sbx.main(), 0)
         self.assertIn("timed out", errors.getvalue())
-        self.assertRegex(output.getvalue(), r"(?m)^ubuntu +packaged +unknown$")
+        self.assertRegex(output.getvalue(), r"(?m)^ubuntu +builtin +unknown$")
 
     def test_inventory_keeps_orphan_records_and_never_promotes_pending_publication(self):
         directory = self.write_recipe("dev").parent
@@ -402,14 +590,56 @@ class BuildTests(BuildCase):
         with self.assertRaises(SystemExit):
             self.build("ubuntu")
         directory.rename(self.home / "retired")
-        for expected in ("built", "missing"):
+        for expected in ("ready", "unknown"):
             with self.subTest(orphan=expected):
                 rows = self.inventory()
-                self.assertEqual([row for row in rows if row[0] == "dev"], [["dev", "recorded", expected]])
-                self.assertEqual([row for row in rows if row[0] == "ubuntu"], [["ubuntu", "packaged", "pending"]])
-            if expected == "built":
+                self.assertEqual([row for row in rows if row[0] == "dev"], [["dev", "global", expected]])
+                self.assertEqual([row for row in rows if row[0] == "ubuntu"], [["ubuntu", "builtin", "unknown"]])
+            if expected == "ready":
                 del self.images["sbx/dev:latest"]
                 self.tag(self.builds[-1][0], UBUNTU)
+
+    def test_network_fixture_accepts_only_a_completed_matching_ubuntu_build_without_mutation(self):
+        self.assertEqual(self.build("ubuntu"), 0)
+        path = self.state / "image-ubuntu.json"
+        (self.state / "images.lock").unlink()
+        original = json.loads(path.read_bytes())
+        self.calls.clear()
+        for change in ("missing inputs", "pending", "changed definition", "unchanged"):
+            with self.subTest(change=change), ExitStack() as context:
+                record = original.copy()
+                if change == "missing inputs":
+                    del record["inputs"]
+                if change == "pending":
+                    record["consumer"] = "sbx/claude:" + "1" * 32
+                if change == "changed definition":
+                    directory = self.home / "ubuntu"
+                    directory.mkdir()
+                    data = (RECIPES / "ubuntu/Containerfile").read_bytes()
+                    (directory / "Containerfile").write_bytes(data + b"\n# changed\n")
+                    context.enter_context(patch("sbx.image.definitions.PACKAGED", self.home))
+                path.write_text(json.dumps(record))
+                before = {entry: entry.read_bytes() for entry in self.state.iterdir()}
+                if change == "unchanged":
+                    self.assertEqual(read_ubuntu_record(), original)
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "ubuntu"):
+                        read_ubuntu_record()
+                self.assertEqual({entry: entry.read_bytes() for entry in self.state.iterdir()}, before)
+        self.assertEqual(self.calls, [])
+
+    def test_invalid_build_identity_cannot_authorize_a_refresh_or_claim_readiness(self):
+        self.assertEqual(self.build("ubuntu"), 0)
+        path = self.state / "image-ubuntu.json"
+        record = json.loads(path.read_text())
+        record["inputs"] = int("1" * 64)
+        path.write_text(json.dumps(record))
+        with patch("sys.argv", ["sbx", "images"]), redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(sbx.main(), 1)
+        self.assertRegex(output.getvalue(), r"ubuntu +builtin +unknown")
+        with self.assertRaisesRegex(SystemExit, "invalid"):
+            self.build("ubuntu")
+        self.assertEqual(len(self.builds), 1)
 
     def test_inventory_does_not_report_an_unsafe_or_invalid_record_as_a_build(self):
         self.assertEqual(self.build("ubuntu"), 0)
@@ -430,9 +660,9 @@ class BuildTests(BuildCase):
                 self.assertEqual(sbx.main(), 1)
                 self.assertTrue(errors.getvalue())
                 rows = [line.split(maxsplit=2) for line in output.getvalue().splitlines()]
-                self.assertEqual([row for row in rows if row[0] == "ubuntu"], [["ubuntu", "packaged", "unknown"]])
+                self.assertEqual([row for row in rows if row[0] == "ubuntu"], [["ubuntu", "builtin", "unknown"]])
                 if change != "directory":
-                    self.assertIn(["zulu", "recorded", "built"], rows)
+                    self.assertIn(["zulu", "global", "ready"], rows)
                 self.assertEqual(self.calls, [["image", "list", "--format", "json"]])
 
     def test_help_includes_build_alongside_inventory_commands(self):
@@ -737,7 +967,9 @@ class BuildTests(BuildCase):
             self.assertEqual(self.build(name), 0)
         names = ["ubuntu", "claude", "codex", "pi", "claude"]
         self.assertEqual([target for _, target in self.tags], [f"sbx/{name}:latest" for name in names])
-        self.assertEqual([data for _, data in self.builds], [(RECIPES / name / "Containerfile").read_bytes() for name in names])
+        for name, (_, data) in zip(names, self.builds, strict=True):
+            expected = (RECIPES / name / "Containerfile").read_bytes()
+            self.assertEqual(data, expected.replace(UBUNTU.encode(), self.tags[0][0].encode()))
 
     def test_changed_parent_prevents_child_publication_and_future_consumption(self):
         self.assertEqual(self.build("ubuntu"), 0)

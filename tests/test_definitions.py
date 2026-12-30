@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import patch
 
 from sbx.cli import list_images
-from sbx.image.definitions import _iter_instructions, load_definition, validate_recipe
+from sbx.image.definitions import _iter_instructions, load_definition, load_workspace_definition, validate_recipe
 from fixtures import simulate_owner
 
 
@@ -91,11 +91,11 @@ class DefinitionTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stderr, "")
         self.assertEqual([line.split(maxsplit=2) for line in result.stdout.splitlines()], [
-            ["NAME", "SOURCE", "STATUS"],
-            ["ubuntu", "packaged", "built"],
-            ["claude", "packaged", "built"],
-            ["codex", "packaged", "not built"],
-            ["pi", "packaged", "not built"],
+            ["IMAGE", "SOURCE", "STATUS"],
+            ["ubuntu", "builtin", "unknown"],
+            ["claude", "builtin", "unknown"],
+            ["codex", "builtin", "not built"],
+            ["pi", "builtin", "not built"],
         ])
         self.assert_image_query()
         self.assertFalse(self.images.parent.exists())
@@ -131,8 +131,8 @@ class DefinitionTests(unittest.TestCase):
                 self.assertIn("container", result.stderr.lower())
                 self.assertNotIn("Traceback", result.stderr)
                 self.assertEqual([line.split() for line in result.stdout.splitlines()[1:]], [
-                    ["ubuntu", "packaged", "unknown"], ["claude", "packaged", "unknown"],
-                    ["codex", "packaged", "unknown"], ["pi", "packaged", "unknown"], ["dev", "user", "unknown"],
+                    ["ubuntu", "builtin", "unknown"], ["claude", "builtin", "unknown"],
+                    ["codex", "builtin", "unknown"], ["pi", "builtin", "unknown"], ["dev", "global", "unknown"],
                 ])
                 if response is not None:
                     self.assert_image_query()
@@ -149,7 +149,8 @@ class DefinitionTests(unittest.TestCase):
         result = self.cli("images", "--help")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(":latest", result.stdout)
-        self.assertIn("unknown", result.stdout)
+        for term in ("workspace", "ready", "outdated", "building", "unknown", "json"):
+            self.assertIn(term, result.stdout.lower())
         self.assertFalse((self.project / "called").exists())
 
     def test_images_does_not_forward_arguments(self):
@@ -257,6 +258,62 @@ class DefinitionTests(unittest.TestCase):
         self.assertEqual(definition.parent, "ubuntu")
         self.assertEqual(dict(definition.files), {"bin/tool.sh": b"contents", "config": b"\0config"})
 
+    def test_build_identity_separates_global_and_builtin_sources_even_with_identical_bytes(self):
+        self.write_recipe("tool", b"FROM ubuntu:24.04\n")
+        definition = load_definition("tool")
+        global_key = definition.build_identity("tool", None)
+        with patch("sbx.settings.BUILTIN_IMAGES", ("tool",)):
+            self.assertNotEqual(global_key, definition.build_identity("tool", None))
+
+    def test_no_recipe_does_not_impose_build_permissions_on_project_settings(self):
+        directory = self.project / ".sbx"
+        directory.mkdir()
+        directory.chmod(0o775)
+        (directory / "config.yaml").write_text("default_image: ubuntu")
+        self.assertIsNone(load_workspace_definition(self.project, self.project.stat()))
+        (directory / "Containerfile").write_text("FROM ubuntu:24.04")
+        with self.assertRaises(ValueError):
+            load_workspace_definition(self.project, self.project.stat())
+
+    def test_workspace_definition_captures_only_private_explicit_inputs(self):
+        identity = self.project.stat()
+        self.assertIsNone(load_workspace_definition(self.project, identity))
+        directory = self.project / ".sbx"
+        directory.mkdir()
+        self.assertIsNone(load_workspace_definition(self.project, identity))
+        recipe = directory / "Containerfile"
+        recipe.write_bytes(b"FROM sbx/ubuntu:latest\nCOPY data/file /dest\n")
+        source = directory / "data/file"
+        source.parent.mkdir()
+        source.write_bytes(b"captured")
+        (directory / "config.yaml").write_bytes(b"not an input")
+        with self.assertRaises((OSError, ValueError)):
+            load_workspace_definition(self.project, self.home.stat())
+        definition = load_workspace_definition(self.project, identity)
+        self.assertEqual(definition.recipe, recipe.read_bytes())
+        self.assertEqual(definition.parent, "ubuntu")
+        source.write_bytes(b"changed")
+        self.assertEqual(definition.files, (("data/file", b"captured"),))
+        for path in (source, source.parent, recipe, directory):
+            with self.subTest(path=path):
+                mode = path.stat().st_mode
+                path.chmod(mode | 0o020)
+                with self.assertRaises((OSError, ValueError)):
+                    load_workspace_definition(self.project, identity)
+                path.chmod(mode)
+                target = path.rename(self.home / path.name)
+                path.symlink_to(target)
+                with self.assertRaises((OSError, ValueError)):
+                    load_workspace_definition(self.project, identity)
+                path.unlink()
+                target.rename(path)
+        source.unlink()
+        with self.assertRaises((OSError, ValueError)):
+            load_workspace_definition(self.project, identity)
+        source.hardlink_to(directory / "config.yaml")
+        with self.assertRaises((OSError, ValueError)):
+            load_workspace_definition(self.project, identity)
+
     def test_copy_rejects_ambiguous_or_private_sources(self):
         for arguments in (
             "../outside /dest", "sub/../../foo /dest", "/etc/passwd /dest", "* /dest", "$VAR /dest",
@@ -306,6 +363,17 @@ class DefinitionTests(unittest.TestCase):
         self.assertTrue(source.is_symlink())
         self.assertFalse(any(os.path.samestat(info, private_info) for info in opened), "COPY opened the private target")
 
+    def test_invalid_workspace_recipe_is_visible_but_never_ready(self):
+        directory = self.project / ".sbx"
+        directory.mkdir()
+        (directory / "Containerfile").write_bytes(b"FROM ubuntu\nCOPY missing /dest\n")
+        result = self.cli("images", "--format", "json")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(".sbx/Containerfile", result.stderr)
+        self.assertIn({"image": "workspace", "source": "workspace", "status": "unknown"}, json.loads(result.stdout))
+        self.assert_image_query()
+        self.assertFalse(self.images.parent.exists())
+
     def test_inventory_reports_bad_recipe_and_keeps_good_entries(self):
         self.write_recipe("good")
         self.write_recipe("invalid", b"FROM ubuntu\nCOPY --from=external /file /dest\n")
@@ -314,7 +382,7 @@ class DefinitionTests(unittest.TestCase):
         self.assertIn("invalid", result.stderr)
         self.assertIn("COPY", result.stderr)
         self.assertNotIn("invalid", result.stdout)
-        self.assertRegex(result.stdout, r"(?m)^good +user +not built$")
+        self.assertRegex(result.stdout, r"(?m)^good +global +not built$")
         self.assert_image_query()
 
     def test_lookup_and_inventory_reject_links_at_every_level(self):
@@ -392,6 +460,7 @@ class DefinitionTests(unittest.TestCase):
 
     def test_inventory_rejects_reserved_or_invalid_names_without_hiding_others(self):
         invalid = ("ubuntu", "codex", "claude", "pi", "images", "profiles", "build", "ls", "ps", "shell",
+                   "cache", "workspace", "workspace-" + "a" * 48,
                    "stop", "rm", "sbx-staging", "Upper", "nodot.", "-a", "a-", "a" * 64, "α")
         valid = ("0", "code--2", "b" * 63)
         for name in (*invalid, *valid):
@@ -399,16 +468,16 @@ class DefinitionTests(unittest.TestCase):
         result = self.cli("images")
         self.assertNotEqual(result.returncode, 0)
         self.assertNotIn("Traceback", result.stderr)
-        self.assertRegex(result.stdout, r"(?m)^ubuntu +packaged +not built$")
+        self.assertRegex(result.stdout, r"(?m)^ubuntu +builtin +not built$")
         for name in invalid:
             self.assertIn(repr(name), result.stderr)
         rows = [line.split(maxsplit=2) for line in result.stdout.splitlines()]
-        self.assertEqual([name for name, source, _ in rows if source == "user"], sorted(valid))
+        self.assertEqual([name for name, source, _ in rows if source == "global"], sorted(valid))
 
     def test_inventory_includes_user_definitions_despite_broken_defaults(self):
         self.write_recipe("codex-java")
         (self.images.parent / "config.toml").write_text("[invalid")
         result = self.cli("images")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertRegex(result.stdout, r"(?m)^codex-java +user +not built$")
+        self.assertRegex(result.stdout, r"(?m)^codex-java +global +not built$")
         self.assert_image_query()

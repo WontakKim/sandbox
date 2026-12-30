@@ -713,7 +713,9 @@ class SandboxTests(unittest.TestCase):
         self.assertIn("--workspace DIRECTORY", options)
         self.assertIn("current directory", options)
         self.assertNotIn("IMAGE DIRECTORY", result.stdout)
-        for command in ("images", "build IMAGE", "ls", "stop ID", "stop ID --force", "rm ID"):
+        self.assertIn(".sbx/Containerfile", options)
+        self.assertIn("automatically", options)
+        for command in ("images", "build [IMAGE]", "ls", "stop ID", "stop ID --force", "rm ID"):
             self.assertIn(f"sbx {command}", commands)
 
     def test_repeated_ephemeral_flags_are_rejected_before_accessing_container(self):

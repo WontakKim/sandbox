@@ -17,6 +17,7 @@ from rich.console import Console
 from rich.text import Text
 
 import sbx
+from sbx.image.definitions import load_builtin
 from sbx.image.generations import begin_publication, image_identity, record_current
 from sbx.state import state_lock
 from sbx.terminal import print_table
@@ -59,11 +60,11 @@ class ImageTableTests(unittest.TestCase):
     def test_redirected_images_keep_plain_columns_even_with_forced_color(self):
         os.environ["FORCE_COLOR"] = "1"
         self.assertEqual(self.images(is_terminal=False), (
-            "NAME    SOURCE    STATUS\n"
-            "ubuntu  packaged  built\n"
-            "claude  packaged  not built\n"
-            "codex   packaged  not built\n"
-            "pi      packaged  not built\n"
+            "IMAGE   SOURCE   STATUS\n"
+            "ubuntu  builtin  unknown\n"
+            "claude  builtin  not built\n"
+            "codex   builtin  not built\n"
+            "pi      builtin  not built\n"
         ))
 
     def test_terminal_aligns_decimal_sizes_for_the_local_linux_arm64_variant(self):
@@ -97,7 +98,7 @@ class ImageTableTests(unittest.TestCase):
                     "platform": LINUX_ARM64, "size": size, "config": {"created": timestamp},
                 })]
                 header, row, *_ = self.images().splitlines()
-                self.assertEqual(row.split(maxsplit=4), ["ubuntu", "packaged", "built", "?", expected])
+                self.assertEqual(row.split(maxsplit=4), ["ubuntu", "builtin", "unknown", "?", expected])
                 self.assertEqual(row.index(expected), header.index("CREATED"))
 
     def test_terminal_does_not_invent_a_creation_time_or_hide_a_valid_size(self):
@@ -110,7 +111,7 @@ class ImageTableTests(unittest.TestCase):
                     "platform": LINUX_ARM64, "size": 1_500, "config": config,
                 })]
                 row = self.images().splitlines()[1]
-                self.assertEqual(row.split()[2:], ["built", "1.5", "KB", "?"])
+                self.assertEqual(row.split()[2:], ["unknown", "1.5", "KB", "?"])
 
     def test_ambiguous_or_malformed_metadata_does_not_lose_a_local_tag(self):
         variant = {"platform": LINUX_ARM64, "size": 1_500}
@@ -123,15 +124,25 @@ class ImageTableTests(unittest.TestCase):
             image("sbx/pi:latest"),
         ]
         rows = Text.from_ansi(self.images()).plain.splitlines()[1:]
-        self.assertEqual([row.split()[2:] for row in rows], [["built", "?", "?"]] * 4)
+        self.assertEqual([row.split()[2:] for row in rows], [["unknown", "?", "?"]] * 4)
 
     def test_terminal_colors_distinguish_image_statuses(self):
         table = Text.from_ansi(self.images())
-        built = table.get_style_at_offset(Console(), table.plain.index("built"))
+        unverified = table.get_style_at_offset(Console(), table.plain.index("unknown"))
         absent = table.get_style_at_offset(Console(), table.plain.index("not built"))
-        self.assertEqual(built.color.number, Color.parse("green").number)
+        self.assertEqual(unverified.color.number, Color.parse("yellow").number)
         self.assertTrue(absent.dim)
         self.assertIsNone(absent.color)
+        stage = "sbx/ubuntu:" + "a" * 32
+        self.listing = [inspected_image(stage), inspected_image("sbx/ubuntu:latest")]
+        generation = {"stage": stage, "identity": image_identity(self.listing[0], stage, "ubuntu")}
+        inputs = load_builtin("ubuntu").build_identity("ubuntu", None)
+        for value, status, color in ((inputs, "ready", "green"), ("b" * 64, "outdated", "red")):
+            with state_lock("images") as state:
+                record_current(state, "ubuntu", generation, value)
+            table = Text.from_ansi(self.images())
+            style = table.get_style_at_offset(Console(), table.plain.index(status))
+            self.assertEqual(style.color.number, Color.parse(color).number)
 
     def test_terminal_preserves_record_statuses_and_failed_lookups(self):
         ubuntu = "sbx/ubuntu:" + "a" * 32
@@ -143,13 +154,12 @@ class ImageTableTests(unittest.TestCase):
         config["rootfs"]["diff_ids"] = parent["layers"] + ["sha256:" + "e" * 64]
         config["config"]["Cmd"] = ["claude"]
         with state_lock("images") as state:
-            record_current(state, "claude", {"stage": claude, "identity": image_identity(agent, claude, "claude")})
+            record_current(state, "claude", {"stage": claude, "identity": image_identity(agent, claude, "claude")},
+                           "a" * 64)
             begin_publication(state, "ubuntu", {"stage": ubuntu, "identity": parent}, refresh,
-                              image_identity(inspected_image(refresh, 3), refresh, "ubuntu"))
+                              image_identity(inspected_image(refresh, 3), refresh, "ubuntu"), "b" * 64)
         table = Text.from_ansi(self.images())
-        for status, color in (("pending", "yellow"), ("missing", "red")):
-            style = table.get_style_at_offset(Console(), table.plain.index(status))
-            self.assertEqual(style.color.number, Color.parse(color).number)
+        self.assertEqual([row.split()[2] for row in table.plain.splitlines()[1:3]], ["unknown", "unknown"])
         (self.home / "container").unlink()
         with redirect_stderr(io.StringIO()) as errors:
             table = Text.from_ansi(self.images())
@@ -157,7 +167,7 @@ class ImageTableTests(unittest.TestCase):
         style = table.get_style_at_offset(Console(), table.plain.index("unknown"))
         self.assertEqual(style.color.number, Color.parse("yellow").number)
         self.assertEqual([row.split()[2:] for row in table.plain.splitlines()[1:]], [
-            ["pending", "?", "?"], ["unknown", "?", "?"], ["unknown", "?", "?"], ["unknown", "?", "?"],
+            ["unknown", "?", "?"], ["unknown", "?", "?"], ["unknown", "?", "?"], ["unknown", "?", "?"],
         ])
 
     def test_invalid_inventory_entries_and_directories_are_errors_not_warnings(self):
@@ -170,8 +180,8 @@ class ImageTableTests(unittest.TestCase):
         record.chmod(0o600)
         os.environ["NO_COLOR"] = "1"
         for problem, expected in (
-            ("entries", ("invalid user image '[red]'", "cannot read image record 'ubuntu'")),
-            ("directories", ("cannot list user images", "cannot list image records")),
+            ("entries", ("invalid global image '[red]'", "cannot read image record 'ubuntu'")),
+            ("directories", ("cannot list global images", "cannot list image records")),
         ):
             if problem == "directories":
                 root.rename(self.home / "retired")
@@ -226,12 +236,12 @@ class ImageTableTests(unittest.TestCase):
                 self.assertLessEqual(max(map(len, lines)), width)
                 self.assertEqual("".join(line.split()[0] for line in lines[5:]), name)
                 if width == 32:
-                    self.assertEqual(lines[0].split(), ["NAME", "SOURCE", "STATUS"])
-                    self.assertEqual(lines[5].split(maxsplit=2)[1:], ["user", "not built"])
+                    self.assertEqual(lines[0].split(), ["IMAGE", "SOURCE", "STATUS"])
+                    self.assertEqual(lines[5].split(maxsplit=2)[1:], ["global", "not built"])
                 else:
                     self.assertIn("123.5 MB", lines[1])
                     self.assertIn("15 minutes ago", lines[1])
-                    self.assertEqual(lines[5].split()[1:], ["user", "not", "built", "-", "-"])
+                    self.assertEqual(lines[5].split()[1:], ["global", "not", "built", "-", "-"])
 
     def test_no_color_keeps_the_table_without_escape_sequences(self):
         plain = Text.from_ansi(self.images()).plain
@@ -241,13 +251,13 @@ class ImageTableTests(unittest.TestCase):
     def test_terminal_has_bold_headers_aligned_over_borderless_rows(self):
         table = Text.from_ansi(self.images())
         header, *rows = table.plain.splitlines()
-        self.assertEqual(header.split(), ["NAME", "SOURCE", "STATUS", "SIZE", "CREATED"])
+        self.assertEqual(header.split(), ["IMAGE", "SOURCE", "STATUS", "SIZE", "CREATED"])
         for label in header.split():
             self.assertTrue(table.get_style_at_offset(Console(), header.index(label)).bold, label)
         for row, name in zip(rows, ("ubuntu", "claude", "codex", "pi"), strict=True):
-            self.assertEqual(row.split(maxsplit=2)[:2], [name, "packaged"])
-            self.assertEqual(row.index("packaged"), header.index("SOURCE"))
-            self.assertEqual(row.index("built" if name == "ubuntu" else "not built"), header.index("STATUS"))
+            self.assertEqual(row.split(maxsplit=2)[:2], [name, "builtin"])
+            self.assertEqual(row.index("builtin"), header.index("SOURCE"))
+            self.assertEqual(row.index("unknown" if name == "ubuntu" else "not built"), header.index("STATUS"))
             placeholder = "?" if name == "ubuntu" else "-"
             self.assertEqual(row.split()[-2:], [placeholder, placeholder])
             self.assertEqual(row.index(placeholder), header.index("SIZE") + len("SIZE") - 1)

@@ -119,8 +119,8 @@ class Sbx < Formula
     output = shell_output("HOME=#{testpath.realpath} PATH=#{testpath} #{bin}/sbx images")
     refute_path_exists marker
     images = output.lines(chomp: true).map { |line| line.split(/\s+/, 3) }
-    assert_equal %w[NAME SOURCE STATUS], images.shift
-    assert_equal %w[ubuntu claude codex pi].map { |name| [name, "packaged", "not built"] }, images
+    assert_equal %w[IMAGE SOURCE STATUS], images.shift
+    assert_equal %w[ubuntu claude codex pi].map { |name| [name, "builtin", "not built"] }, images
 
     assert_match "usage: sbx-network", shell_output("#{bin}/sbx-network 2>&1", 1)
     assert_match "expected a private builder invocation", shell_output("#{bin}/sbx-builder 2>&1", 1)

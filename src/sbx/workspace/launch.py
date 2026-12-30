@@ -5,6 +5,7 @@ from pathlib import Path
 from typing import Never
 
 from ..host_cas import get_host_cas
+from ..image.definitions import load_workspace_definition, workspace_image_name
 from ..image.generations import has_user_image_record
 from ..image.selection import missing_build
 from ..runtime.container import container_executable, prepare_runtime
@@ -66,9 +67,17 @@ def launch(
         policy = request.gateway_policy()
     except ValueError as error:
         on_error(str(error))
-    if image is None:
+    definition = None
+    if image is None and use_config:
+        try:
+            definition = load_workspace_definition(workspace, identity)
+        except (OSError, ValueError) as error:
+            on_error(f"cannot load .sbx/Containerfile: {error}")
+    if definition is not None:
+        image = workspace_image_name(workspace, identity.st_dev, identity.st_ino)
+    elif image is None:
         image = defaults.get("default_image", "ubuntu")
-    if image not in BUILTIN_IMAGES:
+    if definition is None and image not in BUILTIN_IMAGES:
         try:
             if not has_user_image_record(image):
                 if is_ephemeral or persistent.retained_instance(image, workspace, use_config) is None:
@@ -137,11 +146,13 @@ def launch(
         return ephemeral.launch(
             container, image, host_cas, checked_workspace, request.snapshot()["effective"], policy, on_error,
             guest_args=guest_args, defaults=defaults, use_config=use_config, checked_shares=checked_shares,
+            definition=definition,
         )
     try:
         return persistent.launch(
             container, image, host_cas, identity, checked_workspace, request, policy, grants,
             guest_args=guest_args, defaults=defaults, use_config=use_config, checked_shares=checked_shares,
+            definition=definition,
         )
     except OSError as error:
         raise SystemExit(f"sbx: cannot launch container: {error}") from None

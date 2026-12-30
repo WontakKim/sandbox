@@ -4,6 +4,7 @@ from typing import Never
 from uuid import uuid4
 
 from ..host_cas import HostCAs, has_current_host_cas
+from ..image.definitions import Definition
 from ..image.selection import missing_build, resolve_generation
 from ..progress import Lifecycle
 from ..runtime.container import Instance, cleanup_disposable, start_disposable
@@ -19,7 +20,8 @@ from .verification import verify_created_generation, verify_guest_mounts, verify
 def launch(
     container: Path, image: str, host_cas: HostCAs | None, checked_workspace: Callable[[], Path],
     effective: dict, policy: bytes | None, on_error: Callable[[str], Never], *,
-    guest_args: tuple[str, ...], defaults: dict, use_config: bool, checked_shares: Callable[[dict], Shares],
+    definition: Definition | None, guest_args: tuple[str, ...], defaults: dict, use_config: bool,
+    checked_shares: Callable[[dict], Shares],
 ) -> int:
     ports = effective["forward"]
     instance = None
@@ -30,7 +32,7 @@ def launch(
         sandbox = f"Sandbox  {image}"
         with Lifecycle("Running", is_ephemeral=True, has_ports=bool(ports), reverse=effective["reverse"]) as progress:
             with state_lock("images") as state:
-                selection = resolve_generation(container, state, image, host_cas)
+                selection = resolve_generation(container, state, image, host_cas, definition)
                 if selection is None:
                     on_error(missing_build(image, use_config))
                 base, generation = selection
