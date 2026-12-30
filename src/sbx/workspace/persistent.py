@@ -13,11 +13,13 @@ import sys
 import time
 from uuid import uuid4
 
+from ..cache import clone_bundle, prepare_bundle
 from ..diagnostics import (
     DiagnosticError, format_diagnostic, is_terminal as is_terminal_stream, write_diagnostic, write_stderr,
 )
 from ..host_cas import HostCAs, has_current_host_cas
 from ..image.definitions import Definition, workspace_image_name
+from ..image.generations import read_image_record
 from ..image.selection import missing_build, resolve_generation
 from ..image.trust import variant_key
 from ..progress import Lifecycle
@@ -27,7 +29,7 @@ from ..runtime.disk import Disk, ProvisionRejected, disk_exists, is_generation, 
 from ..runtime.network import network_executable, start_network
 from ..runtime.process import prepare_command, read_terminal, restore_terminal
 from ..runtime.workspace import (
-    NotSubmitted, Uncertain, Workspace, _parent, _token, _valid_identity, _valid_stamp, provision, require_detached,
+    NotSubmitted, Uncertain, Workspace, _parent, _token, _valid_identity, _valid_stamp, require_detached,
 )
 from ..settings import BUILTIN_IMAGES, NetworkRequest, is_network_snapshot, is_workspace_image, validate_user_name
 from ..state import (
@@ -116,7 +118,7 @@ def fingerprint(value: dict) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
 
-RUN_FIELDS = ("runtime_version", "network", "shares", "share_approvals", "use_config", "phase", "tools")
+RUN_FIELDS = ("runtime_version", "network", "shares", "share_approvals", "use_config", "phase", "tools", "images")
 GUEST_MUTATIONS = ("bootstrap", "ensure", "prepare", "release", "retire", "shutdown")
 
 
@@ -192,6 +194,8 @@ def read_project(state: int, key: str) -> dict | None:
             if "runtime_version" in record and not is_version(record["runtime_version"]):
                 raise ValueError
             if (not re.fullmatch(r"sbx-r-[0-9a-f]{32}", run) or type(record["use_config"]) is not bool
+                    or not isinstance(record["images"], list) or not record["images"]
+                    or not all(_valid_identity(item) for item in record["images"])
                     or not isinstance(record["tools"], list) or not all(isinstance(tool, str) for tool in record["tools"])
                     or record["phase"] not in ("starting", "ready", "draining", "stopping")
                     or operation not in (None, "create", "start", "admit", "stop", "delete", *GUEST_MUTATIONS)):
@@ -842,6 +846,9 @@ class Run:
             slot = intent["slot"]
             data = self.record["slots"][slot]
             data["parent"] = result["parent"]
+            identity = data["generation"]["identity"]
+            if identity not in self.record["images"]:
+                self.record["images"].append(identity)
             self.tasks[intent["container"]] = {field: result[field] for field in ("slot", "parent", "pid", "start")}
             self.tasks[intent["container"]]["shares"] = intent["shares"]
         elif action == "release":
@@ -1194,8 +1201,6 @@ def launch(
             if active["generation"] != generation or active.get("base", generation) != base:
                 raise SystemExit("sbx: a new image generation is ready but has not been applied; "
                                  "close the existing Workspace processes and retry")
-        if current is None:
-            anchor = resolve_generation(container, images, "ubuntu", None)[1]
         state = locks.enter_context(state_lock(key))
         record = read_project(state, key)
         if current != record:
@@ -1205,15 +1210,15 @@ def launch(
         if checked_workspace() != workspace:
             raise SystemExit("sbx: workspace path changed during setup")
 
-        def new_project(anchor: dict) -> dict:
+        def new_project() -> dict:
             instance = {"id": "sbx-p-" + uuid4().hex, "token": uuid4().hex, "project": project,
-                        "device": identity.st_dev, "inode": identity.st_ino, "generation": anchor}
+                        "device": identity.st_dev, "inode": identity.st_ino}
             return {"instance": instance, "tasks": {}, "slots": {}, "processes": {}, "run_id": None,
                     "intent": None}
 
         is_new = record is None
         if is_new:
-            record = new_project(anchor)
+            record = new_project()
             instance = record["instance"]
         else:
             instance = record["instance"]
@@ -1281,7 +1286,7 @@ def launch(
         def check_generation(vm: Workspace | None = None) -> None:
             verify_launch_images(name, instance["generation"], image, generation, base=data.get("base"),
                                  trust=trust, vm=vm, mounts=selected_mounts)
-            if new_slot and "base" in data:
+            if (new_slot or is_restart) and "base" in data:
                 variant = variant_key(image, data["base"], trust)
                 if read_state(state, "images", f"trust-{variant}") != generation:
                     raise SystemExit("sbx: trust generation changed during creation")
@@ -1295,6 +1300,8 @@ def launch(
             require_live(state, record)
 
         def check_change() -> None:
+            if (read_image_record(state, image) or {}).get("current") != base:
+                raise SystemExit("sbx: image generation changed during confirmation; retry")
             check_running()
             with admit_mounts(container, running, shares, action="join"):
                 check_settings()
@@ -1376,13 +1383,12 @@ def launch(
             shares = prepared
         if is_restart:
             stop_running(container, state, key, record, locks, before_stop=check_change)
-            images = locks.enter_context(state_lock("images"))
-            anchor = resolve_generation(container, images, "ubuntu", None)[1]
+            locks.enter_context(state_lock("images"))
             state = locks.enter_context(state_lock(key))
             if read_project(state, key) is not None:
                 raise SystemExit("sbx: Workspace changed during restart; retry")
             check_settings()
-            record = new_project(anchor)
+            record = new_project()
             instance = record["instance"]
             name = instance["id"]
             is_new = new_slot = True
@@ -1416,6 +1422,10 @@ def launch(
         effective = snapshot["effective"]
         ports = effective["forward"]
         label = f"Workspace  {display_image(image)}"
+        if is_new:
+            check_settings()
+            bundle = prepare_bundle(container, state, image, base, generation, host_cas, workspace=workspace)
+            instance["generation"] = bundle.anchor
         check_generation()
         workload = Instance("", "", workspace, generation, mounts=selected.mounts, forward_agent=selected.forward_agent)
         if workload.mounts:
@@ -1437,7 +1447,7 @@ def launch(
                     reserve_id(state, key, instance)
                     begin(state, key, record, "provision")
                 try:
-                    disk = provision(name, instance["generation"])
+                    disk = clone_bundle(state, bundle, name)
                 except ProvisionRejected:
                     check_record(state, key, record)
                     if not disk_exists(state, name):
@@ -1477,6 +1487,7 @@ def launch(
         else:
             run_id = "sbx-r-" + uuid4().hex
             candidate = {**record, "run_id": run_id, "runtime_version": runtime_version,
+                         "images": [pin["identity"] for pin in bundle.images.values()],
                          "shares": share_record(shares), "network": snapshot,
                          "share_approvals": {}, "use_config": use_config,
                          "phase": "starting", "tools": list(dict.fromkeys((*others, tool)))}
@@ -1532,7 +1543,7 @@ def launch(
                     run.save()
                 run.mutate("ensure", lambda op: run.vm.ensure(
                     op, task, slot, generation, mounts=selected.mounts, ssh=selected.forward_agent,
-                    create=True, previous={},
+                    create=True, previous={}, prepared=generation["identity"] in record["images"],
                 ), container=task, slot=slot, shares=access_record)
             check_running()
             run.inventory()

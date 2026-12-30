@@ -469,16 +469,16 @@ class Workspace:
         return reply
 
     def ensure(self, operation: str, container: str, slot: str, generation: dict, *, mounts: tuple[BindMount, ...],
-               ssh: bool, create: bool, previous: dict[str, str]) -> dict:
-        if not (_token(slot) and _valid_generation(generation)):
+               ssh: bool, create: bool, previous: dict[str, str], prepared: bool = False) -> dict:
+        if not (_token(slot) and _valid_generation(generation) and type(prepared) is bool):
             raise NotSubmitted("sbx: invalid workspace slot or image generation")
         if (create is not True or type(ssh) is not bool or (ssh and not self.instance.forward_agent)
                 or not isinstance(mounts, tuple) or not all(m in self.instance.mounts for m in mounts)
                 or len(set(mounts)) != len(mounts) or not isinstance(previous, dict) or previous):
             raise NotSubmitted("sbx: invalid workspace grants or slot history")
+        source = {"prepared": True} if prepared else {"stage": generation["stage"]}
         return self._submit(operation, "ensure", container=container, slot=slot, identity=generation["identity"],
-                            mounts=_mounts(mounts), ssh=ssh, create=create, previous=previous,
-                            stage=generation["stage"])
+                            mounts=_mounts(mounts), ssh=ssh, create=create, previous=previous, **source)
 
     def prepare(self, operation: str, container: str, process: str, args: list[str], env: dict[str, str]) -> dict:
         if not (isinstance(args, list) and args and args[0]

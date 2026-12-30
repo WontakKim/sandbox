@@ -25,6 +25,7 @@ from rich.console import Console
 from rich.text import Text
 
 import sbx
+from sbx.cache import _seed
 from sbx.workspace import persistent
 from sbx.runtime import ownership
 from fixtures import CA, OTHER_CA
@@ -151,8 +152,10 @@ class WorkspaceTests(unittest.TestCase):
 
     def test_missing_disk_helper_leaves_no_provision_intent(self):
         with patch("shutil.which", side_effect=lambda name: None if name == "sbx-runtime" else f"/fake/{name}"):
-            with self.assertRaisesRegex(SystemExit, "sbx-runtime"):
+            with self.assertRaisesRegex(SystemExit, "sbx-runtime") as error:
                 self.cli("-w", self.workspace)
+        self.assertIn("Workspace", str(error.exception))
+        self.assertNotIn("persistent disks", str(error.exception))
         self.assertFalse(list(self.home.glob(".sbx/state/workspaces/project-*.json")))
         self.assertFalse(list(self.home.glob(".sbx/state/workspaces/sbx-p-*")))
         self.assertEqual(self.cli("-w", self.workspace), 0)
@@ -194,6 +197,46 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(self.calls("delete", "workspace-detached")[-1][0], "workspace-detached")
         self.assertTrue((self.state / "workspaces/share-routes.json").is_file())
         self.assertFalse(list(self.state.glob("*.json")))
+
+    def test_prepared_cold_and_warm_launch_clone_only_after_reservation(self):
+        key, _ = persistent.project_identity(self.workspace)
+        clones = []
+
+        def check(event):
+            if event[0] != "workspace-provision":
+                return
+            name = event[1]["sandbox"]
+            directory = self.state / "workspaces"
+            record = json.loads((directory / (key + ".json")).read_bytes())
+            self.assertEqual(record["intent"]["operation"], "provision")
+            self.assertEqual(record["instance"]["id"], name)
+            self.assertEqual(json.loads((directory / (name + ".json")).read_bytes()),
+                             {"key": key, "token": record["instance"]["token"]})
+            clones.append(event[1])
+            for lock in ("images", "prepared"):
+                with self.assertRaises(SystemExit), persistent.state_lock(lock, wait=False):
+                    self.fail(f"{lock} lock not held during clone")
+
+        self.container.before = check
+        with patch("sbx.cache._seed", _seed):
+            for _ in range(2):
+                self.assertEqual(self.cli("ubuntu", "-w", self.workspace), 0)
+        self.assertEqual(len(self.calls("seed-workspace-provision")), 1)
+        self.assertEqual(len(self.calls("prepare-image")), 1)
+        first, second = clones
+        self.assertNotEqual(first["sandbox"], second["sandbox"])
+        self.assertEqual(first["source"], second["source"])
+        path, = self.home.glob(".sbx/cache/prepared/builtin/*/disk.ext4")
+        source = {"device": path.stat().st_dev, "inode": path.stat().st_ino}
+        self.assertEqual(first["source"], {"bundle": "builtin/" + path.parent.name, "disk": source})
+        self.assertEqual([r["sandbox"] for _, r in self.calls("workspace-create")],
+                         [first["sandbox"], second["sandbox"]])
+        for _, request in self.calls("workspace-create"):
+            self.assertNotEqual(request["disk"], source)
+            self.assertFalse((self.home / ".sbx/runtime" / request["sandbox"]).exists())
+        self.assertEqual([r.get("prepared") for _, r in self.calls("ensure")], [True, True])
+        self.assertEqual([args[-1] for args in self.calls("image") if args[1] == "save"],
+                         [first["generation"]["stage"]])
 
     def test_launch_checks_pinned_images_before_provision_and_with_the_running_guest(self):
         self.assertEqual(self.cli("-w", self.workspace), 0)
@@ -345,6 +388,11 @@ class WorkspaceTests(unittest.TestCase):
                 self.assertTrue(cold and joined)
                 info = workspace.stat()
                 key = persistent.workspace_image_name(workspace, info.st_dev, info.st_ino)
+                clone = self.calls("workspace-provision")[-1][1]
+                self.assertRegex(clone["source"]["bundle"], rf"^workspace/{key}/[0-9a-f]{{64}}$")
+                ensured = self.calls("ensure")[-1][1]
+                self.assertTrue(ensured["prepared"])
+                self.assertEqual(ensured["identity"], cold[0]["workload"]["identity"])
                 for request in cold + joined:
                     self.assertEqual("base" in request, trusted)
                     ordinary = request["base"] if trusted else request["workload"]
@@ -418,6 +466,14 @@ class WorkspaceTests(unittest.TestCase):
         _, fresh = self.calls("ensure")[-1]
         self.assertNotIn(fresh["slot"], (a["slot"], b["slot"]))
         self.assertTrue(fresh["create"])
+        self.assertTrue(a["prepared"])
+        self.assertFalse(b.get("prepared"))
+        self.assertTrue(fresh.get("prepared"))
+        imported = [args[-1] for args in self.calls("image") if args[1] == "save"]
+        verified = {r["workload"]["stage"] for _, r in self.calls("workspace-verify")
+                    if r.get("workload", {}).get("identity") == b["identity"]}
+        self.assertEqual(len(verified), 1)
+        self.assertEqual(imported, list(verified))
         release.unlink()
         self.finish(first, 0)
         self.assertEqual([r["container"] for _, r in self.calls("retire")],
@@ -458,6 +514,34 @@ class WorkspaceTests(unittest.TestCase):
             self.finish(child, 0)
         self.assertEqual([r["container"] for _, r in self.calls("retire")], [r["container"] for r in (a, b, c)])
         self.assertEqual(len(self.calls("network")), 1)
+        self.assert_boots(1)
+
+    def test_isolated_prepared_shell_and_late_image_reuse_only_pins_after_cache_removal(self):
+        peer, release = self.hold_guest()
+        cache = self.home / ".sbx/cache"
+        if cache.exists():
+            cache.rename(self.home / "evicted")
+        self.assertEqual(self.cli("shell", "ubuntu", "-i", "-w", self.workspace), 0)
+        self.assertEqual(self.cli("codex", "-i", "-w", self.workspace), 0)
+        self.assertEqual(self.cli("shell", "codex", "-i", "-w", self.workspace), 0)
+        shared, shell, late, fresh = [r for _, r in self.calls("ensure")]
+        self.assertEqual([r.get("prepared", False) for r in (shared, shell, late, fresh)], [True, True, False, True])
+        self.assertEqual(shared["identity"], shell["identity"])
+        self.assertEqual(late["identity"], fresh["identity"])
+        self.assertNotEqual(shared["identity"], late["identity"])
+        self.assertEqual([cmd for _, cmd in self.container.guest_commands], [["/bin/bash"], ["codex"], ["/bin/bash"]])
+        for field in ("slot", "container"):
+            self.assertEqual(len({r[field] for r in (shared, shell, late, fresh)}), 4)
+        self.assertEqual([r["container"] for _, r in self.calls("retire")],
+                         [r["container"] for r in (shell, late, fresh)])
+        exported, = [args for args in self.calls("image") if args[1] == "save"]
+        self.assertRegex(exported[-1], r"^sbx/codex:[0-9a-f]{32}$")
+        self.assertEqual(Path(exported[-2]).parent.parent, self.state / "operations")
+        self.assertFalse(cache.exists())
+        self.assertFalse(self.calls("stop", "delete"))
+        self.assertEqual(len(self.calls("workspace-provision")), 1)
+        release.unlink()
+        self.finish(peer, 0)
         self.assert_boots(1)
 
     def test_isolated_environment_keeps_trust_and_generation_fences_for_both_modes(self):
@@ -531,6 +615,87 @@ class WorkspaceTests(unittest.TestCase):
             with self.assertRaisesRegex(SystemExit, "invalid"):
                 persistent.read_project(state, key)
 
+    def test_prepared_other_builtin_can_start_on_the_clone_after_cache_removal(self):
+        self.assertEqual(self.cli("build", "codex"), 0)
+        peer, release = self.hold_guest()
+        self.assertTrue((self.home / ".sbx/cache").is_dir())
+        (self.home / ".sbx/cache").rename(self.home / "removed-cache")
+        self.assertEqual(self.cli("codex", "-w", self.workspace), 0)
+        self.assertEqual([r.get("prepared") for _, r in self.calls("ensure")], [True, True])
+        self.assertFalse([args for args in self.calls("image") if args[1] == "save"])
+        self.assertFalse((self.home / ".sbx/cache").exists())
+        release.unlink()
+        self.finish(peer, 0)
+        self.assert_boots(1)
+
+    def test_prepared_late_membership_requires_the_exact_index_even_for_same_manifest(self):
+        peer, release = self.hold_guest()
+        self.assertEqual(self.cli("codex", "-w", self.workspace), 0)
+        self.assertEqual(self.cli("build", "codex"), 0)
+        self.assertEqual(self.cli("codex", "-w", self.workspace), 0)
+        _, first, second = [r for _, r in self.calls("ensure")]
+        self.assertEqual(first["identity"]["manifest"], second["identity"]["manifest"])
+        self.assertNotEqual(first["identity"]["index"], second["identity"]["index"])
+        self.assertFalse(first.get("prepared") or second.get("prepared"))
+        self.assertEqual(len([args for args in self.calls("image") if args[1] == "save"]), 2)
+        release.unlink()
+        self.finish(peer, 0)
+        self.assert_boots(1)
+
+    def test_failed_late_export_does_not_submit_or_leave_a_slot_intent_or_image(self):
+        peer, release = self.hold_guest()
+        project, = self.state.glob("workspaces/project-*.json")
+        before = json.loads(project.read_bytes())
+
+        def fail_export(event):
+            if event[:2] == ["image", "save"]:
+                raise OSError
+
+        with (patch.object(self.container, "before", fail_export),
+              self.assertRaisesRegex(SystemExit, "container image")):
+            self.cli("codex", "-w", self.workspace)
+        after = json.loads(project.read_bytes())
+        for field in ("intent", "slots", "tasks", "images"):
+            self.assertEqual(after[field], before[field])
+        self.assertEqual(len(self.calls("ensure")), 1)
+        self.assertEqual(self.cli("codex", "-w", self.workspace), 0)
+        self.assertFalse(self.calls("ensure")[-1][1].get("prepared"))
+        release.unlink()
+        self.finish(peer, 0)
+        self.assert_boots(1)
+
+    def test_prepared_late_import_recovers_saved_success_and_commits_before_ack(self):
+        peer, release = self.hold_guest()
+        project, = self.state.glob("workspaces/project-*.json")
+
+        def lose_reply(event):
+            if event[0] == "workspace-observe" and json.loads(project.read_bytes())["intent"]:
+                raise KeyboardInterrupt
+
+        with patch.object(self.container, "before", lose_reply), self.assertRaises(KeyboardInterrupt):
+            self.cli("codex", "-w", self.workspace)
+        pending = json.loads(project.read_bytes())
+        self.assertEqual(pending["intent"]["operation"], "ensure")
+        late = self.calls("ensure")[-1][1]
+        self.assertNotIn(late["identity"], pending["images"])
+        committed = []
+
+        def check_ack(event):
+            if event[0] == "workspace-ack" and event[1]["operation"] == pending["intent"]["id"]:
+                committed.append(json.loads(project.read_bytes()))
+
+        with patch.object(self.container, "before", check_ack):
+            self.assertEqual(self.cli("codex", "-w", self.workspace), 0)
+        saved, = committed
+        self.assertIsNone(saved["intent"])
+        self.assertIn(late["identity"], saved["images"])
+        self.assertIn(late["container"], saved["tasks"])
+        self.assertTrue(self.calls("ensure")[-1][1].get("prepared"))
+        self.assertEqual(len([args for args in self.calls("image") if args[1] == "save"]), 1)
+        release.unlink()
+        self.finish(peer, 0)
+        self.assert_boots(1)
+
     def test_changing_active_config_mode_requires_a_reviewed_restart(self):
         self.hold_guest()
         for args in (("--no-config",), ("--no-config", "codex")):
@@ -545,6 +710,9 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(self.launch_with_answers(["1\n", "y\n"], "--no-config"), 0)
         self.assert_boots(2)
         self.assertEqual(len(self.calls("workspace-provision")), 2)
+        for _, request in self.calls("workspace-provision"):
+            self.assertRegex(request.get("source", {}).get("bundle", ""), r"^builtin/[a-f0-9]{64}$")
+        self.assertEqual([r.get("prepared") for _, r in self.calls("ensure")], [True, True])
         self.assertNotEqual(self.sandbox(), self.sandbox(-1))
         self.assertFalse(self.root().exists())
         self.assertEqual(len({fields["slot"] for _, fields in self.calls("ensure")}), 2)
@@ -1204,6 +1372,8 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(self.cli("codex", "-w", self.workspace), 0)
         first, rejected, fresh = [request["slot"] for _, request in self.calls("ensure")]
         self.assertEqual(len({first, rejected, fresh}), 3)
+        self.assertFalse(any(request.get("prepared") for _, request in self.calls("ensure")[1:]))
+        self.assertEqual(len([args for args in self.calls("image") if args[1] == "save"]), 2)
         self.assertFalse(self.calls("shutdown", "stop"))
         marker.unlink()
         self.finish(child, 0)
@@ -1548,12 +1718,44 @@ class WorkspaceTests(unittest.TestCase):
                 self.assertNotEqual(root, self.root(-1))
                 self.assertFalse(self.root(-1).exists())
 
+    def test_prepared_source_changed_before_provision_clears_only_unsubmitted_reservation(self):
+        def damage_source(event):
+            if event[0] == "workspace-images":
+                manifest, = self.home.glob(".sbx/cache/prepared/builtin/*/manifest.json")
+                manifest.rename(manifest.with_suffix(".missing"))
+
+        with patch.object(self.container, "before", damage_source), self.assertRaisesRegex(SystemExit, "incomplete"):
+            self.cli("-w", self.workspace)
+        self.assertFalse(self.calls("workspace-provision", "workspace-create"))
+        self.assertFalse(list(self.state.glob("workspaces/project-*.json")))
+        index, = self.state.glob("workspaces/sbx-p-*.json")
+        self.assertTrue(json.loads(index.read_bytes())["removed"])
+        missing, = self.home.glob(".sbx/cache/prepared/builtin/*/manifest.missing")
+        missing.rename(missing.with_suffix(".json"))
+        self.assertEqual(self.cli("-w", self.workspace), 0)
+        self.assertNotEqual(self.sandbox(), index.stem)
+
+    def test_post_provision_clone_verification_failure_keeps_reservation_and_disk(self):
+        def damage_clone(command, **options):
+            result = self.container(command, **options)
+            if command[1] == "workspace-provision" and json.loads(options["input"])["sandbox"].startswith("sbx-p-"):
+                with self.root().open("r+b") as disk:
+                    disk.write(b"damaged")
+            return result
+
+        with patch("subprocess.run", side_effect=damage_clone), self.assertRaisesRegex(SystemExit, "clone"):
+            self.cli("-w", self.workspace)
+        self.assertFalse(self.calls("workspace-create"))
+        self.assertTrue(self.root().exists())
+        with self.assertRaisesRegex(SystemExit, "unresolved provision"):
+            self.cli("-w", self.workspace)
+
     def test_rejected_provision_cannot_infer_absence_from_a_replaced_private_root(self):
         saved = self.home / "saved"
 
         def fail(command, **options):
             result = self.container(command, **options)
-            if command[1] != "workspace-provision":
+            if command[1] != "workspace-provision" or json.loads(options["input"])["sandbox"].startswith("sbx-s-"):
                 return result
             (self.home / ".sbx").rename(saved)
             (self.home / ".sbx").mkdir(mode=0o700)
@@ -1571,7 +1773,7 @@ class WorkspaceTests(unittest.TestCase):
             workspace.mkdir()
 
             def fail(command, **options):
-                if command[1] != "workspace-provision":
+                if command[1] != "workspace-provision" or json.loads(options["input"])["sandbox"].startswith("sbx-s-"):
                     return self.container(command, **options)
                 if leftover:
                     self.container(command, **options)
@@ -1896,14 +2098,9 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(len(self.calls("workspace-create", "create")), 1)
 
     def test_missing_helper_at_provision_does_not_leave_a_pending_sandbox(self):
-        lookups = 0
-
         def lookup(tool):
-            nonlocal lookups
-            if tool == "sbx-runtime":
-                lookups += 1
-                if lookups > 1:
-                    return None
+            if tool == "sbx-runtime" and list(self.state.glob("workspaces/project-*.json")):
+                return None
             return f"/fake/{tool}"
 
         with patch("shutil.which", side_effect=lookup), self.assertRaisesRegex(SystemExit, "sbx-runtime"):
@@ -1944,7 +2141,8 @@ class WorkspaceTests(unittest.TestCase):
         project, = self.home.glob(".sbx/state/workspaces/project-*.json")
         with persistent.state_lock(project.stem) as state:
             original = persistent.read_project(state, project.stem)
-        for damaged in ({"share_approvals": []}, {"intent": {"operation": None, "id": "0" * 32}}):
+        for damaged in ({"share_approvals": []}, {"intent": {"operation": None, "id": "0" * 32}},
+                        {"images": []}, {"images": [{"index": "latest"}]}):
             with self.subTest(field=next(iter(damaged))):
                 with persistent.state_lock(project.stem) as state:
                     persistent.save_project(state, project.stem, original | damaged)
@@ -2699,9 +2897,14 @@ class WorkspaceTests(unittest.TestCase):
 
         with patch("os.fsync", side_effect=sync):
             self.assertEqual(self.cli("-w", self.workspace), 0)
-        for pattern in ("startup.lock", "project-*.lock", "disk-*.lock"):
+        for pattern in ("startup.lock", "project-*.lock"):
             lock, = locks.glob(pattern)
             self.assertIn(lock, synced)
+        create, = self.calls("workspace-create")
+        disk = create[1]["disk"]
+        runtime_lock = locks / f"disk-{disk['device']}-{disk['inode']}.lock"
+        self.assertTrue(runtime_lock.is_file())
+        self.assertIn(runtime_lock, synced)
 
     def test_inventory_must_revalidate_reservations_without_recreating_a_lost_startup_lock(self):
         self.create_idle_vm()
@@ -5983,6 +6186,10 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(self.cli("studio", "-w", self.workspace), 0)
         self.assertEqual([cmd for _, cmd in self.container.guest_commands], [["/bin/bash", "--noprofile"]] * 2)
         self.assertEqual(len(self.calls("build", "workspace-provision")), 4)
+        first, second = [request["source"] for _, request in self.calls("workspace-provision")]
+        self.assertEqual(first, second)
+        self.assertRegex(first["bundle"], r"^global/studio/[0-9a-f]{64}$")
+        self.assertEqual([r.get("prepared") for _, r in self.calls("ensure")], [True, True])
 
     def test_user_image_missing_during_setup_must_not_trigger_implicit_build(self):
         path = self.state / "images/image-studio.json"
@@ -7844,6 +8051,20 @@ class WorkspaceTests(unittest.TestCase):
         self.assertNotIn("host.sbx:8080", self.errors.getvalue())
         self.assert_no_leases()
 
+    def test_rebuild_during_restart_approval_cannot_stop_the_pinned_workspace(self):
+        peer, marker = self.hold_guest()
+
+        def rebuild():
+            self.assertEqual(self.cli("build", "ubuntu"), 0)
+            return "y\n"
+
+        with self.assertRaisesRegex(SystemExit, "generation|published image"):
+            self.launch_with_answers(["1\n", rebuild], "-r", 8080)
+        self.assertFalse(self.calls("clean", "retire", "shutdown", "stop", "delete"))
+        self.assertEqual(len(self.calls("workspace-provision")), 1)
+        marker.unlink()
+        self.finish(peer, 0)
+
     def test_network_change_race_new_run_on_same_disk_invalidates_restart(self):
         self.hold_guest()
         project, = (self.home / ".sbx/state").glob("workspaces/project-*.json")
@@ -8905,7 +9126,8 @@ class WorkspaceTests(unittest.TestCase):
         monitors.enter_context(persistent.state_lock("watch-" + generation))
         self.enterContext(persistent.state_lock("watch-" + change_last_hex_digit(generation)))
         project, = directory.glob("locks/project-*.lock")
-        disk, = directory.glob("locks/disk-*.lock")
+        runtime = self.root().stat()
+        disk = directory / "locks" / f"disk-{runtime.st_dev}-{runtime.st_ino}.lock"
         endpoint = directory / "operations" / f"{generation}.sock"
         elapsed = 0
 

@@ -206,7 +206,7 @@ def runtime_executable(*, provisioning: bool = False) -> Path:
     runtime = shutil.which("sbx-runtime")
     if not runtime:
         error = ProvisionRejected if provisioning else SystemExit
-        raise error("sbx: install sbx-runtime on PATH to use persistent disks")
+        raise error("sbx: install sbx-runtime on PATH to manage Workspace disks")
     return Path(runtime).absolute()
 
 

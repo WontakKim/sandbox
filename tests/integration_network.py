@@ -432,8 +432,22 @@ esac
             self.fail(f"cleanup not confirmed; retained test home and workspace in {root}")
         shutil.rmtree(root)
 
+    def verify_seeds(self):
+        self.assertFalse(list(self.home.glob(".sbx/cache/staging/*")), "unconfirmed seed disk")
+        saved = self.home.parent / "bin/seed-vm"
+        if saved.exists():
+            seed = json.loads(saved.read_text())["request"]
+            self.assertFalse(os.path.lexists(seed["workspace"]), "unconfirmed seed placeholder")
+            for row in self.inventory():
+                self.assertNotEqual(seed["run"]["id"], row["id"], "unconfirmed seed VM")
+                for mount in row["configuration"]["mounts"]:
+                    source = Path(mount["source"])
+                    self.assertFalse(source.is_relative_to(self.home / ".sbx/cache"), "cache is still mounted")
+                    self.assertNotEqual(source, Path(seed["workspace"]), "seed placeholder is still mounted")
+
     def remove_disk(self):
         self.keep = True
+        self.verify_seeds()
         target = self.target(for_cleanup=True)
         if target:
             self.assertEqual(target[1], 0)

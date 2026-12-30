@@ -7,6 +7,7 @@ import io
 import json
 import os
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tarfile
@@ -225,7 +226,9 @@ class Container:
         directory.mkdir(exist_ok=True)
         install_guest_tools(directory)
         (directory / "sbx-runtime").touch()
-        with (cache, patch("sbx.runtime.workspace.runtime_executable", return_value=directory / "sbx-runtime"),
+        # Keep seed VM events separate from the managed lifecycle under test.
+        with (cache, patch("sbx.cache._seed", autospec=True),
+              patch("sbx.runtime.workspace.runtime_executable", return_value=directory / "sbx-runtime"),
               patch("sbx.runtime.workspace._exchange", self.exchange)):
             yield
 
@@ -272,23 +275,31 @@ class Container:
         if self.guest_error == action:
             result = {"state": "error", "error": "workspace mount or target does not match the reviewed grants"}
         elif action == "bootstrap":
-            assert (self.root / ("network-" + name)).exists()
+            if request["sandbox"].startswith("sbx-s-"):
+                assert fields == {"seed": True, "mounts": [], "ssh": False}
+            else:
+                assert (self.root / ("network-" + name)).exists()
             result = {"state": "ready"}
         elif action == "inventory":
             result = {"state": "ready", "slots": list(slots.values()), "containers": list(tasks.values())}
-        elif action == "ensure":
-            slot = fields["slot"]
-            assert fields["create"] == (slot not in slots)
+        elif action in ("prepare-image", "ensure"):
             identity = fields["identity"]
             parent, *layers = identity["layers"]
             for layer in layers:
                 parent = "sha256:" + sha256(f"{parent} {layer}".encode()).hexdigest()
-            if fields["create"]:
-                slots[slot] = {"slot": slot, "identity": identity, "parent": parent}
-            assert slots[slot]["identity"] == identity
-            result = {"container": task, "slot": slot, "parent": parent, "pid": 100 + int(task[:6], 16), "start": "42"}
-            tasks[task] = {**result, "processes": []}
-            result["state"] = "running"
+            if action == "prepare-image":
+                assert request["sandbox"].startswith("sbx-s-") and not (slots or tasks or processes)
+                result = {"state": "prepared", "identity": identity, "parent": parent}
+            else:
+                slot = fields["slot"]
+                assert fields["create"] == (slot not in slots)
+                if fields["create"]:
+                    slots[slot] = {"slot": slot, "identity": identity, "parent": parent}
+                assert slots[slot]["identity"] == identity
+                result = {"container": task, "slot": slot, "parent": parent,
+                          "pid": 100 + int(task[:6], 16), "start": "42"}
+                tasks[task] = {**result, "processes": []}
+                result["state"] = "running"
         elif action == "prepare":
             processes[process] = {"state": "prepared"}
             tasks[task]["processes"].append(process)
@@ -385,9 +396,11 @@ class Container:
     def runtime(self, command, options):
         operation = command[1]
         request = json.loads(options["input"])
+        seed = request["sandbox"].startswith("sbx-s-")
+        event = ["seed-" + operation if seed else operation, request]
         with (self.root / "calls").open("a") as log:
-            print(json.dumps([operation, request]), file=log)
-        self.before([operation, request])
+            print(json.dumps(event), file=log)
+        self.before(event)
 
         def reply(value):
             return subprocess.CompletedProcess(command, 0, json.dumps(value).encode(), b"")
@@ -407,13 +420,27 @@ class Container:
                 images[stage] = json.loads(tag.read_text())
         if operation == "workspace-images":
             return reply({"images": images})
-        path = self.root / ".sbx/runtime" / request["sandbox"] / "disk.ext4"
+        cache = self.root / ".sbx/cache"
+        directory = cache / "staging" if seed else self.root / ".sbx/runtime"
+        path = directory / request["sandbox"] / "disk.ext4"
         if operation == "workspace-provision":
-            path.parent.parent.mkdir(mode=0o700, exist_ok=True)
-            path.parent.mkdir(mode=0o700)
+            if not seed:
+                directory.mkdir(mode=0o700, exist_ok=True)
+                path.parent.mkdir(mode=0o700)
             with path.open("xb") as root:
                 path.chmod(0o600)
-                root.write(b"private root")
+                if source := request.get("source"):
+                    original = cache / "prepared" / source["bundle"] / "disk.ext4"
+                    info = original.stat()
+                    assert source["disk"] == {"device": info.st_dev, "inode": info.st_ino}
+                    root.write(original.read_bytes())
+                else:
+                    # Tiny synthetic ext4 superblock, as in the cache storage tests.
+                    data = bytearray(8192)
+                    struct.pack_into("<I", data, 1024 + 4, 8)
+                    struct.pack_into("<HH", data, 1024 + 56, 0xef53, 1)
+                    struct.pack_into("<I", data, 1024 + 92, 4)
+                    root.write(data)
         info = path.stat()
         identity = {"device": info.st_dev, "inode": info.st_ino}
         if operation == "workspace-provision":

@@ -551,6 +551,19 @@ sys.exit({code})
                 vm.observe(OP, "ensure", **expected)
         self.assertFalse(self.invocations)
 
+    def test_prepared_ensure_uses_the_pinned_identity_without_export_or_upload(self):
+        started = UNIT | {"state": "running"}
+        vm = self.guest(response(started))
+        result = vm.ensure(OP, TASK, SLOT, IMAGE, mounts=(FILE,), ssh=True, create=True, previous={}, prepared=True)
+        self.assertEqual(result, started)
+        self.assertEqual(self.requests, [{
+            "action": "ensure", "generation": RUN["id"][6:], "container": TASK, "slot": SLOT,
+            "identity": IMAGE["identity"], "create": True, "prepared": True, "previous": {}, "ssh": True,
+            "mounts": [{"destination": FILE.destination, "kind": "file", "writable": FILE.is_writable}],
+        }])
+        self.assertFalse(any(c.args[0][1] == "image" or f"/opt/sbx/{OP}.tar" in c.args[0]
+                             for c in self.command.call_args_list))
+
     def test_ensure_rejects_invalid_image_grants_or_target_history_before_transfer(self):
         vm = self.guest(response(UNIT | {"state": "running"}))
         arguments = {"container": TASK, "slot": SLOT, "generation": IMAGE, "mounts": (FILE,),
@@ -559,7 +572,8 @@ sys.exit({code})
             {"slot": "../" + SLOT}, {"generation": IMAGE | {"stage": "sbx/tool:latest"}},
             {"generation": IMAGE | {"identity": IMAGE["identity"] | {"manifest": False}}},
             {"generation": IMAGE | {"credentials": "sensitive"}}, {"generation": None},
-            {"ssh": True}, {"ssh": 0}, {"create": 1}, {"mounts": (FILE, FILE)},
+            {"ssh": True}, {"ssh": 0}, {"create": 1}, {"mounts": (FILE, FILE)}, {"prepared": 1},
+            {"prepared": True, "generation": IMAGE | {"stage": "sbx/tool:latest"}},
             {"mounts": (replace(FILE, source="/other"),)}, {"mounts": (replace(FILE, writable=True),)},
             {"previous": None}, {"previous": {"/run/sbx-data": "directory"}}, {"previous": {"/mnt/../root": "file"}},
             {"previous": {FILE.destination: "transcripts"}}, {"create": True, "previous": {FILE.destination: "file"}},

@@ -114,6 +114,7 @@ class SandboxTests(unittest.TestCase):
         self.workspace = self.root / "project's files $HOME"
         self.workspace.mkdir()
         self.running = json.dumps({"status": "running", "paths": {"appRoot": str(self.root)}})
+        self.has_launched = False
 
     def install_container(self):
         install_launch_helpers(self.root)
@@ -350,12 +351,25 @@ class SandboxTests(unittest.TestCase):
         actions = [event[0] for event in events]
         create = actions.index("workspace-create")
         self.assertIn("list", actions[:create])
-        self.assertIn("list", actions[create + 1:actions.index("start")])
+        self.assertIn("list", actions[create + 1:events.index(["start", name])])
         self.assertIn(["network", str(self.root / "container"), name], events)
         self.assertTrue(any(call[-1] == "/proc/self/mountinfo" for call in calls))
         self.assertEqual(json.loads((self.root / "command").read_text()), ["/bin/bash", *arguments])
+        seeds = [event[1] for event in events if event[0] == "seed-workspace-create"]
+        self.assertEqual(len(seeds), 0 if self.has_launched else 1)
+        self.assertEqual(actions.count("prepare-image"), len(seeds))
+        runs = []
+        for seed in seeds:
+            self.assertEqual(seed["generation"], request["generation"])
+            self.assertFalse(seed["mounts"] or seed["ssh"])
+            self.assertNotEqual(seed["workspace"], request["workspace"])
+            self.assertFalse(Path(seed["workspace"]).exists())
+            self.assertNotEqual(seed["run"]["id"], name)
+            runs.append(seed["run"]["id"])
+        runs.append(name)
         self.assertEqual([call for call in calls if call[0] in ("start", "stop", "delete")],
-                         [["start", name], ["stop", name], ["delete", name]])
+                         [[action, run] for run in runs for action in ("start", "stop", "delete")])
+        self.has_launched = True
 
     def test_interrupt_before_launch_exits_without_deleting_anything(self):
         self.install_container()

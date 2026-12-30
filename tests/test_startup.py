@@ -285,7 +285,12 @@ class StartupTests(unittest.TestCase):
 
     def wait_for_retirement(self):
         self.wait_until(lambda: not list(self.state.glob("workspaces/project-*.json")))
-        self.assertEqual(len(self.guest_calls("delete")), 1)
+        seed, = self.guest_calls("seed-workspace-create")
+        runtime, = self.guest_calls("workspace-create")
+        runs = [seed[1]["run"]["id"], runtime[1]["run"]["id"]]
+        self.assertNotEqual(*runs)
+        for action in ("stop", "delete"):
+            self.assertEqual(self.guest_calls(action), [[action, name] for name in runs])
         self.assertFalse(list(self.state.glob("operations/*.lease")))
 
     def test_real_watcher_cleans_cli_loss_and_retires_the_vm(self):
@@ -294,8 +299,9 @@ class StartupTests(unittest.TestCase):
         guest.kill()
         guest.communicate(timeout=10)
         self.wait_for_retirement()
-        for action in ("clean", "retire", "shutdown", "stop"):
-            self.assertEqual(len(self.guest_calls(action)), 1, action)
+        actions = [json.loads(line)[0] for line in (self.home / "calls").read_text().splitlines()]
+        self.assertEqual([a for a in actions if a in ("clean", "retire", "shutdown", "stop")],
+                         ["shutdown", "stop", "clean", "retire", "shutdown", "stop"])
         self.assertFalse(list(self.home.glob(".sbx/runtime/*/disk.ext4")))
         self.assertFalse(list(self.state.glob("operations/*.sock")))
 

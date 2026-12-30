@@ -20,7 +20,7 @@ from .image.definitions import workspace_image_name
 from .image.generations import read_image_record
 from .image.trust import variant_key
 from .runtime.container import Instance
-from .runtime.disk import DISK_FILE, DISK_ID, Disk, SEED_ID, _directory, _locked_root
+from .runtime.disk import DISK_FILE, DISK_ID, Disk, ProvisionRejected, SEED_ID, _directory, _locked_root
 from .runtime.workspace import Workspace, _valid_generation, provision, require_detached
 from .settings import BUILTIN_AGENTS, image_source, validate_user_name
 from .state import get_entry_info, read_state, state_lock
@@ -226,8 +226,19 @@ def _verify(directory: int, bundle: Bundle) -> dict:
 
 
 def _clone(state: int, bundle: Bundle, sandbox: str) -> Disk:
-    with cache_directory(state, "prepared", *bundle.scope.split("/"), bundle.generation) as directory:
-        expected = _verify(directory, bundle)
+    is_runtime = DISK_ID.fullmatch(sandbox) is not None
+    with ExitStack() as locks:
+        try:
+            # Derived seeds already hold the prepared lock throughout publication.
+            if is_runtime:
+                locks.enter_context(state_lock("prepared"))
+            source_directory = cache_directory(state, "prepared", *bundle.scope.split("/"), bundle.generation)
+            expected = _verify(locks.enter_context(source_directory), bundle)
+        except (OSError, SystemExit) as error:
+            if not is_runtime:
+                raise
+            detail = error.code if isinstance(error, SystemExit) else f"sbx: cannot verify prepared disk: {error}"
+            raise ProvisionRejected(detail) from None
         source = {"bundle": f"{bundle.scope}/{bundle.generation}", "disk": expected["disk"]}
         clone = provision(sandbox, bundle.anchor, source=source)
         with clone.open_file() as fd:
@@ -241,8 +252,7 @@ def clone_bundle(state: int, bundle: Bundle, sandbox: str) -> Disk:
     """Clone a verified selection into the caller's reserved runtime disk ID, never a seed."""
     if not DISK_ID.fullmatch(sandbox):
         raise SystemExit("sbx: expected a reserved runtime disk ID")
-    with state_lock("prepared"):
-        return _clone(state, bundle, sandbox)
+    return _clone(state, bundle, sandbox)
 
 
 def _publish(state: int, disk: Disk, directory: int, scope: int, bundle: Bundle) -> None:
