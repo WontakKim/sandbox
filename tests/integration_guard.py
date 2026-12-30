@@ -75,7 +75,7 @@ def owned_vm(root, settings, record, *, creating=False):
         require(vm.inspect(settings["container"]) is None)
     else:
         require(pin.read_text() == vm.token)
-    return vm, root / "home/.sbx/state" / (disk.sandbox + ".ext4")
+    return vm, root / "home/.sbx/runtime" / disk.sandbox / "disk.ext4"
 
 
 def runtime(args, root, settings):
@@ -106,7 +106,11 @@ def runtime(args, root, settings):
     if action == "workspace-provision":
         check_new(name, settings)
         require(intent == "provision" and request == expected)
-        require(not os.path.lexists(root / "bin/disk") and not os.path.lexists(root / "home/.sbx/state" / (name + ".ext4")))
+        directory = root / "home/.sbx/runtime"
+        if os.path.lexists(directory):
+            info = directory.lstat()
+            require(info.st_mode == stat.S_IFDIR | 0o700 and info.st_uid == os.geteuid())
+        require(not os.path.lexists(root / "bin/disk") and not os.path.lexists(directory / name))
         check_image(settings["container"], settings["generation"])
     else:
         creating = action == "workspace-create"

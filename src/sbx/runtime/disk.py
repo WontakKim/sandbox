@@ -1,3 +1,5 @@
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 import json
 import os
@@ -7,8 +9,65 @@ import shutil
 import stat
 import subprocess
 
-from ..state import get_private_root
+from ..state import check_private_file, get_entry_info, get_private_root
 from .container import Instance, canonical_path, require_unique_keys, validate_share_runtime
+
+
+DISK_FILE = "disk.ext4"
+DISK_ID = re.compile(r"sbx-p-[0-9a-f]{32}")
+
+
+@contextmanager
+def _directory(path: Path | str, parent: int | None = None) -> Iterator[int]:
+    fd = os.open(path, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    try:
+        info = os.fstat(fd)
+        if (info.st_uid != os.geteuid() or info.st_mode & 0o022
+                or parent is not None and info.st_mode != stat.S_IFDIR | 0o700):
+            raise PermissionError("unsafe sandbox disk directory")
+        yield fd
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def _locked_root(state: int) -> Iterator[int]:
+    with _directory(get_private_root()) as root, _directory("state", root) as current:
+        if not os.path.samestat(os.fstat(state), os.fstat(current)):
+            raise SystemExit("sbx: sandbox state directory changed")
+        yield root
+
+
+@contextmanager
+def _disk_directory(sandbox: str) -> Iterator[int]:
+    with _directory(get_private_root()) as root, _directory("runtime", root) as runtime:
+        with _directory(sandbox, runtime) as directory:
+            yield directory
+
+
+def _has_disk(runtime: int, sandbox: str) -> bool:
+    try:
+        with _directory(sandbox, runtime) as directory:
+            return get_entry_info(DISK_FILE, dir_fd=directory) is not None
+    except FileNotFoundError:
+        return False
+
+
+def runtime_disk_ids(state: int) -> set[str]:
+    with _locked_root(state) as root:
+        if get_entry_info("runtime", dir_fd=root) is None:
+            return set()
+        with _directory("runtime", root) as runtime:
+            return {name for name in os.listdir(runtime) if DISK_ID.fullmatch(name) and _has_disk(runtime, name)}
+
+
+def disk_exists(state: int, sandbox: str) -> bool:
+    _validate_sandbox(sandbox)
+    with _locked_root(state) as root:
+        if get_entry_info("runtime", dir_fd=root) is None:
+            return False
+        with _directory("runtime", root) as runtime:
+            return _has_disk(runtime, sandbox)
 
 
 @dataclass(frozen=True)
@@ -19,6 +78,9 @@ class Disk:
     device: int
     inode: int
 
+    def __post_init__(self) -> None:
+        _validate_sandbox(self.sandbox)
+
     @property
     def identity(self) -> dict[str, int]:
         return {"device": self.device, "inode": self.inode}
@@ -26,18 +88,55 @@ class Disk:
     @property
     def path(self) -> Path:
         home = canonical_path(Path.home().resolve(strict=True))
-        return home / ".sbx/state" / f"{self.sandbox}.ext4"
+        return home / ".sbx/runtime" / self.sandbox / DISK_FILE
 
     def verify_file(self) -> None:
-        _validate_sandbox(self.sandbox)
         try:
-            info = (get_private_root() / "state" / f"{self.sandbox}.ext4").lstat()
+            with _disk_directory(self.sandbox) as directory:
+                info = os.stat(DISK_FILE, dir_fd=directory, follow_symlinks=False)
             if (type(self.device) is not int or type(self.inode) is not int
                     or self.device != info.st_dev or self.inode != info.st_ino
                     or info.st_uid != os.geteuid() or info.st_mode != stat.S_IFREG | 0o600 or info.st_nlink != 1):
                 raise ValueError
         except (OSError, ValueError):
             raise SystemExit("sbx: cannot verify the private sandbox disk") from None
+
+    @contextmanager
+    def open_file(self) -> Iterator[int]:
+        with _disk_directory(self.sandbox) as directory:
+            fd = os.open(DISK_FILE, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+            try:
+                self._check_entry(directory, fd)
+                yield fd
+            finally:
+                os.close(fd)
+
+    def _check_entry(self, directory: int, fd: int) -> None:
+        self.verify_file()
+        check_private_file(fd)
+        opened = os.fstat(fd)
+        entry = os.stat(DISK_FILE, dir_fd=directory, follow_symlinks=False)
+        if not os.path.samestat(opened, entry) or (opened.st_dev, opened.st_ino) != (self.device, self.inode):
+            raise SystemExit(f"sbx: disk changed for {self.sandbox}")
+
+    def remove_file(self, state: int, fd: int | None) -> None:
+        """After verified detachment, use None only to finish an interrupted unlink."""
+        with _locked_root(state) as root, _directory("runtime", root) as runtime:
+            if fd is None and get_entry_info(self.sandbox, dir_fd=runtime) is None:
+                os.fsync(runtime)
+                return
+            with _directory(self.sandbox, runtime) as directory:
+                if os.listdir(directory) != ([DISK_FILE] if fd is not None else []):
+                    raise SystemExit(f"sbx: unexpected disk directory contents for {self.sandbox}")
+                if fd is not None:
+                    self._check_entry(directory, fd)
+                    os.unlink(DISK_FILE, dir_fd=directory)
+                os.fsync(directory)
+                current = os.stat(self.sandbox, dir_fd=runtime, follow_symlinks=False)
+                if not os.path.samestat(os.fstat(directory), current):
+                    raise SystemExit(f"sbx: disk directory changed for {self.sandbox}")
+                os.rmdir(self.sandbox, dir_fd=runtime)
+            os.fsync(runtime)
 
     def _request(self, action: str, **fields) -> dict:
         self.verify_file()
@@ -70,7 +169,7 @@ def _owner(instance: Instance) -> dict:
 
 
 def _validate_sandbox(sandbox: str) -> None:
-    if not isinstance(sandbox, str) or not re.fullmatch(r"sbx-p-[0-9a-f]{32}", sandbox):
+    if not isinstance(sandbox, str) or not DISK_ID.fullmatch(sandbox):
         raise SystemExit("sbx: invalid sandbox disk ID")
 
 

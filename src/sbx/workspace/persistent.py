@@ -23,14 +23,14 @@ from ..image.trust import variant_key
 from ..progress import Lifecycle
 from ..runtime import ownership
 from ..runtime.container import BindMount, Instance, active_peers, container_executable
-from ..runtime.disk import Disk, ProvisionRejected, is_generation, runtime_executable
+from ..runtime.disk import Disk, ProvisionRejected, disk_exists, is_generation, runtime_disk_ids, runtime_executable
 from ..runtime.network import network_executable, start_network
 from ..runtime.process import prepare_command, read_terminal, restore_terminal
 from ..runtime.workspace import (
     NotSubmitted, Uncertain, Workspace, _parent, _token, _valid_identity, _valid_stamp, provision, require_detached,
 )
 from ..settings import BUILTIN_IMAGES, NetworkRequest, is_network_snapshot, validate_user_name
-from ..state import check_private_file, get_entry_info, get_private_root, read_state, state_lock, write_state
+from ..state import check_private_file, get_private_root, read_state, state_lock, write_state
 from ..terminal import escape_controls, print_table
 from ..version import get_version, is_version
 from .admission import admit_mounts
@@ -245,7 +245,7 @@ def read_project(state: int, key: str) -> dict | None:
     index = {"key": key, "token": instance["token"]}
     saved = read_state(state, name)
     if saved != index and not (operation == "remove" and saved == {**index, "removed": True}
-                               and get_entry_info(name + ".ext4", dir_fd=state) is None):
+                               and not disk_exists(state, name)):
         raise SystemExit(f"sbx: inconsistent ownership index for {name}")
     return record
 
@@ -253,16 +253,14 @@ def read_project(state: int, key: str) -> dict | None:
 def reject_orphan(state: int, key: str) -> None:
     # A lost project record must not authorize a new disk for an existing reservation.
     for path in os.listdir(state):
-        if not FULL_ID.fullmatch(path[:-5]):
-            continue
-        if path.endswith(".json"):
+        if path.endswith(".json") and FULL_ID.fullmatch(path[:-5]):
             index = read_state(state, path[:-5])
             if index and index.get("key") == key and index.get("removed") is not True:
                 raise SystemExit("sbx: cannot verify disk ownership; preserve ~/.sbx/state and check sbx ls")
-        elif path.endswith(".ext4"):
-            index = read_state(state, path[:-5])
-            if not index or index.get("removed"):
-                raise SystemExit("sbx: cannot verify disk ownership; preserve ~/.sbx/state and check sbx ls")
+    for name in runtime_disk_ids(state):
+        index = read_state(state, name)
+        if not index or index.get("removed"):
+            raise SystemExit("sbx: cannot verify disk ownership; preserve ~/.sbx/state and check sbx ls")
 
 
 def save_project(state: int, key: str, record: dict) -> None:
@@ -593,15 +591,6 @@ def get_disk(record: dict) -> Disk:
     return Disk(record["instance"]["id"], **record["disk"])
 
 
-def check_disk_entry(state: int, disk: Disk, fd: int) -> None:
-    disk.verify_file()
-    check_private_file(fd)
-    opened = os.fstat(fd)
-    entry = os.stat(disk.sandbox + ".ext4", dir_fd=state, follow_symlinks=False)
-    if not os.path.samestat(opened, entry) or (opened.st_dev, opened.st_ino) != (disk.device, disk.inode):
-        raise SystemExit(f"sbx: disk changed for {disk.sandbox}")
-
-
 @contextmanager
 def lock_disk(state: int, record: dict) -> Iterator[int]:
     if not record["run_id"] and "last_run" in record:
@@ -612,12 +601,8 @@ def lock_disk(state: int, record: dict) -> Iterator[int]:
     with state_lock(f"disk-{disk.device}-{disk.inode}", wait=False) as directory:
         if not os.path.samestat(os.fstat(state), os.fstat(directory)):
             raise SystemExit("sbx: sandbox state directory changed")
-        fd = os.open(disk.sandbox + ".ext4", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=state)
-        try:
-            check_disk_entry(state, disk, fd)
+        with disk.open_file() as fd:
             yield fd
-        finally:
-            os.close(fd)
 
 
 def require_idle_project(container: Path, record: dict) -> None:
@@ -1378,7 +1363,7 @@ def launch(
                     disk = provision(name, instance["generation"])
                 except ProvisionRejected:
                     check_record(state, key, record)
-                    if get_entry_info(name + ".ext4", dir_fd=state) is None:
+                    if not disk_exists(state, name):
                         write_state(state, name, {"key": key, "token": instance["token"], "removed": True})
                         os.unlink(key + ".json", dir_fd=state)
                         os.fsync(state)
@@ -1582,7 +1567,7 @@ def locked_target(
         if operation and not can_recover and not (operation == "remove" and action == "rm"):
             raise SystemExit(f"sbx: unresolved {operation} for {name}")
         fd = None
-        if operation == "remove" and get_entry_info(name + ".ext4", dir_fd=state) is None:
+        if operation == "remove" and not disk_exists(state, name):
             require_idle_project(container, record)
             status = "removed"
         else:
@@ -1675,11 +1660,10 @@ def stop_records(state: int, select: Callable[[dict], bool] | None) -> dict[str,
     if not all(records.values()):
         raise SystemExit("sbx: Workspace changed; check sbx ls")
     verified = {record["instance"]["id"] for record in records.values()}
-    for path in paths:
-        name = path[:-5]
-        if not FULL_ID.fullmatch(name) or name in verified or not path.endswith((".json", ".ext4")):
-            continue
-        if path.endswith(".json") and (read_state(state, name) or {}).get("removed") is True:
+    disks = runtime_disk_ids(state)
+    reserved = {path[:-5] for path in paths if path.endswith(".json") and FULL_ID.fullmatch(path[:-5])}
+    for name in (reserved | disks) - verified:
+        if name not in disks and (read_state(state, name) or {}).get("removed") is True:
             continue
         raise SystemExit(f"sbx: cannot verify ownership of {name}; preserve ~/.sbx/state and check sbx ls")
     return {key: record for key, record in records.items() if select is None or select(record)}
@@ -1796,6 +1780,22 @@ def stop_all(container: Path, *, force: bool, select: Callable[[dict], bool] | N
     return 0
 
 
+def remove_runtime_disk(container: Path, state: int, key: str, record: dict, fd: int | None, *, requested: str) -> None:
+    """Call under the project and disk locks; only a pending removal may resume without a disk."""
+    name = record["instance"]["id"]
+    check_record(state, key, record)
+    operation = (record["intent"] or {}).get("operation")
+    if record["run_id"] or operation not in (None, "remove") or (fd is None and operation != "remove"):
+        raise SystemExit(f"sbx: cannot confirm disk removal for {name}")
+    if fd is not None:
+        begin(state, key, record, "remove")
+        inspect(container, record)
+    check_record(state, key, record)
+    if resolve_id(state, requested) != name:
+        raise SystemExit(f"sbx: stale persistent ID {name}")
+    get_disk(record).remove_file(state, fd)
+
+
 def manage(container: Path, action: str, requested: str) -> int:
     with state_lock("startup") as state:
         name, index = project_index(state, requested)
@@ -1813,15 +1813,7 @@ def manage(container: Path, action: str, requested: str) -> int:
         if action == "rm":
             with Lifecycle("Removing") as progress:
                 progress.operation(sandbox_label(record), "Removing", "Removed")
-                if fd is not None:
-                    begin(state, key, record, "remove")
-                    inspect(container, record)
-                    check_record(state, key, record)
-                    if resolve_id(state, requested) != name:
-                        raise SystemExit(f"sbx: stale persistent ID {name}")
-                    check_disk_entry(state, get_disk(record), fd)
-                    os.unlink(name + ".ext4", dir_fd=state)
-                    os.fsync(state)
+                remove_runtime_disk(container, state, key, record, fd, requested=requested)
                 write_state(state, name, {**index, "removed": True})
                 os.unlink(key + ".json", dir_fd=state)
                 os.fsync(state)

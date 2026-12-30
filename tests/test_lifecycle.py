@@ -243,7 +243,7 @@ class LifecycleTests(unittest.TestCase):
         with redirect_stderr(None):
             self.assertEqual(self.launch("-e"), 37)
         self.assertFalse(list(self.home.glob("vm-*")))
-        self.assertEqual(len(list(self.home.glob(".sbx/state/*.ext4"))), 1)
+        self.assertEqual(len(list(self.home.glob(".sbx/runtime/*/disk.ext4"))), 1)
         self.assertEqual(self.output.getvalue(), "")
 
     def test_last_exit_reports_stop_only_after_confirmation_and_preserves_guest_status(self):
@@ -393,7 +393,7 @@ class LifecycleTests(unittest.TestCase):
                 self.launch()
         self.assertNotRegex(self.errors.getvalue(), "Stopping|Stopped|Detached")
         self.container.receipt = None
-        name, = (disk.stem for disk in self.home.glob(".sbx/state/*.ext4"))
+        name, = (disk.parent.name for disk in self.home.glob(".sbx/runtime/*/disk.ext4"))
         state = self.home / ".sbx/state"
         key = json.loads((state / f"{name}.json").read_text())["key"]
         nonce, = json.loads((state / f"{key}.json").read_text())["processes"]
@@ -415,7 +415,7 @@ class LifecycleTests(unittest.TestCase):
         ):
             self.launch()
         self.container.receipt = None
-        name, = (disk.stem for disk in self.home.glob(".sbx/state/*.ext4"))
+        name, = (disk.parent.name for disk in self.home.glob(".sbx/runtime/*/disk.ext4"))
         self.assertEqual(self.manage("stop", "--force", name, answer="y"), 0)
         self.assertRegex(self.errors.getvalue(), r"(?s)\[\+\] Stopping 1/1.*✔ Sandbox +ubuntu +Stopped")
         self.assertEqual(self.manage("stop", name), 0)
@@ -423,7 +423,7 @@ class LifecycleTests(unittest.TestCase):
 
     def test_management_removal_requires_confirmation(self):
         self.assertEqual(self.launch(), 37)
-        name, = (disk.stem for disk in self.home.glob(".sbx/state/*.ext4"))
+        name, = (disk.parent.name for disk in self.home.glob(".sbx/runtime/*/disk.ext4"))
         with self.assertRaisesRegex(SystemExit, "cancelled"):
             self.manage("rm", name, answer="no")
         self.assertNotRegex(self.errors.getvalue(), "Removing|Removed")
@@ -435,7 +435,7 @@ class LifecycleTests(unittest.TestCase):
         with self.assertRaises(KeyboardInterrupt), patch.object(self.container, "before", interrupt_second_status()):
             self.launch()
         self.container.receipt = None
-        name, = (disk.stem for disk in self.home.glob(".sbx/state/*.ext4"))
+        name, = (disk.parent.name for disk in self.home.glob(".sbx/runtime/*/disk.ext4"))
         self.container.failed_stop_state = "stopped"
         with self.assertRaises(SystemExit) as failure:
             self.manage("stop", "--force", name, answer="y")

@@ -112,6 +112,16 @@ with (Path.home() / "runtime-entries").open("a") as entries:
             persistent.begin(state, key, record, "provision")
             request = {"sandbox": name, "generation": self.runner.generation}
             foreign = {"sandbox": "sbx-p-" + "f" * 32}
+            destination = self.runner.home / ".sbx/runtime" / name
+            destination.parent.mkdir(mode=0o700)
+            destination.mkdir(mode=0o700)
+            existing = destination / "disk.ext4"
+            existing.write_bytes(b"unowned")
+            self.assertNotEqual(invoke("workspace-provision", request).returncode, 0)
+            self.assertEqual(entries.read_text(), "")
+            self.assertEqual(existing.read_bytes(), b"unowned")
+            existing.unlink()
+            destination.rmdir()
             disk = check_ownership("workspace-provision", request, [foreign])
             record.update(disk=disk, run_id="sbx-r-" + "e" * 32, shares={}, network={}, share_approvals={},
                           use_config=True, phase="starting", tools=["bash"])

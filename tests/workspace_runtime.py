@@ -388,8 +388,10 @@ class Container:
                 images[stage] = json.loads(tag.read_text())
         if operation == "workspace-images":
             return reply({"images": images})
-        path = self.root / ".sbx/state" / (request["sandbox"] + ".ext4")
+        path = self.root / ".sbx/runtime" / request["sandbox"] / "disk.ext4"
         if operation == "workspace-provision":
+            path.parent.parent.mkdir(mode=0o700, exist_ok=True)
+            path.parent.mkdir(mode=0o700)
             with path.open("xb") as root:
                 path.chmod(0o600)
                 root.write(b"private root")

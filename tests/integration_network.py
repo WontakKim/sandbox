@@ -443,7 +443,7 @@ esac
             delete.send(self.disk)
             delete.finish(0)
         self.assertFalse(self.workspace_ids())
-        self.assertFalse(list(self.state.glob("*.ext4")))
+        self.assertFalse(list(self.home.glob(".sbx/runtime/*/disk.ext4")))
         self.assertFalse(list(self.state.glob("project-*.json")))
         self.assertFalse(list(self.state.glob("*.lease")))
         self.keep = False

@@ -13,8 +13,9 @@ from ..host_cas import get_host_cas
 from ..image.generations import has_image_update
 from ..image.trust import has_variant_update
 from ..runtime import ownership
+from ..runtime.disk import disk_exists
 from ..settings import load_defaults, load_project_defaults, merge_launch_defaults
-from ..state import get_entry_info, state_lock
+from ..state import state_lock
 from ..terminal import escape_controls, print_table
 from ..version import get_version
 from .persistent import (
@@ -73,7 +74,7 @@ def inspect_project(
     if pending:
         return row, 0
     try:
-        if get_entry_info(name + ".ext4", dir_fd=state) is None:
+        if not disk_exists(state, name):
             row["state"] = "missing"
             raise SystemExit(f"sbx: missing sandbox disk {name}")
         with lock_disk(state, record) as fd:

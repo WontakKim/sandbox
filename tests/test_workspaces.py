@@ -134,6 +134,7 @@ class InventoryRunnerTests(unittest.TestCase):
 class WorkspaceTests(unittest.TestCase):
     def setUp(self):
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.state = self.home / ".sbx/state"
         self.workspace = self.home / "work $HOME ;'x,readonly=1"
         self.workspace.mkdir()
         self.enterContext(patch.dict(os.environ, HOME=str(self.home), XDG_CONFIG_HOME=str(self.home / ".config")))
@@ -160,7 +161,7 @@ class WorkspaceTests(unittest.TestCase):
         return self.calls("workspace-provision")[index][1]["sandbox"]
 
     def root(self, index=0):
-        return self.home / ".sbx/state" / (self.sandbox(index) + ".ext4")
+        return self.home / ".sbx/runtime" / self.sandbox(index) / "disk.ext4"
 
     def test_workspace_exit_is_guest_status_after_gated_cleanup(self):
         self.container.status = 37
@@ -1150,6 +1151,7 @@ class WorkspaceTests(unittest.TestCase):
         self.assertTrue(path.exists())
         self.confirm("rm", name)
         self.assertFalse(path.exists())
+        self.assertFalse(path.parent.exists())
         self.assertEqual(len(self.calls("workspace-provision", "workspace-create", "create", "delete")), 3)
 
     def test_orphaned_disk_is_not_superseded_after_losing_the_project_record(self):
@@ -1161,10 +1163,25 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(len(self.calls("workspace-provision")), 1)
         self.assertTrue(self.root().exists())
 
+    def test_unindexed_runtime_disk_blocks_reservation_and_batch_operations(self):
+        self.assertEqual(self.cli("-w", self.workspace), 0)
+        name = self.sandbox()
+        project, = self.state.glob("project-*.json")
+        project.unlink()
+        (self.state / f"{name}.json").unlink()
+        with persistent.state_lock("startup") as state:
+            with self.subTest(action="reserve"), self.assertRaisesRegex(SystemExit, "ownership"):
+                persistent.reject_orphan(state, project.stem)
+        for args in (("-w", self.workspace), ("stop", "--all")):
+            with self.subTest(args=args), self.assertRaisesRegex(SystemExit, "ownership"):
+                self.cli(*args)
+        self.assertTrue(self.root().is_file())
+        self.assertEqual(len(self.calls("workspace-provision")), 1)
+
     def disk_lock(self):
         root = self.root()
         info = root.stat()
-        return root.parent / f"disk-{info.st_dev}-{info.st_ino}.lock"
+        return self.state / f"disk-{info.st_dev}-{info.st_ino}.lock"
 
     def test_disk_lock_excludes_competitors_without_locking_out_the_vm(self):
         phases = []
@@ -1291,6 +1308,23 @@ class WorkspaceTests(unittest.TestCase):
                 self.assertEqual(self.cli("-w", workspace), 0)
                 self.assertTrue(os.path.samestat(root, self.root(-1).stat()))
 
+    def test_rejected_provision_cannot_infer_absence_from_a_replaced_private_root(self):
+        saved = self.home / "saved"
+
+        def fail(command, **options):
+            result = self.container(command, **options)
+            if command[1] != "workspace-provision":
+                return result
+            (self.home / ".sbx").rename(saved)
+            (self.home / ".sbx").mkdir(mode=0o700)
+            return subprocess.CompletedProcess(command, 1, b"", b"")
+
+        with patch("subprocess.run", side_effect=fail), self.assertRaises(SystemExit):
+            self.cli("-w", self.workspace)
+        self.assertTrue((saved / "runtime" / self.sandbox() / "disk.ext4").is_file())
+        project, = saved.glob("state/project-*.json")
+        self.assertEqual(json.loads(project.read_text())["intent"]["operation"], "provision")
+
     def test_retry_only_after_synchronous_provision_rejection_without_a_disk(self):
         for returncode, leftover in ((1, False), (1, True), (-9, False)):
             workspace = self.home / f"case-{returncode}-{leftover}"
@@ -1387,20 +1421,59 @@ class WorkspaceTests(unittest.TestCase):
                 self.assertEqual(root.exists(), not after)
                 self.confirm("rm", name)
                 self.assertFalse(root.exists())
+                self.assertFalse(root.parent.exists())
                 self.assertEqual(self.cli("ls"), 0)
                 self.assertFalse(self.output.getvalue())
+
+    def test_runtime_disk_removal_preserves_an_unexpected_directory_entry(self):
+        self.assertEqual(self.cli("-w", self.workspace), 0)
+        name = self.sandbox()
+        extra = self.root().with_name("unowned")
+        extra.write_bytes(b"keep")
+        answer = io.StringIO(name + "\n")
+        answer.isatty = lambda: True
+        with patch("sys.stdin", answer), self.assertRaises(SystemExit):
+            self.cli("rm", name)
+        self.assertEqual(extra.read_bytes(), b"keep")
+        self.assertTrue(self.root().is_file())
+
+    def test_runtime_disk_sync_failure_keeps_removal_recoverable(self):
+        for target in ("disk directory", "runtime"):
+            with self.subTest(target=target):
+                self.assertEqual(self.cli("-w", self.workspace), 0)
+                name = self.sandbox(-1)
+                path = self.root(-1)
+                directory = (path.parent if target == "disk directory" else path.parent.parent).stat()
+                sync = os.fsync
+
+                def fail_sync(fd):
+                    if os.path.samestat(os.fstat(fd), directory):
+                        raise OSError("disk sync failed")
+                    sync(fd)
+
+                answer = io.StringIO(name + "\n")
+                answer.isatty = lambda: True
+                with patch("os.fsync", side_effect=fail_sync), patch("sys.stdin", answer):
+                    with self.assertRaisesRegex(SystemExit, "disk sync failed"):
+                        self.cli("rm", name)
+                self.assertFalse(path.exists())
+                self.assertEqual(path.parent.exists(), target == "disk directory")
+                with self.assertRaisesRegex(SystemExit, "unresolved remove"):
+                    self.cli("-w", self.workspace)
+                self.confirm("rm", name)
+                self.assertFalse(path.parent.exists())
 
     def test_removal_rechecks_short_id_after_final_detachment_proof(self):
         self.assertEqual(self.cli("-w", self.workspace), 0)
         name = self.sandbox()
         short = name[6:18]
         disk = self.root()
-        project, = disk.parent.glob("project-*.json")
+        project, = self.state.glob("project-*.json")
         collision = name[:-1] + ("1" if name.endswith("0") else "0")
 
         def compete(args):
             if args[0] == "list" and json.loads(project.read_text())["intent"]:
-                (disk.parent / f"{collision}.json").touch(mode=0o600, exist_ok=False)
+                (self.state / f"{collision}.json").touch(mode=0o600, exist_ok=False)
 
         self.container.before = compete
         answer = io.StringIO(short + "\n")
@@ -1409,11 +1482,42 @@ class WorkspaceTests(unittest.TestCase):
             self.cli("rm", short)
         self.assertTrue(disk.exists())
 
+    def test_runtime_disk_removal_cannot_overwrite_a_changed_record(self):
+        self.assertEqual(self.cli("-w", self.workspace), 0)
+        name = self.sandbox()
+        project, = self.state.glob("project-*.json")
+        with persistent.state_lock(project.stem) as state:
+            record = persistent.read_project(state, project.stem)
+            with persistent.lock_disk(state, record) as fd:
+                persistent.begin(state, project.stem, record.copy(), "remove")
+                latest = project.read_bytes()
+                with self.assertRaisesRegex(SystemExit, "changed"):
+                    persistent.remove_runtime_disk(Path("/fake/container"), state, project.stem, record, fd, requested=name)
+                self.assertEqual(project.read_bytes(), latest)
+                self.assertTrue(self.root().is_file())
+
+    def test_runtime_disk_removal_rechecks_locked_state_after_detachment(self):
+        self.assertEqual(self.cli("-w", self.workspace), 0)
+        name = self.sandbox()
+        project, = self.state.glob("project-*.json")
+
+        def replace_state(args):
+            if args[0] == "list" and json.loads(project.read_text())["intent"]:
+                self.state.rename(self.home / "saved")
+                self.state.mkdir(mode=0o700)
+
+        self.container.before = replace_state
+        answer = io.StringIO(name + "\n")
+        answer.isatty = lambda: True
+        with patch("sys.stdin", answer), self.assertRaisesRegex(SystemExit, "state"):
+            self.cli("rm", name)
+        self.assertTrue(self.root().is_file())
+
     def test_removal_rechecks_directory_entry_after_final_detachment_proof(self):
         self.assertEqual(self.cli("-w", self.workspace), 0)
         name = self.sandbox()
         disk = self.root()
-        project, = disk.parent.glob("project-*.json")
+        project, = self.state.glob("project-*.json")
 
         def substitute(args):
             if args[0] == "list" and json.loads(project.read_text())["intent"]:
@@ -1949,7 +2053,7 @@ class WorkspaceTests(unittest.TestCase):
     def test_version_gate_requires_stopped_monitors_and_gateway_to_retire(self):
         self.assertEqual(self.cli("-w", self.workspace), 0)
         generation = self.calls("start")[0][1]
-        endpoint = self.root().parent / f"{generation}.sock"
+        endpoint = self.state / f"{generation}.sock"
         endpoint.touch()
         other = self.home / "other"
         other.mkdir()
@@ -2192,7 +2296,7 @@ class WorkspaceTests(unittest.TestCase):
             self.assertCountEqual(row["slots"], [
                 {"image": "ubuntu", "trust": trust, "processes": 0, "notes": []} for trust in ("host", "bare")
             ])
-        index = self.root().with_suffix(".json")
+        index = self.state / f"{self.sandbox()}.json"
         index.write_text(json.dumps({**json.loads(index.read_text()), "token": "secret"}))
         self.assertEqual(self.cli("ls", name, "--format", "json"), 1)
         self.assertNotIn("secret", self.errors.getvalue() + self.output.getvalue())
@@ -8119,7 +8223,7 @@ class WorkspaceTests(unittest.TestCase):
             second = self.create_idle_vm()
         disks = {}
         for name in (first, second):
-            disk = self.home / ".sbx/state" / f"{name}.ext4"
+            disk = self.home / ".sbx/runtime" / name / "disk.ext4"
             disk.write_bytes(f"guest data for {name}".encode())
             disks[disk] = disk.stat(), disk.read_bytes()
         runs = [call[1] for call in self.calls("start")]
@@ -8432,7 +8536,7 @@ class WorkspaceTests(unittest.TestCase):
     def test_stop_all_checks_stopped_monitor_before_touching_running_peer(self):
         self.assertEqual(self.cli("-w", self.workspace), 0)
         generation = self.calls("start")[0][1]
-        endpoint = self.root().parent / f"{generation}.sock"
+        endpoint = self.state / f"{generation}.sock"
         other = self.home / "other-workspace"
         other.mkdir()
         with patch.object(self, "workspace", other):
@@ -8479,7 +8583,7 @@ class WorkspaceTests(unittest.TestCase):
     def test_monitor_retirement_releases_workspace_locks_and_checks_only_stopped_run(self):
         name = self.create_idle_vm()
         generation = self.calls("start")[0][1]
-        directory = self.root().parent
+        directory = self.state
         monitors = self.enterContext(ExitStack())
         monitors.enter_context(persistent.state_lock("watch-" + generation))
         self.enterContext(persistent.state_lock("watch-" + change_last_hex_digit(generation)))
@@ -8518,7 +8622,7 @@ class WorkspaceTests(unittest.TestCase):
     def test_monitor_retirement_timeout_and_retry(self):
         name = self.create_idle_vm()
         generation = self.calls("start")[0][1]
-        project, = self.root().parent.glob("project-*.json")
+        project, = self.state.glob("project-*.json")
         endpoint = project.parent / f"{generation}.sock"
         endpoint.touch()
         elapsed = 0
@@ -8554,9 +8658,9 @@ class WorkspaceTests(unittest.TestCase):
         runner = NetworkIntegrationTests()
         runner.workspace = self.workspace
         runner.disk = self.sandbox()
-        runner.state = self.root().parent
+        runner.state = self.state
         generation = self.calls("start")[0][1]
-        endpoint = self.root().parent / f"{generation}.sock"
+        endpoint = self.state / f"{generation}.sock"
         endpoint.touch()
         with patch("integration_network.time", wraps=time) as clock:
             clock.sleep.side_effect = lambda delay: endpoint.unlink()
@@ -8567,7 +8671,7 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(self.cli("-w", self.workspace), 0)
         name = self.sandbox()
         generation = self.calls("start")[0][1]
-        project, = self.root().parent.glob("project-*.json")
+        project, = self.state.glob("project-*.json")
         before = project.read_bytes()
         with persistent.state_lock("reap-" + generation):
             self.assertEqual(self.cli("ls", "--format", "json"), 1)
@@ -8584,7 +8688,7 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(self.cli("-w", self.workspace), 0)
         name = self.sandbox()
         generation = self.calls("start")[0][1]
-        endpoint = self.root().parent / f"{generation}.sock"
+        endpoint = self.state / f"{generation}.sock"
         terminal = io.StringIO()
         terminal.isatty = lambda: True
 

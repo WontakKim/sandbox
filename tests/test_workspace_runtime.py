@@ -59,7 +59,9 @@ class WorkspaceTests(unittest.TestCase):
         home = self.enterContext(TemporaryDirectory())
         self.enterContext(patch.dict(os.environ, HOME=home, SECRET="sensitive"))
         self.enterContext(state_lock("test"))
-        self.path = Path(home) / ".sbx/state" / f"{SANDBOX}.ext4"
+        self.path = Path(home) / ".sbx/runtime" / SANDBOX / "disk.ext4"
+        self.path.parent.parent.mkdir(mode=0o700)
+        self.path.parent.mkdir(mode=0o700)
         self.path.touch(mode=0o600)
         info = self.path.stat()
         self.disk = Disk(SANDBOX, info.st_dev, info.st_ino)

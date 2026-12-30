@@ -260,7 +260,7 @@ class StartupTests(unittest.TestCase):
         self.wait_for_retirement()
         for action in ("clean", "retire", "shutdown", "stop"):
             self.assertEqual(len(self.guest_calls(action)), 1, action)
-        self.assertEqual(len(list(self.state.glob("*.ext4"))), 1)
+        self.assertEqual(len(list(self.home.glob(".sbx/runtime/*/disk.ext4"))), 1)
 
     def test_live_cli_exits_on_primary_status_without_waiting_for_client_streams(self):
         (self.root / "nonzero").touch()

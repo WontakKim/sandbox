@@ -160,11 +160,11 @@ private let startup = ImageConfig(user: "sandbox", env: ["HOME=/home/sandbox", "
     #expect(config.mounts.dropLast().map(\.options) == [[], [], ["ro"]])
     let block = try #require(config.mounts.last)
     let actual = try JSONSerialization.jsonObject(with: JSONEncoder().encode(block)) as? NSDictionary
-    let directory = try #require(realpath(state.path, nil))
+    let directory = try #require(realpath(home.path, nil))
     defer { free(directory) }
     let expected: NSDictionary = [
         "type": ["block": ["format": "ext4", "cache": ["on": [:]], "sync": ["fsync": [:]]] as [String: Any]],
-        "source": String(cString: directory) + "/" + sandbox + ".ext4",
+        "source": String(cString: directory) + "/.sbx/runtime/" + sandbox + "/disk.ext4",
         "destination": "/run/sbx-data", "options": [],
     ]
     #expect(actual == expected)
