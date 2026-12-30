@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	tasks "github.com/containerd/containerd/api/services/tasks/v1"
@@ -60,15 +61,43 @@ type retainedSnapshots struct{ fakeSnapshots }
 
 func (s retainedSnapshots) Remove(context.Context, string) error { return nil }
 
-func TestRejectedRootDiscardsOnlyItsNewSlot(t *testing.T) {
-	store := fakeSnapshots{data: map[string]snapshots.Info{
-		"slot-" + instance: {Kind: snapshots.KindActive},
-		"peer":             {Kind: snapshots.KindActive},
-	}}
-	if err := removeSlot(t.Context(), retainedSnapshots{store}, "slot-"+instance); err == nil {
-		t.Fatal("accepted a retained writable snapshot")
+type rootFixture struct {
+	store snapshots.Snapshotter
+	err   error
+}
+
+func (f rootFixture) SnapshotService(string) snapshots.Snapshotter { return f.store }
+func (f rootFixture) prepareRoot(_ context.Context, slot slotRecord, _ request) (unit, error) {
+	return unit{Slot: slot.Slot}, f.err
+}
+
+func TestPreparedRootKeepsItsSlot(t *testing.T) {
+	slot := slotRecord{Slot: instance}
+	store := fakeSnapshots{data: map[string]snapshots.Info{slot.key(): {Kind: snapshots.KindActive}}}
+	u, err := prepareSlotRoot(t.Context(), rootFixture{store: store}, slot, request{Slot: instance, Create: true})
+	if err != nil || u.Slot != instance || store.data[slot.key()].Kind != snapshots.KindActive {
+		t.Fatal("expected the prepared root and its writable snapshot", u, err)
 	}
-	if err := removeSlot(t.Context(), store, "slot-"+instance); err != nil || len(store.data) != 1 || store.data["peer"].Kind != snapshots.KindActive {
-		t.Fatal("must discard the rejected root without disturbing peers", err)
+}
+
+func TestRejectedRootDiscardsOnlyItsNewSlot(t *testing.T) {
+	slot := slotRecord{Slot: instance}
+	r := request{Slot: instance, Create: true}
+	key, peer := "slot-"+instance, "slot-"+processID
+	store := fakeSnapshots{data: map[string]snapshots.Info{
+		key:  {Kind: snapshots.KindActive},
+		peer: {Kind: snapshots.KindActive},
+	}}
+	rejected := errors.New("root preparation failed")
+	m := rootFixture{store: retainedSnapshots{store}, err: rejected}
+	if _, err := prepareSlotRoot(t.Context(), m, slot, r); !errors.Is(err, conflict) {
+		t.Errorf("retained writable snapshot: got %v, want conflict", err)
+	}
+	m.store = store
+	if _, err := prepareSlotRoot(t.Context(), m, slot, r); !errors.Is(err, rejected) {
+		t.Errorf("confirmed cleanup: got %v, want %v", err, rejected)
+	}
+	if len(store.data) != 1 || store.data[peer].Kind != snapshots.KindActive {
+		t.Fatal("expected only the active peer snapshot", store.data)
 	}
 }

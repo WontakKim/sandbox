@@ -17,15 +17,6 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-type unit struct {
-	Container string
-	Slot      string
-	Init      identityStamp
-	UID, GID  int
-	SSH       bool
-	Mounts    []share
-}
-
 func (u unit) verifyMounts() error {
 	table, err := os.ReadFile(proc(u.Init.PID, "mountinfo"))
 	if err != nil {
@@ -291,11 +282,8 @@ func (m machine) ensure(ctx context.Context, path string, r request) (reply, err
 	if err != nil {
 		return nil, err
 	}
-	u, err := m.prepareRoot(ctx, slot, r)
+	u, err := prepareSlotRoot(ctx, m, slot, r)
 	if err != nil {
-		if cleanup := removeSlot(ctx, m.SnapshotService(snapshotter), slot.key()); cleanup != nil {
-			return nil, cleanup
-		}
 		return nil, err
 	}
 	spec, err := taskSpec(ctx, r.Container, r.Mounts, r.SSH)

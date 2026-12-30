@@ -120,6 +120,30 @@ func listSlots(ctx context.Context, store snapshots.Snapshotter) (map[string]slo
 	return slots, nil
 }
 
+type unit struct {
+	Container string
+	Slot      string
+	Init      identityStamp
+	UID, GID  int
+	SSH       bool
+	Mounts    []share
+}
+
+type rootPreparer interface {
+	prepareRoot(context.Context, slotRecord, request) (unit, error)
+	SnapshotService(string) snapshots.Snapshotter
+}
+
+func prepareSlotRoot(ctx context.Context, m rootPreparer, slot slotRecord, r request) (unit, error) {
+	u, err := m.prepareRoot(ctx, slot, r)
+	if err != nil {
+		if cleanup := removeSlot(ctx, m.SnapshotService(snapshotter), slot.key()); cleanup != nil {
+			return unit{}, cleanup
+		}
+	}
+	return u, err
+}
+
 func deleteIdleEnvironment(ctx context.Context, c *client.Client, id, key string) error {
 	obj, err := c.LoadContainer(ctx, id)
 	if err != nil {
