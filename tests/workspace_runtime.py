@@ -491,7 +491,7 @@ class Container:
             if self.manifest:
                 row["variants"][0]["digest"] = self.manifest
             agent = stage.split("/")[1].split(":")[0]
-            if agent in ("claude", "codex"):
+            if agent in ("claude", "codex", "pi"):
                 child = row["variants"][0]["config"]
                 parent = json.loads(tag("sbx/ubuntu:latest").read_text())["variants"][0]["config"]
                 child["rootfs"]["diff_ids"] = parent["rootfs"]["diff_ids"] + ["sha256:" + "d" * 64]

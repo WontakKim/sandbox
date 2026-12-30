@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 import stat
 
-from ..settings import BUILTIN_IMAGES, get_file_version, validate_private_permissions, validate_user_name
+from ..settings import BUILTIN_AGENTS, BUILTIN_IMAGES, get_file_version, validate_private_permissions, validate_user_name
 from ..state import get_private_root
 
 
@@ -154,7 +154,7 @@ def load_definition(name: str) -> Definition:
         raise ValueError(f"unknown image {name!r}")
     directory = root / name
     recipe = _read_input(directory, "Containerfile")
-    parent, sources = validate_recipe(recipe, can_mount_download_ca=name in ("claude", "codex"))
+    parent, sources = validate_recipe(recipe, can_mount_download_ca=name in BUILTIN_AGENTS)
     files = tuple((source, _read_input(directory, source)) for source in sources)
     return Definition(recipe, parent, files)
 

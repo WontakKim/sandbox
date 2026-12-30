@@ -24,7 +24,11 @@ printf fixture > /fixture/claude
 cp /fixture/claude /fixture/bin/codex
 touch /fixture/codex-path/rg
 tar -czf /fixture/codex -C /fixture bin codex-path
-sha256sum /fixture/claude /fixture/codex
+mkdir -p /fixture/release/pi
+cp /fixture/claude /fixture/release/pi/pi
+cp /fixture/claude /fixture/release/pi/package.json
+tar -czf /fixture/pi -C /fixture/release pi
+sha256sum /fixture/claude /fixture/codex /fixture/pi
 '''
 
 # Model the HTTPS peer at the curl boundary. Read the effective trust inputs,
@@ -33,7 +37,7 @@ DOWNLOAD = r'''
 set -e
 agent=$1
 issuer=$2
-rm -rf /opt/codex /tmp/claude /tmp/codex.tar.gz /usr/local/bin/"$agent" /run/secrets/sbx-download-ca
+rm -rf /opt/codex /opt/pi /tmp/claude /tmp/codex.tar.gz /tmp/pi.tar.gz /usr/local/bin/"$agent" /run/secrets/sbx-download-ca
 if [ "$3" = host-root ]; then printf host-root > /run/secrets/sbx-download-ca; fi
 curl() {
     options=$(getopt -u -o fsSLo: -l fail,silent,show-error,location,proto:,cacert:,capath:,output: -- "$@") || return 2
@@ -149,6 +153,11 @@ class DownloadIntegrationTests(unittest.TestCase):
                                                target, user="65534:65534")
                         self.assertEqual(installed.returncode, 0, installed.stderr)
                         self.assertEqual(installed.stdout, "fixture")
+                        if agent == "pi":
+                            assets = self.guest('cat "$(dirname "$(readlink -f "$1")")/package.json"',
+                                                target, user="65534:65534")
+                            self.assertEqual(assets.returncode, 0, assets.stderr)
+                            self.assertEqual(assets.stdout, "fixture")
                     else:
                         self.assertNotEqual(result.returncode, 0)
                         self.assertNotIn("install", lines)

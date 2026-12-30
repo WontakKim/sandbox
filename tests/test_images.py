@@ -63,6 +63,7 @@ class ImageTableTests(unittest.TestCase):
             "ubuntu  packaged  built\n"
             "claude  packaged  not built\n"
             "codex   packaged  not built\n"
+            "pi      packaged  not built\n"
         ))
 
     def test_terminal_aligns_decimal_sizes_for_the_local_linux_arm64_variant(self):
@@ -71,10 +72,11 @@ class ImageTableTests(unittest.TestCase):
             image("docker.io/sbx/codex:latest", {"platform": LINUX_ARM64, "size": 2_500_000_000}),
             image("sbx/ubuntu:latest", other, {"platform": LINUX_ARM64, "size": 1_500}),
             image("sbx/claude:latest", {"platform": {**LINUX_ARM64, "variant": "v8"}, "size": 125_500_000}),
+            image("sbx/pi:latest", {"platform": LINUX_ARM64, "size": 58_900_000}),
             image("sbx/ubuntu:other", {"platform": LINUX_ARM64, "size": 900_000}),
         ]
         header, *rows = Text.from_ansi(self.images()).plain.splitlines()
-        for row, size in zip(rows, ("1.5 KB", "125.5 MB", "2.5 GB"), strict=True):
+        for row, size in zip(rows, ("1.5 KB", "125.5 MB", "2.5 GB", "58.9 MB"), strict=True):
             self.assertIn(size, row)
             self.assertEqual(row.index(size) + len(size), header.index("SIZE") + len("SIZE"))
             self.assertEqual(row.split()[-1], "?")
@@ -118,9 +120,10 @@ class ImageTableTests(unittest.TestCase):
             image("docker.io/sbx/claude:latest", variant),
             image("sbx/codex:latest", None, {"platform": "linux/arm64"},
                   {**variant, "platform": {**LINUX_ARM64, "variant": "v9"}}),
+            image("sbx/pi:latest"),
         ]
         rows = Text.from_ansi(self.images()).plain.splitlines()[1:]
-        self.assertEqual([row.split()[2:] for row in rows], [["built", "?", "?"]] * 3)
+        self.assertEqual([row.split()[2:] for row in rows], [["built", "?", "?"]] * 4)
 
     def test_terminal_colors_distinguish_image_statuses(self):
         table = Text.from_ansi(self.images())
@@ -154,7 +157,7 @@ class ImageTableTests(unittest.TestCase):
         style = table.get_style_at_offset(Console(), table.plain.index("unknown"))
         self.assertEqual(style.color.number, Color.parse("yellow").number)
         self.assertEqual([row.split()[2:] for row in table.plain.splitlines()[1:]], [
-            ["pending", "?", "?"], ["unknown", "?", "?"], ["unknown", "?", "?"],
+            ["pending", "?", "?"], ["unknown", "?", "?"], ["unknown", "?", "?"], ["unknown", "?", "?"],
         ])
 
     def test_invalid_inventory_entries_and_directories_are_errors_not_warnings(self):
@@ -221,14 +224,14 @@ class ImageTableTests(unittest.TestCase):
                 os.environ["COLUMNS"] = str(width)
                 lines = Text.from_ansi(self.images()).plain.splitlines()
                 self.assertLessEqual(max(map(len, lines)), width)
-                self.assertEqual("".join(line.split()[0] for line in lines[4:]), name)
+                self.assertEqual("".join(line.split()[0] for line in lines[5:]), name)
                 if width == 32:
                     self.assertEqual(lines[0].split(), ["NAME", "SOURCE", "STATUS"])
-                    self.assertEqual(lines[4].split(maxsplit=2)[1:], ["user", "not built"])
+                    self.assertEqual(lines[5].split(maxsplit=2)[1:], ["user", "not built"])
                 else:
                     self.assertIn("123.5 MB", lines[1])
                     self.assertIn("15 minutes ago", lines[1])
-                    self.assertEqual(lines[4].split()[1:], ["user", "not", "built", "-", "-"])
+                    self.assertEqual(lines[5].split()[1:], ["user", "not", "built", "-", "-"])
 
     def test_no_color_keeps_the_table_without_escape_sequences(self):
         plain = Text.from_ansi(self.images()).plain
@@ -241,7 +244,7 @@ class ImageTableTests(unittest.TestCase):
         self.assertEqual(header.split(), ["NAME", "SOURCE", "STATUS", "SIZE", "CREATED"])
         for label in header.split():
             self.assertTrue(table.get_style_at_offset(Console(), header.index(label)).bold, label)
-        for row, name in zip(rows, ("ubuntu", "claude", "codex"), strict=True):
+        for row, name in zip(rows, ("ubuntu", "claude", "codex", "pi"), strict=True):
             self.assertEqual(row.split(maxsplit=2)[:2], [name, "packaged"])
             self.assertEqual(row.index("packaged"), header.index("SOURCE"))
             self.assertEqual(row.index("built" if name == "ubuntu" else "not built"), header.index("STATUS"))
@@ -282,7 +285,7 @@ class ImagePackagingTests(unittest.TestCase):
             wheel, = output.glob("*.whl")
             prefix = source.name.removesuffix(".tar.gz")
             with tarfile.open(source) as archive, zipfile.ZipFile(wheel) as package:
-                for name in ["ubuntu", "claude", "codex"]:
+                for name in ["ubuntu", "claude", "codex", "pi"]:
                     with self.subTest(name=name):
                         path = f"sbx/image/builtin/{name}/Containerfile"
                         definition = package.read(path)

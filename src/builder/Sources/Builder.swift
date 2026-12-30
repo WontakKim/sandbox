@@ -30,7 +30,7 @@ func verifyBuilder(_ snapshot: ContainerSnapshot, expected: ContainerConfigurati
 
 func downloadSecrets(from input: FileHandle, stage: String) throws -> [String: Data] {
     guard let bundle = try input.readToEnd(), !bundle.isEmpty else { return [:] }
-    guard stage.wholeMatch(of: #/sbx/(claude|codex):[a-f0-9]{32}/#) != nil else {
+    guard stage.wholeMatch(of: #/sbx/(claude|codex|pi):[a-f0-9]{32}/#) != nil else {
         throw BuildError("unexpected download CA bundle for this stage")
     }
     return ["sbx-download-ca": bundle]

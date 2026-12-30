@@ -264,7 +264,7 @@ def _run() -> int:
         )
         parser.add_argument(
             "image", nargs="?", metavar="IMAGE",
-            help="ubuntu, claude, codex or a previously built user image",
+            help=f"{', '.join(BUILTIN_IMAGES)} or a previously built user image",
         )
         args = sys.argv[1:]
         separator = args.index("--") if "--" in args else len(args)

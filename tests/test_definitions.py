@@ -26,6 +26,10 @@ AGENT_PINS = {
         "https://releases.openai.com/codex/releases/0.179.0/codex-package-aarch64-unknown-linux-musl.tar.gz",
         "2e03124a73bd05e332fca1d82beccdcdc05890ec3629fba919aa4044bec7d179",
     ),
+    "pi": (
+        "https://github.com/earendil-works/pi/releases/download/v1.12.0/pi-linux-arm64.tar.gz",
+        "5c3c02ebf6df79153b7dba9642b57f42868e00bc6439f43c258b80bb6ac270b7",
+    ),
 }
 
 
@@ -91,6 +95,7 @@ class DefinitionTests(unittest.TestCase):
             ["ubuntu", "packaged", "built"],
             ["claude", "packaged", "built"],
             ["codex", "packaged", "not built"],
+            ["pi", "packaged", "not built"],
         ])
         self.assert_image_query()
         self.assertFalse(self.images.parent.exists())
@@ -102,7 +107,7 @@ class DefinitionTests(unittest.TestCase):
         result = self.cli("images")
         self.assertEqual(result.returncode, 0, result.stderr)
         header, *lines = result.stdout.splitlines()
-        self.assertEqual([line.split()[0] for line in lines], ["ubuntu", "claude", "codex", "dev", long_name])
+        self.assertEqual([line.split()[0] for line in lines], ["ubuntu", "claude", "codex", "pi", "dev", long_name])
         for line in lines:
             name, source, status = line.split(maxsplit=2)
             self.assertEqual(line.index(source), header.index("SOURCE"))
@@ -127,7 +132,7 @@ class DefinitionTests(unittest.TestCase):
                 self.assertNotIn("Traceback", result.stderr)
                 self.assertEqual([line.split() for line in result.stdout.splitlines()[1:]], [
                     ["ubuntu", "packaged", "unknown"], ["claude", "packaged", "unknown"],
-                    ["codex", "packaged", "unknown"], ["dev", "user", "unknown"],
+                    ["codex", "packaged", "unknown"], ["pi", "packaged", "unknown"], ["dev", "user", "unknown"],
                 ])
                 if response is not None:
                     self.assert_image_query()
@@ -175,9 +180,12 @@ class DefinitionTests(unittest.TestCase):
             b"FROM ubuntu:24.04\nRUN useradd --create-home --shell /bin/bash sandbox\n"
             b'ENV HOME=/home/sandbox\nUSER sandbox\nCMD ["/bin/bash"]\n'
         ), (None, ()))
-        for name, parent in (("ubuntu", None), ("claude", "ubuntu"), ("codex", "ubuntu")):
+        self.assertIsNone(load_definition("ubuntu").parent)
+        for name in ("claude", "codex", "pi"):
             with self.subTest(name=name):
-                self.assertEqual(load_definition(name).parent, parent)
+                definition = load_definition(name)
+                self.assertEqual(definition.parent, "ubuntu")
+                self.assertEqual(definition.get_command(), [name])
 
     def test_only_packaged_agents_can_mount_download_cas_for_a_pinned_download(self):
         for agent, (url, digest) in AGENT_PINS.items():
@@ -383,7 +391,7 @@ class DefinitionTests(unittest.TestCase):
                 load_definition(name)
 
     def test_inventory_rejects_reserved_or_invalid_names_without_hiding_others(self):
-        invalid = ("ubuntu", "codex", "claude", "images", "profiles", "build", "ls", "ps", "shell",
+        invalid = ("ubuntu", "codex", "claude", "pi", "images", "profiles", "build", "ls", "ps", "shell",
                    "stop", "rm", "sbx-staging", "Upper", "nodot.", "-a", "a-", "a" * 64, "α")
         valid = ("0", "code--2", "b" * 63)
         for name in (*invalid, *valid):

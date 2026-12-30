@@ -11,7 +11,7 @@ from ..diagnostics import DiagnosticError
 from ..host_cas import HostCAs
 from ..progress import Progress
 from ..runtime.process import check_status
-from ..settings import BUILTIN_IMAGES
+from ..settings import BUILTIN_AGENTS, BUILTIN_IMAGES
 from ..state import read_state, write_state
 from .definitions import Definition, load_builtin
 from .generations import (
@@ -95,7 +95,7 @@ def build_image(
                 # COPY installs root-owned files. The context itself remains private (0700).
                 os.fchmod(file.fileno(), 0o644)
         download_ca = None
-        if download_host_cas and download_host_cas.certificates and name in ("claude", "codex"):
+        if download_host_cas and download_host_cas.certificates and name in BUILTIN_AGENTS:
             download_ca = b"".join(download_host_cas.certificates)
         build_stage(container, state, stage, context, (definition.parent, parent) if parent else None,
                     download_ca=download_ca)

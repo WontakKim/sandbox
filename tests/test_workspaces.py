@@ -5528,13 +5528,14 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(self.calls("build", "workspace-create", "create", "start"), [])
 
     def test_different_images_have_separate_slots_and_run_their_own_commands(self):
-        for image in ("codex", "claude", "ubuntu", "codex"):
+        for image in ("codex", "claude", "pi", "ubuntu", "codex"):
             self.assertEqual(self.cli(image, "-w", self.workspace), 0)
-        self.assertEqual([cmd[0] for _, cmd in self.container.guest_commands], ["codex", "claude", "/bin/bash", "codex"])
-        self.assert_boots(4)
+        self.assertEqual([cmd[0] for _, cmd in self.container.guest_commands],
+                         ["codex", "claude", "pi", "/bin/bash", "codex"])
+        self.assert_boots(5)
         slots = [request["slot"] for _, request in self.calls("ensure")]
         self.assertEqual(slots[0], slots[-1])
-        self.assertEqual(len(set(slots)), 3)
+        self.assertEqual(len(set(slots)), 4)
         self.assertEqual(len(self.calls("workspace-provision")), 1)
 
     def test_image_locked_through_creation_not_during_interaction(self):

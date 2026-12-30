@@ -209,6 +209,14 @@ class TrustTests(TrustCase):
         self.assertEqual(recipe.splitlines()[0], f"FROM {first}".encode())
         self.assertEqual(updated.splitlines()[0], f"FROM {second}".encode())
 
+    def test_pi_download_uses_host_roots_unless_configuration_is_disabled(self):
+        self.expected_downloads["sbx/pi"] = CA
+        self.assertEqual(self.build("pi"), 0)
+        self.assertFalse(self.expected_downloads)
+        self.assertEqual(self.build("pi", "--no-config"), 0)
+        self.assertEqual([target for _, target in self.tags], [UBUNTU, "sbx/pi:latest", "sbx/pi:latest"])
+        self.assertEqual([list(files.values()) for _, files in self.contexts], [[], [], [CA], []])
+
     def test_only_missing_agent_parent_gets_download_secret_not_ubuntu_or_user_recipe(self):
         self.expected_downloads["sbx/claude"] = CA
         recipes = {name: (RECIPES / name / "Containerfile").read_bytes() for name in ("ubuntu", "claude")}

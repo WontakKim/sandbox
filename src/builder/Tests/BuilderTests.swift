@@ -71,14 +71,15 @@ private let image = ImageDescription(
         #expect(build.buildArgs.isEmpty && build.labels.isEmpty)
         return build.secrets
     }
-    for name in ["claude", "codex"] {
+    for name in ["claude", "codex", "pi"] {
         let stage = "sbx/\(name):\(suffix)"
         #expect(try secrets(stage, bundle) == ["sbx-download-ca": bundle])
         #expect(try secrets(stage, Data()).isEmpty)
     }
     let key = String(repeating: "b", count: 64)
     for stage in ["sbx/ubuntu:\(suffix)", "sbx/codex-java:\(suffix)", "sbx/sbx-trust:\(suffix)",
-                  "sbx/sbx-trust:\(key)-\(suffix)", "sbx/codex:\(key)-\(suffix)"] {
+                  "sbx/sbx-trust:\(key)-\(suffix)", "sbx/codex:\(key)-\(suffix)",
+                  "sbx/pi-dev:\(suffix)", "sbx/pi:latest", "sbx/pi:\(key)-\(suffix)"] {
         #expect(throws: BuildError.self) { try secrets(stage, bundle) }
         #expect(try secrets(stage, Data()).isEmpty)
     }

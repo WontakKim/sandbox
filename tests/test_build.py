@@ -106,7 +106,7 @@ class BuildCase(unittest.TestCase):
             if self.build_status:
                 return subprocess.CompletedProcess(command, self.build_status)
             self.images[stage] = image(stage, len(self.builds))
-            for agent in ("claude", "codex"):
+            for agent in ("claude", "codex", "pi"):
                 if recipe.read_bytes() == (RECIPES / agent / "Containerfile").read_bytes():
                     parent = self.images[UBUNTU]["variants"][0]["config"]
                     child = self.images[stage]["variants"][0]["config"]
@@ -375,6 +375,7 @@ class BuildTests(BuildCase):
             ["ubuntu", "packaged", "missing"],
             ["claude", "packaged", "not built"],
             ["codex", "packaged", "not built"],
+            ["pi", "packaged", "not built"],
             ["dev", "user", "built"],
             ["unbuilt", "user", "not built"],
         ])
@@ -732,9 +733,9 @@ class BuildTests(BuildCase):
         self.assertEqual(len(self.builds), 2)
 
     def test_builds_missing_ubuntu_once_before_packaged_agents(self):
-        for name in ("claude", "codex", "claude"):
+        for name in ("claude", "codex", "pi", "claude"):
             self.assertEqual(self.build(name), 0)
-        names = ["ubuntu", "claude", "codex", "claude"]
+        names = ["ubuntu", "claude", "codex", "pi", "claude"]
         self.assertEqual([target for _, target in self.tags], [f"sbx/{name}:latest" for name in names])
         self.assertEqual([data for _, data in self.builds], [(RECIPES / name / "Containerfile").read_bytes() for name in names])
 
@@ -782,16 +783,19 @@ class BuildTests(BuildCase):
             raise SystemExit(143)
 
         self.assertEqual(self.build("ubuntu"), 0)
-        self.on_build = interrupt
-        with self.assertRaisesRegex(SystemExit, "143"):
-            self.build("claude")
-        self.on_build = lambda stage: None
-        with self.assertRaisesRegex(SystemExit, "claude"):
-            self.build("ubuntu")
-        self.assertEqual(len(self.builds), 2)
-        self.images.update(delayed)
-        self.assertEqual(self.build("ubuntu"), 0)
-        self.assertEqual([target for _, target in self.tags], [UBUNTU, UBUNTU])
+        for agent in ("claude", "pi"):
+            with self.subTest(agent=agent):
+                before = len(self.builds)
+                self.on_build = interrupt
+                with self.assertRaisesRegex(SystemExit, "143"):
+                    self.build(agent)
+                self.on_build = lambda stage: None
+                with self.assertRaisesRegex(SystemExit, agent):
+                    self.build("ubuntu")
+                self.assertEqual(len(self.builds), before + 1)
+                self.images.update(delayed)
+                self.assertEqual(self.build("ubuntu"), 0)
+        self.assertEqual([target for _, target in self.tags], [UBUNTU, UBUNTU, UBUNTU])
 
     def test_completed_child_failure_does_not_block_parent_refresh(self):
         self.assertEqual(self.build("ubuntu"), 0)

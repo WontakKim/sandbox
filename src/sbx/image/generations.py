@@ -7,7 +7,7 @@ from uuid import uuid4
 
 from ..diagnostics import DiagnosticError
 from ..runtime.process import check_status
-from ..settings import BUILTIN_IMAGES, is_image_path, validate_user_name
+from ..settings import BUILTIN_AGENTS, BUILTIN_IMAGES, is_image_path, validate_user_name
 from ..state import get_private_root, read_state, write_state
 from .definitions import FILE_NAME, Definition
 
@@ -184,7 +184,7 @@ def current_image(container: Path, state: int, name: str) -> dict | None:
         match = re.fullmatch(r"sbx/([^:]+):[0-9a-f]{32}", str(child))
         if not match:
             raise SystemExit(f"sbx: invalid consumer of {latest}")
-        if name != "ubuntu" or match[1] not in ("claude", "codex"):
+        if name != "ubuntu" or match[1] not in BUILTIN_AGENTS:
             try:
                 validate_user_name(match[1])
             except ValueError:

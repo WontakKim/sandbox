@@ -16,7 +16,8 @@ from .state import get_entry_info, get_private_root
 
 
 MAX_CONFIG_BYTES = 64 * 1024
-BUILTIN_IMAGES = ("ubuntu", "claude", "codex")
+BUILTIN_AGENTS = ("claude", "codex", "pi")
+BUILTIN_IMAGES = ("ubuntu", *BUILTIN_AGENTS)
 MANAGEMENT_VERBS = ("images", "profiles", "build", "ls", "ps", "shell", "stop", "rm")
 
 

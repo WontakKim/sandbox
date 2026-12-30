@@ -704,6 +704,8 @@ class SandboxTests(unittest.TestCase):
         self.assertIn("--version", options)
         usage = "sbx [OPTIONS] [IMAGE] [-- ARGS...]"
         self.assertIn(usage, options)
+        for image in ("ubuntu", "claude", "codex", "pi"):
+            self.assertIn(image, options.replace(",", " ").split())
         with_image = self.launch("claude", "--help")
         self.assertEqual(with_image.returncode, 0, with_image.stderr)
         self.assertIn(usage, with_image.stdout)
