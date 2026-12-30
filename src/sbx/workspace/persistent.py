@@ -1100,7 +1100,8 @@ def launch(
             confirm_stops(targets, launching=True)
             if checked_workspace() != workspace or not has_current_host_cas(host_cas):
                 raise SystemExit("sbx: launch settings changed; retry")
-            with state_lock(key, wait=False) as directory:
+            with ExitStack() as locks:
+                directory = acquire_shutdown_lock(locks, key)
                 if read_project(directory, key) != target:
                     raise SystemExit("sbx: requested Workspace changed; check sbx ls and retry")
 
@@ -1540,6 +1541,18 @@ def wait_for_retirement(state: int, record: dict, locks: ExitStack) -> None:
         os.close(directory)
 
 
+def acquire_shutdown_lock(locks: ExitStack, key: str) -> int:
+    # Monitor polls can briefly own the project lock. Retry acquisition only, never shutdown work.
+    deadline = time.monotonic() + 5
+    while True:
+        try:
+            return locks.enter_context(state_lock(key, wait=False))
+        except SystemExit as error:
+            if not isinstance(error.__context__, BlockingIOError) or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.02)
+
+
 @contextmanager
 def locked_target(
     container: Path, action: str, requested: str, name: str, index: dict,
@@ -1547,16 +1560,7 @@ def locked_target(
 ):
     key = index["key"]
     with ExitStack() as locks:
-        # Reaper polls briefly take the project lock. Never wait indefinitely on a busy batch target.
-        deadline = time.monotonic() + 0.5 if batch else None
-        while True:
-            try:
-                state = locks.enter_context(state_lock(key, wait=not batch))
-                break
-            except SystemExit as error:
-                if deadline is None or not isinstance(error.__context__, BlockingIOError) or time.monotonic() >= deadline:
-                    raise
-                time.sleep(0.02)
+        state = acquire_shutdown_lock(locks, key) if batch else locks.enter_context(state_lock(key))
         record = read_project(state, key)
         if not record or record["instance"]["id"] != name or record["instance"]["token"] != index.get("token"):
             raise SystemExit(f"sbx: stale persistent ID {name}")

@@ -1951,6 +1951,23 @@ class WorkspaceTests(unittest.TestCase):
             self.launch_with_answers([change_settings])
         self.assertFalse(self.calls("stop"))
 
+    def test_version_gate_waits_for_requested_workspace_after_confirmation(self):
+        self.create_idle_vm()
+        self.set_run_version("10.20.31")
+        generation = self.calls("start")[0][1]
+        key, _ = persistent.project_identity(self.workspace)
+        competitor = self.enterContext(ExitStack())
+
+        def approve():
+            competitor.enter_context(persistent.state_lock(key))
+            self.release_after_contention(clock, competitor)
+            return "y\n"
+
+        with patch.object(persistent, "time", wraps=time) as clock:
+            self.assertEqual(self.launch_with_answers([approve]), 0)
+        self.assertEqual(self.calls("stop").count(["stop", generation]), 1)
+        self.assertEqual(len(self.calls("start")), 2)
+
     def test_version_gate_rejects_new_target_during_confirmation(self):
         self.create_idle_vm()
         self.set_run_version("10.20.31")
@@ -8215,22 +8232,35 @@ class WorkspaceTests(unittest.TestCase):
             self.assertNotEqual(self.force_stop("--all", approve), 0)
         self.assertFalse(self.calls("clean", "stop", "delete"))
 
+    def release_after_contention(self, clock, competitor):
+        elapsed = 0
+
+        def advance(delay):
+            nonlocal elapsed
+            with persistent.state_lock("startup", wait=False), persistent.state_lock("admission", wait=False):
+                elapsed += delay
+                self.assertLess(elapsed, 30)
+                if elapsed >= 1:
+                    competitor.close()
+
+        clock.monotonic.side_effect = lambda: elapsed
+        clock.sleep.side_effect = advance
+
     def test_stop_all_tolerates_brief_workspace_contention_but_refuses_a_held_lock(self):
         name = self.create_idle_vm()
         key, _ = persistent.project_identity(self.workspace)
         competitor = self.enterContext(ExitStack())
         competitor.enter_context(persistent.state_lock(key))
-        with self.assertRaises(SystemExit) as error:
-            self.cli("stop", "--all")
+        with patch.object(persistent, "time", wraps=time) as clock:
+            clock.monotonic.side_effect = range(100)
+            clock.sleep.return_value = None
+            with self.assertRaises(SystemExit) as error:
+                self.cli("stop", "--all")
         self.assertIn(name, self.errors.getvalue() + str(error.exception))
         self.assertFalse(self.calls("stop", "delete"))
 
-        def release(delay):
-            with persistent.state_lock("startup", wait=False):
-                competitor.close()
-
         with patch.object(persistent, "time", wraps=time) as clock:
-            clock.sleep.side_effect = release
+            self.release_after_contention(clock, competitor)
             self.assertEqual(self.cli("stop", "-a"), 0)
         self.assert_retired(1)
 
