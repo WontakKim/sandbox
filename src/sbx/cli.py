@@ -1,6 +1,7 @@
 import argparse
 from gettext import gettext
 import os
+from pathlib import Path
 import shutil
 import sys
 from typing import Never, TextIO
@@ -33,6 +34,20 @@ class ArgumentParser(argparse.ArgumentParser):
             detail = gettext("%(prog)s: error: %(message)s\n") % {"prog": self.prog, "message": message}
         write_stderr(self.format_usage() + detail)
         self.exit(2)
+
+
+def get_version() -> str:
+    package_root = Path(__file__).resolve().parents[1]
+    if package_root.name in ("src", "libexec"):
+        import tomllib
+
+        project_root = package_root.parent if package_root.name == "src" else package_root
+        with (project_root / "pyproject.toml").open("rb") as project:
+            return tomllib.load(project)["project"]["version"]
+
+    from importlib.metadata import version
+
+    return version("sbx")
 
 
 def parse_id_for_terminal(value: str) -> str:
@@ -209,6 +224,7 @@ def _run() -> int:
                 "First-use builds need DNS and HTTP for Ubuntu, HTTPS for agent downloads."
             ),
         )
+        parser.add_argument("-v", "--version", action="store_true", help="show the sbx version and exit")
         add_selection_options(parser)
         parser.add_argument(
             "--ephemeral", "-e", action="count", default=0,
@@ -236,6 +252,9 @@ def _run() -> int:
         separator = args.index("--") if "--" in args else len(args)
         guest_args = tuple(args[separator + 1:])
         options, extra = parser.parse_known_args(args[:separator])
+        if options.version:
+            print(f"sbx {get_version()}")
+            return 0
         workspace_hint = "use -w/--workspace DIRECTORY to select a directory"
         if extra:
             guest_hint = "use -- before guest arguments"

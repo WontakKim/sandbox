@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 
 from workspace_runtime import NETWORK
@@ -679,6 +680,18 @@ class SandboxTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assert_workspace_mount(result, self.get_actions_after_status()[1:], self.root / "ls")
 
+    def test_version_without_container_or_valid_config(self):
+        project = Path(__file__).resolve().parents[1] / "pyproject.toml"
+        version = tomllib.loads(project.read_text())["project"]["version"]
+        (self.home / ".sbx").mkdir()
+        (self.home / ".sbx/config.yaml").write_text("[")
+        for flag in ("--version", "-v"):
+            with self.subTest(flag=flag):
+                result = self.launch(flag)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, f"sbx {version}\n")
+                self.assertEqual(result.stderr, "")
+
     def test_help_groups_commands_and_lists_both_ephemeral_flags(self):
         result = self.launch("--help")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -687,6 +700,8 @@ class SandboxTests(unittest.TestCase):
         self.assertTrue(heading, result.stdout)
         self.assertIn("-e", options.replace(",", " ").split())
         self.assertIn("--ephemeral", options)
+        self.assertIn("-v", options.replace(",", " ").split())
+        self.assertIn("--version", options)
         usage = "sbx [OPTIONS] [IMAGE] [-- ARGS...]"
         self.assertIn(usage, options)
         with_image = self.launch("claude", "--help")
@@ -733,7 +748,7 @@ class SandboxTests(unittest.TestCase):
     def test_separator_passes_arguments_to_the_default_disposable_command(self):
         self.install_container()
         (self.root / "ls").mkdir()
-        for arguments in [(), ("ubuntu",), ("-e",), ("ls",)]:
+        for arguments in [(), ("ubuntu",), ("-e",), ("ls",), ("--version",), ("-v",)]:
             with self.subTest(arguments=arguments):
                 result = self.launch("-e", "--", *arguments, GUEST_EXIT="37")
                 self.assertEqual(result.returncode, 37, result.stderr)

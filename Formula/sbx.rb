@@ -64,7 +64,7 @@ class Sbx < Formula
 
       wheel.stage { venv.pip_install Pathname.pwd/wheel.downloader.basename }
     end
-    libexec.install "src/sbx"
+    libexec.install "src/sbx", "pyproject.toml"
     (bin/"sbx").write <<~PYTHON
       #!#{libexec}/bin/python -I
       import sys
