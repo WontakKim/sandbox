@@ -305,7 +305,7 @@ class Workspace:
     def inspect_details(self) -> dict | None:
         reply = self._native("verify")
         try:
-            instance = self.instance.inspect_details(self.container, for_launch=True, data_disk=self.disk.path)
+            instance = self.instance.inspect_details(self.container, data_disk=self.disk.path)
             state = instance["status"]["state"] if instance else None
         except (OSError, subprocess.TimeoutExpired, SystemExit) as error:
             if isinstance(error, SystemExit) and isinstance(error.code, int):

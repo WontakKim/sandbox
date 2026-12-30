@@ -13,7 +13,7 @@ from ..runtime.git import capture_git_user
 from ..runtime.process import install_signal_handlers, validate_environment
 from ..settings import BUILTIN_IMAGES, NetworkRequest, load_defaults, load_project_defaults, merge_launch_defaults
 from ..state import state_lock
-from . import ephemeral, persistent
+from . import persistent
 from .shares import Shares, capture_share_request, require_shares
 from .verification import ensure_workspace_settings_directory, recheck_workspace, resolve_workspace
 
@@ -41,12 +41,12 @@ def prepare_container(container: Path) -> None:
 
 def launch(
     directory: str, image: str | None, forward: list[int], reverse: list[int],
-    *, guest_args: tuple[str, ...], is_ephemeral: bool, use_config: bool, on_error: Callable[[str], Never],
+    *, guest_args: tuple[str, ...], use_config: bool, on_error: Callable[[str], Never],
 ) -> int:
     workspace, identity = resolve_workspace(directory, on_error)
 
     def check_writable() -> None:
-        if not is_ephemeral and not os.access(workspace, os.W_OK):
+        if not os.access(workspace, os.W_OK):
             on_error("choose a writable workspace directory")
 
     check_writable()
@@ -79,9 +79,8 @@ def launch(
         image = defaults.get("default_image", "ubuntu")
     if definition is None and image not in BUILTIN_IMAGES:
         try:
-            if not has_user_image_record(image):
-                if is_ephemeral or persistent.retained_instance(image, workspace, use_config) is None:
-                    on_error(missing_build(image, use_config))
+            if not has_user_image_record(image) and persistent.retained_instance(image, workspace, use_config) is None:
+                on_error(missing_build(image, use_config))
         except (OSError, ValueError) as error:
             on_error(f"cannot select user image {image!r}: {error}")
 
@@ -104,10 +103,9 @@ def launch(
     try:
         host_cas = get_host_cas(defaults, use_config)
     except (OSError, ValueError) as error:
-        if not is_ephemeral:
-            instance = persistent.retained_instance(image, workspace, use_config)
-            if instance:
-                raise persistent.stale_trust(instance) from None
+        instance = persistent.retained_instance(image, workspace, use_config)
+        if instance:
+            raise persistent.stale_trust(instance) from None
         on_error(f"cannot load host CAs: {error}")
     defaults["git_user"] = capture_git_user(defaults.get("git", {}), use_config=use_config)
     prepare_container(container)
@@ -137,17 +135,6 @@ def launch(
         return current
 
     grants = share_request.project_grants()
-    if is_ephemeral:
-        checked_workspace()
-        access = persistent.project_access(workspace, request.project_grants(), grants)
-        if access:
-            persistent.confirm_project_start(access)
-            checked_workspace()
-        return ephemeral.launch(
-            container, image, host_cas, checked_workspace, request.snapshot()["effective"], policy, on_error,
-            guest_args=guest_args, defaults=defaults, use_config=use_config, checked_shares=checked_shares,
-            definition=definition,
-        )
     try:
         return persistent.launch(
             container, image, host_cas, identity, checked_workspace, request, policy, grants,

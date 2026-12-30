@@ -1,5 +1,4 @@
 from contextlib import chdir, redirect_stderr
-import getopt
 from io import StringIO
 import os
 from pathlib import Path
@@ -64,9 +63,9 @@ class GitTests(unittest.TestCase):
     def test_missing_and_partial_xdg_identity(self):
         user = git.capture_git_user({})
         self.assertEqual(user, {})
-        args, host = process.prepare_guest_exec(Path("/container"), "sandbox", [], ["true"], git_user=user)
-        self.assertEqual(args, [Path("/container"), "exec", "-it", "sandbox", "true"])
-        self.assertIsNone(host)
+        args, carriers = process.prepare_command(["true"], git_user=user)
+        self.assertEqual(args, ["true"])
+        self.assertEqual(carriers, {})
         config = self.root / "xdg/git/config"
         config.parent.mkdir(parents=True)
         config.write_text('[user]\nname = "  Sýnthetic  "\n')
@@ -88,18 +87,12 @@ class GitTests(unittest.TestCase):
             self.assertEqual(git.capture_git_user({}), {})
 
     def guest(self, command, *, user=USER, environment=None):
-        args, host = process.prepare_guest_exec(Path("/container"), "sandbox", [], command,
-                                                 git_user=user, environment=environment)
-        return self.forwarded(args, host, user)
-
-    def forwarded(self, args, host, user):
+        shell, carriers = process.prepare_command(command, git_user=user, environment=environment)
         for value in user.values():
-            self.assertNotIn(value, str(args))
-        # Simulate Apple exec's bare-name environment forwarding only.
-        flags, (_, *shell) = getopt.getopt(args[3:], "", ["env="])
+            self.assertNotIn(value, str(shell))
         image = os.environ.copy()
         del image["GIT_CONFIG_NOSYSTEM"]
-        return shell, image | {name: host[name] for _, name in flags}
+        return shell, image | carriers
 
     def test_guest_global_local_and_environment_precedence_without_file_edits(self):
         self.config.write_text("[user]\nname = Guest\n")
@@ -171,7 +164,7 @@ class GitTests(unittest.TestCase):
         for user in ({"name": 42}, {"email": "private\x00"}, {"name": "private\ud800"}, {"extra": "private"}):
             with self.subTest(user=user):
                 with self.assertRaises(ValueError) as error:
-                    process.prepare_guest_exec(Path("/container"), "sandbox", [], ["true"], git_user=user)
+                    process.prepare_command(["true"], git_user=user)
                 self.assertNotIn("private", str(error.exception))
         with patch("subprocess.Popen") as launch, self.assertRaises(ValueError):
             process.prepare_command(["true"], git_user={"name": 42})

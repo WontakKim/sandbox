@@ -555,7 +555,7 @@ class BuildTests(BuildCase):
         self.write_recipe("unbuilt")
         self.assertEqual(self.build("ubuntu"), 0)
         self.assertEqual(self.build("dev"), 0)
-        (self.home / ".sbx/config.toml").write_text("[invalid")
+        (self.home / ".sbx/config.yaml").write_text("[invalid")
         (self.state / "images.lock").unlink()
         del self.images[UBUNTU]
         self.assertEqual(self.inventory(), [

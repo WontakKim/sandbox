@@ -326,14 +326,14 @@ class DefinitionTests(unittest.TestCase):
 
     def test_copy_requires_an_exact_regular_unlinked_file_inside_the_definition(self):
         path = self.write_recipe("custom")
-        private = self.images.parent / "config.toml"
+        private = self.images.parent / "config.yaml"
         private.write_bytes(b"private")
         (path.parent / "root").symlink_to(self.images.parent)
         (path.parent / "link").symlink_to(private)
         (path.parent / "alias").hardlink_to(private)
         (path.parent / "folder").mkdir()
         (path.parent / "Case").touch()
-        for name in ("root/config.toml", "link", "alias", "folder", "missing", "case"):
+        for name in ("root/config.yaml", "link", "alias", "folder", "missing", "case"):
             path.write_text(f"FROM ubuntu\nCOPY {name} /dest\n")
             with self.subTest(name=name), self.assertRaises((ValueError, OSError)):
                 load_definition("custom")
@@ -342,7 +342,7 @@ class DefinitionTests(unittest.TestCase):
         directory = self.write_recipe("custom", b"FROM ubuntu\nCOPY input /dest\n").parent
         source = directory / "input"
         source.write_bytes(b"allowed")
-        private = self.images.parent / "config.toml"
+        private = self.images.parent / "config.yaml"
         private.write_bytes(b"private")
         private_info = private.stat()
         allowed = load_definition("custom")
@@ -459,7 +459,7 @@ class DefinitionTests(unittest.TestCase):
                 load_definition(name)
 
     def test_inventory_rejects_reserved_or_invalid_names_without_hiding_others(self):
-        invalid = ("ubuntu", "codex", "claude", "pi", "images", "profiles", "build", "ls", "ps", "shell",
+        invalid = ("ubuntu", "codex", "claude", "pi", "images", "build", "ls", "ps", "shell",
                    "cache", "workspace", "workspace-" + "a" * 48,
                    "stop", "rm", "sbx-staging", "Upper", "nodot.", "-a", "a-", "a" * 64, "α")
         valid = ("0", "code--2", "b" * 63)
@@ -476,7 +476,7 @@ class DefinitionTests(unittest.TestCase):
 
     def test_inventory_includes_user_definitions_despite_broken_defaults(self):
         self.write_recipe("codex-java")
-        (self.images.parent / "config.toml").write_text("[invalid")
+        (self.images.parent / "config.yaml").write_text("[invalid")
         result = self.cli("images")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertRegex(result.stdout, r"(?m)^codex-java +global +not built$")

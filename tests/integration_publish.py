@@ -1,20 +1,11 @@
 """Opt-in Apple VM checks of guest receipts, the port monitor and the TCP relay."""
 
 import errno
-import json
-import os
-from pathlib import Path
-import shutil
+import shlex
 import socket
-import subprocess
-import tempfile
 import time
-import unittest
-from unittest.mock import patch
 from uuid import uuid4
 
-from sbx.runtime.container import Instance, cleanup_disposable
-from sbx.workspace.publish import forward_ports
 from integration_network import Terminal, WorkspaceTestCase
 
 
@@ -40,7 +31,7 @@ class PublishIntegrationTests(WorkspaceTestCase):
         self.assertFalse(list(self.state.glob("exit-*.json")))
 
 
-class ListenerIntegrationTests(unittest.TestCase):
+class ListenerIntegrationTests(WorkspaceTestCase):
     def connect(self, address):
         deadline = time.monotonic() + 8
         while True:
@@ -63,56 +54,25 @@ class ListenerIntegrationTests(unittest.TestCase):
                     raise
                 time.sleep(0.05)
 
-    def start_vm(self):
-        executable = shutil.which("container")
-        self.assertIsNotNone(executable, "install Apple Container 1.8.0")
-        container = Path(executable).absolute()
-        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
-        home, workspace = root / "home", root / "workspace"
-        home.mkdir()
-        workspace.mkdir()
-        self.enterContext(patch.dict(os.environ, clear=True, HOME=str(home), CFFIXED_USER_HOME=str(home),
-                                     PATH="/usr/bin:/bin", TMPDIR=str(home)))
-        self.assertTrue(subprocess.check_output([container, "--version"]).startswith(b"container CLI version 1.8.0 "))
-        status = json.loads(subprocess.check_output([container, "system", "status", "--format", "json"]))
-        self.assertEqual(status["status"], "running")
-        self.assertTrue((Path(status["paths"]["appRoot"]) / "kernels/default.kernel-arm64").exists())
-        init = "ghcr.io/apple/containerization/vminit:0.60.1"
-        images = subprocess.check_output([container, "image", "inspect", "ubuntu:24.04", init])
-        ubuntu, = json.loads(images)  # Container omits its infrastructure images.
-        self.assertTrue(any(variant["platform"]["architecture"] == "arm64" for variant in ubuntu["variants"]))
-        vm = Instance("sbx-" + uuid4().hex, uuid4().hex, workspace, None)
-        self.assertIsNone(vm.inspect(container))
-        self.addCleanup(self.remove_vm, container, vm)
-        vm.create(container)
-        subprocess.run([container, "start", vm.name], stdin=subprocess.DEVNULL, check=True)
-        self.assertEqual(vm.inspect(container, for_launch=True), "running")
-        return container, vm
-
     def test_guest_listener_restart_and_binary_half_close(self):
-        container, vm = self.start_vm()
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", 0))
             address = probe.getsockname()
-        with forward_ports(container, vm.name, [address[1]]):
-            for bind in ("127.0.0.1", "0.0.0.0"):
-                nonce = uuid4().hex
-                command = [container, "exec", "--workdir", "/", "--user", "65534:65534", vm.name,
-                           "/usr/bin/env", "-i", "PATH=/usr/bin:/bin", "/usr/bin/perl", "-e", SERVICE,
-                           bind, str(address[1]), nonce]
-                with subprocess.Popen(command, stdin=subprocess.DEVNULL) as service:
-                    try:
-                        with self.connect(address) as client, client.makefile("rb") as response:
-                            self.assertEqual(response.read(len(nonce)), nonce.encode())
-                            data = bytes(range(256)) * 512
-                            client.sendall(data)
-                            client.shutdown(socket.SHUT_WR)
-                            self.assertEqual(response.read(len(data) + 1), data[::-1])
-                        self.assertEqual(service.wait(timeout=5), 0)
-                    finally:
-                        service.kill()
-                self.wait_for_release(address)
-
-    def remove_vm(self, container, vm):
-        self.assertTrue(cleanup_disposable(container, vm))
-        self.assertIsNone(vm.inspect(container))
+        shell = Terminal(self, "-f", address[1]).shell()
+        run = self.verify(1)
+        for bind in ("127.0.0.1", "0.0.0.0"):
+            nonce = uuid4().hex
+            command = shlex.join(["/usr/bin/env", "-i", "PATH=/usr/bin:/bin", "/usr/bin/perl", "-e",
+                                  SERVICE.replace("\n", " "), bind, str(address[1]), nonce])
+            shell.command(f"{command} </dev/null & service=$!")
+            with self.connect(address) as client, client.makefile("rb") as response:
+                self.assertEqual(response.read(len(nonce)), nonce.encode())
+                data = bytes(range(256)) * 512
+                client.sendall(data)
+                client.shutdown(socket.SHUT_WR)
+                self.assertEqual(response.read(len(data) + 1), data[::-1])
+            shell.command('wait "$service"')
+            self.wait_for_release(address)
+            self.assertEqual(self.verify(1), run)
+        shell.exit()
+        self.verify(0)

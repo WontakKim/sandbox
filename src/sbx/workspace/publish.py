@@ -1,6 +1,5 @@
 import asyncio
 from collections.abc import Callable
-from concurrent.futures import Future
 from contextlib import asynccontextmanager, contextmanager
 import fcntl
 from functools import partial
@@ -176,10 +175,9 @@ def warn_conflict(port: int) -> None:
 
 
 async def serve(
-    container: Path, name: str, ports: list[int], *, on_report: Callable[[set[int]], None] | None = None,
+    container: Path, name: str, ports: list[int], *, on_report: Callable[[set[int]], None],
 ) -> None:
     listeners = {}
-    warned = set()
     try:
         async with guest_stream(container, name, WATCH, "watch", *map(str, ports)) as (reader, writer):
             while True:
@@ -204,55 +202,11 @@ async def serve(
                             listeners[port] = state, server, clients
                         except OSError:
                             conflicts.add(port)
-                if on_report:
-                    on_report(conflicts)
-                else:
-                    for port in conflicts - warned:
-                        warn_conflict(port)
-                    warned = conflicts
+                on_report(conflicts)
                 await asyncio.sleep(0.5)
     finally:
         for _, server, _ in listeners.values():
             server.close()
-
-
-@contextmanager
-def forward_ports(
-    container: Path, name: str, ports: list[int], *, on_monitoring: Callable[[list[int]], None] | None = None,
-):
-    if not ports:
-        yield
-        return
-    ports = list(dict.fromkeys(ports))
-    stopped = Future()
-
-    async def watch() -> None:
-        # asyncio.run cancels and drains every relay when either side leaves.
-        monitor = asyncio.create_task(serve(container, name, ports))
-        await asyncio.wait((monitor, asyncio.wrap_future(stopped)), return_when=asyncio.FIRST_COMPLETED)
-        if monitor.done():
-            monitor.result()
-
-    def run() -> None:
-        try:
-            asyncio.run(watch())
-        except OSError:
-            write_diagnostic(f"sbx: cannot forward ports for {name}", is_warning=True, start_new_line=True)
-
-    worker = threading.Thread(target=run)
-    try:
-        try:
-            worker.start()
-        except RuntimeError as error:
-            raise SystemExit(f"sbx: cannot start the port monitor for {name}: {error}") from None
-        finally:
-            if on_monitoring:
-                on_monitoring(ports if worker.is_alive() else [])
-        yield
-    finally:
-        stopped.set_result(None)
-        if worker.ident is not None:
-            worker.join()
 
 
 async def monitor_gateway(container: Path, name: str, ports: list[int]) -> None:

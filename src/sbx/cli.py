@@ -210,7 +210,7 @@ def _run() -> int:
                 "Persistent launches also check other Workspaces. If a run uses a\n"
                 "different sbx version, save everyone's work before confirming shutdown.\n"
                 "Stopping the listed VMs ends all jobs but keeps their disks.\n"
-                "All modes share your writable checkout. sbx creates its top-level .sbx\n"
+                "Guests can write to your checkout. sbx creates its top-level .sbx\n"
                 "directory if missing. Only /workspace/.sbx is read-only, not nested copies.\n\n"
                 "Launch only workspaces you trust. Review the selected workspace's\n"
                 ".sbx/config.yaml first. It accepts the same settings as ~/.sbx/config.yaml\n"
@@ -220,7 +220,7 @@ def _run() -> int:
                 "By default, share ~/.ssh/known_hosts read-only. Claude and Codex also get\n"
                 "their instructions and skills, plus rules and agents for Claude, when present.\n"
                 "In YAML, share: [~/notes] mounts a Mac file or directory read-only.\n"
-                "With writable: true, guest edits change your Mac files even with -e.\n"
+                "With writable: true, guest edits change your Mac files.\n"
                 "With the VM stopped, you can change shares and keep the same disk.\n"
                 "If you replace a shared file, directory, link or agent socket on a\n"
                 "persistent disk, approve the new source in a Mac terminal when you\n"
@@ -257,7 +257,7 @@ def _run() -> int:
                 "                         Also use -f or --force to recover after launcher loss.\n"
                 "  sbx rm ID              Delete a stopped disk and all its Snapshots.\n\n"
                 "Examples:\n"
-                "  sbx -e                 Open a disposable VM in the current directory.\n"
+                "  sbx                    Run the default image in the current directory.\n"
                 "  sbx claude -w project  Run Claude in the project directory.\n"
                 "  sbx claude -- --help   Pass --help to Claude instead of sbx.\n"
                 "  sbx codex-java         Run your own image after sbx build codex-java.\n\n"
@@ -266,10 +266,6 @@ def _run() -> int:
         )
         parser.add_argument("-v", "--version", action="store_true", help="show the sbx version and exit")
         add_selection_options(parser)
-        parser.add_argument(
-            "--ephemeral", "-e", action="count", default=0,
-            help="use a disposable VM with the same image selection as a persistent launch",
-        )
         parser.add_argument(
             "-f", "--forward", action="append", type=parse_port, metavar="PORT", default=[],
             help="serve a guest TCP port (1024–65535) on Mac 127.0.0.1; "
@@ -301,8 +297,6 @@ def _run() -> int:
             if extra[0].startswith("-"):
                 parser.error(f"unrecognized option {extra[0].partition('=')[0]}; {guest_hint}")
             parser.error(f"expected at most one image; {workspace_hint}; {guest_hint}")
-        if options.ephemeral > 1:
-            parser.error("specify --ephemeral only once")
         if options.image is not None and options.image not in BUILTIN_IMAGES:
             try:
                 validate_user_name(options.image)
@@ -310,7 +304,7 @@ def _run() -> int:
                 parser.error(f"{error}; {workspace_hint}")
         return launch(
             options.workspace, options.image, options.forward, options.reverse, guest_args=guest_args,
-            is_ephemeral=bool(options.ephemeral), use_config=options.use_config, on_error=parser.error,
+            use_config=options.use_config, on_error=parser.error,
         )
 
     get_private_root()

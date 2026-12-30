@@ -19,20 +19,7 @@ def get_private_root() -> Path:
     home = Path.home()
     if os.environ.get("HOME") == "" or not home.is_absolute() or ".." in home.parts:
         raise SystemExit("sbx: set HOME to an absolute directory without '..'")
-    root = home / ".sbx"
-    try:
-        legacy = get_entry_info(home / ".sandbox")
-        if legacy is None:
-            return root
-        if get_entry_info(root) is not None:
-            raise SystemExit("sbx: both ~/.sandbox and ~/.sbx exist. "
-                             "Preserve both in place and seek operator assistance. Do not merge or overwrite them.")
-    except OSError as error:
-        raise SystemExit(f"sbx: cannot check ~/.sandbox and ~/.sbx: {error}") from None
-    if not stat.S_ISDIR(legacy.st_mode):
-        raise SystemExit("sbx: ~/.sandbox is a link or not a directory; inspect it manually before using ~/.sbx")
-    raise SystemExit("sbx: ~/.sandbox is not a supported state directory. "
-                     "Preserve it in place and seek operator assistance. Do not move it to ~/.sbx.")
+    return home / ".sbx"
 
 
 def check_private_file(fd: int) -> None:

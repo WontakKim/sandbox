@@ -1,8 +1,6 @@
 import os
-from pathlib import Path
 import re
 import signal
-import subprocess
 import termios
 from uuid import uuid4
 
@@ -10,8 +8,7 @@ from ..diagnostics import write_diagnostic
 from .git import EXEC_GIT, build_git_config
 
 
-# Apple appends --env entries even when the image defines the same key.
-# Replace them in Bash using positional parameters so no target shadows a local.
+# Replace image values using Bash positional parameters so no target shadows a local.
 EXEC_ENVIRONMENT = r'''while [[ $1 != -- ]]; do
     [[ ${!2+x} ]] || exit 65
     export "$1=${!2}" || exit 66
@@ -43,16 +40,6 @@ def validate_environment(environment: dict[str, str]) -> None:
         validate_environment_name(key)
         if not isinstance(value, str) or re.search(r"[\x00\ud800-\udfff]", value):
             raise ValueError(f"invalid environment value for {key}: expected UTF-8 text without NUL")
-
-
-def prepare_guest_exec(
-    container: Path, name: str, prefix: list[str], command: list[str], *,
-    environment: dict[str, str] | None = None, git_user: dict[str, str] | None = None,
-) -> tuple[list, dict[str, str] | None]:
-    command, carriers = prepare_command(command, environment=environment, git_user=git_user)
-    flags = [part for key in carriers for part in ("--env", key)]
-    args = [container, "exec", "-it", *flags, name, *prefix, *command]
-    return args, {**os.environ, **carriers} if carriers else None
 
 
 def prepare_command(
@@ -117,17 +104,3 @@ def restore_terminal(terminal: list | None, is_blocking: bool) -> bool:
     for error in errors:
         write_diagnostic(f"sbx: cannot restore terminal: {error}")
     return not errors
-
-
-def run_interactive(
-    command: list, workspace: Path, settings: tuple[list | None, bool], *, client_env: dict[str, str] | None = None,
-) -> int:
-    try:
-        code = subprocess.run(command, cwd=workspace, env=client_env).returncode
-    finally:
-        is_restored = restore_terminal(*settings)
-    if code < 0:
-        raise SystemExit(128 - code)
-    if code == 0 and not is_restored:
-        return 1
-    return code

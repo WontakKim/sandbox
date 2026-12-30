@@ -29,7 +29,7 @@ import sbx
 from sbx.image.definitions import load_builtin
 from sbx.image.generations import current_image
 from sbx.runtime import ownership
-from sbx.runtime.container import BindMount, Instance, cleanup_disposable
+from sbx.runtime.container import BindMount
 from sbx.workspace import persistent
 from sbx.workspace.shares import capture_shares
 from sbx.settings import open_private_directory
@@ -245,7 +245,6 @@ class WorkspaceTestCase(unittest.TestCase):
         self.config.write_text(DEFAULTS)
         self.state = self.home / ".sbx/state"
         self.disk = None
-        self.disposable = None
         self.expected_shares = {}
         self.addCleanup(self.remove_disk)
 
@@ -425,10 +424,6 @@ esac
 
     def remove_disk(self):
         self.keep = True
-        vm = self.disposable
-        if vm is not None and vm.inspect(self.container, for_launch=True) is not None:
-            self.assertTrue(cleanup_disposable(self.home.parent / "bin/container", vm))
-            self.assertIsNone(vm.inspect(self.container))
         target = self.target(for_cleanup=True)
         if target:
             if target[:2] == ("running", 0):
@@ -565,20 +560,20 @@ read -r && exit 37'''
     def test_missing_workspace_settings_are_protected_even_without_config(self):
         settings = self.workspace / ".sbx"
         self.assertFalse(settings.exists())
-        shell = Terminal(self, "-e", "--no-config").shell()
+        shell = Terminal(self, "--no-config").shell()
         shell.command("test -d .sbx")
         shell.command(f"{CHECK_READ_ONLY} .sbx/config.yaml")
         shell.command("mkdir -p nested/.sbx && touch nested/.sbx/source")
         shell.exit()
-        self.assertFalse(self.workspace_ids())
+        self.verify(0)
         self.assertEqual(list(settings.iterdir()), [])
         self.assertTrue((self.workspace / "nested/.sbx/source").is_file())
 
-    def test_ephemeral_guest_arguments(self):
-        terminal = self.open_argument_probe("-e")
+    def test_guest_arguments_without_config(self):
+        terminal = self.open_argument_probe("--no-config")
         terminal.send("")
         terminal.finish(37)
-        self.assertFalse(self.workspace_ids())
+        self.verify(0)
 
     def test_project_process_settings(self):
         self.config.write_text(DEFAULTS + "env: [MODE=global, KEEP=host]\n"
@@ -843,28 +838,22 @@ read -r && exit 37'''
         destination = "/home/sandbox/.claude/skills/example"
         self.assertEqual(shares.mounts, (BindMount(str(source), destination, "directory"),))
         self.assertFalse(shares.forward_agent)
-        vm = Instance(f"sbx-{secrets.token_hex(16)}", secrets.token_hex(16), self.workspace,
-                      self.generation, mounts=shares.mounts)
-        self.assertNotIn(vm.name, self.before)
-        self.assertIsNone(vm.inspect(self.container))
-        self.disposable = vm
-        guarded = self.home.parent / "bin/container"
-        vm.create(guarded)
-        run(guarded, "start", vm.name)
-        self.assertEqual(vm.inspect(self.container, for_launch=True), "running")
-
-        script = f'''
-test "$(id -u)" -ne 0
-cd {destination}
-test "$(readlink SKILL.md)" = guide
-test "$(readlink external)" = ../outside
-test ! -e external
-cp SKILL.md workspace/probe
-{CHECK_READ_ONLY} SKILL.md
-'''
-        probe = run(guarded, "exec", "--user", "sandbox", vm.name,
-                    "/bin/bash", "-eux", "-c", script, check=False)
-        self.assertEqual(probe.returncode, 0, probe.stderr)
+        # Use the approved source as a read-only share with Ubuntu's Bash command.
+        destination = "/mnt/skill"
+        entries = [{"source": "~/.claude/skills/example", "target": destination}]
+        self.config.write_text(DEFAULTS + f"share: {json.dumps(entries)}\n")
+        selected = capture_shares({"share": entries}, ["bash"], self.workspace, use_config=True)
+        self.assertEqual(selected.mounts, (BindMount(str(source), destination, "directory", writable=False),))
+        self.expected_shares = persistent.share_record(selected)
+        shell = Terminal(self).shell()
+        self.verify(1)
+        shell.command(f"cd {destination}")
+        shell.command('test "$(readlink SKILL.md)" = guide')
+        shell.command('test "$(readlink external)" = ../outside && test ! -e external')
+        shell.command("cp SKILL.md workspace/probe")
+        shell.command(f"{CHECK_READ_ONLY} SKILL.md")
+        shell.exit()
+        self.verify(0)
         self.assertEqual((self.workspace / "probe").read_text(), self.token)
 
     def test_project_egress_controls_gateway_dns_without_mac_network_settings(self):
@@ -891,17 +880,16 @@ cp SKILL.md workspace/probe
         restart.exit()
         self.verify(0)
 
-    def test_ephemeral_reverse_under_default_deny(self):
-        shell = Terminal(self, "-e", "-r", self.first.server_port).shell()
-        name, = self.workspace_ids()
-        self.assertFalse(name in self.before)
+    def test_reverse_under_default_deny(self):
+        shell = Terminal(self, "-r", self.first.server_port).shell()
+        self.verify(1)
         shell.command("getent ahostsv4 host.sbx | grep -q '^192[.]168[.]127[.]1 '")
         self.reverse(shell, self.first, True)
         self.reverse(shell, self.second, False)
         self.reverse(shell, self.second, False, "192.168.127.1")
         self.reverse(shell, self.first, False, LOOPBACK)
         shell.exit()
-        self.assertFalse(self.workspace_ids())
+        self.verify(0)
 
     def test_join_and_restart_with_two_processes(self):
         port = free_port()
@@ -1291,6 +1279,6 @@ cp SKILL.md workspace/probe
         shell.exit()
         self.verify(0)
         self.closed(override)
-        self.approval(Terminal(self, "-e", "-f", override), None, ports).reject()
+        self.approval(Terminal(self, "-f", override), None, ports).reject()
         self.verify(0)
         self.assertFalse(self.workspace_ids())

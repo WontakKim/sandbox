@@ -1,7 +1,5 @@
-import getopt
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
 import unittest
@@ -10,28 +8,14 @@ from unittest.mock import patch
 from sbx.runtime import process
 
 
-CONTAINER = Path("/fake/container")
-PREFIX = ["/usr/bin/setpriv", "--no-new-privs", "--"]
-
-
 class ExecEnvironmentTests(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.dict(os.environ, clear=True, HOST_ONLY="private"))
 
-    def guest_process(self, args, host):
-        # Simulate only Apple CLI's bare-name forwarding; execute the actual guest shell locally.
-        self.assertEqual(args[:3], [CONTAINER, "exec", "-it"])
-        flags, target = getopt.getopt(args[3:], "", ["env="])
-        self.assertEqual(target[:1 + len(PREFIX)], ["sandbox", *PREFIX])
-        self.assertTrue(flags)
-        for _, name in flags:
-            self.assertRegex(name, r"^SBX_[A-Za-z0-9_]+$")
-        return target[1 + len(PREFIX):], {name: host[name] for _, name in flags}
-
     def test_invalid_names_never_reach_bash(self):
         for key in (None, "", "2BAD", "BAD-NAME", "x=y", "A[0]", "é", "A\n"):
             with self.subTest(key=key), self.assertRaises(ValueError):
-                process.prepare_guest_exec(CONTAINER, "sandbox", PREFIX, ["true"], environment={key: "value"})
+                process.prepare_command(["true"], environment={key: "value"})
         process.validate_environment_name("_api_key2")
         with self.assertRaises(ValueError):
             process.validate_environment_name("bad key")
@@ -46,7 +30,7 @@ class ExecEnvironmentTests(unittest.TestCase):
         for value in (False, 3, "synthetic\x00token", "synthetic\udcff"):
             with self.subTest(value=value):
                 with self.assertRaises(ValueError) as error:
-                    process.prepare_guest_exec(CONTAINER, "sandbox", PREFIX, ["true"], environment={"TOKEN": value})
+                    process.prepare_command(["true"], environment={"TOKEN": value})
                 self.assertNotIn("synthetic", str(error.exception))
         with self.assertRaises(ValueError):
             process.validate_environment({"TOKEN": None})
@@ -59,14 +43,12 @@ class ExecEnvironmentTests(unittest.TestCase):
         self.assertIn("TERM=xterm-256color", entries)
         self.assertFalse(any(entry.startswith(("HOST_ONLY=", "COLORTERM=", "LANG=")) for entry in entries))
 
-    def test_interactive_disposable_process_replaces_runtime_terminal_unless_configured(self):
+    def test_interactive_process_replaces_runtime_terminal_unless_configured(self):
         for environment, expected in (({}, "xterm-256color"), ({"TERM": "vt100"}, "vt100"), ({"TERM": ""}, "")):
             with (self.subTest(environment=environment), patch.dict(os.environ, TERM="screen-256color"),
                   patch("os.isatty", return_value=True)):
-                args, host = process.prepare_guest_exec(CONTAINER, "sandbox", PREFIX, ["/usr/bin/printenv", "TERM"],
-                                                        environment=environment)
-                command, carriers = self.guest_process(args, host)
-                output = subprocess.check_output(command, env={"TERM": "xterm", **carriers}, text=True)
+                guest, carriers = process.prepare_command(["/usr/bin/printenv", "TERM"], environment=environment)
+                output = subprocess.check_output(guest, env={"TERM": "xterm", **carriers}, text=True)
                 self.assertEqual(output, expected + "\n")
 
     def test_redirected_streams_or_plain_host_preserve_runtime_terminal(self):
@@ -92,21 +74,17 @@ class ExecEnvironmentTests(unittest.TestCase):
         self.assertIn("NO_COLOR=1", entries)
         self.assertIn("TERM=vt100", entries)
 
-    def test_no_grants_preserve_direct_exec(self):
+    def test_no_grants_preserve_the_image_command(self):
         for environment in (None, {}):
             with self.subTest(environment=environment):
-                args, host = process.prepare_guest_exec(CONTAINER, "sandbox", PREFIX, ["/bin/bash"],
-                                                        environment=environment)
-                self.assertEqual(args, [CONTAINER, "exec", "-it", "sandbox", *PREFIX, "/bin/bash"])
-                self.assertIsNone(host)
+                guest, carriers = process.prepare_command(["/bin/bash"], environment=environment)
+                self.assertEqual(guest, ["/bin/bash"])
+                self.assertEqual(carriers, {})
 
     def test_explicit_value_replaces_image_once_without_argv_or_carrier_leak(self):
         secret = "synthetic-override"
-        args, host = process.prepare_guest_exec(
-            CONTAINER, "sandbox", PREFIX, ["/usr/bin/printenv"], environment={"TOKEN": secret},
-        )
-        self.assertNotIn(secret, str(args))
-        guest, carriers = self.guest_process(args, host)
+        guest, carriers = process.prepare_command(["/usr/bin/printenv"], environment={"TOKEN": secret})
+        self.assertNotIn(secret, str(guest))
         result = subprocess.run(guest, env={"TOKEN": "image", **carriers}, capture_output=True, text=True, check=True)
         entries = result.stdout.splitlines()
         self.assertEqual([item for item in entries if item.startswith("TOKEN=")], [f"TOKEN={secret}"])
@@ -117,8 +95,7 @@ class ExecEnvironmentTests(unittest.TestCase):
     def test_only_requested_keys_cross_literal_and_unexpanded(self):
         values = {"EMPTY": "", "key": "a=b=c", "value": "'\n$(printf injected) `id` $HOME *\n", "folder": "ü"}
         command = [sys.executable, "-I", "-c", "import os,json; print(json.dumps(dict(os.environ)))"]
-        args, host = process.prepare_guest_exec(CONTAINER, "sandbox", PREFIX, command, environment=values)
-        guest, carriers = self.guest_process(args, host)
+        guest, carriers = process.prepare_command(command, environment=values)
         self.assertEqual(guest[:5], ["/bin/bash", "--noprofile", "--norc", "-p", "-c"])
         seen = json.loads(subprocess.check_output(guest, env={"EMPTY": "old", "PRESERVED": "image", **carriers}))
         self.assertEqual({key: seen[key] for key in values}, values)
@@ -127,9 +104,8 @@ class ExecEnvironmentTests(unittest.TestCase):
         self.assertFalse(carriers.keys() & seen.keys())
 
     def test_missing_carrier_does_not_start_target_with_partial_environment(self):
-        args, host = process.prepare_guest_exec(CONTAINER, "sandbox", PREFIX, ["/usr/bin/printenv"],
-                                                environment={"TOKEN": "synthetic", "EMPTY": ""})
-        guest, carriers = self.guest_process(args, host)
+        guest, carriers = process.prepare_command(["/usr/bin/printenv"],
+                                                  environment={"TOKEN": "synthetic", "EMPTY": ""})
         carriers.popitem()
         result = subprocess.run(guest, env=carriers, capture_output=True)
         self.assertNotEqual(result.returncode, 0)
@@ -161,23 +137,13 @@ class ExecEnvironmentTests(unittest.TestCase):
         self.assertEqual(result.stdout, "literal\n")
         self.assertEqual(result.stderr, "")
 
-    def test_disposable_client_receives_carrier_and_returns_exit_status(self):
-        args, host = process.prepare_guest_exec(CONTAINER, "sandbox", PREFIX, ["true"], environment={"TOKEN": "test"})
-        _, carriers = self.guest_process(args, host)
-        probe = "import os,sys; sys.exit(37 if all(key in os.environ for key in sys.argv[1:]) else 1)"
-        with patch.object(process, "restore_terminal", return_value=True):
-            status = process.run_interactive([sys.executable, "-I", "-c", probe, *carriers], Path.cwd(),
-                                             (None, True), client_env=host)
-        self.assertEqual(status, 37)
-
     def test_guest_environment_cannot_set_host_loader_options_or_escape_its_call(self):
         original = {"DYLD_LIBRARY_PATH": "/host", "TOKEN": "host-token"}
         grants = {"DYLD_LIBRARY_PATH": "/guest", "PYTHONPATH": "guest-only", "TOKEN": "guest-token"}
         with patch.dict(os.environ, original, clear=True):
-            args, host = process.prepare_guest_exec(CONTAINER, "sandbox", PREFIX, ["/bin/bash"], environment=grants)
+            guest, carriers = process.prepare_command(["/bin/bash"], environment=grants)
             self.assertEqual(dict(os.environ), original)
-        self.assertEqual({key: value for key, value in host.items() if key in grants}, original)
-        _, carriers = self.guest_process(args, host)
+        self.assertTrue(carriers.keys().isdisjoint(grants))
         for value in grants.values():
             self.assertIn(value, carriers.values())
-            self.assertNotIn(value, str(args))
+            self.assertNotIn(value, str(guest))

@@ -348,16 +348,9 @@ class StartupTests(unittest.TestCase):
         (self.root / "kernels").mkdir()
         self.assert_serialized_setup("kernel")
 
-    def test_concurrent_ephemeral_launches_start_service_once(self):
-        self.assert_serialized_setup("start", "--ephemeral")
-
-    def test_concurrent_ephemeral_launches_install_kernel_once(self):
-        (self.root / "kernels").mkdir()
-        self.assert_serialized_setup("kernel", "--ephemeral")
-
-    def assert_serialized_setup(self, setup_action, *options):
-        first = self.launch("first", *options)
-        second = self.launch("second", *options)
+    def assert_serialized_setup(self, setup_action):
+        first = self.launch("first")
+        second = self.launch("second")
         ready, _, _ = select.select([first.stderr, second.stderr], [], [], 5)
         self.assertTrue(ready)
         if ready[0] == second.stderr:

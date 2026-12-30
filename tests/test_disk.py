@@ -124,7 +124,7 @@ class DiskTests(unittest.TestCase):
         disk = Disk(SANDBOX, **self.make_disk())
         self.command.return_value = response({"state": "absent"})
         for fields in ({"name": SANDBOX}, {"name": "sbx-r-123"}, {"token": "a" * 32}, {"token": "A" * 64},
-                       {"project": None}, {"project": "g" * 64}, {"generation": None}):
+                       {"project": None}, {"project": "g" * 64}, {"generation": {}}):
             with self.subTest(fields=fields), self.assertRaises(SystemExit):
                 Workspace(CONTAINER, disk, replace(INSTANCE, **fields)).inspect()
         self.command.assert_not_called()

@@ -72,7 +72,7 @@ def owned_vm(root, settings, record, *, creating=False):
         for mount in vm.mounts:
             source = Path(mount.source).resolve(strict=True)
             require(source.is_relative_to(root / "home") and not source.is_relative_to(root / "home/.sbx"))
-        require(vm.inspect(settings["container"]) is None)
+        require(vm.inspect(settings["container"], data_disk=disk.path) is None)
     else:
         require(pin.read_text() == vm.token)
     return vm, root / "home/.sbx/runtime" / disk.sandbox / "disk.ext4"
@@ -122,7 +122,7 @@ def runtime(args, root, settings):
         else:
             require(re.fullmatch("[0-9a-f]{32}", request["operation"]))
             expected.update(operation=request["operation"])
-            require(vm.inspect(settings["container"], for_launch=True, data_disk=path) == "running")
+            require(vm.inspect(settings["container"], data_disk=path) == "running")
             if process:
                 pending = record["intent"]
                 require(intent == action.removeprefix("workspace-") and pending["id"] == request["operation"])
@@ -154,53 +154,16 @@ def runtime(args, root, settings):
     sys.stdout.buffer.write(result.stdout)
 
 
-def disposable(args, root, settings):
-    from sbx.runtime.container import Instance
-
-    name, label = args[3], args[5]
-    require(re.fullmatch("sbx-[0-9a-f]{32}", name) and re.fullmatch(r"sbx\.instance=[0-9a-f]{32}", label))
-    check_new(name, settings)
-    skill = root / "home/content"
-    mounts = []
-    if skill.exists():
-        require(skill.is_dir() and skill.resolve() == skill)
-        mounts = ["--mount", f"type=bind,source={skill},target=/home/sandbox/.claude/skills/example,readonly"]
-    require(Path.cwd() == root / "workspace" and args == [
-        "create", "--init", "--name", name, "--label", label, "--user", "sandbox", "--platform", "linux/arm64",
-        "--network", "none", "--dns", "192.168.127.1", "--cap-add", "NET_ADMIN", "--mount",
-        "type=bind,source=.,target=/workspace", "--read-only-path", "/workspace/.sbx", *mounts, "--workdir", "/workspace",
-        "--entrypoint", "/usr/bin/sleep", settings["generation"]["stage"], "infinity",
-    ])
-    check_image(settings["container"], settings["generation"])
-    token = label.split("=")[1]
-    require(Instance(name, token, Path.cwd(), settings["generation"]).inspect(settings["container"]) is None)
-    with (root / "bin" / name).open("x") as file:
-        json.dump([token, bool(mounts)], file)
-
-
 def check_mutation(args, root, settings):
-    from sbx.runtime.container import BindMount, Instance
-
     action, *target = args
     if action == "exec":
-        if target[:2] == ["--user", "sandbox"]:
-            target = target[2:]
-        elif target[:1] in (["-i"], ["-it"]):
+        if target[:1] in (["-i"], ["-it"]):
             target = target[1:]
             if target[:4] in (["--user", "0:0", "--workdir", "/"], ["--workdir", "/", "--user", "65534:65534"]):
                 target = target[4:]
         name = target[0]
     else:
         name = target[-1]
-    if re.fullmatch("sbx-[0-9a-f]{32}", name):
-        token, has_skill = json.loads((root / "bin" / name).read_text())
-        mounts = (BindMount(str(root / "home/content"), "/home/sandbox/.claude/skills/example", "directory"),) if has_skill else ()
-        vm = Instance(name, token, root / "workspace", settings["generation"], mounts=mounts)
-        require(action == "exec" or args in (["start", name], ["delete", "--force", name]))
-        status = vm.inspect(settings["container"], for_launch=True)
-        require(status in ("running", "stopped") if action == "delete" else status == (
-            "stopped" if action == "start" else "running"))
-        return
     require(re.fullmatch("sbx-r-[0-9a-f]{32}", name))
     record = project(root, settings)
     require(record["run_id"] == name)
@@ -208,7 +171,7 @@ def check_mutation(args, root, settings):
     if action != "exec":
         require(args == [action, name] and (record["intent"] or {}).get("operation") == action)
     expected = "stopped" if action in ("start", "delete") else "running"
-    require(vm.inspect(settings["container"], for_launch=True, data_disk=path) == expected)
+    require(vm.inspect(settings["container"], data_disk=path) == expected)
 
 
 def main(tool, args):
@@ -222,8 +185,6 @@ def main(tool, args):
         return runtime(args, root, settings)
     if args[:2] == ["image", "save"]:
         check_export(args, root, container, settings["generation"])
-    elif args[0] == "create":
-        disposable(args, root, settings)
     elif args[0] in ("start", "exec", "stop", "delete"):
         check_mutation(args, root, settings)
     else:

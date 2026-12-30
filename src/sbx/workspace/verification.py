@@ -6,15 +6,13 @@ import re
 import stat
 from typing import Never
 
-from ..host_cas import HostCAs
-from ..image.generations import image_identity, inspect_image, verify_generation
-from ..image.trust import current_variant, variant_key
-from ..runtime.container import WORKSPACE_SETTINGS, BindMount, Instance, canonical_path, validate_share_runtime
+from ..image.generations import image_identity
+from ..image.trust import variant_key
+from ..runtime.container import WORKSPACE_SETTINGS, BindMount, canonical_path, validate_share_runtime
 from ..runtime.disk import _invoke
 from ..runtime.workspace import Workspace, _check_anchor
 from ..state import get_entry_info, get_private_root
 from .client import observe
-from .targets import verify_image_targets
 
 
 def contains_directory(root: os.stat_result, directory: Path) -> bool:
@@ -113,27 +111,6 @@ def verify_guest_mounts(container: Path, name: str, mounts: tuple[BindMount, ...
             raise SystemExit(f"sbx: expected a {mount.kind} mount at {mount.destination} on {name}")
 
 
-def verify_share_image(container: Path, image: str, instance: Instance) -> None:
-    if not instance.mounts:
-        return
-    verify_image_targets(container, instance)
-    verify_image_runtime(container, image, instance)
-
-
-def verify_image_runtime(container: Path, image: str, instance: Instance) -> None:
-    if not instance.mounts:
-        return
-    stage = instance.generation["stage"]
-    row = inspect_image(container, stage)
-    identity = image_identity(row, stage, image)
-    if identity != instance.generation["identity"]:
-        raise SystemExit("sbx: image changed while checking shares; retry")
-    try:
-        validate_share_runtime(instance.mounts, identity["command"], row["variants"][0]["config"]["config"]["Env"])
-    except ValueError as error:
-        raise SystemExit(f"sbx: {error}") from None
-
-
 def verify_launch_images(
     sandbox: str, anchor: dict, image: str, generation: dict, *, base: dict | None = None,
     trust: str | None = None, vm: Workspace | None = None, mounts: tuple[BindMount, ...] = (),
@@ -156,7 +133,7 @@ def verify_launch_images(
         if reply.pop("state", None) != "running":
             raise SystemExit(f"sbx: unexpected stop for {sandbox}; check sbx stop --force {sandbox}")
         try:
-            instance = vm.instance.validate_details(reply.pop("instance", None), for_launch=True, data_disk=vm.disk.path)
+            instance = vm.instance.validate_details(reply.pop("instance", None), data_disk=vm.disk.path)
         except (OSError, SystemExit):
             raise SystemExit("sbx: cannot verify the workspace VM configuration") from None
         if instance["status"]["state"] != "running":
@@ -191,12 +168,3 @@ def verify_launch_images(
         if (child["layers"][:len(layers)] != layers or child["layers"] == layers
                 or child["command"] != parent["command"] or get_path(base) != get_path(generation)):
             raise SystemExit("sbx: trust generation does not match the ordinary image")
-
-
-def verify_created_generation(
-    container: Path, state: int, image: str, base: dict, generation: dict, host_cas: HostCAs | None,
-) -> None:
-    if host_cas is None or not host_cas.certificates:
-        verify_generation(container, image, base)
-    elif current_variant(container, state, image, base, host_cas) != generation:
-        raise SystemExit("sbx: trust generation changed during creation")

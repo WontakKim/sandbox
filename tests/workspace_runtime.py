@@ -2,7 +2,6 @@
 
 from contextlib import contextmanager, nullcontext
 import fcntl
-import getopt
 from hashlib import sha256
 import io
 import json
@@ -92,6 +91,19 @@ while True:
         os.write(1, b'\x00END')
         break
     os.write(1, sys.stdin.buffer.read(size))
+'''
+
+
+# The managed monitor runs outside the test runner's process.
+RECORD_LISTENERS = r'''
+import json, socket
+from pathlib import Path
+listen = socket.socket.listen
+def record(server, *args):
+    with (Path.home() / "listeners").open("a") as log:
+        print(json.dumps(server.getsockname()), file=log)
+    listen(server, *args)
+socket.socket.listen = record
 '''
 
 
@@ -185,7 +197,6 @@ class Container:
         self.transport = 0
         self.receipt = None
         self.mountinfo = MOUNTINFO
-        self.writable_files = set()
         self.mount_modes = {}
         self.manifest = None
         self.guest_error = None
@@ -348,6 +359,8 @@ class Container:
             executable.write_text(f"#!{sys.executable} -I\nWATCH = {WATCH!r}\nRELAY = {RELAY!r}\n" + PORT_CLIENT)
             executable.chmod(0o700)
             args = [executable if str(arg) == "/fake/container" else arg for arg in command]
+            if (self.root / "listeners").exists():
+                args[3] = RECORD_LISTENERS + args[3]
             self.port_worker = spawn(args, **options)
             return self.port_worker
         if str(command[0]) == "/fake/sbx-network":
@@ -566,64 +579,6 @@ class Container:
         if args[0] == "inspect":
             path = self.root / ("vm-" + args[1])
             return result([json.loads(path.read_text())]) if path.exists() else missing("container", args[1])
-        if args[0] == "create":
-            flags, target = getopt.getopt(args[1:], "", [
-                "name=", "label=", "platform=", "init", "entrypoint=", "mount=", "workdir=",
-                "network=", "dns=", "cap-add=", "user=", "volume=", "ssh", "read-only-path=",
-            ])
-            stage, idle = target
-            labels = dict(value.split("=", 1) for flag, value in flags if flag == "--label")
-            volumes = [value for flag, value in flags if flag == "--volume"]
-            binds = [value for flag, value in flags if flag == "--mount"]
-            fields = {flag: value for flag, value in flags if flag not in ("--label", "--mount", "--volume")}
-            assert len(fields) + len(labels) + len(volumes) + len(binds) == len(flags)
-            assert fields["--platform"] == "linux/arm64"
-            assert fields.get("--network") == "none"
-            assert fields.get("--dns") == "192.168.127.1"
-            assert fields.get("--cap-add") == "NET_ADMIN"
-            assert binds[0] == "type=bind,source=.,target=/workspace"
-            mounts = []
-            for volume in volumes:
-                source, destination, *mode = volume.split(":")
-                assert mode == ([] if destination in self.writable_files else ["ro"])
-                mounts.append({"type": {"virtiofs": {}}, "source": source, "destination": destination, "options": mode})
-            for bind in binds:
-                kind, source, target, *mode = bind.split(",")
-                assert kind == "type=bind" and source.startswith("source=") and target.startswith("target=")
-                assert mode in ([], ["readonly"])
-                path = Path(options["cwd"]) / source.removeprefix("source=")
-                mounts.append({"type": {"virtiofs": {}}, "source": str(path.resolve()),
-                               "destination": target.removeprefix("target="), "options": ["ro"] if mode else []})
-            assert len({mount["destination"] for mount in mounts}) == len(mounts)
-            name = fields["--name"]
-            assert not name.startswith(("sbx-p-", "sbx-r-"))
-            assert fields["--user"] == "sandbox"
-            image_row = json.loads(tag(stage).read_text())
-            source = image_row["configuration"]
-            process = {
-                "executable": fields["--entrypoint"], "arguments": [idle], "terminal": False,
-                "workingDirectory": fields["--workdir"], "user": {"raw": {"userString": fields.get("--user", "sandbox")}},
-                "environment": image_row["variants"][0]["config"]["config"]["Env"],
-            }
-            config = {
-                "id": name, "labels": labels, "useInit": "--init" in args, "initProcess": process,
-                "platform": {"os": "linux", "architecture": "arm64"}, "readOnly": False,
-                "ssh": "--ssh" in fields, "publishedSockets": [], "publishedPorts": [],
-                "networks": [], "capAdd": ["CAP_NET_ADMIN"], "capDrop": [],
-                "dns": {"nameservers": ["192.168.127.1"], "options": [], "searchDomains": []},
-                "image": {"reference": source["name"], "descriptor": source["descriptor"]},
-                "mounts": mounts,
-                "readonlyPaths": [value for flag, value in flags if flag == "--read-only-path"],
-            }
-            with (self.root / ("vm-" + name)).open("x") as file:
-                json.dump({"id": name, "configuration": config, "status": {"state": "stopped", "networks": []}}, file)
-            return result(name)
-        if args[:2] == ["delete", "--force"]:
-            name = args[2]
-            assert not name.startswith(("sbx-p-", "sbx-r-"))
-            (self.root / ("vm-" + name)).unlink()
-            (self.root / ("network-" + name)).unlink(missing_ok=True)
-            return result(name)
         if args[0] in ("start", "stop", "delete"):
             action, name = args
             path = self.root / ("vm-" + name)
@@ -641,32 +596,6 @@ class Container:
                 row["status"]["state"] = "running" if action == "start" else "stopped"
                 path.write_text(json.dumps(row))
             return result(name)
-        if args[0] == "exec" and args[1] in ("--user", "--workdir"):
-            flags, (name, *target) = getopt.getopt(args[1:], "", ["workdir=", "user="])
-            assert dict(flags) == {"--workdir": "/", "--user": "0:0"}
-            row = json.loads((self.root / ("vm-" + name)).read_text())
-            assert row["configuration"]["ssh"] and row["status"]["state"] == "running"
-            return result(None)
-        if args[:2] == ["exec", "-it"]:
-            flags, (name, *target) = getopt.getopt(args[2:], "", ["env="])
-            row = json.loads((self.root / ("vm-" + name)).read_text())
-            assert row["status"]["state"] == "running"
-            assert target[:3] == ["/usr/bin/setpriv", "--no-new-privs", "--"]
-            guest_command = target[3:]
-            status = self.status
-            if self.on_guest:
-                entries = row["configuration"]["initProcess"]["environment"]
-                environment = dict(entry.split("=", 1) for entry in entries)
-                # Apple appends --env entries; a dict would silently resolve duplicates.
-                for _, key in flags:
-                    assert key not in environment, f"duplicate environment variable: {key}"
-                    environment[key] = options["env"][key]
-                status = self.on_guest(guest_command, environment)
-            else:
-                assert not flags
-                stage = row["configuration"]["image"]["reference"].removeprefix("docker.io/")
-                assert guest_command == json.loads(tag(stage).read_text())["variants"][0]["config"]["config"]["Cmd"]
-            return subprocess.CompletedProcess(command, status)
         if args[0] == "exec" and args[-1] == "/proc/self/mountinfo":
             row = json.loads((self.root / ("vm-" + args[1])).read_text())
             assert row["status"]["state"] == "running"

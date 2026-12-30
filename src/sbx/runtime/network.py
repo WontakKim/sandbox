@@ -23,9 +23,9 @@ def network_executable() -> Path:
 
 
 def start_network(
-    executable: Path, container: Path, name: str, *, policy: bytes | None = None, errors: int = subprocess.DEVNULL,
-    on_ready: Callable[[int], None] | None = None,
-) -> subprocess.Popen:
+    executable: Path, container: Path, name: str, *, policy: bytes | None, errors: int,
+    on_ready: Callable[[int], None],
+) -> None:
     # Allow for the helper's 30-second TAP handshake, even if the reply is split.
     deadline = time.monotonic() + 35
     command = [executable, container, name]
@@ -57,8 +57,7 @@ def start_network(
             try:
                 helper.wait(timeout=0.05)
             except subprocess.TimeoutExpired:
-                if on_ready:
-                    on_ready(ready.fileno())
+                on_ready(ready.fileno())
             else:
                 raise SystemExit(f"sbx: sbx-network exited for {name}")
         # The gateway exits with the VM, which may outlive this launcher.
@@ -66,7 +65,6 @@ def start_network(
             threading.Thread(target=helper.wait, daemon=True).start()
         except RuntimeError as error:
             raise SystemExit(f"sbx: cannot supervise the network gateway for {name}: {error}") from None
-        return helper
     except (OSError, SystemExit):
         helper.kill()
         helper.wait()

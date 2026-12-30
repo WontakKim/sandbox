@@ -18,7 +18,7 @@ from rich.text import Text
 import sbx
 from sbx.workspace.persistent import project_identity
 from workspace_runtime import interrupt_second_status, isolated_foreground, Container
-from test_launch import LaunchCase, redirect_descriptor
+from test_launch import redirect_descriptor
 
 
 class LifecycleTests(unittest.TestCase):
@@ -42,26 +42,6 @@ class LifecycleTests(unittest.TestCase):
     def launch(self, *args):
         with patch("sys.argv", ["sbx", "-w", str(self.workspace), *args]):
             return sbx.main()
-
-    def test_default_disposable_reports_managed_setup_before_guest_and_removal_afterwards(self):
-        at_guest = []
-
-        def observe(args):
-            if args[:2] == ["exec", "-it"]:
-                at_guest.append(self.errors.getvalue())
-            if args[:2] == ["delete", "--force"]:
-                self.assertIn("[+] Removing", self.errors.getvalue())
-                self.assertNotIn("Removed", self.errors.getvalue())
-
-        self.container.before = observe
-        self.assertEqual(self.launch("-e"), 37)
-        start, = at_guest
-        self.assertIn("[+] Running 3/3 (ephemeral)", start)
-        self.assertNotRegex(start, "Remov|Stopping")
-        self.assertRegex(start, r"(?s)Building ubuntu.*FINISHED.*✔ Sandbox +ubuntu +Created.*✔ Sandbox +ubuntu +Started")
-        self.assertRegex(start, r"✔ Network +gateway +Ready +\d+\.\ds *\n\Z")
-        self.assertRegex(self.errors.getvalue()[len(start):], r"✔ Sandbox +ubuntu +Removed +\d+\.\ds")
-        self.assertEqual(self.output.getvalue(), "")
 
     def test_new_and_retained_sandbox_report_only_measured_work_before_guest(self):
         at_guest = []
@@ -164,36 +144,33 @@ class LifecycleTests(unittest.TestCase):
         handoffs = []
 
         def observe(args):
-            if args[0] == "release" or (mode and args[:2] == ["exec", "-it"]):
+            if args[0] == "release":
                 handoffs.append(self.errors.getvalue())
 
         self.container.before = observe
-        for mode in ((), ("-e",)):
-            for ports in ((), ("-f", "3000")):
-                with self.subTest(mode=mode, ports=ports):
-                    self.errors.seek(0)
-                    self.errors.truncate()
-                    self.assertEqual(self.launch(*mode, *ports), 37)
-                    handoff = handoffs.pop()
-                    if ports:
-                        self.assertIn("Monitoring", handoff)
-                    self.assertTrue(handoff.endswith("\x1b[2J\x1b[H"))
-                    self.assertEqual(self.errors.getvalue().count("\x1b[2J"), 1)
-                    self.assertNotIn("\x1b[3J", self.errors.getvalue())
-                    self.assertEqual(self.output.getvalue(), "")
+        for ports in ((), ("-f", "3000")):
+            with self.subTest(ports=ports):
+                self.errors.seek(0)
+                self.errors.truncate()
+                self.assertEqual(self.launch(*ports), 37)
+                handoff = handoffs.pop()
+                if ports:
+                    self.assertIn("Monitoring", handoff)
+                self.assertTrue(handoff.endswith("\x1b[2J\x1b[H"))
+                self.assertEqual(self.errors.getvalue().count("\x1b[2J"), 1)
+                self.assertNotIn("\x1b[3J", self.errors.getvalue())
+                self.assertEqual(self.output.getvalue(), "")
 
     def test_redirects_dumb_terminals_and_command_arguments_skip_screen_clear(self):
         self.use_interactive_terminal()
-        for mode in ((), ("-e",)):
-            with self.subTest(mode=mode):
-                for stream in ("stdin", "stdout", "stderr"):
-                    with patch(f"sys.{stream}.isatty", return_value=False):
-                        self.assertEqual(self.launch(*mode), 37)
-                with patch.dict(os.environ, TERM="dumb"):
-                    self.assertEqual(self.launch(*mode), 37)
-                with patch.object(self.container, "on_guest", return_value=37):
-                    self.assertEqual(self.launch(*mode, "ubuntu", "--", "-c", "pwd"), 37)
-                self.assertNotIn("\x1b", self.errors.getvalue() + self.output.getvalue())
+        for stream in ("stdin", "stdout", "stderr"):
+            with patch(f"sys.{stream}.isatty", return_value=False):
+                self.assertEqual(self.launch(), 37)
+        with patch.dict(os.environ, TERM="dumb"):
+            self.assertEqual(self.launch(), 37)
+        with patch.object(self.container, "on_guest", return_value=37):
+            self.assertEqual(self.launch("ubuntu", "--", "-c", "pwd"), 37)
+        self.assertNotIn("\x1b", self.errors.getvalue() + self.output.getvalue())
 
     def test_setup_failure_leaves_the_terminal_intact(self):
         self.use_interactive_terminal()
@@ -225,23 +202,19 @@ class LifecycleTests(unittest.TestCase):
                 self.errors.write("guest without newline")
 
         self.container.before = guest
-        for mode in ((), ("-e",)):
-            with self.subTest(mode=mode):
-                self.assertEqual(self.launch(*mode), 37)
-                self.assertIn("guest start\nguest without newline\n", self.errors.getvalue())
-                self.errors.seek(0)
-                self.errors.truncate()
+        self.assertEqual(self.launch(), 37)
+        self.assertIn("guest start\nguest without newline\n", self.errors.getvalue())
 
     def test_redirected_or_broken_stderr_never_changes_admission_or_cleanup(self):
         (self.home / "listening").write_text("")
         with patch.dict(os.environ, FORCE_COLOR="1"), patch.object(self.errors, "isatty", return_value=False):
             self.assertEqual(self.launch("--forward", "3000"), 37)
-            self.assertEqual(self.launch("-e"), 37)
+            self.assertEqual(self.launch(), 37)
             self.assertEqual(self.errors.getvalue(), "")
         with patch.object(self.errors, "write", side_effect=BrokenPipeError):
             self.assertEqual(self.launch(), 37)
         with redirect_stderr(None):
-            self.assertEqual(self.launch("-e"), 37)
+            self.assertEqual(self.launch(), 37)
         self.assertFalse(list(self.home.glob("vm-*")))
         self.assertEqual(len(list(self.home.glob(".sbx/runtime/*/disk.ext4"))), 1)
         self.assertEqual(self.output.getvalue(), "")
@@ -300,17 +273,13 @@ class LifecycleTests(unittest.TestCase):
                 at_guest.append(self.errors.getvalue())
 
         self.container.before = observe
-        for mode in ((), ("-e",)):
-            self.errors.seek(0)
-            self.errors.truncate()
-            with self.subTest(mode=mode):
-                self.assertEqual(self.launch(*mode, "--forward", "3000", "--forward", "5173", "--forward", "3000"), 37)
-                receipt = at_guest.pop()
-                self.assertIn("[+] Running 5/5", receipt)
-                self.assertEqual(receipt.count("Monitoring"), 2)
-                for port in (3000, 5173):
-                    self.assertRegex(receipt, rf"(?m)✔ Port +127\.0\.0\.1:{port} +Monitoring *$")
-                self.assertNotRegex(receipt, "Published|Bound")
+        self.assertEqual(self.launch("--forward", "3000", "--forward", "5173", "--forward", "3000"), 37)
+        receipt = at_guest.pop()
+        self.assertIn("[+] Running 5/5", receipt)
+        self.assertEqual(receipt.count("Monitoring"), 2)
+        for port in (3000, 5173):
+            self.assertRegex(receipt, rf"(?m)✔ Port +127\.0\.0\.1:{port} +Monitoring *$")
+        self.assertNotRegex(receipt, "Published|Bound")
 
     def test_unavailable_worker_blocks_persistent_start_before_reporting_monitoring(self):
         (self.home / "invalid").write_bytes(b"4\nprivate-marker")
@@ -346,26 +315,6 @@ class LifecycleTests(unittest.TestCase):
                 self.assertNotIn("Monitoring", self.errors.getvalue())
                 self.assertEqual(self.container.guest_commands, [])
                 self.assertEqual(list(self.home.glob(".sbx/state/*.lease")), [])
-
-    def test_unavailable_worker_never_reports_monitoring(self):
-        self.use_interactive_terminal()
-        startup_attempted = threading.Event()
-        unavailable = RuntimeError("monitor worker unavailable")
-
-        class UnavailableWorker(threading.Thread):
-            def start(self):
-                startup_attempted.set()
-                raise unavailable
-
-        with patch("sbx.workspace.publish.threading", wraps=threading, Thread=UnavailableWorker):
-            with self.assertRaisesRegex(SystemExit, str(unavailable)):
-                self.launch("-e", "--forward", "3000")
-        self.assertEqual(list(self.home.glob("vm-*")), [])
-        self.assertTrue(startup_attempted.is_set())
-        receipt = self.errors.getvalue()
-        self.assertNotIn("\x1b", receipt + self.output.getvalue())
-        self.assertNotIn("Monitoring", receipt)
-        self.assertRegex(receipt, r"✘ Port +monitor +Failed")
 
     def test_join_reuses_live_sandbox_and_detaches_with_remaining_process_count(self):
         joined = []
@@ -485,20 +434,3 @@ class LifecycleTests(unittest.TestCase):
             style = receipt.get_style_at_offset(console, receipt.plain.index(status))
             self.assertEqual(style.color.number, Color.parse(color).number)
         self.assertTrue(receipt.get_style_at_offset(console, receipt.plain.rindex("s")).dim)
-
-
-class DisposableProgressTests(LaunchCase):
-    def test_failed_removal_does_not_hide_guest_failure_or_report_removed(self):
-        self.delete_status = 1
-        with (redirect_stderr(io.StringIO()) as errors, patch.object(errors, "isatty", return_value=True),
-              patch.dict(os.environ, NO_COLOR="1", COLUMNS="90")):
-            self.assertEqual(self.launch("-e", "codex", "-w", self.workspace), 37)
-        text = errors.getvalue()
-        self.assertIn("[+] Running 3/3 (ephemeral)", text)
-        self.assertRegex(text, r"(?s)\[\+\] Removing 0/1.*✘ Sandbox +codex +Failed +\d+\.\ds")
-        self.assertNotIn("Removed", text)
-        warning = f"WARNING: cannot confirm cleanup of {self.instance['id']}: failed"
-        self.assertEqual(text.splitlines().count(warning), 1)
-        self.assertEqual(text.count(self.instance["id"]), 1)
-        self.errors.seek(0)
-        self.assertEqual(self.errors.read(), b"")
