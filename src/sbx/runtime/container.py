@@ -268,6 +268,12 @@ class Instance:
             raise SystemExit(f"sbx: cannot inspect {self.name}: {result.stderr.decode(errors='replace').strip()}")
         try:
             instance, = json.loads(result.stdout, object_pairs_hook=require_unique_keys)
+        except (TypeError, ValueError, RecursionError):
+            raise SystemExit(f"sbx: cannot verify container {self.name}") from None
+        return self.validate_details(instance, for_launch=for_launch, data_disk=data_disk)
+
+    def validate_details(self, instance: dict, *, for_launch: bool, data_disk: Path | None) -> dict:
+        try:
             state = instance["status"]["state"]
             if state not in ("running", "stopped") or not self.matches(instance, data_disk=data_disk):
                 raise ValueError

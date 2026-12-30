@@ -4,14 +4,17 @@ import os
 from pathlib import Path
 import stat
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
+from sbx.image.trust import variant_key
 from sbx.runtime import workspace
 from sbx.runtime.container import BindMount, Instance
 from sbx.runtime.disk import Disk, ProvisionRejected
 from sbx.state import state_lock
+from sbx.workspace import verification
 from fixtures import simulate_owner
 from image_fixture import image
 from test_runtime_shares import WORKSPACE, inspection
@@ -40,6 +43,11 @@ UNIT = {"container": TASK, "slot": SLOT, "parent": PARENT, "pid": 42, "start": "
 HISTORY = BindMount("/host/logs", "/home/sandbox/.claude/projects/-workspace", "transcripts")
 FILE = BindMount("/host/file", "/mnt/file", "file", writable=False)
 ANCHOR = Instance(RUN["id"], RUN["token"], Path(WORKSPACE["source"]), GENERATION, RUN["project"], (HISTORY, FILE), True)
+LAUNCH = {
+    "workspace": WORKSPACE["source"], "ssh": True,
+    "mounts": [{"source": HISTORY.source, "destination": HISTORY.destination, "kind": "transcripts", "writable": True},
+               {"source": FILE.source, "destination": FILE.destination, "kind": "file", "writable": False}],
+}
 
 
 def response(data):
@@ -72,6 +80,73 @@ class WorkspaceTests(unittest.TestCase):
             with self.subTest(generation=generation), self.assertRaises(SystemExit):
                 workspace.provision(SANDBOX, generation)
         self.command.assert_not_called()
+
+    def test_verified_launch_images_without_vm_and_with_exact_running_owner(self):
+        anchor = IMAGE | {"stage": GENERATION["stage"]}
+        rows = {pin["stage"]: image(pin["stage"]) for pin in (anchor, IMAGE)}
+        self.command.return_value = response({"images": rows})
+        verification.verify_launch_images(SANDBOX, anchor, "tool", IMAGE)
+        command, = self.command.call_args.args
+        self.assertEqual(command, [self.runtime, "workspace-images"])
+        self.assertEqual(json.loads(self.command.call_args.kwargs["input"]),
+                         {"sandbox": SANDBOX, "generation": anchor, "workload": IMAGE})
+        self.command.reset_mock()
+        vm = workspace.Workspace(CONTAINER, self.disk, replace(ANCHOR, generation=anchor))
+        snapshot = self.snapshot()
+        snapshot["configuration"]["image"]["descriptor"]["digest"] = anchor["identity"]["index"]
+        checked = {"state": "running", "images": rows, "instance": snapshot}
+        self.command.return_value = response(checked)
+        verification.verify_launch_images(SANDBOX, anchor, "tool", IMAGE, vm=vm)
+        call, = self.command.call_args_list
+        self.assertEqual(call.args[0], [self.runtime, "workspace-verify"])
+        request = json.loads(call.kwargs["input"])
+        self.assertEqual(request["disk"], self.disk.identity)
+        self.assertEqual(request["run"], RUN)
+        self.assertEqual(request["workload"], IMAGE)
+        self.assertEqual(request["workspace"], str(ANCHOR.workspace))
+        self.assertTrue(request["ssh"])
+        self.assertEqual([m["source"] for m in request["mounts"]], [HISTORY.source, FILE.source])
+        stopped = snapshot | {"status": snapshot["status"] | {"state": "stopped"}}
+        for invalid in (checked | {"state": "stopped"}, checked | {"images": {}}, checked | {"instance": self.snapshot()},
+                        checked | {"instance": stopped},
+                        {"state": "running", "images": rows},
+                        checked | {"images": rows | {IMAGE["stage"]: image(anchor["stage"])}},
+                        checked | {"images": rows | {IMAGE["stage"]: image(IMAGE["stage"], 2)}}):
+            self.command.return_value = response(invalid)
+            with self.assertRaises(SystemExit):
+                verification.verify_launch_images(SANDBOX, anchor, "tool", IMAGE, vm=vm)
+        rows[IMAGE["stage"]]["variants"][0]["config"]["config"]["Env"].append("HOME=/workspace")
+        self.command.return_value = response({"images": rows})
+        with self.assertRaises(SystemExit):
+            verification.verify_launch_images(SANDBOX, anchor, "tool", IMAGE)
+
+    def test_verified_trust_variant_requires_matching_base_extra_layer_command_and_path(self):
+        base = IMAGE | {"stage": GENERATION["stage"]}
+        key = variant_key("ubuntu", base, RUN["token"])
+        stage = f"sbx/sbx-trust:{key}-{OP}"
+        parent = IMAGE["identity"]["layers"]
+        for layers, command, path, accepted in (
+            ([*parent, PARENT], ["/bin/bash"], "/usr/bin", True),
+            (parent, ["/bin/bash"], "/usr/bin", False),
+            ([PARENT, *parent], ["/bin/bash"], "/usr/bin", False),
+            ([*parent, PARENT], ["/bin/bash"], "/bin", False),
+            ([*parent, PARENT], ["/bin/sh"], "/usr/bin", False),
+        ):
+            trusted = {"stage": stage, "identity": IMAGE["identity"] | {"layers": layers, "command": command}}
+            row = image(stage)
+            config = row["variants"][0]["config"]
+            config["rootfs"]["diff_ids"] = layers
+            config["config"].update(Env=[f"PATH={path}", "HOME=/home/sandbox"], Cmd=command)
+            self.command.return_value = response({"images": {base["stage"]: image(base["stage"]), stage: row}})
+            with self.subTest(layers=layers, command=command, path=path):
+                if accepted:
+                    verification.verify_launch_images(SANDBOX, base, "ubuntu", trusted, base=base, trust=RUN["token"])
+                    self.assertEqual(json.loads(self.command.call_args.kwargs["input"])["base"], base)
+                    with self.assertRaises(SystemExit):
+                        verification.verify_launch_images(SANDBOX, base, "ubuntu", trusted, base=base, trust=RUN["project"])
+                else:
+                    with self.assertRaises(SystemExit):
+                        verification.verify_launch_images(SANDBOX, base, "ubuntu", trusted, base=base, trust=RUN["token"])
 
     def test_rejected_provision_is_distinct_from_unconfirmed_creation(self):
         for outcome, rejected in (
@@ -133,6 +208,15 @@ class WorkspaceTests(unittest.TestCase):
 
     def rpc(self, command, **kwargs):
         self.assertGreater(kwargs["timeout"], 0)
+        if command[1] in ("workspace-observe", "workspace-ack", "workspace-inventory"):
+            request = json.loads(kwargs["input"])
+            self.assertEqual(request["operation"], OP)
+            self.assertEqual(request["disk"], self.disk.identity)
+            self.assertEqual(request["run"], RUN)
+            self.assertEqual(request["workspace"], str(ANCHOR.workspace))
+            self.assertTrue(request["ssh"])
+            self.assertEqual([mount["source"] for mount in request["mounts"]], [HISTORY.source, FILE.source])
+            return response({"state": "acknowledged"}) if command[1] == "workspace-ack" else self.reply
         if command[1] == "workspace-invoke":
             self.assert_guarded()
             self.invocations.append(json.loads(kwargs["input"]))
@@ -160,12 +244,13 @@ class WorkspaceTests(unittest.TestCase):
                        {"destination": FILE.destination, "kind": "file", "writable": False}],
         }])
         self.assertEqual(self.invocations, [{
-            "sandbox": SANDBOX, "disk": self.disk.identity, "generation": GENERATION, "run": RUN, "operation": OP,
+            "sandbox": SANDBOX, "disk": self.disk.identity, "generation": GENERATION, "run": RUN, "operation": OP, **LAUNCH,
         }])
         self.assertEqual(vm.observe(OP, "bootstrap"), {"state": "ready"})
-        self.assertFalse(any("rm " in str(c.args[0]) for c in self.command.call_args_list))
+        self.assertEqual(self.command.call_args.args[0], [self.runtime, "workspace-observe"])
+        self.assertFalse(any("rm " in str(c.args[0]) or "workspace-ack" in c.args[0] for c in self.command.call_args_list))
         vm.acknowledge(OP)
-        self.assertIn("rm ", self.command.call_args.args[0][13])
+        self.assertEqual(self.command.call_args.args[0], [self.runtime, "workspace-ack"])
         self.assertEqual(len(self.invocations), 1)
         self.assertEqual(len(self.requests), 1)
 
@@ -186,15 +271,24 @@ class WorkspaceTests(unittest.TestCase):
         for invalid in (response({"state": "ready", "extra": True}), response([]),
                         subprocess.CompletedProcess([], 1, b"", b"sensitive"),
                         subprocess.CompletedProcess([], 0, b'{"state":"error","state":"ready"}'),
+                        subprocess.CompletedProcess([], 0, b' ' * (4 << 20) + b'{"state":"ready"}'),
                         subprocess.CompletedProcess([], 0, b"")):
             self.reply = invalid
-            with self.subTest(invalid=invalid), self.assertRaises(workspace.Uncertain):
+            with self.subTest(status=invalid.returncode, size=len(invalid.stdout)), self.assertRaises(workspace.Uncertain):
                 vm.observe(OP, "bootstrap")
         self.reply = response({"state": "ready"})
         self.assertEqual(vm.observe(OP, "bootstrap"), {"state": "ready"})
         self.assertEqual(len(self.invocations), 1)
         self.assertEqual(len(self.requests), 1)
         self.assertFalse(any("rm " in str(c.args[0]) for c in self.command.call_args_list))
+
+    def test_ack_requires_explicit_native_confirmation(self):
+        vm = self.guest(response({"state": "prepared"}))
+        self.command.side_effect = None
+        self.command.return_value = response({"state": "completed"})
+        with self.assertRaises(SystemExit):
+            vm.acknowledge(OP)
+        self.assertEqual(self.command.call_args.args[0], [self.runtime, "workspace-ack"])
 
     def test_bad_operation_or_failed_transfer_never_submits(self):
         vm = self.guest(response({"state": "ready"}))
@@ -225,7 +319,7 @@ class WorkspaceTests(unittest.TestCase):
 
         self.command.side_effect = drift
         with self.assertRaises(workspace.NotSubmitted):
-            vm.prepare(OP, TASK, PROCESS, ["true"], {})
+            vm.bootstrap(OP)
         self.assertFalse(self.invocations)
 
     def test_guest_failure_is_a_saved_result_not_an_invitation_to_replay(self):
@@ -240,18 +334,75 @@ class WorkspaceTests(unittest.TestCase):
             self.assertNotIn("sensitive", str(failure.exception))
         self.assertEqual(len(self.invocations), 1)
 
+    def process_helper(self, *, ready=b"ready\n", result=b'{"state":"prepared"}', code=0, delay=0):
+        self.runtime.write_text(f"""#!{sys.executable} -I
+import json, os, signal, sys, time
+from pathlib import Path
+signal.alarm(5)
+home = Path.home()
+assert 'SECRET' not in os.environ
+verb, = sys.argv[1:]
+request = json.loads(sys.stdin.buffer.readline())
+assert verb == 'workspace-' + request['request']['action']
+(home / 'staged').write_text(json.dumps(request))
+sys.stderr.write('private-marker')
+time.sleep({delay})
+sys.stdout.buffer.write({ready!r})
+sys.stdout.flush()
+if sys.stdin.buffer.read() != b'invoke\\n':
+    sys.exit(1)
+(home / 'invoked').touch()
+sys.stdout.buffer.write({result!r})
+sys.exit({code})
+""")
+        self.runtime.chmod(0o700)
+        return Path.home() / "staged", Path.home() / "invoked"
+
+    def test_process_permission_fences_cancelled_staging_and_uncertain_invocation(self):
+        vm = self.guest(response({"state": "running", "pid": 90, "start": "10021"}))
+        staged, invoked = self.process_helper(ready=b"error\n")
+        with self.assertRaises(workspace.NotSubmitted) as failure:
+            vm.release(OP, TASK, PROCESS, before_invoke=lambda: self.fail("staging was rejected"))
+        self.assertNotIn("private-marker", str(failure.exception))
+        self.assertFalse(invoked.exists())
+        self.process_helper()
+
+        def cancel():
+            self.assertEqual(json.loads(staged.read_bytes())["operation"], OP)
+            self.assertFalse(invoked.exists())
+            raise SystemExit("private-marker")
+
+        with self.assertRaises(workspace.NotSubmitted) as failure:
+            vm.release(OP, TASK, PROCESS, before_invoke=cancel)
+        self.assertNotIn("private-marker", str(failure.exception))
+        self.assertFalse(invoked.exists())
+        for result, code in [(b"private-marker", 1), (b'{"state":"prepared","state":"prepared"}', 0),
+                             (b' ' * (4 << 20) + b'{"state":"prepared"}', 0)]:
+            self.process_helper(result=result, code=code)
+            with self.assertRaises(workspace.Uncertain) as failure:
+                vm.prepare(OP, TASK, PROCESS, ["true"], {})
+            self.assertNotIn("private-marker", str(failure.exception))
+            self.assertTrue(invoked.exists())
+            invoked.unlink()
+
     def test_prepare_forwards_utf8_args_and_carriers_only_in_private_stdin(self):
         vm = self.guest(response({"state": "prepared"}))
         args = ["/bin/bash", "-c", "printf 'private argument'", "", "\u03b1"]
         env = {"SBX_EXEC_" + "b" * 32: "private value\nline"}
+        staged, invoked = self.process_helper()
+        launch = self.enterContext(patch("subprocess.Popen", wraps=subprocess.Popen))
         self.assertEqual(vm.prepare(OP, TASK, PROCESS, args, env), {"state": "prepared"})
-        self.assertEqual(self.requests, [{"generation": "2" * 32, "action": "prepare", "container": TASK,
-                                         "process": PROCESS, "args": args, "env": env}])
-        for call in self.command.call_args_list:
-            self.assertNotIn("private argument", str(call.args))
-            self.assertNotIn("private value", str(call.args))
-            self.assertNotIn("private value", str(call.kwargs.get("env")))
-        self.command.reset_mock()
+        launch.assert_called_once()
+        self.assertEqual(launch.call_args.args[0], [self.runtime, "workspace-prepare"])
+        self.assertEqual(launch.call_args.kwargs["env"], {"HOME": str(Path.home())})
+        self.command.assert_not_called()
+        launch.reset_mock()
+        self.assertTrue(invoked.exists())
+        self.assertEqual(json.loads(staged.read_bytes()), {
+            "sandbox": SANDBOX, "disk": self.disk.identity, "generation": GENERATION, "run": RUN, **LAUNCH,
+            "operation": OP, "request": {"generation": "2" * 32, "action": "prepare", "container": TASK,
+                                          "process": PROCESS, "args": args, "env": env},
+        })
         for task, process, command, values in (
             (PROCESS, PROCESS, args, env), ("A" * 32, PROCESS, args, env), (TASK, "../" + PROCESS, args, env),
             (TASK, PROCESS, [], env), (TASK, PROCESS, [""], env), (TASK, PROCESS, ["a\0"], env),
@@ -262,6 +413,14 @@ class WorkspaceTests(unittest.TestCase):
             with self.assertRaises(workspace.NotSubmitted):
                 vm.prepare(OP, task, process, command, values)
         self.command.assert_not_called()
+        launch.assert_not_called()
+
+    def test_process_staging_has_a_deadline(self):
+        vm = self.guest(response({"state": "prepared"}))
+        _, invoked = self.process_helper(delay=1)
+        with patch.object(workspace, "PROCESS_TIMEOUT", 0.2), self.assertRaises(workspace.NotSubmitted):
+            vm.prepare(OP, TASK, PROCESS, ["true"], {})
+        self.assertFalse(invoked.exists())
 
     def test_attach_only_hands_off_interactive_client_for_verified_run_and_process(self):
         vm = self.guest(None)
@@ -287,8 +446,20 @@ class WorkspaceTests(unittest.TestCase):
     def test_release_requires_exact_guest_process_stamp(self):
         stamp = {"state": "running", "pid": 90, "start": "10021"}
         vm = self.guest(response(stamp))
-        self.assertEqual(vm.release(OP, TASK, PROCESS), stamp)
-        self.assertEqual(self.requests, [{"generation": "2" * 32, "action": "release", "container": TASK, "process": PROCESS}])
+        staged, invoked = self.process_helper(result=json.dumps(stamp).encode())
+        events = []
+
+        def ready():
+            self.assertTrue(staged.exists())
+            self.assertFalse(invoked.exists())
+            events.append("ready")
+
+        self.assertEqual(vm.release(OP, TASK, PROCESS, before_invoke=ready), stamp)
+        self.assertEqual(events, ["ready"])
+        self.assertTrue(invoked.exists())
+        self.assertEqual(json.loads(staged.read_bytes())["request"], {
+            "generation": "2" * 32, "action": "release", "container": TASK, "process": PROCESS,
+        })
         for changes in ({"state": "prepared"}, {"pid": True}, {"pid": 90.0}, {"pid": 1}, {"start": 123},
                         {"start": "-1"}, {"start": "1\n"}, {"start": str(1 << 64)}, {"exit": 0}):
             self.reply = response(stamp | changes)
@@ -323,11 +494,11 @@ class WorkspaceTests(unittest.TestCase):
         listing = {"state": "ready", "containers": [unit], "slots": [slot]}
         vm = self.guest(response(listing))
         self.assertEqual(vm.inventory(OP), listing)
-        self.assertEqual(self.requests, [{"generation": "2" * 32, "action": "inventory"}])
+        self.assertEqual([call.args[0] for call in self.command.call_args_list], [[self.runtime, "workspace-inventory"]])
         for containers, slots in (([], []), ([], [slot]), ([unit | {"processes": []}], [slot])):
             expected = listing | {"containers": containers, "slots": slots}
             self.reply = response(expected)
-            self.assertEqual(vm.observe(OP, "inventory"), expected)
+            self.assertEqual(vm.inventory(OP), expected)
         for changes in (
             {"containers": None}, {"slots": []}, {"slots": [slot, slot]}, {"slots": [slot | {"slot": []}]},
             {"slots": [slot | {"identity": IMAGE["identity"] | {"layers": []}}]},
@@ -340,7 +511,7 @@ class WorkspaceTests(unittest.TestCase):
         ):
             self.reply = response(listing | changes)
             with self.subTest(changes=changes), self.assertRaises(workspace.Uncertain):
-                vm.observe(OP, "inventory")
+                vm.inventory(OP)
 
     def test_retire_targets_exact_task_without_removing_slot(self):
         vm = self.guest(response({"state": "retired"}))
@@ -681,7 +852,7 @@ class WorkspaceTests(unittest.TestCase):
             verify, inspect = self.command.call_args_list
             self.assertEqual(verify.args[0], [self.runtime, "workspace-verify"])
             self.assertEqual(json.loads(verify.kwargs["input"]), {
-                "sandbox": SANDBOX, "disk": self.disk.identity, "generation": GENERATION, "run": RUN,
+                "sandbox": SANDBOX, "disk": self.disk.identity, "generation": GENERATION, "run": RUN, **LAUNCH,
             })
             self.assertEqual(inspect.args[0], [CONTAINER, "inspect", RUN["id"]])
             self.assertGreater(inspect.kwargs["timeout"], 0)

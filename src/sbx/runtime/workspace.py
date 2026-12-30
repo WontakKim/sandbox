@@ -6,15 +6,17 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import stat
 import subprocess
+import time
 from tempfile import mkdtemp
 
 from ..image.definitions import FILE_NAME
 from ..image.generations import image_identity
 from ..settings import is_image_path
 from ..state import check_private_file, get_private_root
-from .container import BindMount, Instance, _validate_bind_path, canonical_path, require_unique_keys
+from .container import BindMount, Instance, _validate_bind_path, require_unique_keys
 from .process import check_status
 from .disk import Disk, _launch, _owner, _provision, is_generation, runtime_executable
 
@@ -44,11 +46,64 @@ chmod 755 "$1"
 
 
 class NotSubmitted(SystemExit):
-    """This call did not reach workspace-invoke."""
+    """The guest was not authorized to invoke this operation."""
 
 
 class Uncertain(SystemExit):
     """Keep the journaled operation pending. Only its saved reply can settle it."""
+
+
+PROCESS_TIMEOUT = 160
+
+
+def _exchange(command: list, packet: bytes, permit: Callable[[], None]) -> bytes:
+    deadline = time.monotonic() + PROCESS_TIMEOUT
+
+    def remaining() -> float:
+        seconds = deadline - time.monotonic()
+        if seconds <= 0:
+            raise TimeoutError
+        return seconds
+
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                          env={"HOME": str(Path.home())}, bufsize=0) as child:
+        def send(data: bytes) -> None:
+            pending = memoryview(data)
+            while pending:
+                if not select.select([], [child.stdin], [], remaining())[1]:
+                    raise TimeoutError
+                written = os.write(child.stdin.fileno(), pending[:select.PIPE_BUF])
+                if not written:
+                    raise OSError
+                pending = pending[written:]
+
+        def read(limit: int) -> bytearray:
+            result = bytearray()
+            while len(result) < limit:
+                if not select.select([child.stdout], [], [], remaining())[0]:
+                    raise TimeoutError
+                part = os.read(child.stdout.fileno(), min(65536, limit - len(result)))
+                if not part:
+                    break
+                result.extend(part)
+            return result
+
+        try:
+            send(packet + b"\n")
+            if read(len(b"ready\n")) != b"ready\n":
+                raise OSError
+            permit()
+            send(b"invoke\n")
+            child.stdin.close()
+            result = read((4 << 20) + 1)
+            if len(result) > 4 << 20:
+                raise ValueError
+            if child.wait(timeout=remaining()):
+                raise OSError
+            return bytes(result)
+        finally:
+            if child.poll() is None:
+                child.kill()
 
 
 def _token(value: str) -> bool:
@@ -175,7 +230,7 @@ class Workspace:
 
     def _native(self, action: str, **fields) -> dict:
         _check_anchor(self.instance.generation)
-        return self.disk._request("workspace-" + action, **_owner(self.instance), **fields)
+        return self.disk._request("workspace-" + action, **_owner(self.instance), **_launch(self.instance), **fields)
 
     def _run(self, *args, env: dict | None = None, timeout: int = 60, **kwargs) -> bytes:
         try:
@@ -239,7 +294,7 @@ class Workspace:
             raise SystemExit(f"sbx: cannot confirm workspace VM {action}")
 
     def create(self) -> None:
-        reply = self._native("create", **_launch(self.instance))
+        reply = self._native("create")
         if reply != {"state": "stopped"} or self.inspect() != "stopped":
             raise SystemExit("sbx: cannot confirm creation of a stopped workspace VM")
 
@@ -250,9 +305,7 @@ class Workspace:
     def inspect_details(self) -> dict | None:
         reply = self._native("verify")
         try:
-            home = canonical_path(Path.home().resolve(strict=True))
-            path = home / ".sbx/state" / f"{self.disk.sandbox}.ext4"
-            instance = self.instance.inspect_details(self.container, for_launch=True, data_disk=path)
+            instance = self.instance.inspect_details(self.container, for_launch=True, data_disk=self.disk.path)
             state = instance["status"]["state"] if instance else None
         except (OSError, subprocess.TimeoutExpired, SystemExit) as error:
             if isinstance(error, SystemExit) and isinstance(error.code, int):
@@ -305,6 +358,35 @@ class Workspace:
             # The guest verifies the pinned manifest, config and layer bytes before unpacking.
             self._root(_UPLOAD, f"/opt/sbx/{operation}.tar", str(info.st_size), stdin=file, timeout=300)
 
+    def _process(self, operation: str, request: dict, before_invoke: Callable[[], None] | None) -> dict:
+        permitted = False
+
+        def permit() -> None:
+            nonlocal permitted
+            self.disk.verify_file()
+            if before_invoke:
+                before_invoke()
+            # Once permission can reach the helper, only the saved reply can settle the intent.
+            permitted = True
+
+        action = request["action"]
+        try:
+            _check_anchor(self.instance.generation)
+            self.disk.verify_file()
+            fields = {"sandbox": self.disk.sandbox, "disk": self.disk.identity, **_owner(self.instance),
+                      **_launch(self.instance), "operation": operation, "request": request}
+            packet = json.dumps(fields, separators=(",", ":"), ensure_ascii=False).encode()
+            raw = _exchange([runtime_executable(), "workspace-" + action], packet, permit)
+            self.disk.verify_file()
+            reply = json.loads(raw.decode(), object_pairs_hook=require_unique_keys)
+        except (OSError, ValueError, RecursionError, SystemExit, subprocess.TimeoutExpired):
+            if permitted:
+                raise Uncertain(f"sbx: cannot confirm workspace {action}; check the saved reply") from None
+            raise NotSubmitted(f"sbx: workspace {action} was not submitted") from None
+        if not _valid_reply(action, reply, None, None, None):
+            raise Uncertain("sbx: invalid workspace reply")
+        return reply
+
     def _submit(
         self, operation: str, action: str, *, stage: str | None = None,
         before_invoke: Callable[[], None] | None = None, **fields,
@@ -322,13 +404,13 @@ class Workspace:
             raise NotSubmitted("sbx: expected UTF-8 workspace request text") from None
         if len(payload) > 1 << 20:
             raise NotSubmitted("sbx: workspace request exceeds 1 MiB")
+        if action in ("prepare", "release"):
+            return self._process(operation, request, before_invoke)
         try:
             if stage is not None:
                 self._transfer_image(operation, stage, fields["identity"])
             self._root(_UPLOAD, f"/opt/sbx/{operation}.json", str(len(payload)), input=payload)
             self._require_running()
-            if before_invoke:
-                before_invoke()
         except OSError:
             raise NotSubmitted("sbx: cannot stage the local image; check disk space and permissions") from None
         except SystemExit as error:
@@ -347,17 +429,9 @@ class Workspace:
         """Read a journaled operation's saved result without reissuing the request."""
         if not _token(operation):
             raise SystemExit("sbx: invalid operation token")
-        script = _PRIVATE + '''
-[ -f "$1" ] && [ ! -L "$1" ] || exit 1
-[ "$(stat -c %u:%g:%a:%h "$1")" = 0:0:600:1 ]
-cat "$1"
-'''
         try:
-            raw = self._root(script, f"/opt/sbx/{operation}.reply", input=b"")
-            reply = json.loads(raw.decode(), object_pairs_hook=require_unique_keys)
-        except SystemExit as error:
-            raise Uncertain(error.code) from None
-        except (ValueError, RecursionError):
+            reply = self._native("observe", operation=operation)
+        except SystemExit:
             raise Uncertain("sbx: cannot read the workspace reply") from None
         if _valid_reply(action, reply, container, slot, identity):
             return reply
@@ -367,13 +441,22 @@ cat "$1"
         """Remove the saved reply only after the caller has persisted the outcome."""
         if not _token(operation):
             raise SystemExit("sbx: invalid operation token")
-        self._root(_PRIVATE + 'rm -f -- "$1"', f"/opt/sbx/{operation}.reply", input=b"")
+        if self._native("ack", operation=operation) != {"state": "acknowledged"}:
+            raise SystemExit("sbx: cannot confirm workspace acknowledgement")
 
     def bootstrap(self, operation: str) -> dict:
         return self._submit(operation, "bootstrap", mounts=_mounts(self.instance.mounts), ssh=self.instance.forward_agent)
 
     def inventory(self, operation: str) -> dict:
-        return self._submit(operation, "inventory")
+        if not _token(operation):
+            raise NotSubmitted("sbx: invalid operation token")
+        try:
+            reply = self._native("inventory", operation=operation)
+        except SystemExit as error:
+            raise Uncertain(error.code) from None
+        if not _valid_reply("inventory", reply, None, None, None):
+            raise Uncertain("sbx: invalid workspace reply")
+        return reply
 
     def ensure(self, operation: str, container: str, slot: str, generation: dict, *, mounts: tuple[BindMount, ...],
                ssh: bool, create: bool, previous: dict[str, str]) -> dict:

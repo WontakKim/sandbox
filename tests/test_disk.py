@@ -106,6 +106,7 @@ class DiskTests(unittest.TestCase):
                 self.assertEqual(verify.args[0][1], "workspace-verify")
                 self.assertEqual(json.loads(verify.kwargs["input"]), {
                     "sandbox": SANDBOX, "disk": identity, "generation": GENERATION, "run": RUN,
+                    "workspace": WORKSPACE["source"], "ssh": False, "mounts": [],
                 })
                 self.assertEqual(inspect.args[0], [CONTAINER, "inspect", RUN["id"]])
         foreign = json.loads(inspected_run().stdout)

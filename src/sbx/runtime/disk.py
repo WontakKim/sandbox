@@ -8,7 +8,7 @@ import stat
 import subprocess
 
 from ..state import get_private_root
-from .container import Instance, require_unique_keys
+from .container import Instance, canonical_path, require_unique_keys, validate_share_runtime
 
 
 @dataclass(frozen=True)
@@ -22,6 +22,11 @@ class Disk:
     @property
     def identity(self) -> dict[str, int]:
         return {"device": self.device, "inode": self.inode}
+
+    @property
+    def path(self) -> Path:
+        home = canonical_path(Path.home().resolve(strict=True))
+        return home / ".sbx/state" / f"{self.sandbox}.ext4"
 
     def verify_file(self) -> None:
         _validate_sandbox(self.sandbox)
@@ -42,6 +47,13 @@ class Disk:
 
 
 def _launch(instance: Instance) -> dict:
+    if any(mount.is_additional for mount in instance.mounts):
+        # Native verification requires this exact anchor environment, not the workload's PATH.
+        try:
+            validate_share_runtime(instance.mounts, instance.generation["identity"]["command"],
+                                   ["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"])
+        except ValueError as error:
+            raise SystemExit(f"sbx: {error}") from None
     mounts = [{"source": mount.source, "destination": mount.destination, "kind": mount.kind,
                "writable": mount.is_writable} for mount in instance.mounts]
     return {"workspace": str(instance.workspace), "mounts": mounts, "ssh": instance.forward_agent}
@@ -99,7 +111,9 @@ def _invoke(action: str, sandbox: str, **fields) -> dict:
         error = ProvisionRejected if provisioning and result.returncode > 0 else SystemExit
         raise error(f"sbx: cannot confirm sbx-runtime {action}; check Apple Container 1.8.0 and disk access")
     try:
-        reply = json.loads(result.stdout, object_pairs_hook=require_unique_keys)
+        if len(result.stdout) > 4 << 20:
+            raise ValueError
+        reply = json.loads(result.stdout.decode(), object_pairs_hook=require_unique_keys)
         if not isinstance(reply, dict):
             raise ValueError
         return reply

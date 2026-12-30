@@ -18,9 +18,8 @@ from ..diagnostics import (
 )
 from ..host_cas import HostCAs, has_current_host_cas
 from ..image.definitions import Definition, workspace_image_name
-from ..image.generations import verify_generation
 from ..image.selection import missing_build, resolve_generation
-from ..image.trust import variant_key, verify_variant
+from ..image.trust import variant_key
 from ..progress import Lifecycle
 from ..runtime import ownership
 from ..runtime.container import BindMount, Instance, active_peers, container_executable
@@ -37,8 +36,8 @@ from ..version import get_version, is_version
 from .admission import admit_mounts
 from .publish import report_conflicts, start_monitor
 from .shares import ShareGrant, Shares
-from .targets import target_kinds
-from .verification import verify_created_generation, verify_image_runtime, verify_guest_mounts, verify_share_image
+from .targets import target_kinds, verify_image_targets
+from .verification import verify_guest_mounts, verify_launch_images
 
 
 FULL_ID = re.compile(r"sbx-p-(?P<short>[0-9a-f]{12})[0-9a-f]{20}")
@@ -715,7 +714,8 @@ class Run:
         op = uuid4().hex
         result = getattr(self.vm, operation)(op, *args)
         self.check()
-        self.acknowledge(op)
+        if operation != "inventory":
+            self.acknowledge(op)
         if result["state"] == "error":
             raise Uncertain(f"sbx: {result['error']}")
         return result
@@ -1221,20 +1221,19 @@ def launch(
             if checked_shares(generation, is_new, others) != shares:
                 raise SystemExit("sbx: host shares changed during admission; retry")
 
-        def check_generation() -> None:
-            verify_generation(container, "ubuntu", instance["generation"])
-            if new_slot:
-                verify_created_generation(container, state, image, base, generation, host_cas)
-            elif "base" in data:
-                verify_variant(container, image, data["base"], generation)
-            else:
-                verify_generation(container, image, generation)
+        selected_mounts = ()
+
+        def check_generation(vm: Workspace | None = None) -> None:
+            verify_launch_images(name, instance["generation"], image, generation, base=data.get("base"),
+                                 trust=trust, vm=vm, mounts=selected_mounts)
+            if new_slot and "base" in data:
+                variant = variant_key(image, data["base"], trust)
+                if read_state(state, f"trust-{variant}") != generation:
+                    raise SystemExit("sbx: trust generation changed during creation")
 
         def check_running() -> None:
             check_record(state, key, record)
-            check_generation()
-            if inspect(container, record) != "running":
-                raise SystemExit(f"sbx: unexpected stop for {name}; check sbx stop --force {name}")
+            check_generation(Workspace(container, get_disk(record), make_instance(record)))
             check_gateway(state, record["run_id"], snapshot["effective"]["forward"])
             check_settings()
             check_record(state, key, record)
@@ -1338,6 +1337,7 @@ def launch(
         selected = running_subset(eligible, {m.destination for m in physical.mounts}, physical.forward_agent)
         if not set(all_grants(selected)).issubset(all_grants(physical)):
             raise SystemExit("sbx: host shares changed during admission; retry")
+        selected_mounts = selected.mounts
         if is_running:
             check_running()
 
@@ -1358,7 +1358,9 @@ def launch(
         sandbox = f"Sandbox  {image}"
         check_generation()
         workload = Instance("", "", workspace, generation, mounts=selected.mounts, forward_agent=selected.forward_agent)
-        verify_share_image(container, image, workload)
+        if workload.mounts:
+            verify_image_targets(container, workload)
+            check_generation()
         check_settings()
         startup = resources.enter_context(ExitStack())
         progress = startup.enter_context(Lifecycle("Running", has_ports=bool(ports), reverse=effective["reverse"]))
@@ -1458,7 +1460,6 @@ def launch(
                     create="parent" not in data, previous=data["history"],
                 ), container=task, slot=slot, targets=target_kinds(workload), shares=share_record(selected))
             check_running()
-            verify_image_runtime(container, image, workload)
             run.inventory()
             reports = resources.enter_context(ExitStack())
             if ports:
@@ -1485,7 +1486,6 @@ def launch(
             resources.callback(restore)
             child = run.vm.attach(process)
             resources.callback(close_client, child)
-            verify_image_runtime(container, image, workload)
             check_running()
             if not is_running:
                 record["share_approvals"] = share_approvals(record["run_id"], grants)

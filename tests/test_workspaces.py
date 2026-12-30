@@ -177,6 +177,46 @@ class WorkspaceTests(unittest.TestCase):
         self.assertFalse(any(suffix in file.read_text() for file in self.home.glob(".sbx/state/*.json")))
         self.assert_no_leases()
 
+    def test_launch_checks_pinned_images_before_provision_and_with_the_running_guest(self):
+        self.assertEqual(self.cli("-w", self.workspace), 0)
+        calls = self.calls("workspace-images", "workspace-provision", "workspace-create", "workspace-verify", "release")
+        self.assertEqual(calls[0][0], "workspace-images")
+        create, = self.calls("workspace-create")
+        anchor = create[1]["generation"]
+        self.assertEqual(calls[0][1]["generation"], anchor)
+        self.assertEqual(calls[0][1]["workload"], anchor)
+        checks = [request for action, request in calls[:calls.index(self.calls("release")[0])]
+                  if action == "workspace-verify" and "workload" in request]
+        self.assertTrue(checks)
+        for request in checks:
+            self.assertEqual(request["workload"], anchor)
+            self.assertEqual({key: request[key] for key in create[1]}, create[1])
+
+    def test_inventory_consumes_its_own_receipt_but_process_replies_wait_for_host_save(self):
+        saved = []
+
+        def observe(args):
+            if args[0] != "workspace-ack":
+                return
+            receipt = self.home / (args[1]["operation"] + ".reply")
+            result = json.loads(receipt.read_bytes())
+            if result["state"] not in ("prepared", "running") or "container" in result:
+                return
+            record, = self.home.glob(".sbx/state/project-*.json")
+            current = json.loads(record.read_bytes())
+            self.assertIsNone(current["intent"])
+            process, = current["processes"].values()
+            if result["state"] == "running":
+                self.assertEqual(process["stamp"], {key: result[key] for key in ("pid", "start")})
+            saved.append(result["state"])
+
+        self.container.before = observe
+        self.assertEqual(self.cli("-w", self.workspace), 0)
+        inventory = {request["operation"] for _, request in self.calls("workspace-inventory")}
+        self.assertTrue(inventory)
+        self.assertTrue(inventory.isdisjoint(request["operation"] for _, request in self.calls("workspace-ack")))
+        self.assertEqual(saved, ["prepared", "running"])
+
     def test_gate_only_releases_under_matching_live_durable_proof(self):
         releases = []
 
@@ -194,7 +234,7 @@ class WorkspaceTests(unittest.TestCase):
             finally:
                 os.close(state)
             self.assertEqual(record["intent"]["process"], process)
-            self.assertEqual(record["intent"]["id"], self.calls("workspace-invoke")[-1][1]["operation"])
+            self.assertEqual(record["intent"]["id"], self.calls("workspace-release")[-1][1]["operation"])
             self.assertNotIn(proof["token"], (self.home / "calls").read_text())
             releases.append(process)
 
@@ -245,6 +285,31 @@ class WorkspaceTests(unittest.TestCase):
         release.unlink()
         self.finish(first, 0)
         self.assertNotIn("runtime_version", json.loads(project.read_text()))
+
+    def test_workspace_recipe_native_checks_preserve_ordinary_and_trust_scope(self):
+        for trusted in (False, True):
+            with self.subTest(trusted=trusted):
+                workspace = self.home / ("trusted" if trusted else "ordinary")
+                recipe = workspace / ".sbx/Containerfile"
+                recipe.parent.mkdir(parents=True)
+                recipe.write_text("FROM ubuntu:24.04\n")
+                if trusted:
+                    self.enable_roots()
+                self.assertEqual(self.cli("-w", workspace), 0)
+                name = self.sandbox(-1)
+                cold = [request for _, request in self.calls("workspace-images") if request["sandbox"] == name]
+                joined = [request for _, request in self.calls("workspace-verify")
+                          if request["sandbox"] == name and "workload" in request]
+                self.assertTrue(cold and joined)
+                info = workspace.stat()
+                key = persistent.workspace_image_name(workspace, info.st_dev, info.st_ino)
+                for request in cold + joined:
+                    self.assertEqual("base" in request, trusted)
+                    ordinary = request["base"] if trusted else request["workload"]
+                    self.assertRegex(ordinary["stage"], rf"^sbx/{key}:[0-9a-f]{{32}}$")
+                    self.assertEqual(request["workload"], cold[0]["workload"])
+                    if trusted:
+                        self.assertRegex(request["workload"]["stage"], r"^sbx/sbx-trust:[0-9a-f]{64}-[0-9a-f]{32}$")
 
     def test_workspace_recipe_change_builds_but_never_replaces_a_running_environment(self):
         directory = self.workspace / ".sbx"
@@ -361,18 +426,16 @@ class WorkspaceTests(unittest.TestCase):
     def test_ambiguous_release_never_replays_or_retires_until_its_exact_reply(self):
         saved = []
 
-        def interrupt(command, **options):
-            if command[1] == "workspace-invoke":
-                op = json.loads(options["input"])["operation"]
-                if json.loads((self.home / (op + ".json")).read_text())["action"] == "release":
-                    self.container(command, **options)
-                    reply = self.home / (op + ".reply")
-                    saved.append((reply, reply.read_bytes()))
-                    reply.unlink()
-                    raise KeyboardInterrupt
-            return self.container(command, **options)
+        def interrupt(command, packet, permit):
+            result = self.container.exchange(command, packet, permit)
+            if command[1] == "workspace-release":
+                reply = self.home / (json.loads(packet)["operation"] + ".reply")
+                saved.append((reply, reply.read_bytes()))
+                reply.unlink()
+                raise KeyboardInterrupt
+            return result
 
-        with patch("subprocess.run", side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
+        with patch("sbx.runtime.workspace._exchange", interrupt), self.assertRaises(KeyboardInterrupt):
             self.cli("-w", self.workspace)
         scope = ownership.Scope(self.sandbox(), self.calls("start")[0][1])
         reply, contents = saved[0]
@@ -454,13 +517,11 @@ class WorkspaceTests(unittest.TestCase):
         self.assert_retired(1)
 
     def test_unsubmitted_prepare_never_strands_a_process_or_releases_the_gate(self):
-        def no_transfer(command, **options):
-            payload = options.get("input", b"")
-            if command[1] == "exec" and b'"action":"prepare"' in payload:
-                return subprocess.CompletedProcess(command, 1)
-            return self.container(command, **options)
+        def no_transfer(command, packet, permit):
+            self.assertEqual(command[1], "workspace-prepare")
+            raise OSError
 
-        with patch("subprocess.run", side_effect=no_transfer), self.assertRaisesRegex(SystemExit, "exec failed"):
+        with patch("sbx.runtime.workspace._exchange", no_transfer), self.assertRaisesRegex(SystemExit, "not submitted"):
             self.cli("-w", self.workspace)
         self.assertFalse(self.calls("prepare", "release"))
         self.assert_no_leases()
@@ -619,14 +680,12 @@ class WorkspaceTests(unittest.TestCase):
         self.assert_no_leases()
 
     def test_lost_cli_after_prepare_intent_fences_unconfirmed_submission(self):
-        def interrupt(command, **options):
-            if command[1] == "workspace-invoke":
-                op = json.loads(options["input"])["operation"]
-                if json.loads((self.home / (op + ".json")).read_text())["action"] == "prepare":
-                    raise KeyboardInterrupt
-            return self.container(command, **options)
+        def interrupt(command, packet, permit):
+            if command[1] == "workspace-prepare":
+                raise KeyboardInterrupt
+            return self.container.exchange(command, packet, permit)
 
-        with patch("subprocess.run", side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
+        with patch("sbx.runtime.workspace._exchange", interrupt), self.assertRaises(KeyboardInterrupt):
             self.cli("-w", self.workspace)
         scope = ownership.Scope(self.sandbox(), self.calls("start")[0][1])
         self.assertTrue(self.reconcile(scope))
@@ -777,8 +836,8 @@ class WorkspaceTests(unittest.TestCase):
         refused = []
 
         def fail_ack(command, **options):
-            if (command[1] == "exec" and "rm -f" in command[-3] and self.calls("release") and not refused):
-                refused.append(command[-1])
+            if command[1] == "workspace-ack" and self.calls("release") and not refused:
+                refused.append(json.loads(options["input"])["operation"])
                 return subprocess.CompletedProcess(command, 1, b"", b"private-marker")
             return self.container(command, **options)
 
@@ -3142,7 +3201,7 @@ class WorkspaceTests(unittest.TestCase):
         name = self.sandbox()
 
         def lose_trust(args):
-            if args[0] == "inspect":
+            if args[0] == "workspace-verify" and "workload" in args[1]:
                 anchor.unlink(missing_ok=True)
 
         self.container.before = lose_trust
@@ -4318,7 +4377,7 @@ class WorkspaceTests(unittest.TestCase):
         config = self.share_settings("share: [~/notes]")
 
         def revoke(args):
-            if args[0] == "inspect" and "[+] Stopping" in self.errors.getvalue():
+            if args[0] == "workspace-verify" and "workload" in args[1] and "[+] Stopping" in self.errors.getvalue():
                 config.write_text("share: []")
 
         self.container.before = revoke
@@ -4730,6 +4789,27 @@ class WorkspaceTests(unittest.TestCase):
 
         self.launch_with_peer(lambda: self.cli("-w", self.workspace), read_only, allow=True)
 
+    def test_share_runtime_uses_checked_workload_environment_before_release(self):
+        self.grant_writable_file()
+        self.container.on_guest = lambda *args: 0
+        runtime = self.container.runtime
+
+        def checked(command, options):
+            result = runtime(command, options)
+            if command[1] == "workspace-verify" and self.calls("prepare"):
+                response = json.loads(result.stdout)
+                for row in response.get("images", {}).values():
+                    row["variants"][0]["config"]["config"]["Env"].append("LD_LIBRARY_PATH=/mnt")
+                result.stdout = json.dumps(response).encode()
+            return result
+
+        self.container.runtime = checked
+        with self.assertRaisesRegex(SystemExit, "overlap"):
+            self.cli("-w", self.workspace)
+        self.assertTrue(self.calls("prepare"))
+        self.assertFalse(self.calls("release"))
+        self.assert_no_leases()
+
     def test_share_runtime_shadow_denied_before_reservation_and_create(self):
         self.grant_writable_file()
         self.build_studio(["/mnt/index"])
@@ -5022,7 +5102,8 @@ class WorkspaceTests(unittest.TestCase):
             record, = (self.home / ".sbx/state").glob("project-*.json")
 
             def revoke_during_join(args):
-                if args[0] == "inspect" and len(json.loads(record.read_text())["processes"]) == 2:
+                if (args[0] == "workspace-verify" and "workload" in args[1]
+                        and len(json.loads(record.read_text())["processes"]) == 2):
                     known.chmod(0o666)
 
             self.container.before = revoke_during_join
@@ -5347,7 +5428,9 @@ class WorkspaceTests(unittest.TestCase):
                         if args[0] in ("workspace-create", "create"):
                             run = args[args.index("--name") + 1] if flags else args[1]["run"]["id"]
                             disk = self.home / ("vm-" + run)
-                        if disk and (args[:2] == ["image", "inspect"] or args == ["host-cas"]):
+                        if disk and (args[:2] == ["image", "inspect"] or args == ["host-cas"]
+                                     or args[0] == "workspace-images"
+                                     or (args[0] == "workspace-verify" and "workload" in args[1])):
                             row = json.loads(disk.read_text())
                             if row["status"]["state"] == phase:
                                 row["configuration"]["mounts"][0]["options"] = []
@@ -6963,7 +7046,7 @@ class WorkspaceTests(unittest.TestCase):
         self.hold_guest()
 
         def introduce_project(args):
-            if args[0] == "inspect":
+            if args[0] == "workspace-verify" and "workload" in args[1]:
                 self.write_project_config("network: {reverse: [9000]}")
 
         self.container.before = introduce_project
@@ -7327,7 +7410,7 @@ class WorkspaceTests(unittest.TestCase):
         self.hold_guest()
 
         def revoke(args):
-            if args[0] == "inspect":
+            if args[0] == "workspace-verify" and "workload" in args[1]:
                 anchor.unlink(missing_ok=True)
 
         self.container.before = revoke
@@ -7919,7 +8002,7 @@ class WorkspaceTests(unittest.TestCase):
         name = self.calls("start")[0][1]
 
         def during_verification(args):
-            if args[:2] == ["image", "inspect"]:
+            if args[0] == "workspace-verify" and "workload" in args[1]:
                 self.container.before = lambda args: None
                 self.disconnect_gateway(name)
 
@@ -8071,15 +8154,13 @@ class WorkspaceTests(unittest.TestCase):
             self.assertFalse(self.calls("stop", "delete"))
 
     def test_stop_all_does_not_consume_pending_release(self):
-        def interrupt(command, **options):
-            if command[1] == "workspace-invoke":
-                op = json.loads(options["input"])["operation"]
-                if json.loads((self.home / (op + ".json")).read_text())["action"] == "release":
-                    self.container(command, **options)
-                    raise KeyboardInterrupt
-            return self.container(command, **options)
+        def interrupt(command, packet, permit):
+            result = self.container.exchange(command, packet, permit)
+            if command[1] == "workspace-release":
+                raise KeyboardInterrupt
+            return result
 
-        with patch("subprocess.run", side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
+        with patch("sbx.runtime.workspace._exchange", interrupt), self.assertRaises(KeyboardInterrupt):
             self.cli("-w", self.workspace)
         project, = self.home.glob(".sbx/state/project-*.json")
         before = project.read_bytes()

@@ -5,7 +5,6 @@ import json
 import os
 import re
 from pathlib import Path
-import subprocess
 import tempfile
 import threading
 import time
@@ -207,16 +206,12 @@ class LifecycleTests(unittest.TestCase):
     def test_failed_release_upload_does_not_clear_or_report_success(self):
         self.use_interactive_terminal()
 
-        def fail_upload(command, **options):
-            if command[1:3] == ["exec", "-i"] and any(
-                str(arg).startswith("/opt/sbx/") and str(arg).endswith(".json") for arg in command
-            ):
-                request = json.loads(options["input"])
-                if request.get("action") == "release":
-                    return subprocess.CompletedProcess(command, 1)
-            return self.container(command, **options)
+        def fail_upload(event):
+            if event[0] == "workspace-release":
+                raise OSError
 
-        with patch("subprocess.run", side_effect=fail_upload), self.assertRaisesRegex(SystemExit, "exec failed"):
+        self.container.before = fail_upload
+        with self.assertRaisesRegex(SystemExit, "release was not submitted"):
             self.launch()
         self.assertNotIn("\x1b", self.errors.getvalue() + self.output.getvalue())
         self.assertIn("Failed", self.errors.getvalue())

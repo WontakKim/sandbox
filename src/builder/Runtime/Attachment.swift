@@ -4,6 +4,7 @@ import Foundation
 struct Owner {
     let generation: Generation
     let run: Run
+    let launch: Launch
 }
 
 // Container 1.8 records pending roots at create. The Linux runtime materializes
@@ -103,7 +104,7 @@ extension Disk {
         let config = snapshot.configuration
         let process = config.initProcess
         let shares = config.mounts.dropLast()
-        guard snapshot.networks.isEmpty, config.networks.isEmpty,
+        guard config.platform.variant == "v8", snapshot.networks.isEmpty, config.networks.isEmpty,
               config.publishedSockets.isEmpty, config.publishedPorts.isEmpty, config.useInit, !config.readOnly,
               config.capAdd == ["CAP_NET_ADMIN"], config.capDrop.isEmpty, config.dns?.nameservers == ["192.168.127.1"],
               config.readonlyPaths?.contains("/workspace/.sbx") == true,

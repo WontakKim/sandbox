@@ -86,8 +86,19 @@ def runtime(args, root, settings):
     executable = settings["runtime"]
     if action in ("workspace-verify", "workspace-detached"):
         os.execv(executable, [executable, action])
-    require(action in ("workspace-provision", "workspace-create", "workspace-invoke"))
-    request = json.load(sys.stdin, object_pairs_hook=require_unique_keys)
+    process = action in ("workspace-prepare", "workspace-release")
+    require(process or action in ("workspace-provision", "workspace-create", "workspace-invoke", "workspace-images",
+                                  "workspace-inventory", "workspace-observe", "workspace-ack"))
+    raw = sys.stdin.buffer.readline((4 << 20) + 2) if process else sys.stdin.buffer.read((4 << 20) + 1)
+    require(0 < len(raw) <= (4 << 20) + int(process) and (not process or raw.endswith(b"\n")))
+    request = json.loads(raw, object_pairs_hook=require_unique_keys)
+    if action == "workspace-images":
+        generation = settings["generation"]
+        require(request == {"sandbox": request["sandbox"], "generation": generation, "workload": generation})
+        require(re.fullmatch("sbx-p-[0-9a-f]{32}", request["sandbox"]))
+        result = subprocess.run([executable, action], input=json.dumps(request).encode(), stdout=subprocess.PIPE)
+        sys.stdout.buffer.write(result.stdout)
+        raise SystemExit(result.returncode)
     record = project(root, settings)
     name = record["instance"]["id"]
     expected = {"sandbox": name, "generation": settings["generation"]}
@@ -100,19 +111,34 @@ def runtime(args, root, settings):
     else:
         creating = action == "workspace-create"
         vm, path = owned_vm(root, settings, record, creating=creating)
-        expected.update(disk=record["disk"], **_owner(vm))
+        expected.update(disk=record["disk"], **_owner(vm), **_launch(vm))
         if creating:
             require(intent == "create")
-            expected.update(_launch(vm))
             check_image(settings["container"], settings["generation"])
         else:
             require(re.fullmatch("[0-9a-f]{32}", request["operation"]))
             expected.update(operation=request["operation"])
             require(vm.inspect(settings["container"], for_launch=True, data_disk=path) == "running")
+            if process:
+                pending = record["intent"]
+                require(intent == action.removeprefix("workspace-") and pending["id"] == request["operation"])
+                body = request["request"]
+                require(body["action"] == intent and body["generation"] == vm.name[6:])
+                require(all(body[key] == pending[key] for key in ("container", "process")))
+                expected.update(request=body)
         require(request == expected)
         if creating:
             with (root / "bin" / vm.name).open("x") as file:
                 file.write(vm.token)
+    if process:
+        from sbx.runtime.workspace import _exchange
+
+        def permit():
+            print("ready", flush=True)
+            require(sys.stdin.buffer.read(8) == b"invoke\n")
+
+        sys.stdout.buffer.write(_exchange([executable, action], raw[:-1], permit))
+        return
     result = subprocess.run([executable, action], input=json.dumps(expected).encode(), stdout=subprocess.PIPE)
     if result.returncode:
         raise SystemExit(1)

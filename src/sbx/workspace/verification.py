@@ -8,8 +8,10 @@ from typing import Never
 
 from ..host_cas import HostCAs
 from ..image.generations import image_identity, inspect_image, verify_generation
-from ..image.trust import current_variant
+from ..image.trust import current_variant, variant_key
 from ..runtime.container import WORKSPACE_SETTINGS, BindMount, Instance, canonical_path, validate_share_runtime
+from ..runtime.disk import _invoke
+from ..runtime.workspace import Workspace, _check_anchor
 from ..state import get_entry_info, get_private_root
 from .client import observe
 from .targets import verify_image_targets
@@ -130,6 +132,65 @@ def verify_image_runtime(container: Path, image: str, instance: Instance) -> Non
         validate_share_runtime(instance.mounts, identity["command"], row["variants"][0]["config"]["config"]["Env"])
     except ValueError as error:
         raise SystemExit(f"sbx: {error}") from None
+
+
+def verify_launch_images(
+    sandbox: str, anchor: dict, image: str, generation: dict, *, base: dict | None = None,
+    trust: str | None = None, vm: Workspace | None = None, mounts: tuple[BindMount, ...] = (),
+) -> None:
+    _check_anchor(anchor)
+    ordinary = base if base is not None else generation
+    if not re.fullmatch(rf"sbx/{re.escape(image)}:[0-9a-f]{{32}}", ordinary["stage"]):
+        raise SystemExit("sbx: invalid workspace image generation")
+    pins = [("ubuntu", anchor), (image, generation)]
+    fields = {"workload": generation}
+    if base is not None:
+        if not trust or not re.fullmatch(rf"sbx/sbx-trust:{variant_key(image, base, trust)}-[0-9a-f]{{32}}", generation["stage"]):
+            raise SystemExit("sbx: invalid trust generation for workspace image")
+        fields["base"] = base
+        pins.append((image, base))
+    if vm is None:
+        reply = _invoke("workspace-images", sandbox, generation=anchor, **fields)
+    else:
+        reply = vm._native("verify", **fields)
+        if reply.pop("state", None) != "running":
+            raise SystemExit(f"sbx: unexpected stop for {sandbox}; check sbx stop --force {sandbox}")
+        try:
+            instance = vm.instance.validate_details(reply.pop("instance", None), for_launch=True, data_disk=vm.disk.path)
+        except (OSError, SystemExit):
+            raise SystemExit("sbx: cannot verify the workspace VM configuration") from None
+        if instance["status"]["state"] != "running":
+            raise SystemExit("sbx: cannot confirm the workspace VM and disk attachment")
+        vm.disk.verify_file()
+    rows = reply.get("images")
+    if reply.keys() != {"images"} or not isinstance(rows, dict) or rows.keys() != {pin["stage"] for _, pin in pins}:
+        raise SystemExit("sbx: cannot confirm workspace image generations")
+    for name, pin in pins:
+        stage = pin["stage"]
+        row = rows[stage]
+        if (not isinstance(row, dict) or not isinstance(row.get("configuration"), dict)
+                or row["configuration"].get("name") not in (stage, "docker.io/" + stage)
+                or image_identity(row, stage, name) != pin["identity"]):
+            raise SystemExit(f"sbx: generation changed for sbx/{name}:latest: {stage}")
+
+    def environment(pin: dict) -> list[str]:
+        return rows[pin["stage"]]["variants"][0]["config"]["config"]["Env"]
+
+    if mounts:
+        try:
+            validate_share_runtime(mounts, generation["identity"]["command"], environment(generation))
+        except ValueError as error:
+            raise SystemExit(f"sbx: {error}") from None
+    if base is not None:
+        def get_path(pin: dict) -> str:
+            return next(item for item in environment(pin) if item.startswith("PATH="))
+
+        parent = base["identity"]
+        child = generation["identity"]
+        layers = parent["layers"]
+        if (child["layers"][:len(layers)] != layers or child["layers"] == layers
+                or child["command"] != parent["command"] or get_path(base) != get_path(generation)):
+            raise SystemExit("sbx: trust generation does not match the ordinary image")
 
 
 def verify_created_generation(

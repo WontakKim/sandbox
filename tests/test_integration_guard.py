@@ -12,6 +12,7 @@ from unittest.mock import patch
 import integration_network as network
 from image_fixture import image
 from sbx.image.generations import image_identity
+from sbx.runtime.workspace import Workspace
 from sbx.workspace import persistent
 from sbx.state import state_lock
 from workspace_runtime import install_guest_tools
@@ -59,7 +60,8 @@ class IntegrationGuardTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0)
                 self.assertNotIn("reached", result.stdout)
                 self.assertFalse(entry.exists())
-        for action in ("workspace-provision", "workspace-create", "workspace-invoke", "other"):
+        for action in ("workspace-provision", "workspace-create", "workspace-invoke", "workspace-inventory",
+                       "workspace-prepare", "workspace-release", "workspace-observe", "workspace-ack", "other"):
             with self.subTest(action=action):
                 result = network.run("sbx-runtime", action, check=False)
                 self.assertNotEqual(result.returncode, 0)
@@ -89,7 +91,7 @@ with (Path.home() / "runtime-entries").open("a") as entries:
         entries.touch()
 
         def invoke(action, request):
-            return subprocess.run(["sbx-runtime", action], input=json.dumps(request),
+            return subprocess.run(["sbx-runtime", action], input=json.dumps(request) + "\n",
                                   text=True, capture_output=True, timeout=10)
 
         def check_ownership(action, request, mismatches):
@@ -128,8 +130,51 @@ with (Path.home() / "runtime-entries").open("a") as entries:
             (self.runner.home / ("network-" + vm.name)).touch()
             packet = {"action": "bootstrap", "generation": vm.name.removeprefix("sbx-r-"), "mounts": [], "ssh": False}
             (self.runner.home / (operation + ".json")).write_text(json.dumps(packet))
-            result = check_ownership("workspace-invoke", {**request, "operation": operation}, mismatches)
+            packet = {**create, "operation": operation}
+            mismatches += [{"workspace": str(self.runner.home)}, {"ssh": True}]
+            result = check_ownership("workspace-invoke", packet, mismatches)
             self.assertEqual(result, {"state": "completed"})
+            self.assertEqual(check_ownership("workspace-observe", packet, mismatches), {"state": "ready"})
+            record.update(intent=None, phase="ready")
+            persistent.save_project(state, key, record)
+            self.assertEqual(check_ownership("workspace-ack", packet, mismatches), {"state": "acknowledged"})
+            inventory = {**create, "operation": "5" * 32}
+            self.assertEqual(check_ownership("workspace-inventory", inventory, mismatches),
+                             {"state": "ready", "containers": [], "slots": []})
+            cold = {"sandbox": name, "generation": self.runner.generation, "workload": self.runner.generation}
+            self.assertEqual(check_ownership("workspace-images", cold, [{"workload": {}}]),
+                             {"images": {self.stage: image(self.stage)}})
+
+            task, process = "1" * 32, "2" * 32
+            slot["parent"] = persistent._parent(self.runner.generation["identity"])
+            record["tasks"][task] = {"slot": "d" * 32, "parent": slot["parent"], "pid": 10, "start": "11", "shares": {}}
+            proof = {"token": "a" * 64, "device": 1, "inode": 2, "terminal": ""}
+            record["processes"][process] = {"container": task, "proof": proof}
+            guest = self.runner.home / ("guest-" + name)
+            guest.write_text(json.dumps({"tasks": {task: {"processes": []}}, "processes": {}, "slots": {}}))
+            workspace = Workspace(self.runner.container, persistent.get_disk(record), vm)
+            for action in ("prepare", "release"):
+                with self.subTest(action=action):
+                    op = persistent.begin(state, key, record, action, container=task, process=process)
+                    body = {"action": action, "generation": vm.name[6:], "container": task, "process": process}
+                    if action == "prepare":
+                        body.update(args=["true"], env={})
+                    before = entries.read_text()
+                    for bad in [*mismatches, {"operation": "f" * 32}, {"request": body | {"process": "3" * 32}}]:
+                        rejected = invoke("workspace-" + action, {**create, "operation": op, "request": body, **bad})
+                        self.assertNotEqual(rejected.returncode, 0)
+                        self.assertNotIn("Traceback", rejected.stderr)
+                        self.assertEqual(entries.read_text(), before)
+                    if action == "prepare":
+                        self.assertEqual(workspace.prepare(op, task, process, ["true"], {}), {"state": "prepared"})
+                    else:
+                        def ready():
+                            self.assertTrue((self.runner.home / (op + ".json")).exists())
+                            self.assertFalse((self.runner.home / (op + ".reply")).exists())
+
+                        result = workspace.release(op, task, process, before_invoke=ready)
+                        self.assertEqual(result, {"state": "running", "pid": 456, "start": "67"})
+                    self.assertEqual(entries.read_text().splitlines(), [*before.splitlines(), "workspace-" + action])
 
     def test_save_only_to_new_private_exports_of_the_pinned_stage(self):
         def publish(number):

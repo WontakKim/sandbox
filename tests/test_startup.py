@@ -58,9 +58,17 @@ if not is_system:
             import time
             time.sleep(30)
         sys.exit(9)
+    runtime = Container()
+    if action in ("workspace-prepare", "workspace-release"):
+        def permit():
+            print("ready", flush=True)
+            if sys.stdin.buffer.read() != b"invoke\\n":
+                sys.exit(1)
+
+        sys.stdout.buffer.write(runtime.exchange(sys.argv, sys.stdin.buffer.readline(), permit))
+        sys.exit(0)
     upload = name == "sbx-runtime" or sys.argv[1:3] == ["exec", "-i"]
     options = {"input": sys.stdin.buffer.read()} if upload else {"cwd": Path.cwd()}
-    runtime = Container()
     running = root / "running"
     if action == "workspace-invoke" and running.is_dir():
         def observe(operation, reply):

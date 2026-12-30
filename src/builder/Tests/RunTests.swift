@@ -41,13 +41,36 @@ private let startup = ImageConfig(user: "sandbox", env: ["HOME=/home/sandbox", "
     var trust = generationFields
     trust["stage"] = "sbx/sbx-trust:" + String(repeating: "d", count: 64) + "-" + String(repeating: "e", count: 32)
     #expect(throws: RuntimeError.request) { try decode("workspace-provision", ["sandbox": sandbox, "generation": trust]) }
+    let cold: [String: Any] = ["sandbox": sandbox, "generation": generationFields, "workload": custom]
+    try decode("workspace-images", cold)
+    #expect(throws: RuntimeError.request) { try decode("workspace-images", fields) }
+    #expect(throws: RuntimeError.request) { try decode("workspace-verify", fields) }
+    #expect(throws: RuntimeError.request) { try decode("workspace-create", fields) }
+    fields["workspace"] = "/workspace"
+    fields["mounts"] = []
+    fields["ssh"] = false
+    var combined = fields
+    combined["workload"] = trust
+    combined["base"] = custom
+    let check = try Request(operation: "workspace-verify", data: JSONSerialization.data(withJSONObject: combined))
+    guard case .verify(_, _, let pins) = check.action else { throw RuntimeError.request }
+    let expectedStages = try [generation.stage, #require(trust["stage"] as? String), #require(custom["stage"] as? String)]
+    #expect(Set(pins.map(\.stage)) == Set(expectedStages))
+    combined["base"] = nil
+    #expect(throws: RuntimeError.request) { try decode("workspace-verify", combined) }
     let verify = try Request(operation: "workspace-verify", data: JSONSerialization.data(withJSONObject: fields))
-    guard case .verify(_, let owner?) = verify.action else { throw RuntimeError.request }
+    guard case .verify(_, let owner?, let images) = verify.action else { throw RuntimeError.request }
+    #expect(images.isEmpty && owner.launch.workspace == "/workspace")
     #expect(owner.run.id == run.id && owner.run.labels == run.labels && owner.generation.stage == generation.stage)
     var invalid = fields
     invalid["generation"] = custom
     #expect(throws: RuntimeError.request) { try decode("workspace-verify", invalid) }
-    #expect(throws: RuntimeError.request) { try decode("workspace-create", fields) }
+    var incomplete = generationFields
+    var identity = try #require(incomplete["identity"] as? [String: Any])
+    identity["layers"] = []
+    incomplete["identity"] = identity
+    invalid["generation"] = incomplete
+    #expect(throws: RuntimeError.request) { try decode("workspace-verify", invalid) }
     #expect(throws: RuntimeError.request) { try decode("workspace-invoke", fields) }
     var invoke = fields
     let operation = String(repeating: "a", count: 32)
@@ -60,15 +83,41 @@ private let startup = ImageConfig(user: "sandbox", env: ["HOME=/home/sandbox", "
     guard case .invoke(let identity, let caller, let id) = request.action else { throw RuntimeError.request }
     #expect(identity.device == 1 && identity.inode == 2 && id == operation)
     #expect(caller.run.id == run.id && caller.run.labels == run.labels && caller.generation.stage == generation.stage)
+    for action in ["inventory", "observe", "ack"] {
+        try decode("workspace-" + action, invoke)
+        var extra = invoke
+        extra["request"] = ["action": "shutdown"]
+        #expect(throws: RuntimeError.request) { try decode("workspace-" + action, extra) }
+    }
+    for action in ["prepare", "release"] {
+        var body: [String: Any] = ["action": action, "generation": String(run.id.dropFirst(6)), "container": operation,
+                                   "process": String(repeating: "b", count: 32)]
+        if action == "prepare" {
+            body["args"] = ["/bin/bash", "-c", "private argument"]
+            body["env"] = ["CARRIER": "private value"]
+        }
+        var message = invoke
+        message["request"] = body
+        try decode("workspace-" + action, message)
+        var changes: [[String: Any]] = [["action": "shutdown"], ["generation": "other"], ["process": operation],
+                                        ["container": "../task"], ["script": "arbitrary"]]
+        if action == "prepare" {
+            changes += [["args": []], ["args": ["true\0"]], ["args": [String(repeating: "x", count: 1 << 20)]],
+                        ["env": ["PATH": "/tmp"]], ["env": ["A=B": "x"]], ["env": ["X": "bad\0"]]]
+        } else {
+            changes += [["args": ["true"]], ["env": [:]]]
+        }
+        for change in changes {
+            message["request"] = body.merging(change) { _, value in value }
+            #expect(throws: RuntimeError.request) { try decode("workspace-" + action, message) }
+        }
+    }
     invoke["args"] = ["/bin/sh"]
     #expect(throws: RuntimeError.request) { try decode("workspace-invoke", invoke) }
     #expect(throws: RuntimeError.self) { try decode("delete", disk) }
     #expect(throws: RuntimeError.request) { try decode("workspace-verify", disk) }
-    fields["workspace"] = "/workspace"
-    fields["mounts"] = []
-    fields["ssh"] = false
     let create = try Request(operation: "workspace-create", data: JSONSerialization.data(withJSONObject: fields))
-    guard case .create(_, let anchor, _) = create.action else { throw RuntimeError.request }
+    guard case .create(_, let anchor) = create.action else { throw RuntimeError.request }
     #expect(anchor.run.id == run.id && anchor.run.labels == run.labels && anchor.generation.stage == generation.stage)
     fields["rootFsOverride"] = "/arbitrary/file"
     #expect(throws: RuntimeError.request) { try decode("workspace-create", fields) }
@@ -137,7 +186,8 @@ private let startup = ImageConfig(user: "sandbox", env: ["HOME=/home/sandbox", "
     defer { try? manager.removeItem(at: home) }
     let disk = try Disk(home: home.path, sandbox: "sbx-p-" + String(repeating: "a", count: 32))
     let identity = try disk.provisionWorkspace()
-    let owner = Owner(generation: generation, run: run)
+    let launch = Launch(workspace: home.appendingPathComponent("project").path, mounts: [], ssh: false)
+    let owner = Owner(generation: generation, run: run, launch: launch)
     let containers = home.appendingPathComponent("containers")
     try manager.createDirectory(at: containers, withIntermediateDirectories: false)
     func verify(_ snapshots: [ContainerSnapshot], as expected: Owner? = owner) throws -> String {
@@ -211,12 +261,37 @@ private let startup = ImageConfig(user: "sandbox", env: ["HOME=/home/sandbox", "
     try manager.removeItem(at: snapshot)
     #expect(try verify([running]) == "running")
     #expect(try verify([stopped]) == "stopped")
+    try launch.verify(run: run, listed: running, inspected: running)
+    let combined = Verification(state: "running", images: [:], instance: ManagedContainer(running))
+    let bytes: Data = try JSONEncoder().encode(combined)
+    let response = try JSONSerialization.jsonObject(with: bytes) as? [String: Any]
+    let instance = try #require(response?["instance"] as? [String: Any])
+    #expect(instance["id"] as? String == run.id)
+    #expect((instance["status"] as? [String: Any])?["state"] as? String == "running")
+    #expect((instance["configuration"] as? [String: Any])?["labels"] as? [String: String] == run.labels)
+    try launch.verify(run: run, listed: stopped, inspected: stopped)
+    try launch.verify(run: run, listed: nil, inspected: nil)
+    #expect(throws: RuntimeError.inventory) { try launch.verify(run: run, listed: nil, inspected: running) }
+    #expect(throws: RuntimeError.inventory) { try launch.verify(run: run, listed: running, inspected: nil) }
+    #expect(throws: RuntimeError.inventory) { try launch.verify(run: run, listed: running, inspected: stopped) }
+    var drift = running
+    drift.configuration.labels = [:]
+    #expect(throws: RuntimeError.inventory) { try launch.verify(run: run, listed: running, inspected: drift) }
+    for change: (inout ContainerConfiguration) -> Void in [
+        { $0.ssh = true }, { $0.mounts[0].source += "-other" }, { $0.mounts[0].options = ["ro"] },
+        { $0.mounts.insert(workspace, at: 0) }, { $0.readonlyPaths = ["/workspace", "/workspace/.sbx"] },
+        { $0.dns = .init(nameservers: ["192.168.127.1"], searchDomains: ["example"]) },
+    ] {
+        var changed = running
+        change(&changed.configuration)
+        #expect(throws: RuntimeError.inventory) { try launch.verify(run: run, listed: changed, inspected: changed) }
+    }
     for mismatch in [
         Run(id: run.id, token: String(repeating: "a", count: 64), project: run.project),
         Run(id: run.id, token: run.token, project: String(repeating: "b", count: 64)),
     ] {
         try mismatch.validate()
-        let expected = Owner(generation: generation, run: mismatch)
+        let expected = Owner(generation: generation, run: mismatch, launch: launch)
         #expect(throws: RuntimeError.inventory) { try verify([running], as: expected) }
     }
     var unlabeled = running
@@ -330,6 +405,42 @@ private let startup = ImageConfig(user: "sandbox", env: ["HOME=/home/sandbox", "
     #expect(throws: RuntimeError.self) { try verify(config: ImageConfig(user: "root", env: startup.env, cmd: startup.cmd)) }
 }
 
+@Test func checkedImagesRequireAgreementAndEveryPinnedLayer() throws {
+    let tool = Generation(stage: "sbx/tool:" + String(repeating: "a", count: 32), identity: generation.identity)
+    let trust = Generation(stage: "sbx/sbx-trust:" + run.token + "-" + String(repeating: "b", count: 32),
+                           identity: generation.identity)
+    func row(_ pin: Generation, digest: String = generation.identity.index, platform: Platform = arm,
+             manifest: String = generation.identity.manifest, layers: [String] = generation.identity.layers,
+             config: ImageConfig = startup, copies: Int = 1) -> ImageResource {
+        let descriptor = Descriptor(mediaType: image.descriptor.mediaType, digest: digest, size: 321)
+        let description = ImageDescription(reference: "docker.io/" + pin.stage, descriptor: descriptor)
+        let metadata = Image(architecture: "arm64", os: "linux", config: config, rootfs: Rootfs(type: "layers", diffIDs: layers))
+        let variant = ImageResource.Variant(platform: platform, digest: manifest, size: 42, config: metadata)
+        return ImageResource(configuration: .init(description: description, creationDate: Date(timeIntervalSince1970: 0)),
+                             variants: Array(repeating: variant, count: copies))
+    }
+    let images = [row(generation), row(tool), row(trust)]
+    let pins = [generation, tool, trust]
+    let result = try checkedImages(pins, inspected: images, listed: images.reversed())
+    #expect(Set(result.keys) == Set(pins.map(\.stage)))
+    _ = try checkedImages([generation, generation], inspected: [row(generation)], listed: images)
+    let latest = Generation(stage: "sbx/tool:latest", identity: generation.identity)
+    #expect(throws: RuntimeError.self) { try checkedImages([latest], inspected: [row(latest)], listed: [row(latest)]) }
+    for changed in [row(tool, digest: generation.identity.manifest), row(tool, manifest: generation.identity.index),
+                    row(tool, layers: []), row(tool, layers: [generation.identity.index]), row(tool, copies: 2),
+                    row(tool, platform: Platform(arch: "amd64", os: "linux")),
+                    row(tool, config: ImageConfig(user: "root", env: startup.env, cmd: startup.cmd)),
+                    row(tool, config: ImageConfig(user: "sandbox", env: startup.env, cmd: ["changed"]))] {
+        #expect(throws: RuntimeError.generation) { try checkedImages([tool], inspected: [changed], listed: [changed]) }
+    }
+    let environment = try #require(startup.env)
+    let drift = row(tool, config: ImageConfig(user: "sandbox", env: environment + ["LANGUAGE=en"], cmd: startup.cmd))
+    for listing in [[], [row(tool), row(tool)], [row(generation)], [drift]] {
+        #expect(throws: RuntimeError.generation) { try checkedImages([tool], inspected: [row(tool)], listed: listing) }
+        #expect(throws: RuntimeError.generation) { try checkedImages([tool], inspected: listing, listed: [row(tool)]) }
+    }
+}
+
 @Test func runPreservesLaunchAndMountContract() throws {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     let workspace = root.appendingPathComponent("project,=:name")
@@ -366,6 +477,10 @@ private let startup = ImageConfig(user: "sandbox", env: ["HOME=/home/sandbox", "
         #expect(config.mounts.map(\.destination) == ["/home/sandbox/note", "/workspace", "/mnt/data", "/run/sbx-data"])
         #expect(config.mounts.map(\.source) == [file.path, workspace.path, folder.path, disk.path])
         #expect(config.mounts.map(\.options) == [writable ? ["ro"] : [], [], writable ? [] : ["ro"], []])
+        var vm = ContainerSnapshot(configuration: config, status: .running, networks: [])
+        try launch.verify(run: run, listed: vm, inspected: vm)
+        vm.configuration.mounts.swapAt(0, 2)
+        #expect(throws: RuntimeError.inventory) { try launch.verify(run: run, listed: vm, inspected: vm) }
     }
     let unsafe = Launch(workspace: workspace.path, mounts: [
         .init(source: folder.path, destination: "/workspace/.sbx", kind: .directory, writable: true),

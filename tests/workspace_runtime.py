@@ -1,6 +1,6 @@
 """Apple CLI boundary double shared by the in-process and competing launchers."""
 
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 import fcntl
 import getopt
 from hashlib import sha256
@@ -203,29 +203,36 @@ class Container:
         self.manifest = add_blob(json.dumps({"layers": descriptors}).encode())
         self.saved_image = archive(blobs)
 
+    @contextmanager
     def tools(self):
         from unittest.mock import patch
         directory = self.root / "bin"
         directory.mkdir(exist_ok=True)
         install_guest_tools(directory)
         (directory / "sbx-runtime").touch()
-        return patch("sbx.runtime.workspace.runtime_executable", return_value=directory / "sbx-runtime")
+        with (patch("sbx.runtime.workspace.runtime_executable", return_value=directory / "sbx-runtime"),
+              patch("sbx.runtime.workspace._exchange", self.exchange)):
+            yield
+
+    def exchange(self, command, packet, permit):
+        request = json.loads(packet)
+        payload = request.pop("request")
+        assert command[1] == "workspace-" + payload["action"]
+        event = [command[1], request]
+        with (self.root / "calls").open("a") as log:
+            print(json.dumps(event), file=log)
+        self.before(event)
+        staged = self.root / (request["operation"] + ".json")
+        staged.write_text(json.dumps(payload))
+        permit()
+        self.guest(request)
+        return staged.with_suffix(".reply").read_bytes()
 
     def transfer(self, args, options):
         path = next((self.root / Path(arg).name for arg in args if arg.startswith("/opt/sbx/")), None)
         data = b""
         if path and path.suffix == ".json":
             path.write_bytes(options["input"])
-        if path and path.suffix == ".reply":
-            if "rm -f" in args[-3]:
-                path.unlink()
-            elif path.exists():
-                data = path.read_bytes()
-                if data == b"hang":
-                    assert 0 < options["timeout"] <= 160
-                    raise subprocess.TimeoutExpired(args, options["timeout"])
-            else:
-                return subprocess.CompletedProcess(args, 1, b"", b"")
         return subprocess.CompletedProcess(args, 0, data, b"")
 
     def guest(self, request):
@@ -369,6 +376,18 @@ class Container:
         def failure():
             return subprocess.CompletedProcess(command, 1, b"", b"private-marker")
 
+        images = {}
+        if "workload" in request:
+            for key in ("generation", "workload", "base"):
+                if key not in request:
+                    continue
+                stage = request[key]["stage"]
+                tag = self.root / ("tag-" + stage.replace("/", "-"))
+                if not tag.exists():
+                    return failure()
+                images[stage] = json.loads(tag.read_text())
+        if operation == "workspace-images":
+            return reply({"images": images})
         path = self.root / ".sbx/state" / (request["sandbox"] + ".ext4")
         if operation == "workspace-provision":
             with path.open("xb") as root:
@@ -384,6 +403,26 @@ class Container:
         owners = [row for row in rows if row.get("disk") == identity]
         if operation == "workspace-detached":
             return failure() if owners else reply({"state": "absent"})
+        if operation == "workspace-inventory":
+            packet = self.root / (request["operation"] + ".json")
+            packet.write_text(json.dumps({"action": "inventory", "generation": request["run"]["id"][6:]}))
+            self.guest(request)
+            receipt = packet.with_suffix(".reply")
+            data = receipt.read_bytes()
+            receipt.unlink()
+            return subprocess.CompletedProcess(command, 0, data, b"")
+        if operation in ("workspace-observe", "workspace-ack"):
+            receipt = self.root / (request["operation"] + ".reply")
+            if operation == "workspace-ack":
+                receipt.unlink(missing_ok=True)
+                return reply({"state": "acknowledged"})
+            if not receipt.exists():
+                return failure()
+            data = receipt.read_bytes()
+            if data == b"hang":
+                assert 0 < options["timeout"] <= 160
+                raise subprocess.TimeoutExpired(command, options["timeout"])
+            return subprocess.CompletedProcess(command, 0, data, b"")
         if operation == "workspace-invoke":
             self.guest(request)
             return reply({"state": "completed"})
@@ -398,7 +437,10 @@ class Container:
             if (len(owners) != 1 or owners != matches or owners[0]["id"] != name
                     or owners[0]["configuration"]["labels"] != labels):
                 return failure()
-            return reply({"state": owners[0]["status"]["state"]})
+            result = {"state": owners[0]["status"]["state"]}
+            if images:
+                result.update(images=images, instance=owners[0])
+            return reply(result)
         assert operation == "workspace-create"
         if owners or matches:
             return failure()

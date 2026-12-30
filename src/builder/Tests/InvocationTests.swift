@@ -77,3 +77,104 @@ private actor RecordingAgent: GuestAgent {
         #expect(await agent.calls == expected)
     }
 }
+
+@Test func guestOperationsStageBeforePermissionAndConsumeOnlyInventory() async throws {
+    let run = Run(id: id, token: String(repeating: "b", count: 64), project: String(repeating: "c", count: 64))
+    let receipt = Data(#"{"state":"prepared"}"#.utf8)
+    for action in ["inventory", "prepare", "release", "observe", "ack"] {
+        var request: [String: Any] = ["action": action, "generation": String(id.dropFirst(6))]
+        let process = action == "prepare" || action == "release"
+        if process {
+            request["container"] = String(repeating: "3", count: 32)
+            request["process"] = String(repeating: "4", count: 32)
+        }
+        if action == "prepare" {
+            request["args"] = ["/bin/bash", "private argument", ""]
+            request["env"] = ["CARRIER": "private value"]
+        }
+        let guest = try GuestOperation(action: action, run: run, operation: operation, request: process ? request : nil)
+        var events = [String]()
+        let reply = try await guest.perform(verify: {}, transfer: { transfer in
+            let config = transfer.configuration(operation: operation)
+            #expect(config.user == .id(uid: 0, gid: 0))
+            #expect(!config.arguments.joined().contains("private"))
+            #expect(!config.environment.joined().contains("private"))
+            switch transfer {
+            case .stage(let payload):
+                events.append("stage")
+                let body = try JSONSerialization.jsonObject(with: payload) as? NSDictionary
+                #expect(body == request as NSDictionary)
+            case .read: events.append("read")
+            case .consume: events.append("consume")
+            case .ack: events.append("ack")
+            }
+            return receipt
+        }, authorize: { events.append("permit") }, invoke: { events.append("invoke") })
+        switch action {
+        case "inventory": #expect(events == ["stage", "invoke", "consume"])
+        case "observe": #expect(events == ["read"])
+        case "ack": #expect(events == ["ack"])
+        default: #expect(events == ["stage", "permit", "invoke", "read"])
+        }
+        if action != "ack" { #expect(reply == receipt) }
+    }
+}
+
+@Test(arguments: ["prepare", "release"])
+func guestRejectsDriftAndCancellationBeforeInvocation(action: String) async throws {
+    let run = Run(id: id, token: String(repeating: "b", count: 64), project: String(repeating: "c", count: 64))
+    var request: [String: Any] = ["action": action, "generation": String(id.dropFirst(6)), "container": operation,
+                                  "process": String(repeating: "d", count: 32)]
+    if action == "prepare" {
+        request["args"] = ["true"]
+        request["env"] = [String: String]()
+    }
+    let guest = try GuestOperation(action: action, run: run, operation: operation, request: request)
+    for drift in [true, false] {
+        var staged = false
+        var permitted = false
+        do {
+            _ = try await guest.perform(verify: {
+                if staged && drift { throw RuntimeError.inventory }
+            }, transfer: { _ in
+                staged = true
+                return Data()
+            }, authorize: {
+                permitted = true
+                throw RuntimeError.request
+            }, invoke: { Issue.record("Invoked without a valid grant and permission") })
+            Issue.record("Unexpected success")
+        } catch let error as RuntimeError {
+            #expect(staged && permitted == !drift)
+            #expect(error == (drift ? .inventory : .request))
+        }
+    }
+}
+
+@Test func guestAcceptsRequestWhileThePermissionChannelRemainsOpen() throws {
+    var sockets = [Int32](repeating: -1, count: 2)
+    try #require(socketpair(AF_UNIX, SOCK_STREAM, 0, &sockets) == 0)
+    let host = FileHandle(fileDescriptor: sockets[0], closeOnDealloc: true)
+    let helper = FileHandle(fileDescriptor: sockets[1], closeOnDealloc: true)
+    var timeout = timeval(tv_sec: 1, tv_usec: 0)
+    try #require(setsockopt(sockets[1], SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size)) == 0)
+    try host.write(contentsOf: Data("{}\n".utf8))
+    #expect(try helper.readLimited(4 << 20, framed: true) == Data("{}".utf8))
+    try host.write(contentsOf: Data("invoke\n".utf8))
+    try #require(shutdown(sockets[0], SHUT_WR) == 0)
+    #expect(try helper.readLimited(7) == Data("invoke\n".utf8))
+}
+
+@Test func guestReadsAreBoundedAndPermissionCannotShareTheRequestFrame() throws {
+    func read(_ text: String, framed: Bool) throws -> Data {
+        let pipe = Pipe()
+        try pipe.fileHandleForWriting.write(contentsOf: Data(text.utf8))
+        try pipe.fileHandleForWriting.close()
+        return try pipe.fileHandleForReading.readLimited(12, framed: framed)
+    }
+    #expect(try read("{}\n", framed: true) == Data("{}".utf8))
+    #expect(try read("invoke\n", framed: false) == Data("invoke\n".utf8))
+    #expect(throws: RuntimeError.request) { try read("{}", framed: true) }
+    #expect(throws: RuntimeError.request) { try read("{}\ninvoke\n", framed: true) }
+    #expect(throws: RuntimeError.request) { try read("0123456789012", framed: false) }
+}
