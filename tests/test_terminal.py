@@ -29,6 +29,8 @@ from workspace_runtime import isolated_foreground, Container
 from sbx import main
 
 runtime = Container()
+if "LEAVE_GUEST" in os.environ:
+    runtime.after_guest = lambda: sys.exit(99)
 if "GATEWAY_TIMEOUT" in os.environ:
     patch("select.select", return_value=([], [], [])).start()
 if "FAIL_STOP" in os.environ:
@@ -140,12 +142,13 @@ class DiagnosticTests(unittest.TestCase):
         self.assertEqual(Text.from_ansi(colored.decode()).plain.splitlines(), plain.decode().splitlines())
 
     def test_invalid_id_explains_both_formats_only_on_a_terminal(self):
-        pipe = self.cli("rm", "BAD", status=2, is_stderr_tty=False)
-        self.assertEqual(pipe, b"usage: sbx rm [-h] ID\nsbx rm: error: argument ID: invalid parse_id value: 'BAD'\n")
-        error = self.cli("rm", "BAD", status=2, NO_COLOR="")
-        self.assertIn(b"usage: sbx rm", error)
+        pipe = self.cli("stop", "BAD", status=2, is_stderr_tty=False)
+        self.assertEqual(pipe, b"usage: sbx stop [-h] [-w DIRECTORY] [-a] [-f] [ID]\n"
+                               b"sbx stop: error: argument ID: invalid parse_id value: 'BAD'\n")
+        error = self.cli("stop", "BAD", status=2, NO_COLOR="")
+        self.assertIn(b"usage: sbx stop", error)
         self.assertIn(b"ERROR:", error)
-        self.assertIn(b"full persistent ID", error)
+        self.assertIn(b"full Workspace ID", error)
         self.assertIn(b"12 lowercase hexadecimal digits", error)
         self.assertNotIn(b"parse_id", error)
 
@@ -168,16 +171,16 @@ class DiagnosticTests(unittest.TestCase):
                 self.assertNotRegex(error, "missing or incompatible|sbx build")
                 self.assertIn(action, error)
 
-    def test_stale_trust_identifies_the_disk_and_host_trust_without_exposing_certificates(self):
+    def test_stale_trust_identifies_the_workspace_and_host_trust_without_exposing_certificates(self):
         self.addCleanup(os.umask, os.umask(0o077))
         anchor = self.home / "host-cas"
         anchor.write_bytes(CA)
         launch = ("-w", ".")
-        self.cli(*launch, use_runtime=True, status=0, is_stderr_tty=False)
+        self.cli(*launch, use_runtime=True, status=99, is_stderr_tty=False, LEAVE_GUEST="1")
         disk, = self.home.glob(".sbx/runtime/*/disk.ext4")
         name = disk.parent.name
         anchor.write_bytes(b"private-marker")
-        legacy = f"sbx: stale trust on {name}; review host CAs and recreate the sandbox\n"
+        legacy = f"sbx: stale trust on {name}; review host CAs and close the affected Workspace and retry\n"
         self.assertEqual(self.cli(*launch, use_runtime=True, is_stderr_tty=False), legacy.encode())
         error = self.cli(*launch, use_runtime=True, NO_COLOR="1").decode()
         self.assertIn("ERROR: stale trust", error)
@@ -247,12 +250,12 @@ class DiagnosticTests(unittest.TestCase):
             with (
                 self.subTest(failure=failure), patch.object(stream, "isatty", side_effect=failure),
                 patch.dict(os.environ, HOME=str(self.home), PATH=str(self.home)),
-                patch("sys.stderr", stream), patch("sys.argv", ["sbx", "rm", "BAD"]),
+                patch("sys.stderr", stream), patch("sys.argv", ["sbx", "stop", "BAD"]),
             ):
                 with self.assertRaises(SystemExit) as error:
                     sbx.main()
                 self.assertEqual(error.exception.code, 2)
-                self.assertIn("sbx rm: error:", stream.getvalue())
+                self.assertIn("sbx stop: error:", stream.getvalue())
 
     def test_closed_stderr_does_not_replace_the_launch_failure(self):
         stream = io.StringIO()

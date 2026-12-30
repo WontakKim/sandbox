@@ -43,7 +43,7 @@ class LifecycleTests(unittest.TestCase):
         with patch("sys.argv", ["sbx", "-w", str(self.workspace), *args]):
             return sbx.main()
 
-    def test_new_and_retained_sandbox_report_only_measured_work_before_guest(self):
+    def test_new_and_repeat_launch_report_only_measured_work_before_guest(self):
         at_guest = []
 
         def observe(args):
@@ -59,12 +59,13 @@ class LifecycleTests(unittest.TestCase):
                 self.errors.truncate()
                 self.assertEqual(self.launch(), 37)
         first, resumed = at_guest
-        self.assertRegex(first, r"(?s)FINISHED.*\[\+\] Running 3/3.*✔ Sandbox +ubuntu +Created +0\.4s")
-        self.assertIn("[+] Running 2/2", resumed)
-        self.assertNotRegex(resumed, "Created|Reused")
+        self.assertRegex(first, r"(?s)FINISHED.*\[\+\] Running 3/3.*✔ Workspace +ubuntu +Created +0\.4s")
+        self.assertIn("[+] Running 3/3", resumed)
+        self.assertRegex(resumed, r"✔ Workspace +ubuntu +Created +0\.4s")
+        self.assertNotIn("Reused", resumed)
         for receipt in at_guest:
-            duration = "0.7" if receipt == first else "1.1"
-            self.assertRegex(receipt, rf"✔ Sandbox +ubuntu +Started +{re.escape(duration)}s")
+            duration = "0.7"
+            self.assertRegex(receipt, rf"✔ Workspace +ubuntu +Started +{re.escape(duration)}s")
             self.assertRegex(receipt, r"✔ Network +gateway +Ready +\d+\.\ds *\n\Z")
             self.assertNotRegex(receipt, "Stopping|READY|\x1b")
         self.assertEqual(self.output.getvalue(), "")
@@ -87,7 +88,7 @@ class LifecycleTests(unittest.TestCase):
         self.container.before = wait_for_update
         with patch.object(self.errors, "write", record), patch("sbx.progress.monotonic", return_value=100) as clock:
             self.assertEqual(self.launch(), 37)
-        self.assertRegex(self.errors.getvalue(), r"✔ Sandbox +ubuntu +Created +1\.0s")
+        self.assertRegex(self.errors.getvalue(), r"✔ Workspace +ubuntu +Created +1\.0s")
 
     def use_interactive_terminal(self):
         self.enterContext(patch.dict(os.environ, TERM="xterm-256color"))
@@ -128,7 +129,7 @@ class LifecycleTests(unittest.TestCase):
                 launch(*ports)
                 self.assertEqual(len(releases), 3)  # Create, join, reopen.
                 self.assertEqual(releases, entries)
-                statuses = (("Created", "Started"), ("Reused",), ("Started",))
+                statuses = (("Created", "Started"), ("Reused",), ("Created", "Started"))
                 for start, release, expected in zip(starts, releases, statuses, strict=True):
                     receipt = release[start:]
                     self.assertRegex(receipt, r"Running\s+([1-9]\d*)/\1\b")
@@ -216,7 +217,7 @@ class LifecycleTests(unittest.TestCase):
         with redirect_stderr(None):
             self.assertEqual(self.launch(), 37)
         self.assertFalse(list(self.home.glob("vm-*")))
-        self.assertEqual(len(list(self.home.glob(".sbx/runtime/*/disk.ext4"))), 1)
+        self.assertFalse(list(self.home.glob(".sbx/runtime/*/disk.ext4")))
         self.assertEqual(self.output.getvalue(), "")
 
     def test_last_exit_reports_stop_only_after_confirmation_and_preserves_guest_status(self):
@@ -229,13 +230,13 @@ class LifecycleTests(unittest.TestCase):
         self.container.before = observe
         with patch("sbx.progress.monotonic", return_value=100) as clock:
             self.assertEqual(self.launch(), 37)
-            self.assertRegex(self.errors.getvalue(), r"(?s)\[\+\] Stopping 1/1.*✔ Sandbox +ubuntu +Stopped +0\.6s")
+            self.assertRegex(self.errors.getvalue(), r"(?s)\[\+\] Stopping 1/1.*✔ Workspace +ubuntu +Stopped +0\.6s")
             self.errors.seek(0)
             self.errors.truncate()
             self.container.failed_stop_state = "stopped"
             self.assertEqual(self.launch(), 37)
         text = self.errors.getvalue()
-        self.assertRegex(text, r"(?s)\[\+\] Stopping 0/1.*✘ Sandbox +ubuntu +Failed +0\.6s")
+        self.assertRegex(text, r"(?s)\[\+\] Stopping 0/1.*✘ Workspace +ubuntu +Failed +0\.6s")
         self.assertNotIn("Stopped", text)
         self.assertIn("cleanup", text)
 
@@ -260,7 +261,7 @@ class LifecycleTests(unittest.TestCase):
         name, _ = self.container.guest_commands[0]
         self.assertEqual(confirmed_stop_attempts, [name])
         text = self.errors.getvalue()
-        self.assertRegex(text, r"(?s)\[\+\] Stopping 0/1.*✘ Sandbox +ubuntu +Failed +\d+\.\ds")
+        self.assertRegex(text, r"(?s)\[\+\] Stopping 0/1.*✘ Workspace +ubuntu +Failed +\d+\.\ds")
         self.assertNotIn("Stopped", text)
         self.assertIn("cleanup", text)
 
@@ -329,7 +330,7 @@ class LifecycleTests(unittest.TestCase):
         self.container.before = join
         self.assertEqual(self.launch(), 37)
         receipt, = joined
-        self.assertRegex(receipt, r"(?s)\[\+\] Running 1/1.*✔ Sandbox +ubuntu +Reused")
+        self.assertRegex(receipt, r"(?s)\[\+\] Running 1/1.*✔ Workspace +ubuntu +Reused")
         self.assertNotRegex(receipt, "Creat|Start|Stopp")
         self.assertRegex(receipt, r"Detached.*1 Process remaining")
         self.assertEqual(self.errors.getvalue().count("Stopped"), 1)
@@ -366,18 +367,10 @@ class LifecycleTests(unittest.TestCase):
         self.container.receipt = None
         name, = (disk.parent.name for disk in self.home.glob(".sbx/runtime/*/disk.ext4"))
         self.assertEqual(self.manage("stop", "--force", name, answer="y"), 0)
-        self.assertRegex(self.errors.getvalue(), r"(?s)\[\+\] Stopping 1/1.*✔ Sandbox +ubuntu +Stopped")
-        self.assertEqual(self.manage("stop", name), 0)
+        self.assertRegex(self.errors.getvalue(), r"(?s)\[\+\] Stopping 1/1.*✔ Workspace +ubuntu +Stopped")
+        with self.assertRaisesRegex(SystemExit, "stale"):
+            self.manage("stop", name)
         self.assertEqual(self.errors.getvalue(), "")
-
-    def test_management_removal_requires_confirmation(self):
-        self.assertEqual(self.launch(), 37)
-        name, = (disk.parent.name for disk in self.home.glob(".sbx/runtime/*/disk.ext4"))
-        with self.assertRaisesRegex(SystemExit, "cancelled"):
-            self.manage("rm", name, answer="no")
-        self.assertNotRegex(self.errors.getvalue(), "Removing|Removed")
-        self.assertEqual(self.manage("rm", name, answer=name), 0)
-        self.assertRegex(self.errors.getvalue(), r"(?s)\[\+\] Removing 1/1.*✔ Sandbox +ubuntu +Removed")
 
     def test_management_stop_failure_is_not_reported_as_stopped(self):
         self.container.receipt = b"bad status"
@@ -389,7 +382,7 @@ class LifecycleTests(unittest.TestCase):
         with self.assertRaises(SystemExit) as failure:
             self.manage("stop", "--force", name, answer="y")
         self.assertEqual(failure.exception.code, 9)
-        self.assertRegex(self.errors.getvalue(), r"(?s)\[\+\] Stopping 0/1.*✘ Sandbox +ubuntu +Failed")
+        self.assertRegex(self.errors.getvalue(), r"(?s)\[\+\] Stopping 0/1.*✘ Workspace +ubuntu +Failed")
         self.assertNotIn("Stopped", self.errors.getvalue())
 
     def test_failed_inspection_does_not_confirm_create_or_start(self):
@@ -412,7 +405,7 @@ class LifecycleTests(unittest.TestCase):
                     self.launch()
                 text = self.errors.getvalue()
                 self.assertIn(f"[+] Running {count}", text)
-                self.assertRegex(text, r"✘ Sandbox +ubuntu +Failed +\d+\.\ds")
+                self.assertRegex(text, r"✘ Workspace +ubuntu +Failed +\d+\.\ds")
                 self.assertNotIn(result, text)
                 self.assertNotIn("Ready", text)
         self.assertFalse(self.container.guest_commands)

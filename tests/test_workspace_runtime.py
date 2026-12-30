@@ -515,7 +515,7 @@ sys.exit({code})
             with self.subTest(changes=changes), self.assertRaises(workspace.Uncertain):
                 vm.inventory(OP)
 
-    def test_retire_targets_exact_task_without_removing_slot(self):
+    def test_retire_targets_exact_task_and_requires_retired_reply(self):
         vm = self.guest(response({"state": "retired"}))
         self.assertEqual(vm.retire(OP, TASK), {"state": "retired"})
         self.assertEqual(self.requests, [{"generation": "2" * 32, "action": "retire", "container": TASK}])
@@ -534,17 +534,14 @@ sys.exit({code})
         with self.assertRaises(workspace.Uncertain):
             vm.observe(OP, "shutdown")
 
-    def test_ensure_reuses_slot_without_export_and_binds_saved_reply_to_request(self):
+    def test_ensure_rejects_reopening_and_binds_saved_reply_to_request(self):
         started = UNIT | {"state": "running"}
         vm = self.guest(response(started))
         previous = {"/mnt/prior": "directory", FILE.destination: "file"}
-        result = vm.ensure(OP, TASK, SLOT, IMAGE, mounts=(FILE,), ssh=False, create=False, previous=previous)
-        self.assertEqual(result, started)
-        self.assertEqual(self.requests, [{
-            "generation": "2" * 32, "action": "ensure", "container": TASK, "slot": SLOT, "create": False,
-            "identity": IMAGE["identity"], "mounts": [{"destination": FILE.destination, "kind": "file", "writable": False}],
-            "previous": previous, "ssh": False,
-        }])
+        for history in (previous, {}):
+            with self.subTest(history=history), self.assertRaises(workspace.NotSubmitted):
+                vm.ensure(OP, TASK, SLOT, IMAGE, mounts=(FILE,), ssh=False, create=False, previous=history)
+        self.assertFalse(self.command.called)
         expected = {"slot": SLOT, "container": TASK, "identity": IMAGE["identity"]}
         self.assertEqual(vm.observe(OP, "ensure", **expected), started)
         for changes in ({"slot": PROCESS}, {"container": PROCESS}, {"parent": GENERATION["identity"]["manifest"]},
@@ -552,12 +549,12 @@ sys.exit({code})
             self.reply = response(started | changes)
             with self.subTest(changes=changes), self.assertRaises(workspace.Uncertain):
                 vm.observe(OP, "ensure", **expected)
-        self.assertEqual(len(self.invocations), 1)
+        self.assertFalse(self.invocations)
 
     def test_ensure_rejects_invalid_image_grants_or_target_history_before_transfer(self):
         vm = self.guest(response(UNIT | {"state": "running"}))
         arguments = {"container": TASK, "slot": SLOT, "generation": IMAGE, "mounts": (FILE,),
-                     "ssh": False, "create": False, "previous": {}}
+                     "ssh": False, "create": True, "previous": {}}
         for changes in (
             {"slot": "../" + SLOT}, {"generation": IMAGE | {"stage": "sbx/tool:latest"}},
             {"generation": IMAGE | {"identity": IMAGE["identity"] | {"manifest": False}}},

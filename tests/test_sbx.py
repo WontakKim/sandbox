@@ -388,7 +388,7 @@ class SandboxTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assert_workspace_mount(self.get_actions_after_status()[1:], self.root)
 
-    def test_management_verbs_as_directories_require_the_workspace_option(self):
+    def test_command_and_image_names_as_directories_require_the_workspace_option(self):
         self.install_container()
         for verb in ("ls", "ps", "stop", "rm", "images", "build"):
             (self.root / verb).mkdir()
@@ -439,7 +439,7 @@ class SandboxTests(unittest.TestCase):
         self.assertNotIn("IMAGE DIRECTORY", result.stdout)
         self.assertIn(".sbx/Containerfile", options)
         self.assertIn("automatically", options)
-        for command in ("images", "build [IMAGE]", "ls", "stop ID", "stop ID --force", "rm ID"):
+        for command in ("images", "build [IMAGE]", "ls", "stop [ID]", "stop ID --force"):
             self.assertIn(f"sbx {command}", commands)
 
     def test_rejects_extra_positionals_before_accessing_container(self):

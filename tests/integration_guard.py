@@ -53,8 +53,10 @@ def project(root, settings):
     instance = record["instance"]
     require(instance["project"] == expected and instance["generation"] == settings["generation"])
     require([instance["device"], instance["inode"]] == settings["workspace"])
-    require(record["slots"] and all(slot["image"] == "ubuntu" and slot["generation"] == settings["generation"]
-                                    and slot["trust"] is None for slot in record["slots"].values()))
+    if not record["slots"]:
+        require(record.get("phase") in ("draining", "stopping") and not record["tasks"] and not record["processes"])
+    require(all(slot["image"] == "ubuntu" and slot["generation"] == settings["generation"]
+                and slot["trust"] is None for slot in record["slots"].values()))
     return record
 
 
@@ -63,7 +65,7 @@ def owned_vm(root, settings, record, *, creating=False):
 
     disk = persistent.get_disk(record)
     disk.verify_file()
-    require(json.loads((root / "bin/disk").read_text()) == [record["instance"], disk.identity])
+    require(json.loads((root / "bin" / disk.sandbox).read_text()) == [record["instance"], disk.identity])
     vm = persistent.make_instance(record)
     pin = root / "bin" / vm.name
     if creating:
@@ -110,7 +112,7 @@ def runtime(args, root, settings):
         if os.path.lexists(directory):
             info = directory.lstat()
             require(info.st_mode == stat.S_IFDIR | 0o700 and info.st_uid == os.geteuid())
-        require(not os.path.lexists(root / "bin/disk") and not os.path.lexists(directory / name))
+        require(not os.path.lexists(root / "bin" / name) and not os.path.lexists(directory / name))
         check_image(settings["container"], settings["generation"])
     else:
         creating = action == "workspace-create"
@@ -149,7 +151,7 @@ def runtime(args, root, settings):
     if action == "workspace-provision":
         disk = Disk(name, **json.loads(result.stdout, object_pairs_hook=require_unique_keys))
         disk.verify_file()
-        with (root / "bin/disk").open("x") as file:
+        with (root / "bin" / name).open("x") as file:
             json.dump([record["instance"], disk.identity], file)
     sys.stdout.buffer.write(result.stdout)
 

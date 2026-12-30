@@ -461,8 +461,8 @@ class DefinitionTests(unittest.TestCase):
     def test_inventory_rejects_reserved_or_invalid_names_without_hiding_others(self):
         invalid = ("ubuntu", "codex", "claude", "pi", "images", "build", "ls", "ps", "shell",
                    "cache", "workspace", "workspace-" + "a" * 48,
-                   "stop", "rm", "sbx-staging", "Upper", "nodot.", "-a", "a-", "a" * 64, "α")
-        valid = ("0", "code--2", "b" * 63)
+                   "stop", "sbx-staging", "Upper", "nodot.", "-a", "a-", "a" * 64, "α")
+        valid = ("0", "code--2", "rm", "b" * 63)
         for name in (*invalid, *valid):
             self.write_recipe(name)
         result = self.cli("images")

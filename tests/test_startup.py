@@ -247,8 +247,7 @@ class StartupTests(unittest.TestCase):
             time.sleep(0.05)
 
     def wait_for_retirement(self):
-        project, = self.state.glob("project-*.json")
-        self.wait_until(lambda: json.loads(project.read_text())["run_id"] is None)
+        self.wait_until(lambda: not list(self.state.glob("project-*.json")))
         self.assertEqual(len(self.guest_calls("delete")), 1)
         self.assertFalse(list(self.state.glob("*.lease")))
 
@@ -260,7 +259,8 @@ class StartupTests(unittest.TestCase):
         self.wait_for_retirement()
         for action in ("clean", "retire", "shutdown", "stop"):
             self.assertEqual(len(self.guest_calls(action)), 1, action)
-        self.assertEqual(len(list(self.home.glob(".sbx/runtime/*/disk.ext4"))), 1)
+        self.assertFalse(list(self.home.glob(".sbx/runtime/*/disk.ext4")))
+        self.assertFalse(list(self.state.glob("*.sock")))
 
     def test_live_cli_exits_on_primary_status_without_waiting_for_client_streams(self):
         (self.root / "nonzero").touch()

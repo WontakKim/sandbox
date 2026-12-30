@@ -288,7 +288,7 @@ func bootstrap(ctx context.Context, home string, r request) (reply, error) {
 		return nil, conflict
 	}
 	m := machine{c, b, home}
-	if _, err := m.inventory(ctx, true); err != nil {
+	if err := m.requireEmpty(ctx); err != nil {
 		return nil, err
 	}
 	return reply{"state": "ready"}, nil
@@ -299,7 +299,7 @@ func connect(home string) (*client.Client, error) {
 }
 
 func (m machine) shutdown(ctx context.Context) (reply, error) {
-	active, err := m.inventory(ctx, false)
+	active, err := m.inventory(ctx)
 	if err != nil {
 		return nil, err
 	}

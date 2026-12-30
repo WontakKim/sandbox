@@ -18,7 +18,7 @@ from .state import get_entry_info, get_private_root
 MAX_CONFIG_BYTES = 64 * 1024
 BUILTIN_AGENTS = ("claude", "codex", "pi")
 BUILTIN_IMAGES = ("ubuntu", *BUILTIN_AGENTS)
-MANAGEMENT_VERBS = ("images", "build", "cache", "ls", "ps", "shell", "stop", "rm")
+MANAGEMENT_VERBS = ("images", "build", "cache", "ls", "ps", "shell", "stop")
 
 
 def is_workspace_image(name: str) -> bool:

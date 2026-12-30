@@ -106,7 +106,7 @@ func (m machine) currentTask(ctx context.Context, id string) (unit, client.Task,
 	return u, task, nil
 }
 
-func (m machine) inventory(ctx context.Context, recoverStale bool) (inventory, error) {
+func (m machine) inventory(ctx context.Context) (inventory, error) {
 	out := inventory{[]slotRecord{}, []reply{}}
 	slots, err := listSlots(ctx, m.SnapshotService(snapshotter))
 	if err != nil {
@@ -126,7 +126,7 @@ func (m machine) inventory(ctx context.Context, recoverStale bool) (inventory, e
 	if err != nil {
 		return out, err
 	}
-	if err := checkBindings(slots, objects); err != nil {
+	if err := checkBindings(slots, objects, m.Generation); err != nil {
 		return out, err
 	}
 	live, err := m.TaskService().List(ctx, &tasks.ListTasksRequest{})
@@ -137,12 +137,7 @@ func (m machine) inventory(ctx context.Context, recoverStale bool) (inventory, e
 	for _, t := range live.Tasks {
 		remaining[t.ID] = true
 	}
-	stale := map[string]string{}
 	for _, obj := range objects {
-		if recoverStale && obj.Labels[generationLabel] != m.Generation && !remaining[obj.ID] {
-			stale[obj.ID] = obj.SnapshotKey
-			continue
-		}
 		if !remaining[obj.ID] {
 			return out, conflict
 		}
@@ -160,16 +155,11 @@ func (m machine) inventory(ctx context.Context, recoverStale bool) (inventory, e
 	if len(remaining) != 0 {
 		return out, conflict
 	}
-	for id, key := range stale {
-		if err := deleteIdleMetadata(ctx, m.Client, id, key); err != nil {
-			return out, err
-		}
-	}
 	return out, nil
 }
 
 func (m machine) requireEmpty(ctx context.Context) error {
-	active, err := m.inventory(ctx, false)
+	active, err := m.inventory(ctx)
 	if err != nil {
 		return err
 	}
@@ -280,10 +270,10 @@ func (m machine) ensure(ctx context.Context, path string, r request) (reply, err
 	if err := checkShares(m.Mounts, r.Mounts); err != nil {
 		return nil, err
 	}
-	if r.SSH && !m.SSH || r.Create && len(r.Previous) > 0 {
+	if r.SSH && !m.SSH || !r.Create || len(r.Previous) > 0 {
 		return nil, invalid
 	}
-	active, err := m.inventory(ctx, false)
+	active, err := m.inventory(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -303,6 +293,9 @@ func (m machine) ensure(ctx context.Context, path string, r request) (reply, err
 	}
 	u, err := m.prepareRoot(ctx, slot, r)
 	if err != nil {
+		if cleanup := removeSlot(ctx, m.SnapshotService(snapshotter), slot.key()); cleanup != nil {
+			return nil, cleanup
+		}
 		return nil, err
 	}
 	spec, err := taskSpec(ctx, r.Container, r.Mounts, r.SSH)
@@ -331,13 +324,16 @@ func (m machine) ensure(ctx context.Context, path string, r request) (reply, err
 		return nil, err
 	}
 	if err := u.verifyMounts(); err != nil {
+		if _, cleanup := m.retire(ctx, r.Container); cleanup != nil {
+			return nil, cleanup
+		}
 		return nil, err
 	}
 	return reply{"state": "running", "container": r.Container, "slot": r.Slot, "parent": slot.Parent, "pid": u.Init.PID, "start": u.Init.Start}, nil
 }
 
 func (m machine) retire(ctx context.Context, id string) (reply, error) {
-	inv, err := m.inventory(ctx, false)
+	inv, err := m.inventory(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -370,7 +366,7 @@ func (m machine) retire(ctx context.Context, id string) (reply, error) {
 	if _, err := t.Delete(ctx); err != nil {
 		return nil, err
 	}
-	if err := deleteIdleMetadata(ctx, m.Client, id, "slot-"+u.Slot); err != nil {
+	if err := deleteIdleEnvironment(ctx, m.Client, id, "slot-"+u.Slot); err != nil {
 		return nil, err
 	}
 	if _, err := listSlots(ctx, m.SnapshotService(snapshotter)); err != nil {

@@ -64,7 +64,7 @@ func dispatch(ctx context.Context, home, path string, r request) (reply, error) 
 		if r.Action == "ensure" {
 			return m.ensure(ctx, path, r)
 		}
-		records, err := m.inventory(ctx, false)
+		records, err := m.inventory(ctx)
 		return reply{"state": "ready", "slots": records.Slots, "containers": records.Containers}, err
 	case "retire":
 		return m.retire(ctx, r.Container)

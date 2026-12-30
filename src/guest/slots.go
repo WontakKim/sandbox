@@ -120,7 +120,7 @@ func listSlots(ctx context.Context, store snapshots.Snapshotter) (map[string]slo
 	return slots, nil
 }
 
-func deleteIdleMetadata(ctx context.Context, c *client.Client, id, key string) error {
+func deleteIdleEnvironment(ctx context.Context, c *client.Client, id, key string) error {
 	obj, err := c.LoadContainer(ctx, id)
 	if err != nil {
 		return err
@@ -132,15 +132,27 @@ func deleteIdleMetadata(ctx context.Context, c *client.Client, id, key string) e
 	if _, err := obj.Task(ctx, nil); !errdefs.IsNotFound(err) {
 		return conflict
 	}
-	// The pinned active snapshot outlives both the Task and the Container.
-	return obj.Delete(ctx)
+	if err := obj.Delete(ctx); err != nil {
+		return err
+	}
+	return removeSlot(ctx, c.SnapshotService(snapshotter), key)
 }
 
-func checkBindings(slots map[string]slotRecord, objects []containers.Container) error {
+func removeSlot(ctx context.Context, store snapshots.Snapshotter, key string) error {
+	if err := store.Remove(ctx, key); err != nil {
+		return err
+	}
+	if _, err := store.Stat(ctx, key); !errdefs.IsNotFound(err) {
+		return conflict
+	}
+	return nil
+}
+
+func checkBindings(slots map[string]slotRecord, objects []containers.Container, generation string) error {
 	seen := map[string]bool{}
 	for _, obj := range objects {
 		slot, ok := slots[obj.SnapshotKey]
-		if !ok || seen[obj.SnapshotKey] || !token.MatchString(obj.ID) || !token.MatchString(obj.Labels[generationLabel]) || obj.Image != slot.Identity.imageName() || obj.Snapshotter != snapshotter {
+		if !ok || seen[obj.SnapshotKey] || !token.MatchString(obj.ID) || !token.MatchString(generation) || obj.Labels[generationLabel] != generation || obj.Image != slot.Identity.imageName() || obj.Snapshotter != snapshotter {
 			return conflict
 		}
 		seen[obj.SnapshotKey] = true

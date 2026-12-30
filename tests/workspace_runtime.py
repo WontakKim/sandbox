@@ -306,7 +306,9 @@ class Container:
                     tasks[task]["processes"].remove(process)
                 receipt.unlink(missing_ok=True)
         elif action == "retire":
-            assert not tasks.pop(task)["processes"]
+            retired = tasks.pop(task)
+            assert not retired["processes"]
+            del slots[retired["slot"]]
             result = {"state": "retired"}
         else:
             assert action == "shutdown" and not tasks

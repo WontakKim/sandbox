@@ -79,7 +79,7 @@ def launch(
         image = defaults.get("default_image", "ubuntu")
     if definition is None and image not in BUILTIN_IMAGES:
         try:
-            if not has_user_image_record(image) and persistent.retained_instance(image, workspace, use_config) is None:
+            if not has_user_image_record(image):
                 on_error(missing_build(image, use_config))
         except (OSError, ValueError) as error:
             on_error(f"cannot select user image {image!r}: {error}")
@@ -103,7 +103,7 @@ def launch(
     try:
         host_cas = get_host_cas(defaults, use_config)
     except (OSError, ValueError) as error:
-        instance = persistent.retained_instance(image, workspace, use_config)
+        instance = persistent.active_instance(image, workspace, use_config)
         if instance:
             raise persistent.stale_trust(instance) from None
         on_error(f"cannot load host CAs: {error}")

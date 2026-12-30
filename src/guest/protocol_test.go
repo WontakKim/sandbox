@@ -79,6 +79,8 @@ func TestPreparedEnsureRequest(t *testing.T) {
 	}
 	for _, invalid := range []string{
 		strings.Replace(create, pin, `"latest"`, 1) + `,"prepared":true`,
+		fields + `,"create":false,"previous":{}`,
+		fields + `,"create":true,"previous":{"/mnt/share":"file"}`,
 		fields + `,"prepared":true,"create":false,"previous":{}`,
 		fields + `,"prepared":true,"create":true,"previous":{"/mnt/share":"file"}`,
 		`"action":"prepare-image","prepared":true,` + identity,

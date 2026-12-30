@@ -84,8 +84,8 @@ with (Path.home() / "runtime-entries").open("a") as entries:
         name = "sbx-p-" + "b" * 32
         instance = {"id": name, "token": "c" * 32, "generation": self.runner.generation, "project": project,
                     "device": info.st_dev, "inode": info.st_ino}
-        slot = {"image": "ubuntu", "generation": self.runner.generation, "use_config": True, "trust": None, "history": {}}
-        record = {"instance": instance, "slots": {"d" * 32: slot}, "tasks": {}, "processes": {}, "accepted": {},
+        slot = {"image": "ubuntu", "generation": self.runner.generation, "use_config": True, "trust": None}
+        record = {"instance": instance, "slots": {"d" * 32: slot}, "tasks": {}, "processes": {},
                   "run_id": None}
         entries = self.runner.home / "runtime-entries"
         entries.touch()
@@ -159,7 +159,7 @@ with (Path.home() / "runtime-entries").open("a") as entries:
             slot["parent"] = persistent._parent(self.runner.generation["identity"])
             record["tasks"][task] = {"slot": "d" * 32, "parent": slot["parent"], "pid": 10, "start": "11", "shares": {}}
             proof = {"token": "a" * 64, "device": 1, "inode": 2, "terminal": ""}
-            record["processes"][process] = {"container": task, "proof": proof}
+            record["processes"][process] = {"container": task, "proof": proof, "created": 1}
             guest = self.runner.home / ("guest-" + name)
             guest.write_text(json.dumps({"tasks": {task: {"processes": []}}, "processes": {}, "slots": {}}))
             workspace = Workspace(self.runner.container, persistent.get_disk(record), vm)
@@ -185,6 +185,27 @@ with (Path.home() / "runtime-entries").open("a") as entries:
                         result = workspace.release(op, task, process, before_invoke=ready)
                         self.assertEqual(result, {"state": "running", "pid": 456, "start": "67"})
                     self.assertEqual(entries.read_text().splitlines(), [*before.splitlines(), "workspace-" + action])
+
+            record.update(slots={}, tasks={}, processes={}, phase="draining")
+            persistent.begin(state, key, record, "shutdown")
+            self.assertEqual(check_ownership("workspace-inventory", inventory, mismatches)["slots"], [])
+            persistent.begin(state, key, record, "stop")
+            network.run("container", "stop", vm.name)
+            persistent.begin(state, key, record, "delete")
+            network.run("container", "delete", vm.name)
+
+            previous = {"sandbox": name, "generation": self.runner.generation}
+            self.assertNotEqual(invoke("workspace-provision", previous).returncode, 0)
+            existing.unlink()
+            destination.rmdir()
+            instance["id"] = foreign["sandbox"]
+            persistent.reserve_id(state, key, instance)
+            record.update(run_id=None, slots={"d" * 32: slot})
+            for field in persistent.RUN_FIELDS:
+                record.pop(field, None)
+            record.pop("disk")
+            persistent.begin(state, key, record, "provision")
+            check_ownership("workspace-provision", previous | foreign, [{"sandbox": name}])
 
     def test_save_only_to_new_private_exports_of_the_pinned_stage(self):
         def publish(number):

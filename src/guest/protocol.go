@@ -104,7 +104,7 @@ func readOperation(dir, operation, generation string) (request, error) {
 		}
 		return r, nil
 	case "ensure":
-		if !token.MatchString(r.Slot) || r.Previous == nil {
+		if !token.MatchString(r.Slot) || !r.Create || r.Previous == nil || len(r.Previous) != 0 {
 			return r, invalid
 		}
 	case "retire":

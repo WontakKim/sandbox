@@ -16,7 +16,7 @@ from ..image.definitions import FILE_NAME
 from ..image.generations import image_identity
 from ..settings import is_image_path
 from ..state import check_private_file, get_private_root
-from .container import BindMount, Instance, _validate_bind_path, require_unique_keys
+from .container import BindMount, Instance, require_unique_keys
 from .process import check_status
 from .disk import Disk, _launch, _owner, _provision, is_generation, runtime_executable
 
@@ -464,22 +464,13 @@ class Workspace:
         if not (_token(slot) and is_generation(generation) and isinstance(generation["stage"], str)
                 and re.fullmatch(stage, generation["stage"]) and _valid_identity(generation["identity"])):
             raise NotSubmitted("sbx: invalid workspace slot or image generation")
-        if (type(create) is not bool or type(ssh) is not bool or (ssh and not self.instance.forward_agent)
+        if (create is not True or type(ssh) is not bool or (ssh and not self.instance.forward_agent)
                 or not isinstance(mounts, tuple) or not all(m in self.instance.mounts for m in mounts)
-                or len(set(mounts)) != len(mounts) or not isinstance(previous, dict) or (create and previous)):
+                or len(set(mounts)) != len(mounts) or not isinstance(previous, dict) or previous):
             raise NotSubmitted("sbx: invalid workspace grants or slot history")
-        for path, kind in previous.items():
-            try:
-                _validate_bind_path(path)
-            except ValueError:
-                raise NotSubmitted("sbx: invalid previous mount path") from None
-            if kind not in ("directory", "file") or not (
-                path.startswith(("/mnt/", "/home/sandbox/")) or path in ("/datasets", "/references")
-            ):
-                raise NotSubmitted("sbx: invalid previous mount target")
         return self._submit(operation, "ensure", container=container, slot=slot, identity=generation["identity"],
                             mounts=_mounts(mounts), ssh=ssh, create=create, previous=previous,
-                            stage=generation["stage"] if create else None)
+                            stage=generation["stage"])
 
     def prepare(self, operation: str, container: str, process: str, args: list[str], env: dict[str, str]) -> dict:
         if not (isinstance(args, list) and args and args[0]
