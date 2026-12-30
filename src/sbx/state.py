@@ -1,5 +1,6 @@
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager, suppress
+import errno
 import fcntl
 import json
 import os
@@ -84,11 +85,16 @@ def operation_export(filename: str) -> Iterator[tuple[Path, int]]:
                 os.rmdir(name, dir_fd=operations)
 
 
+class StateLockBusy(SystemExit):
+    """A nonblocking lock attempt conflicted with an existing holder."""
+
+
 @contextmanager
 def state_lock(name: str, *, wait: bool = True, create: bool = True) -> Iterator[int]:
     """Yield the pinned state root, not the lock directory, for the lifetime of the lock."""
     if "/" in name:
         raise ValueError("lock name cannot contain a path separator")
+    message = f"sbx: cannot lock ~/.sbx/state/locks/{name}.lock"
     with ExitStack() as handles:
         try:
             state = handles.enter_context(open_state_root(create=create))
@@ -106,12 +112,17 @@ def state_lock(name: str, *, wait: bool = True, create: bool = True) -> Iterator
             check_private_file(lock)
             if is_new:
                 os.fsync(directory)
-            fcntl.flock(lock, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as error:
+                if wait or error.errno != errno.EWOULDBLOCK:
+                    raise
+                raise StateLockBusy(f"{message}: {error}") from None
             if (not os.path.samestat(os.fstat(directory), os.lstat("locks", dir_fd=state))
                     or not os.path.samestat(os.fstat(lock), os.lstat(filename, dir_fd=directory))):
                 raise OSError("state lock changed while waiting")
         except OSError as error:
-            raise SystemExit(f"sbx: cannot lock ~/.sbx/state/locks/{name}.lock: {error}") from None
+            raise SystemExit(f"{message}: {error}") from None
         yield state
 
 

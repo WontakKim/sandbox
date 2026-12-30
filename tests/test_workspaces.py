@@ -2061,16 +2061,70 @@ class WorkspaceTests(unittest.TestCase):
             self.cli("stop", name)
         self.assertFalse(self.calls("stop", "delete"))
 
-    def test_receipt_probe_cannot_bypass_disk_exclusion(self):
+    def test_reaper_defers_observation_during_disk_contention(self):
+        child, marker = self.hold_guest()
+        scope = ownership.Scope(self.sandbox(), self.calls("start")[0][1])
+        key, _ = persistent.project_identity(self.workspace)
+        observe = Mock(return_value=ownership.Ownership.LIVE)
+        before = (self.home / "calls").read_bytes()
+        with self.disk_lock().open() as held:
+            fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertTrue(self.reconcile(scope, observe))
+            observe.assert_not_called()
+            self.assertEqual((self.home / "calls").read_bytes(), before)
+            with persistent.state_lock(key, wait=False) as state:
+                persistent.require_live(state, persistent.read_project(state, key))
+        self.assertTrue(self.reconcile(scope, observe))
+        observe.assert_called_once()
+        self.assertTrue(self.calls("status"))
+        marker.unlink()
+        self.finish(child, 0)
+        self.assert_retired(1)
+
+    def test_reaper_does_not_treat_open_failure_as_disk_contention(self):
+        self.hold_guest()
+        scope = ownership.Scope(self.sandbox(), self.calls("start")[0][1])
+        lock = self.disk_lock().name
+        original = os.open
+
+        def fail_open(path, *args, **kwargs):
+            if path == lock:
+                raise BlockingIOError(errno.EAGAIN, "cannot open disk lock")
+            return original(path, *args, **kwargs)
+
+        with patch("os.open", fail_open), self.assertRaisesRegex(SystemExit, "cannot open disk lock"):
+            self.reconcile(scope)
+
+    def test_receipt_probe_cannot_bypass_disk_exclusion_during_disk_contention(self):
+        key, _ = persistent.project_identity(self.workspace)
+        polls = []
+
         def contend():
             held = self.enterContext(self.disk_lock().open())
             fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
+            def wait(delay):
+                self.assertGreater(delay, 0)
+                self.assertFalse(self.calls("status"))
+                self.assertFalse(self.calls("stop", "delete"))
+                with persistent.state_lock(key, wait=False) as state:
+                    persistent.require_live(state, persistent.read_project(state, key))
+                polls.append(delay)
+                if len(polls) == 2:
+                    held.close()
+                    clock.sleep.side_effect = time.sleep
+
+            clock.sleep.side_effect = wait
+
         self.container.after_guest = contend
-        with self.assertRaisesRegex(SystemExit, "disk"):
-            self.cli("-w", self.workspace)
-        self.assertFalse(self.calls("status"))
-        self.assertFalse(self.calls("stop", "delete"))
+        self.container.status = 37
+        with patch.object(persistent, "time", wraps=time) as clock:
+            self.assertEqual(self.cli("-w", self.workspace), 37)
+        self.assertTrue(polls)
+        self.assertIn("disk", self.errors.getvalue())
+        self.assertIn(f"sbx ls {self.sandbox()}", self.errors.getvalue())
+        self.assert_retired(1)
+        self.assert_no_leases()
 
     def test_application_cannot_remove_an_unknown_disk_layout(self):
         self.create_idle_vm()

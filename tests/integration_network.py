@@ -1147,7 +1147,7 @@ read -r && exit 37'''
         original = self.verify(1)
         shell.command(f"printf %s {self.token} > ~/saved")
         lock = f"disk-{self.identity.st_dev}-{self.identity.st_ino}"
-        with state_lock(lock, wait=False):
+        with self.project_lock(lock):
             refused(f"cannot lock ~/.sbx/state/locks/{lock}")
         self.assertEqual(self.verify(1), original)
         shell.process.terminate()

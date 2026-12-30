@@ -33,7 +33,8 @@ from ..runtime.workspace import (
 )
 from ..settings import BUILTIN_IMAGES, NetworkRequest, is_network_snapshot, is_workspace_image, validate_user_name
 from ..state import (
-    check_private_file, has_state, list_state, read_state, remove_state, state_directory, state_lock, write_state,
+    StateLockBusy, check_private_file, has_state, list_state, read_state, remove_state, state_directory, state_lock,
+    write_state,
 )
 from ..terminal import escape_controls, print_table
 from ..version import get_version, is_version
@@ -642,6 +643,14 @@ def lock_disk(state: int, record: dict, *, create_lock: bool = True) -> Iterator
             yield fd
 
 
+def try_lock_disk_for_poll(locks: ExitStack, state: int, record: dict) -> bool:
+    try:
+        locks.enter_context(lock_disk(state, record))
+    except StateLockBusy:
+        return False
+    return True
+
+
 def require_idle_project(container: Path, record: dict) -> None:
     instance = record["instance"]
     active_peers(container, instance["id"], fingerprint(instance["project"]), creating=True)
@@ -1050,8 +1059,13 @@ def wait_for_exit(container: Path, key: str, scope: ownership.Scope, process: st
                 if not record or record["run_id"] != scope.generation or process not in record["processes"]:
                     raise SystemExit(f"sbx: cannot verify Process exit for {scope.vm_id}")
                 # A live CLI takes over status checks during Reaper replacement or after attach ends.
-                if not attached or not ownership._running(state, f"reap-{scope.generation}"):
-                    locks.enter_context(lock_disk(state, record))
+                should_poll = not attached or not ownership._running(state, f"reap-{scope.generation}")
+                if should_poll and not try_lock_disk_for_poll(locks, state, record):
+                    if not warned:
+                        write_diagnostic(f"sbx: waiting for the disk lock to check Process status for {scope.vm_id}. "
+                                         f"Interrupt to leave and check sbx ls {scope.vm_id}.", is_warning=True)
+                        warned = True
+                elif should_poll:
                     run = Run(container, state, key, record)
                     with ExitStack() as cleanup:
                         if finish_process(run, process, image, reports, cleanup):
@@ -2027,7 +2041,9 @@ def reconcile(scope: ownership.Scope, observe: ownership.Observe) -> bool:
         if (not record or record["run_id"] != scope.generation or record["instance"]["id"] != scope.vm_id
                 or record["instance"]["token"] != index.get("token")):
             return False
-        with lock_disk(state, record):
+        with ExitStack() as locks:
+            if not try_lock_disk_for_poll(locks, state, record):
+                return True
             run = Run(container_executable(), state, key, record)
             if not run.recover_reply() and record["intent"]["operation"] not in GUEST_MUTATIONS:
                 return False
