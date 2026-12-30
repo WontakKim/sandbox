@@ -269,6 +269,47 @@ func TestPreparedImageMismatch(t *testing.T) {
 	}
 }
 
+func TestPreparedImageResolvedManifest(t *testing.T) {
+	ctx := t.Context()
+	layer := []byte("payload")
+	id, desc, archive := testManifest(t, layer)
+	store := newTestImages(t)
+	store.commit = desc.Digest.String()
+	path := writeArchive(t, archive(layer))
+	if _, err := prepareImage(ctx, store, path, id, func(context.Context) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+
+	// Trailing JSON whitespace changes the manifest digest but not the config or layers.
+	target := store.records[id.imageName()]
+	manifest, err := content.ReadBlob(ctx, store.blobs, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest = append(manifest, '\n')
+	target.Digest = digest.FromBytes(manifest)
+	target.Size = int64(len(manifest))
+	if err := content.WriteBlob(ctx, store.blobs, "alternate", bytes.NewReader(manifest), target); err != nil {
+		t.Fatal(err)
+	}
+	store.records[id.imageName()] = target
+
+	unpacks := store.unpacks
+	r := request{Action: "ensure", Slot: instance, Create: true, Prepared: true, Identity: id}
+	if _, _, err := loadSlot(ctx, store, path, r); err == nil || store.unpacks != unpacks {
+		t.Fatal("accepted or tried to repair a different manifest under the requested image key")
+	}
+	if _, ok := store.snapshots.data["slot-"+instance]; ok {
+		t.Fatal("allocated a writable slot despite a resolved manifest mismatch")
+	}
+
+	r.Identity.Manifest = target.Digest.String()
+	store.records[r.Identity.imageName()] = target
+	if _, _, err := loadSlot(ctx, store, path, r); err != nil {
+		t.Fatalf("rejected the same manifest under its matching key: %v", err)
+	}
+}
+
 func TestPrepareImage(t *testing.T) {
 	layer := []byte("payload")
 	id, desc, archive := testManifest(t, layer)
