@@ -27,7 +27,7 @@ An exit status of `0` means Container found the reference locally. It can print 
 
 **Back up important guest files from every Image and mode before switching.** If you can’t verify a disk, preserve it and its state. Don’t delete records to make an installation accept it.
 
-Check which executables your shell currently resolves. Both installations list the same three packaged images, so `sbx images` alone won't tell you which installation is active:
+Run `sbx --version` (or `sbx -v`) to check the CLI version. From a checkout, use `uv run --locked sbx --version`. Two installations can report the same version, so check which executables your shell resolves:
 
 - `command -v sbx`
 - `command -v sbx-network`

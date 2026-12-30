@@ -143,6 +143,7 @@ Use `sbx -w ls` for a directory named `ls` and `sbx ls` to list sandboxes. **`sb
 
 Put all `sbx` options before the first standalone `--`. For this Process only, `sbx` appends each following argument to the image's full `CMD`, including any arguments already in it. Quote spaces and shell metacharacters on your Mac. A trailing `--` alone adds nothing.
 
+- `sbx --version` or `sbx -v` prints the `sbx` version without starting a sandbox.
 - `sbx --help` and `sbx claude --help` show `sbx` options and commands.
 - `sbx claude -- --help` passes `--help` to Claude.
 - `sbx -e ubuntu -- -c 'printf "%s\n" "$PWD"'` asks Bash in a disposable VM to print `/workspace`.
