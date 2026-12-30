@@ -7984,12 +7984,19 @@ class WorkspaceTests(unittest.TestCase):
         other.mkdir()
         with patch.object(self, "workspace", other):
             second = self.create_idle_vm()
+        disks = {}
+        for name in (first, second):
+            disk = self.home / ".sbx/state" / f"{name}.ext4"
+            disk.write_bytes(f"guest data for {name}".encode())
+            disks[disk] = disk.stat(), disk.read_bytes()
         runs = [call[1] for call in self.calls("start")]
         self.assertEqual(self.cli("stop", "-a"), 0)
         for verb in ("stop", "delete"):
             self.assertCountEqual(self.calls(verb), [[verb, run] for run in runs])
-        for name in (first, second):
-            self.assertTrue((self.home / ".sbx/state" / f"{name}.ext4").is_file())
+        for disk, (before, contents) in disks.items():
+            after = disk.stat()
+            self.assertEqual((after.st_dev, after.st_ino), (before.st_dev, before.st_ino))
+            self.assertEqual(disk.read_bytes(), contents)
         self.assertEqual(self.cli("stop", "-af"), 0)
 
     def test_stop_all_preflights_busy_peers_before_stopping_idle_runs(self):
@@ -8128,11 +8135,17 @@ class WorkspaceTests(unittest.TestCase):
         self.assertFalse(self.calls("clean", "stop", "delete"))
 
     def test_stop_all_reports_failure_and_finishes_independent_target(self):
-        first = self.create_idle_vm()
+        self.create_idle_vm()
         other = self.home / "other-workspace"
         other.mkdir()
         with patch.object(self, "workspace", other):
-            second = self.create_idle_vm()
+            self.create_idle_vm()
+
+        def workspace_runs():
+            records = [json.loads(path.read_text()) for path in self.home.glob(".sbx/state/project-*.json")]
+            return [(record["instance"]["id"], record["run_id"]) for record in records]
+
+        names = {run: name for name, run in workspace_runs()}
         attempted = []
 
         def fail_first_stop(args):
@@ -8142,12 +8155,15 @@ class WorkspaceTests(unittest.TestCase):
 
         with patch.object(self.container, "before", fail_first_stop):
             self.assertNotEqual(self.cli("stop", "-a"), 0)
-        self.assertEqual(len(attempted), 2)
+        self.assertCountEqual(attempted, names.keys())
+        failed, stopped = (names[run] for run in attempted)
         self.assertEqual(self.calls("delete"), [["delete", attempted[1]]])
-        for name in (first, second):
-            self.assertIn(name, self.errors.getvalue())
-        records = [json.loads(path.read_text()) for path in self.home.glob(".sbx/state/project-*.json")]
-        self.assertCountEqual([record["run_id"] for record in records], [None, attempted[0]])
+        messages = self.errors.getvalue()
+        self.assertRegex(messages, rf"{failed}.*stop failed")
+        self.assertNotIn(f"Stopped {failed}", messages)
+        self.assertIn(f"Stopped {stopped}", messages)
+        self.assertNotRegex(messages, rf"{stopped}.*stop failed")
+        self.assertCountEqual(workspace_runs(), [(failed, attempted[0]), (stopped, None)])
 
     def test_stop_all_stops_when_new_run_arrives_during_execution(self):
         self.create_idle_vm()
@@ -8339,27 +8355,31 @@ class WorkspaceTests(unittest.TestCase):
         project, = directory.glob("project-*.lock")
         disk, = directory.glob("disk-*.lock")
         endpoint = directory / f"{generation}.sock"
-        stages = []
+        elapsed = 0
 
         def retire(delay):
+            nonlocal elapsed
             for path in (project, disk):
                 with path.open() as competitor:
                     fcntl.flock(competitor, fcntl.LOCK_EX | fcntl.LOCK_NB)
             self.assertNotIn("Stopped", self.errors.getvalue())
-            stages.append(delay)
-            if len(stages) == 1:
+            previous = elapsed
+            elapsed += delay
+            self.assertLessEqual(elapsed, 5.1)
+            if previous < 1 <= elapsed:
                 monitors.close()
                 monitors.enter_context(persistent.state_lock("reap-" + generation))
-            elif len(stages) == 2:
+            elif previous < 2 <= elapsed:
                 endpoint.touch()
                 monitors.close()
-            elif len(stages) == 3:
+            elif previous < 4.9 <= elapsed:
                 endpoint.unlink()
 
         with patch.object(ownership, "time", wraps=time) as clock:
+            clock.monotonic.side_effect = lambda: elapsed
             clock.sleep.side_effect = retire
             self.assertEqual(self.cli("stop", name, is_terminal=True), 0)
-        self.assertGreaterEqual(len(stages), 3)
+        self.assertGreaterEqual(elapsed, 4.9)
         self.assertIn("Stopped", self.errors.getvalue())
         for role in ("watch", "reap"):
             self.assertTrue((directory / f"{role}-{generation}.lock").is_file())
@@ -8370,13 +8390,22 @@ class WorkspaceTests(unittest.TestCase):
         project, = self.root().parent.glob("project-*.json")
         endpoint = project.parent / f"{generation}.sock"
         endpoint.touch()
+        elapsed = 0
+
+        def advance(delay):
+            nonlocal elapsed
+            elapsed += delay
+            self.assertLessEqual(elapsed, 5.1)
+
         with patch.object(ownership, "time", wraps=time) as clock:
-            clock.monotonic.side_effect = range(100)
-            clock.sleep.return_value = None
+            clock.monotonic.side_effect = lambda: elapsed
+            clock.sleep.side_effect = advance
             for attempt in (lambda: self.force_stop(name, "y\n"), lambda: self.cli("stop", name),
                             lambda: self.cli("stop", "-f", name)):
+                elapsed = 0
                 with self.assertRaisesRegex(SystemExit, "monitor.*sbx stop"):
                     attempt()
+                self.assertGreaterEqual(elapsed, 5)
                 self.assertNotIn("Stopped", self.errors.getvalue())
                 record = json.loads(project.read_text())
                 self.assertIsNone(record["run_id"])
