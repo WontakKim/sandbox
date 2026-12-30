@@ -383,7 +383,7 @@ class DefinitionTests(unittest.TestCase):
                 load_definition(name)
 
     def test_inventory_rejects_reserved_or_invalid_names_without_hiding_others(self):
-        invalid = ("ubuntu", "codex", "claude", "images", "profiles", "build", "ls", "shell",
+        invalid = ("ubuntu", "codex", "claude", "images", "profiles", "build", "ls", "ps", "shell",
                    "stop", "rm", "sbx-staging", "Upper", "nodot.", "-a", "a-", "a" * 64, "α")
         valid = ("0", "code--2", "b" * 63)
         for name in (*invalid, *valid):

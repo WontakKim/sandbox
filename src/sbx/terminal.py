@@ -15,10 +15,11 @@ def escape_controls(value: str) -> str:
 def print_table(
     headers: tuple[str, ...], rows: Iterable[tuple[str, ...]], *, status_colors: dict[str, str],
     right_align: tuple[str, ...] = (), stack_below: int = 0, stderr: bool = False,
+    width: int | None = None,
 ) -> None:
     # Deliver previews directly: Rich's broken-pipe handler redirects process stdout.
     preview = StringIO() if stderr else None
-    console = Console(file=preview, force_terminal=sys.stderr.isatty() if stderr else None,
+    console = Console(file=preview, width=width, force_terminal=(sys.stderr if stderr else sys.stdout).isatty(),
                       color_system=None if "NO_COLOR" in os.environ else "auto")
     is_stacked = console.width < stack_below
     table = Table(box=None, pad_edge=False, header_style="bold")
@@ -40,7 +41,7 @@ def print_table(
             for header, cell in zip(headers, cells):
                 label = escape_controls(header).ljust(max(map(len, headers)) + 1)
                 # Leave wrapping to the terminal for IDs longer than the screen so they stay copyable.
-                console.print(Text.assemble((label, "bold"), cell), soft_wrap=header == "ID")
+                console.print(Text.assemble((label, "bold"), cell), soft_wrap=header in ("ID", "PROCESS ID"))
         else:
             table.add_row(*cells)
     if not is_stacked:

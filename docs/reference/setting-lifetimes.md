@@ -55,7 +55,7 @@ With standard input and standard error on a terminal, choose:
 
 Without a terminal, a mismatch fails instead of choosing for you. If verification fails before the stop, `sbx` won’t restart the VM. If [disk checks](#retained-disk) fail after the stop, `sbx` keeps the disk but doesn’t restore previous Processes or old access. Check `sbx ls` before retrying.
 
-To avoid interrupting anyone, wait for each Process’s work to finish before exiting it. Run `sbx ls` on your Mac and [check all rows for the ID](../how-tos/manage-disks.md#decide-what-to-do). Once the VM is `stopped`, [reopen the desired slot](../how-tos/manage-disks.md#reopen-a-retained-disk). The next start uses the updated settings without a restart prompt. Any required access approvals still apply.
+To avoid interrupting anyone, wait for each Process’s work to finish before exiting it. Run `sbx ls` on your Mac and [check the Workspace’s state and Process count](../how-tos/manage-disks.md#decide-what-to-do). Once the VM is `stopped`, [reopen the desired slot](../how-tos/manage-disks.md#reopen-a-retained-disk). The next start uses the updated settings without a restart prompt. Any required access approvals still apply.
 
 ## Retained disk
 

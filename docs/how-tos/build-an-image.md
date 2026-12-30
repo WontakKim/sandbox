@@ -111,7 +111,7 @@ Then run `sbx build claude` or `sbx build codex` as needed.
 
 ## Recipe requirements
 
-Place each custom recipe at `~/.sbx/images/NAME/Containerfile`. For `NAME`, use 1–63 lowercase ASCII letters, digits, and internal hyphens. Built-in image names, `images`, `profiles`, `build`, `ls`, `shell`, `stop`, `rm`, and any name starting with `sbx-` are reserved.
+Place each custom recipe at `~/.sbx/images/NAME/Containerfile`. For `NAME`, use 1–63 lowercase ASCII letters, digits, and internal hyphens. Built-in image names, `images`, `profiles`, `build`, `ls`, `ps`, `shell`, `stop`, `rm`, and any name starting with `sbx-` are reserved.
 
 Write the recipe in plain ASCII with uppercase instructions, starting with a single literal `FROM` line such as `ubuntu:24.04` or `sbx/<name>:latest`. Only the following instructions are supported:
 

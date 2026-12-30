@@ -182,8 +182,15 @@ def validate_share_runtime(mounts: tuple[BindMount, ...], command: list[str], en
 
 
 def active_peers(container: Path, name: str, project: str | None, *, creating: bool) -> list[dict]:
-    listing = subprocess.run([container, "list", "--all", "--format", "json"],
-                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+    try:
+        listing = subprocess.run(
+            [container, "list", "--all", "--format", "json"], stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=30,
+        )
+    except subprocess.TimeoutExpired:
+        raise SystemExit("sbx: container inventory timed out") from None
+    if listing.returncode > 0:
+        raise SystemExit("sbx: cannot verify container inventory")
     check_status(listing.returncode)
     try:
         rows = json.loads(listing.stdout, object_pairs_hook=require_unique_keys)
@@ -248,6 +255,10 @@ class Instance:
             raise ValueError("overlapping bind mount destinations")
 
     def inspect(self, container: Path, *, for_launch: bool = False, data_disk: Path | None = None) -> str | None:
+        instance = self.inspect_details(container, for_launch=for_launch, data_disk=data_disk)
+        return instance["status"]["state"] if instance else None
+
+    def inspect_details(self, container: Path, *, for_launch: bool, data_disk: Path | None) -> dict | None:
         result = _inspect_container(container, self.name, timeout=30 if data_disk else None)
         if result is None:
             return None
@@ -284,7 +295,7 @@ class Instance:
                     advice = "Check the ID in sbx ls and back up guest files before replacing the disk."
                 raise SystemExit(f"sbx: incompatible read-only paths on {self.name}; "
                                  f"expected {WORKSPACE_SETTINGS}. {advice}")
-            return state
+            return instance
         except (KeyError, TypeError, ValueError, AttributeError, RecursionError):
             raise SystemExit(f"sbx: cannot verify container {self.name}") from None
 

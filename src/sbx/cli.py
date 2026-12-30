@@ -11,6 +11,7 @@ from .host_cas import get_host_cas
 from .image.inventory import get_image_inventory
 from .image.selection import build_selected_image, load_build_definition
 from .workspace import persistent
+from .workspace.inventory import list_processes, list_projects
 from .workspace.launch import get_container, get_defaults, launch, prepare_container
 from .settings import BUILTIN_IMAGES, validate_user_name
 from .state import get_private_root, state_lock
@@ -113,31 +114,54 @@ def _run() -> int:
         ))
         parser.parse_args(sys.argv[2:])
         return list_images()
-    if verb in ("ls", "stop", "rm"):
+    if verb in ("ls", "ps", "stop", "rm"):
         parser = ArgumentParser(
             prog=f"sbx {verb}", allow_abbrev=False,
             epilog=(
                 "Use the ID from sbx ls. A short ID is the first 12 lowercase hexadecimal digits after sbx-p-. "
-                "If another disk shares those digits, even a removed disk, use the full ID. "
-                "Confirmation always requires the full ID."
+                "If another disk shares those digits, even a removed disk, use the full ID."
             ),
         )
         if verb == "ls":
+            states = parser.add_mutually_exclusive_group()
+            for state in ("running", "stopped"):
+                states.add_argument(f"--{state}", dest="state", action="store_const", const=state,
+                                    help=f"show only {state} Workspaces")
             parser.description = (
-                "List persistent Workspaces by Image and config mode. Each ID covers all rows for that disk. "
-                "On a terminal, ? means the Process count is uncertain. "
-                "stale-trust means host trust changed or couldn't be verified for that workspace."
+                "List persistent Workspace VMs, allocated resources and Process counts. "
+                "Specify an ID to inspect retained Image and config slots. "
+                "In tables, ? means unknown and - means not applicable. "
+                "Use --format json for full IDs, bytes and seconds."
             )
+        elif verb == "ps":
+            parser.description = (
+                "List recorded Processes across persistent Workspaces or in one Workspace. "
+                "'running' requires a live launcher and verified guest status. 'lost' means the launcher is gone, "
+                "not that guest work ended. 'unknown' means activity is unconfirmed. "
+                "TTY shows the Mac terminal name, ? if unknown or - if none. "
+                "Process IDs are assigned by sbx, not host PIDs. Use --format json for full IDs."
+            )
+            parser.add_argument("--image", metavar="IMAGE", help="match the exact Image name")
+        if verb in ("ls", "ps"):
+            output = parser.add_mutually_exclusive_group()
+            output.add_argument("-q", "--quiet", dest="format", action="store_const", const="quiet",
+                                help="print only Workspace IDs" if verb == "ls" else "print only Process IDs")
+            output.add_argument("--format", choices=("table", "json"))
+            parser.set_defaults(format="table")
         parser.set_defaults(action=verb)
         if verb == "stop":
-            mode = parser.add_mutually_exclusive_group()
-            mode.add_argument("--recover", action="store_const", dest="action", const="recover",
-                              help="confirm recovery after Process owner loss; unresolved operations may block recovery")
-            mode.add_argument("--force", action="store_const", dest="action", const="force",
-                              help="confirm stopping all active Processes and their descendants; keep the guest disk")
-        if verb != "ls":
-            parse_id = parse_id_for_terminal if is_terminal_stream(sys.stderr) else persistent.parse_id
-            parser.add_argument("id", type=parse_id, metavar="ID")
+            parser.description = "Stop an idle Workspace VM and keep its guest disk."
+            parser.add_argument(
+                "-f", "--force", action="store_const", dest="action", const="force",
+                help="confirm ending all Processes and their descendants or recover an interrupted run; "
+                     "unsaved work may be lost",
+            )
+        elif verb == "rm":
+            parser.description = (
+                "Type the exact ID you supplied to permanently delete a stopped disk and all its Snapshots."
+            )
+        parse_id = parse_id_for_terminal if is_terminal_stream(sys.stderr) else persistent.parse_id
+        parser.add_argument("id", type=parse_id, metavar="ID", nargs="?" if verb in ("ls", "ps") else None)
         args = parser.parse_args(sys.argv[2:])
     elif verb == "build":
         parser = ArgumentParser(
@@ -210,11 +234,12 @@ def _run() -> int:
                 "Commands:\n"
                 "  sbx images             List image sources and local tag status.\n"
                 "  sbx build IMAGE        Build a packaged or trusted user image.\n"
-                "  sbx ls                 Show IDs and Process counts. Terminals show short IDs\n"
-                "                         when unique; redirected output always uses full IDs.\n"
+                "  sbx ls                 Show Workspace VMs and resources with short IDs\n"
+                "                         when unique. Use sbx ls ID for retained slots.\n"
+                "  sbx ps [ID]            Show Processes and Mac terminals across Workspaces or in one.\n"
                 "  sbx stop ID            Stop an idle VM and keep its disk.\n"
                 "  sbx stop ID --force    Confirm ending all active Processes and their descendants.\n"
-                "  sbx stop --recover ID  Recover after launcher loss; may kill unseen jobs.\n"
+                "                         Also use -f or --force to recover after launcher loss.\n"
                 "  sbx rm ID              Delete a stopped disk and all its Snapshots.\n\n"
                 "Examples:\n"
                 "  sbx -e                 Open a disposable VM in the current directory.\n"
@@ -277,7 +302,9 @@ def _run() -> int:
     container = get_container()
     try:
         if verb == "ls":
-            return persistent.list_projects(container)
+            return list_projects(container, args.format, args.id, args.state)
+        if verb == "ps":
+            return list_processes(container, args.format, args.id, args.image)
         prepare_container(container)
         if verb in ("stop", "rm"):
             return persistent.manage(container, args.action, args.id)

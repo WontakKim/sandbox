@@ -43,9 +43,9 @@ LOOPBACK = "127.0.0.1"
 CHECK_READ_ONLY = """perl -e 'open(my $file, ">>", shift) and die "writable"; die "not EROFS: $!" unless $!{EROFS}'"""
 
 
-def run(*command, cwd=None, check=True):
+def run(*command, cwd=None, check=True, timeout=30):
     return subprocess.run(command, cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True,
-                          text=True, timeout=30, check=check)
+                          text=True, timeout=timeout, check=check)
 
 
 def read_ubuntu_record():
@@ -376,15 +376,44 @@ esac
             self.assertFalse(list(self.state.glob("*.lease")))
         return run_id
 
+    def inventory_json(self, *query):
+        # A Reaper poll can briefly exclude inventory. Never mask a second diagnostic.
+        key, _ = persistent.project_identity(self.workspace)
+        disk = f"disk-{self.identity.st_dev}-{self.identity.st_ino}"
+        busy = BlockingIOError(errno.EWOULDBLOCK, os.strerror(errno.EWOULDBLOCK))
+        contention = {f"sbx: cannot lock ~/.sbx/state/{lock}.lock: {busy}\n" for lock in ("startup", key, disk)}
+        remaining = 30
+        deadline = time.monotonic() + remaining
+        while True:
+            try:
+                result = run(*CLI, *query, "--format", "json", cwd=self.workspace, timeout=remaining)
+            except subprocess.CalledProcessError as error:
+                if error.returncode != 1 or error.stderr not in contention or deadline - time.monotonic() <= 0.05:
+                    raise
+                time.sleep(0.05)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise
+            else:
+                return json.loads(result.stdout)
+
     def verify_rows(self, status, count):
         # Every persistent scenario starts configured, even when it later adds a bare Snapshot.
         self.assertIn("off", self.modes)
-        rows = run(*CLI, "ls", cwd=self.workspace).stdout.splitlines()
+        summary, = self.inventory_json("ls")
+        self.assertEqual(summary["id"], self.disk)
+        self.assertEqual(summary["workspace"], str(self.workspace))
+        self.assertEqual(summary["access"], "rw")
+        self.assertEqual((summary["state"], summary["processes"]), (status, count))
+        details = self.inventory_json("ls", self.disk)
+        slots = details.pop("slots")
+        for field in ("id", "workspace", "access", "state", "processes"):
+            self.assertEqual(details[field], summary[field])
         expected = []
         for mode in self.modes:
-            total = count if mode == self.active_mode else 0
-            expected.append([self.disk, "ubuntu", mode, "rw", status, str(total), json.dumps(str(self.workspace))])
-        self.assertCountEqual([row.split(maxsplit=6) for row in rows], expected)
+            total = count if count is None or mode == self.active_mode else 0
+            expected.append({"image": "ubuntu", "trust": mode, "processes": total, "notes": []})
+        self.assertCountEqual(slots, expected)
 
     def remove_directory(self, root):
         if self.keep:
@@ -500,7 +529,7 @@ class NetworkIntegrationTests(WorkspaceTestCase):
 
     def force_stop(self, count):
         terminal = Terminal(self, "stop", self.disk, "--force")
-        self.warning(terminal, count, f"Type {self.disk} to confirm:")
+        self.warning(terminal, count, "Stop the entire Workspace VM? [y/N]")
         return terminal
 
     def approval(self, terminal, forward, reverse, *, restart=False):
@@ -1079,14 +1108,14 @@ cp SKILL.md workspace/probe
         self.assertEqual(shell.process.wait(timeout=15), 143)
         if not self.wait_for_owner_cleanup(original):
             self.assertEqual(self.target(), ("running", 1, original))
-            self.verify_rows("running", "unknown")
-            refused(f"sbx stop --recover {self.disk}")
+            self.verify_rows("running", None)
+            refused(f"sbx stop --force {self.disk}")
             self.assertEqual(self.target(), ("running", 1, original))
-            recover = Terminal(self, "stop", "--recover", self.disk)
-            prompt = recover.expect(f"Type {self.disk} to confirm:".encode())
+            recover = Terminal(self, "stop", "--force", self.disk)
+            prompt = recover.expect(re.escape(b"[y/N]"))
             self.assertIn("unseen jobs", prompt)
             self.assertEqual(self.target(), ("running", 1, original))
-            recover.send(self.disk)
+            recover.send("y")
             recover.finish(0)
         shell.finish(143)
         self.verify(0)
@@ -1112,12 +1141,18 @@ cp SKILL.md workspace/probe
         pending = self.force_stop(1)
         peer = Terminal(self).shell()
         self.assertEqual(self.verify(2), original)
-        pending.reject(self.disk, "sandbox changed during confirmation")
+        pending.reject("y", "sandbox changed during confirmation")
         self.assertEqual(self.verify(2), original)
         self.reverse(peer, self.first, True)
         refused = run(*CLI, "stop", self.disk, cwd=self.workspace, check=False)
         self.assertGreater(refused.returncode, 0)
         self.assertIn("active Processes", refused.stderr)
+        self.assertIn(f"sbx ps {self.disk}", refused.stderr)
+        processes = self.inventory_json("ps", self.disk)
+        self.assertEqual(len(processes), 2)
+        self.assertEqual(len({row["process_id"] for row in processes}), 2)
+        for row in processes:
+            self.assertEqual((row["id"], row["state"]), (self.disk, "running"))
         self.assertIn(f"sbx stop {self.disk} --force", refused.stderr)
         self.force_stop(2).reject(self.disk[:-1])
         self.assertEqual(self.verify(2), original)
@@ -1125,7 +1160,7 @@ cp SKILL.md workspace/probe
         peer.command("true")
         stop = self.force_stop(2)
         self.assertEqual(self.verify(2), original)
-        stop.send(self.disk)
+        stop.send("y")
         stop.finish(0)
         first.finish()
         peer.finish()
