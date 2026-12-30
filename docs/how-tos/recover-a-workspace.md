@@ -18,7 +18,8 @@ Run [`sbx ps ID`](manage-disks.md#find-the-terminals-using-a-workspace) to ident
 
 | What you see | Next step |
 | --- | --- |
-| `stopped`, count `0` | No recovery needed. [Reopen the retained slot](manage-disks.md#reopen-a-retained-disk). |
+| `stopped`, count `0`, monitor cleanup incomplete | [Recheck cleanup](manage-disks.md#decide-what-to-do) with `sbx stop ID` before reopening. |
+| `stopped`, count `0`, no diagnostics | No recovery needed. [Reopen the retained slot](manage-disks.md#reopen-a-retained-disk). |
 | `running`, count known | Let live commands finish normally. If the count is `0` and any remaining jobs can end, [stop the idle VM](manage-disks.md#stop-an-idle-vm). |
 | `running` with an uncertain count | Check other terminals. Continue only after all launchers have exited and you accept stopping unseen jobs. |
 | `stale` | The recorded VM is stopped or absent. Once all launchers have exited, check whether you can clear the run with `sbx stop -f ID`. |
@@ -47,6 +48,6 @@ Check the Workspace, Images, trust modes, and Process count. A recorded count do
 
 ## 3. Verify the result
 
-Run `sbx ls` again. Expect the row for the original ID to show `STATE` `stopped` and `PROCESSES` `0` before you [reopen a retained slot](manage-disks.md#reopen-a-retained-disk). Recovery doesn’t infer approval for unverified mounts.
+Run `sbx ls` again. Check that the command succeeds. Expect the row for the original ID to show `STATE` `stopped` and `PROCESSES` `0` before you [reopen a retained slot](manage-disks.md#reopen-a-retained-disk). Recovery doesn’t infer approval for unverified mounts.
 
 If some launchers are still live, exit their commands normally. If uncertainty persists, keep the disk and state intact. Don’t edit records, repeat the original request by hand, or force removal.

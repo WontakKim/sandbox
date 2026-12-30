@@ -174,6 +174,16 @@ def _running(state: int, name: str) -> bool:
         return _is_held(fd)
 
 
+def check_retired(state: int, scope: Scope, *, wait: bool = False) -> None:
+    deadline = time.monotonic() + 5 if wait else None
+    generation = scope.generation
+    while (_running(state, f"watch-{generation}") or _running(state, f"reap-{generation}")
+           or get_entry_info(f"{generation}.sock", dir_fd=state) is not None):
+        if deadline is None or time.monotonic() >= deadline:
+            raise SystemExit(f"sbx: monitor cleanup incomplete for {scope.vm_id}; retry sbx stop {scope.vm_id}")
+        time.sleep(0.02)
+
+
 def _spawn(entrypoint: Path, scope: Scope, role: str, path: str) -> subprocess.Popen:
     return subprocess.Popen(
         [sys.executable, "-I", "-B", entrypoint, role, scope.vm_id, scope.generation],

@@ -13,9 +13,13 @@ sbx ls
 Find your `WORKSPACE`. Each persistent Workspace has one row. `PROCESSES` counts foreground Processes across the VM, not background jobs. For example:
 
 ```text
-ID            STATE    CPUS MEMORY   DISK PROCESSES UPTIME WORKSPACE
-0123456789ab  running     4   8GiB 1.5GiB         3    12m ~/Projects/example
+ID            STATE    VERSION  CPUS MEMORY   DISK PROCESSES UPTIME WORKSPACE
+0123456789ab  running  0.8.0       4   8GiB 1.5GiB         3    12m ~/Projects/example
 ```
+
+`VERSION` shows the `sbx` version that started the recorded run, not the Image version. Joining the VM doesn’t change it. `-` means there’s no recorded run. `?` means the run’s version is unknown.
+
+Compare `VERSION` with `sbx --version` on your Mac. For a different or unknown version, `sbx ls` and `sbx ps` warn on stderr for each affected Workspace in the results, even with `-q` or JSON output. The warning alone doesn’t change `STATE` or the exit status.
 
 `CPUS` and `MEMORY` show the running VM’s allocation, not current usage. `DISK` shows space allocated on the Mac for the persistent disk file, not its virtual capacity or free space inside the guest. `UPTIME` measures time since the VM started. `-` means not applicable and `?` means unknown. Narrow terminals hide resource columns before switching to stacked labels.
 
@@ -72,7 +76,7 @@ Exit a command in its own terminal to end it normally. `sbx stop` takes a Worksp
 
 `--format table` is the default even when redirected. `NO_COLOR=1` disables color styling without turning off terminal tables or live progress. For structured data, use `--format json` instead of `--quiet`:
 
-- `sbx ls --format json` prints an array of Workspace summaries. Each includes `id` (full disk ID), `workspace` (absolute path), `access` (`rw`), `state`, `cpus`, `memory_bytes`, `disk_bytes`, `processes` and `uptime_seconds`. Unavailable measurements and counts are `null`.
+- `sbx ls --format json` prints an array of Workspace summaries. Each includes `id` (full disk ID), `workspace` (absolute path), `access` (`rw`), `state`, `runtime_version`, `cpus`, `memory_bytes`, `disk_bytes`, `processes` and `uptime_seconds`. `runtime_version` is a string or `null` if there’s no recorded run or its version is unknown. Unavailable measurements and counts are `null`.
 - `sbx ls ID --format json` prints a single summary with a `slots` array. Each slot has `image`, `trust`, `processes` and `notes` (an array of `update` or `stale-trust` notices). If a filter excludes the selected Workspace, the result is `null`.
 - `sbx ps --format json` and `sbx ps ID --format json` both print an array. Each row contains `id` (full disk ID), `image`, `trust`, `state`, `process_id` (full Process ID), `tty` (`null` for no terminal, `?` if unknown) and `workspace` (absolute path).
 
@@ -92,7 +96,9 @@ Check diagnostics and `STATE` before counting Processes. `sbx stop` and `sbx rm`
 | `?` under `PROCESSES` | Don’t assume the VM is idle. [Check Process ownership and recovery](recover-a-workspace.md). |
 | `running` with at least one Process | Exit the commands normally, or [stop the active VM](#stop-an-active-vm) to end all of them. |
 | `running` with `0` | [Stop the idle VM](#stop-an-idle-vm) if any remaining work can safely end. |
-| `stopped` with `0` | [Reopen a retained slot](#reopen-a-retained-disk) or [remove the entire disk](#remove-a-stopped-disk). |
+| `stopped` with `0` and no diagnostics | [Reopen a retained slot](#reopen-a-retained-disk) or [remove the entire disk](#remove-a-stopped-disk). |
+
+If `sbx ls` reports **monitor cleanup incomplete**, the VM is stopped but the last run’s monitor may still be shutting down. `sbx ls` exits nonzero without waiting or changing the run. Check that the Workspace hasn’t reopened, then retry `sbx stop ID`. If the warning persists, preserve the state and seek operator assistance.
 
 If `sbx ls` reports a busy lock or invalid state, it can skip a record and exit nonzero even if it lists other disks. Missing output doesn’t mean a disk is gone. If a check stalls, ownership is uncertain, or you can’t account for a disk, preserve `~/.sbx/state` in place and seek operator assistance. Don’t edit records, delete locks, or force removal.
 
@@ -100,8 +106,10 @@ If `sbx ls` reports a busy lock or invalid state, it can skip a record and exit 
 
 **Stopping the VM ends any remaining jobs inside it.** A normal stop requires no active or uncertain Processes across all Images. If a Process blocks `sbx stop`, exit live commands normally or follow the [recovery procedure](recover-a-workspace.md).
 
-1. On your Mac, run `sbx stop ID`. If the disk is already stopped, the command does nothing.
+1. On your Mac, run `sbx stop ID`. If the VM is already stopped, the command rechecks cleanup without starting the VM.
 2. Run `sbx ls`. Expect the row for that ID to show `stopped` and `0` unless someone already reopened it.
+
+Both normal and forced stops verify that the VM is gone, the disk is detached and the network is released. They then wait up to five seconds for that run’s monitor locks and socket to clear. This limit applies only to the monitor check. If it times out, the command exits nonzero and keeps the disk. [Check the diagnostic](#decide-what-to-do) before retrying.
 
 ## Stop an active VM
 
@@ -119,6 +127,29 @@ Use `-f` or `--force` before or after the ID. If the run was interrupted or the 
 3. Run `sbx ls` again. Expect `stopped` and `0` for that ID unless another launcher has already restarted the VM.
 
 If the VM or Process list changes during confirmation, check `sbx ls` before retrying. If `sbx` can’t verify every Process, let live commands finish normally. Don’t delete state files to bypass the check.
+
+## Resolve a runtime version mismatch
+
+Before starting or joining a persistent VM, `sbx` checks recorded runs across **all** your persistent Workspaces. The version must match `sbx --version` exactly, even after a patch update or downgrade. Disposable launches (`-e`) skip this check.
+
+1. **Save everyone’s work first.** Review the installed version and each listed Workspace. Stopping a running VM ends all Processes and background jobs. Clearing a stale run can’t recover lost work. Both actions keep the disks.
+
+   If the list includes the VM you’re trying to join, review your [current launch settings](../reference/setting-lifetimes.md) before confirming. After stopping that VM, `sbx` starts a new one with those settings. This can change guest access to Mac files and the network **without a separate restart prompt**. You still need to approve any required grants.
+
+2. Press Enter to cancel. Or, with stdin and stderr attached to a terminal, answer `y` to stop or clear only the listed mismatched runs and continue your original launch.
+3. If the launch fails, run `sbx ls` and `sbx ps` again. Some VMs may already have stopped. A changed selection, incomplete cleanup, unknown version (`?`) or unverifiable state can block launch. Without a terminal, `sbx` won’t confirm shutdown for you.
+4. Exit commands normally where possible. Use `sbx stop ID` for an idle VM or to recheck cleanup. If a run is stale or uncertain, [check recovery](recover-a-workspace.md) before forcing a stop. Don’t edit the records to supply a version.
+
+## Stop all persistent Workspaces
+
+`sbx` first checks every persistent Workspace, including cleanup for stopped VMs. If any initial check fails, it stops none. **Once shutdown starts, a failure can leave some VMs stopped and others running, with or without `--force`.** Both modes keep the guest disks and exclude disposable VMs.
+
+Use `sbx stop -a` or `sbx stop --all` instead of specifying an ID. Without `--force`, any active or uncertain Process blocks the initial checks. If there’s nothing to stop, the command succeeds without a prompt.
+
+1. Run `sbx ls` and `sbx ps` on your Mac. Exit live commands normally and retry `sbx stop -a` if you can. If a launcher is lost or a run is stale, [check recovery](recover-a-workspace.md) first. Some interrupted operations require recovery by ID.
+2. **Only if everyone has saved their work**, run `sbx stop -af` (`sbx stop --all --force`) with stdin and stderr attached to a terminal. Stopping a VM ends all Processes and their descendants, including unseen jobs. Clearing a stale run can’t recover unsaved work.
+3. Review every ID, runtime version, state, recorded Process count and Workspace. Answer `y` once for the entire list or press Enter to cancel. A changed selection or Process can invalidate confirmation.
+4. Check the exit status and run `sbx ls` again. `sbx` reports failures and exits nonzero without restarting VMs it already stopped. Check `sbx ps` before retrying.
 
 ## Reopen a retained disk
 
@@ -154,7 +185,7 @@ An editor may replace a file rather than edit it in place. The same review appli
 
 **Back up every Snapshot you need, across all Images and both modes.** If a missing share blocks launch, [recover the files first](#export-a-stopped-guest-filesystem). `sbx rm` permanently deletes the entire disk, not your Mac project directory or local images. There’s no single-slot removal command.
 
-Removal requires a verified, detached disk without active or uncertain Processes. Use a Mac terminal for stdin and stderr so you can inspect the preview.
+Removal requires a verified, detached disk without active or uncertain Processes. `sbx rm` checks monitor cleanup before and after confirmation. Use a Mac terminal for stdin and stderr so you can inspect the preview.
 
 1. Run `sbx rm ID`.
 2. Check the Workspace, all Images and trust modes, and the state in the preview. To delete this disk and all its Snapshots, type the **exact ID shown in the prompt**. A unique short ID requires that short ID; a full ID requires the full ID.

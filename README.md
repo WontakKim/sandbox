@@ -156,13 +156,19 @@ The resolved project directory selects a **Workspace**. Its persistent disk keep
 
 Your terminal may show `Reused` when joining a running VM, `Detached` when another Process remains, or `Stopped` after VM shutdown. `Detached` doesn’t mean you can reconnect. `Removed` on a disposable launch means the VM was removed; Container services and caches can remain on the Mac.
 
+After changing `sbx` versions, a persistent launch can ask to [stop runs in other Workspaces](docs/how-tos/manage-disks.md#resolve-a-runtime-version-mismatch). **Save everyone’s work before confirming.** Press Enter to cancel.
+
 If the VM is running, [review mount, mode and network changes together](docs/reference/setting-lifetimes.md#review-changes-to-a-running-vm) in a Mac terminal. Cancel by default, or continue without adding access when offered. **Confirming a restart ends all Processes and their descendants, even if the new launch fails.** Save your work first. Replaced sources need approval, and a mount that would hide guest data can block launch.
 
 Run `sbx ls` on the Mac to [inspect a disk](docs/how-tos/manage-disks.md). Each row shows one Workspace and its total foreground Process count. Run `sbx ls ID` for resource details and counts by Image and configuration mode.
 
 Run [`sbx ps ID`](docs/how-tos/manage-disks.md#find-the-terminals-using-a-workspace) to see recorded Processes and their Mac terminals. Omit `ID` to check all persistent Workspaces. `lost` means the launcher is gone, not that guest work ended.
 
-`sbx stop ID` targets the whole idle VM. **Save everyone’s work before using `sbx stop ID --force`.** A [confirmed forced stop](docs/how-tos/manage-disks.md#stop-an-active-vm) ends all active Processes and keeps the disk. **`sbx rm ID` permanently deletes the stopped disk and every Snapshot.** Answer `y` to confirm a forced stop. To confirm removal, type the exact short or full ID shown in the prompt.
+`sbx stop ID` targets one idle VM. [`sbx stop -a`](docs/how-tos/manage-disks.md#stop-all-persistent-workspaces) checks all persistent Workspaces first. If any of those initial checks fail, it stops none. Both commands keep the disks.
+
+**Save everyone’s work before using `sbx stop ID --force` or `sbx stop -af`.** A [confirmed forced stop](docs/how-tos/manage-disks.md#stop-an-active-vm) ends all active Processes in the selected VMs. `-af` asks once for all listed runs. Answer `y` to confirm or press Enter to cancel.
+
+**`sbx rm ID` permanently deletes the stopped disk and every Snapshot.** To confirm removal, type the exact short or full ID shown in the prompt.
 
 If `PROCESSES` shows `?`, don’t assume the VM is idle. [Check whether recovery is safe](docs/how-tos/recover-a-workspace.md) before using `sbx stop -f ID`.
 

@@ -1,4 +1,4 @@
-from contextlib import chdir, nullcontext, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, chdir, nullcontext, redirect_stderr, redirect_stdout
 import errno
 import fcntl
 from hashlib import sha256
@@ -201,6 +201,50 @@ class WorkspaceTests(unittest.TestCase):
         self.container.before = observe
         self.assertEqual(self.cli("-w", self.workspace), 0)
         self.assertEqual(releases, [self.calls("prepare")[0][1]["process"]])
+
+    def test_installed_version_metadata_must_be_readable(self):
+        root = self.home / "libexec"
+        root.mkdir()
+        with patch("sbx.version.__file__", str(root / "sbx/version.py")):
+            for data in (None, "[", "[project]", "project = 42"):
+                if data is not None:
+                    (root / "pyproject.toml").write_text(data)
+                with self.subTest(data=data), self.assertRaisesRegex(SystemExit, "version"):
+                    self.cli("--version")
+        with (
+            patch("sbx.version.__file__", str(self.home / "site-packages/sbx/version.py")),
+            patch("importlib.metadata.version", return_value="3.12.0"),
+        ):
+            self.assertEqual(self.cli("--version"), 0)
+            self.assertEqual(self.output.getvalue(), "sbx 3.12.0\n")
+
+    def test_invalid_installed_version_cannot_create_unreadable_run_state(self):
+        root = self.home / "libexec"
+        root.mkdir()
+        project = root / "pyproject.toml"
+        with patch("sbx.version.__file__", str(root / "sbx/version.py")):
+            project.write_text('[project]\nversion = "invalid"\n')
+            with self.assertRaisesRegex(SystemExit, "version"):
+                self.cli("-w", self.workspace)
+            self.assertFalse(list(self.home.glob(".sbx/state/project-*.json")))
+            project.write_text('[project]\nversion = "10.20.30"\n')
+            self.assertEqual(self.cli("--version"), 0)
+            self.assertEqual(self.output.getvalue(), "sbx 10.20.30\n")
+            self.assertEqual(self.cli("-w", self.workspace), 0)
+
+    def test_runtime_version_belongs_to_one_workspace_run(self):
+        self.assertEqual(self.cli("--version"), 0)
+        version = self.output.getvalue().split()[1]
+        first, release = self.hold_guest()
+        project, = self.home.glob(".sbx/state/project-*.json")
+        record = json.loads(project.read_text())
+        self.assertEqual(record["runtime_version"], version)
+        self.assertEqual(self.cli("codex", "-w", self.workspace), 0)
+        joined = json.loads(project.read_text())
+        self.assertEqual((joined["run_id"], joined["runtime_version"]), (record["run_id"], version))
+        release.unlink()
+        self.finish(first, 0)
+        self.assertNotIn("runtime_version", json.loads(project.read_text()))
 
     def test_two_images_reuse_only_their_own_container_on_one_workspace_vm(self):
         first, release = self.hold_guest()
@@ -419,7 +463,16 @@ class WorkspaceTests(unittest.TestCase):
         self.assert_boots(1)
 
     def test_pending_ensure_fences_shutdown_but_not_another_process_exit(self):
-        first, marker = self.hold_guest()
+        master, terminal = os.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, terminal)
+        first = self.process("-w", self.workspace, WAIT="guest", stderr=terminal, NO_COLOR="1")
+        marker = self.home / "guest"
+        deadline = time.monotonic() + 4
+        while not marker.exists():
+            self.assertLess(time.monotonic(), deadline)
+            if select.select([master], [], [], 0.05)[0]:
+                os.read(master, 16384)
         saved = []
 
         def interrupt(command, **options):
@@ -439,6 +492,10 @@ class WorkspaceTests(unittest.TestCase):
         self.finish(first, 0)
         self.assertEqual(len(self.calls("clean")), 1)
         self.assertFalse(self.calls("shutdown", "stop", "delete"))
+        output = b""
+        while select.select([master], [], [], 0)[0]:
+            output += os.read(master, 16384)
+        self.assertNotIn(b"Stopped", output)
         command, options = saved[0]
         self.container(command, **options)
         for _ in range(3):
@@ -519,6 +576,13 @@ class WorkspaceTests(unittest.TestCase):
         self.assertFalse(self.calls("retire", "stop", "delete"))
         path, contents = saved[0]
         path.write_bytes(contents)
+        project, = self.home.glob(".sbx/state/project-*.json")
+        before = project.read_bytes()
+        for target in ("--all", name):
+            with self.assertRaises(SystemExit):
+                self.force_stop(target, "\n")
+            self.assertEqual(project.read_bytes(), before)
+            self.assertEqual(path.read_bytes(), contents)
         self.confirm("stop", "--force", name)
         self.assertEqual(len(self.calls("clean")), 1)
         self.assert_boots(1)
@@ -539,6 +603,28 @@ class WorkspaceTests(unittest.TestCase):
         self.assertFalse(self.calls("release", "retire", "stop"))
         with self.assertRaisesRegex(SystemExit, "unresolved prepare"):
             self.cli("-w", self.workspace)
+
+    def test_runtime_version_requires_a_run_and_a_release_number(self):
+        first, release = self.hold_guest()
+        project, = self.home.glob(".sbx/state/project-*.json")
+        with persistent.state_lock(project.stem) as state:
+            original = persistent.read_project(state, project.stem)
+            record = original.copy()
+            del record["runtime_version"]
+            persistent.save_project(state, project.stem, record)
+            self.assertNotIn("runtime_version", persistent.read_project(state, project.stem))
+            for value in (None, 1, "", "1.2", "01.2.3", "1.2.3\n"):
+                persistent.save_project(state, project.stem, dict(record, runtime_version=value))
+                with self.subTest(value=value), self.assertRaisesRegex(SystemExit, "invalid"):
+                    persistent.read_project(state, project.stem)
+            persistent.save_project(state, project.stem, original)
+        release.unlink()
+        self.finish(first, 0)
+        with persistent.state_lock(project.stem) as state:
+            stopped = persistent.read_project(state, project.stem)
+            persistent.save_project(state, project.stem, dict(stopped, runtime_version="10.20.30"))
+            with self.assertRaisesRegex(SystemExit, "invalid"):
+                persistent.read_project(state, project.stem)
 
     def test_unknown_record_shape_and_stamp_cannot_be_reused_or_removed(self):
         self.hold_guest()
@@ -1487,6 +1573,34 @@ class WorkspaceTests(unittest.TestCase):
             self.assertEqual(self.cli("ps", "--image", "code", "--format", "json"), 0)
             self.assertEqual(json.loads(self.output.getvalue()), [])
 
+    def test_ps_warns_for_selected_runs_without_assuming_guest_status(self):
+        self.assertEqual(self.cli("--version"), 0)
+        installed = self.output.getvalue().split()[1]
+        self.hold_guest()
+        short = self.sandbox()[6:18]
+        process = self.calls("release")[0][1]["process"]
+        different = "10.20.30" if installed != "10.20.30" else "11.0.0"
+        for version in (different, None):
+            project = self.set_run_version(version)
+            before = project.read_bytes()
+            self.assertEqual(self.cli("ps", "--image", "codex"), 0)
+            self.assertEqual(self.errors.getvalue(), "")
+            self.assertEqual(self.cli("ps", "--image", "ubuntu", "-q"), 0)
+            self.assertEqual(self.output.getvalue().splitlines(), [process[:12]])
+            for value in (short, installed, version or "unknown"):
+                self.assertIn(value, self.errors.getvalue())
+            self.assertEqual(self.cli("ps", short), 0)
+            header, row = self.output.getvalue().splitlines()
+            self.assertNotIn("VERSION", header.split())
+            self.assertIn("running", row.split())
+            with patch.object(self.container, "mutate", lambda action, data: {} if action == "inventory" else data):
+                self.assertEqual(self.cli("ps", short, "--format", "json"), 1)
+            row, = json.loads(self.output.getvalue())
+            self.assertEqual(row["state"], "unknown")
+            self.assertIn(installed, self.errors.getvalue())
+            self.assertEqual(project.read_bytes(), before)
+        self.assertFalse(self.calls("clean", "retire", "stop", "delete"))
+
     def test_ps_reports_lost_launcher_even_after_vm_stops(self):
         self.lose_owner(self.workspace)
         process = self.calls("release")[0][1]["process"]
@@ -1682,6 +1796,288 @@ class WorkspaceTests(unittest.TestCase):
         for value in (name, process, peer, "unknown", "lost"):
             self.assertIn(value, table.split())
 
+    def set_run_version(self, version):
+        project, = self.home.glob(".sbx/state/project-*.json")
+        with persistent.state_lock(project.stem) as state:
+            record = persistent.read_project(state, project.stem)
+            if version is None:
+                del record["runtime_version"]
+            else:
+                record["runtime_version"] = version
+            persistent.save_project(state, project.stem, record)
+        return project
+
+    def test_version_gate_requires_visible_consent_even_for_patch_downgrade(self):
+        self.hold_guest()
+        project = self.set_run_version("10.20.31")
+        before = project.read_bytes()
+        with patch.object(persistent, "get_version", return_value="10.20.30"):
+            with self.assertRaises(SystemExit) as error:
+                self.cli("-w", self.workspace)
+            for detail in ("terminal", "sbx ls", "sbx stop"):
+                self.assertIn(detail, str(error.exception) + self.errors.getvalue())
+            with self.assertRaisesRegex(SystemExit, "cancelled"):
+                self.launch_with_answers(["\n"], "codex")
+            preview = self.errors.getvalue()
+            for detail in ("10.20.30", "10.20.31", self.sandbox(), self.workspace.name, "unsaved", "disk",
+                           "[y/N]", "continue", "sbx ls", "sbx stop"):
+                self.assertIn(detail, preview)
+        self.assertEqual(project.read_bytes(), before)
+        self.assertFalse(self.calls("stop", "delete"))
+        self.assertEqual(len(self.calls("release")), 1)
+
+    def test_version_gate_continues_custom_launch_without_touching_compatible_peer(self):
+        peer = self.home / "peer"
+        peer.mkdir()
+        with patch.object(self, "workspace", peer):
+            compatible = self.create_idle_vm()
+        self.hold_guest()
+        key, _ = persistent.project_identity(self.workspace)
+        with persistent.state_lock(key) as state:
+            record = persistent.read_project(state, key)
+            persistent.save_project(state, key, dict(record, runtime_version="10.20.31"))
+        self.build_studio(["/bin/bash", "-l"])
+        self.assertEqual(self.cli("-e", "-w", self.workspace), 0)
+        old_run = record["run_id"]
+        peer_run = self.calls("start")[0][1]
+        previous = len(self.calls("workspace-invoke"))
+        terminal = io.StringIO("yes\n")
+        terminal.isatty = lambda: True
+        with patch("sys.stdin", terminal):
+            self.assertEqual(self.cli("studio", "-w", self.workspace, "--", "--noprofile", is_terminal=True), 0)
+        preview = self.errors.getvalue()
+        self.assertEqual(preview.count("[y/N]"), 1)
+        self.assertNotIn(compatible, preview)
+        invoked = [request["run"]["id"] for _, request in self.calls("workspace-invoke")[previous:]]
+        self.assertIn(old_run, invoked)
+        self.assertNotIn(peer_run, invoked)
+        run, command = self.container.guest_commands[-1]
+        self.assertEqual(command, ["/bin/bash", "-l", "--noprofile"])
+        self.assertNotEqual(run, old_run)
+        self.assertEqual(self.calls("stop"), [["stop", old_run], ["stop", run]])
+        self.assertEqual(len(self.calls("workspace-provision")), 2)
+
+    def test_version_gate_requires_stopped_monitors_and_gateway_to_retire(self):
+        self.assertEqual(self.cli("-w", self.workspace), 0)
+        generation = self.calls("start")[0][1]
+        endpoint = self.root().parent / f"{generation}.sock"
+        endpoint.touch()
+        other = self.home / "other"
+        other.mkdir()
+        for path in (self.workspace, other):
+            with self.subTest(path=path), self.assertRaisesRegex(SystemExit, "monitor"):
+                self.cli("-w", path)
+        endpoint.unlink()
+        with persistent.state_lock("fixture") as state, persistent.open_lease(state, "network-" + generation):
+            with self.assertRaisesRegex(SystemExit, "network"):
+                self.cli("-w", other)
+        self.assertEqual(len(self.calls("workspace-create")), 1)
+
+    def test_version_gate_rechecks_before_join_and_create(self):
+        peer = self.home / "peer"
+        peer.mkdir()
+        with patch.object(self, "workspace", peer):
+            self.create_idle_vm()
+        key, _ = persistent.project_identity(peer)
+        self.hold_guest()
+        other = self.home / "other"
+        other.mkdir()
+        with persistent.state_lock("fixture") as state:
+            original = persistent.read_project(state, key)
+
+            def change_peer(event):
+                if event[0] == trigger:
+                    persistent.save_project(state, key, dict(original, runtime_version="10.20.31"))
+
+            for path, trigger in ((self.workspace, "workspace-verify"), (other, "workspace-detached")):
+                persistent.save_project(state, key, original)
+                with self.subTest(path=path), patch.object(self.container, "before", change_peer):
+                    with self.assertRaisesRegex(SystemExit, "sbx ls"):
+                        self.cli("codex", "-w", path)
+                    self.assertEqual(len(self.calls("workspace-create")), 2)
+                    self.assertEqual(len(self.calls("release")), 2)
+                    self.assertFalse(self.calls("stop"))
+
+    def test_version_gate_rejects_unverifiable_active_disk_even_for_compatible_peer(self):
+        self.create_idle_vm()
+        self.root().chmod(0o644)
+        other = self.home / "other"
+        other.mkdir()
+        with self.assertRaisesRegex(SystemExit, "disk"):
+            self.cli("-w", other)
+        self.assertEqual(len(self.calls("workspace-provision")), 1)
+        self.assertFalse(self.calls("stop"))
+
+    def test_version_gate_refuses_malformed_mismatch_without_stopping_it(self):
+        self.create_idle_vm()
+        project = self.set_run_version("10.20.31")
+        with persistent.state_lock(project.stem) as state:
+            record = persistent.read_project(state, project.stem)
+            del record["network"]
+            persistent.save_project(state, project.stem, record)
+        before = project.read_bytes()
+        with self.assertRaisesRegex(SystemExit, "network"):
+            self.launch_with_answers(["y\n"])
+        self.assertEqual(project.read_bytes(), before)
+        self.assertFalse(self.calls("stop"))
+
+    def test_version_gate_blocks_bad_records_with_safe_guidance(self):
+        self.create_idle_vm()
+        project, = self.home.glob(".sbx/state/project-*.json")
+        other = self.home / "other"
+        other.mkdir()
+        for path in (project, project.parent / (self.sandbox() + ".json")):
+            before = path.read_bytes()
+            path.write_text("{}")
+            with self.assertRaises(SystemExit) as error:
+                self.cli("-w", other)
+            self.assertIn("sbx ls", str(error.exception) + self.errors.getvalue())
+            self.assertEqual(path.read_text(), "{}")
+            path.write_bytes(before)
+        self.assertEqual(len(self.calls("workspace-provision")), 1)
+        self.assertFalse(self.calls("stop"))
+
+    def test_version_gate_revalidates_requested_workspace_before_stopping_peers(self):
+        self.create_idle_vm()
+        self.set_run_version("10.20.31")
+        other = self.home / "other"
+        other.mkdir()
+
+        def change_settings():
+            self.write_project_config("default_image: codex")
+            return "y\n"
+
+        with patch.object(self, "workspace", other), self.assertRaisesRegex(SystemExit, "changed"):
+            self.launch_with_answers([change_settings])
+        self.assertFalse(self.calls("stop"))
+
+    def test_version_gate_waits_for_requested_workspace_after_confirmation(self):
+        self.create_idle_vm()
+        self.set_run_version("10.20.31")
+        generation = self.calls("start")[0][1]
+        key, _ = persistent.project_identity(self.workspace)
+        competitor = self.enterContext(ExitStack())
+
+        def approve():
+            competitor.enter_context(persistent.state_lock(key))
+            self.release_after_contention(clock, competitor)
+            return "y\n"
+
+        with patch.object(persistent, "time", wraps=time) as clock:
+            self.assertEqual(self.launch_with_answers([approve]), 0)
+        self.assertEqual(self.calls("stop").count(["stop", generation]), 1)
+        self.assertEqual(len(self.calls("start")), 2)
+
+    def test_version_gate_rejects_new_target_during_confirmation(self):
+        self.create_idle_vm()
+        self.set_run_version("10.20.31")
+        other = self.home / "other"
+        other.mkdir()
+
+        def create_target():
+            with patch.object(persistent, "get_version", return_value="10.20.31"):
+                self.assertEqual(self.cli("-w", other), 0)
+            return "y\n"
+
+        with patch.object(self, "workspace", other), self.assertRaisesRegex(SystemExit, "changed"):
+            self.launch_with_answers([create_target])
+        self.assertEqual(len(self.calls("release")), 2)
+        self.assertNotIn(["stop", self.calls("start")[0][1]], self.calls("stop"))
+
+    def test_version_gate_rejects_changed_selection_and_waits_for_retirement(self):
+        self.create_idle_vm()
+        self.set_run_version("10.20.31")
+        generation = self.calls("start")[0][1]
+        other = self.home / "other"
+        other.mkdir()
+
+        def change_version():
+            self.set_run_version("10.20.32")
+            return "y\n"
+
+        with patch.object(self, "workspace", other):
+            with self.assertRaisesRegex(SystemExit, "changed"):
+                self.launch_with_answers([change_version])
+            self.assertFalse(self.calls("stop"))
+            with persistent.state_lock("reap-" + generation), patch.object(ownership, "time", wraps=time) as clock:
+                clock.monotonic.side_effect = range(100)
+                clock.sleep.return_value = None
+                terminal = io.StringIO("y\n")
+                terminal.isatty = lambda: True
+                with patch("sys.stdin", terminal), self.assertRaises(SystemExit):
+                    self.cli("-w", other, is_terminal=True)
+            self.assertIn("monitor", self.errors.getvalue())
+            self.assertEqual(self.calls("stop"), [["stop", generation]])
+            self.assertEqual(len(self.calls("workspace-provision")), 1)
+            self.assertEqual(self.cli("-w", other), 0)
+
+    def test_version_gate_stop_failure_cancels_launch(self):
+        self.create_idle_vm()
+        self.set_run_version("10.20.31")
+        self.container.failed_stop_state = "running"
+        with self.assertRaises(SystemExit):
+            self.launch_with_answers(["y\n"])
+        self.assertEqual(len(self.calls("stop")), 1)
+        self.assertEqual(len(self.calls("release")), 1)
+        self.assertIn("sbx ls", self.errors.getvalue())
+
+    def test_version_gate_unknown_run_blocks_join_and_unrelated_launch(self):
+        self.hold_guest()
+        project = self.set_run_version(None)
+        before = project.read_bytes()
+        other = self.home / "other"
+        other.mkdir()
+        for args in (("codex", "-w", self.workspace), ("-w", other, "--no-config")):
+            with self.assertRaises(SystemExit) as error:
+                self.cli(*args)
+            for detail in ("unknown", self.sandbox(), "sbx ls", "sbx stop"):
+                self.assertIn(detail, str(error.exception) + self.errors.getvalue())
+            self.assertEqual(project.read_bytes(), before)
+            self.assertEqual(len(self.calls("release")), 1)
+            self.assertEqual(len(self.calls("workspace-provision")), 1)
+            self.assertFalse(self.calls("stop", "delete"))
+
+    def test_ls_json_reports_only_the_recorded_runtime_version(self):
+        self.hold_guest()
+        for version in ("10.20.30", None):
+            project = self.set_run_version(version)
+            before = project.read_bytes()
+            for target in ([], [self.sandbox()]):
+                with self.subTest(version=version, target=target):
+                    self.assertEqual(self.cli("ls", *target, "--format", "json"), 0)
+                    data = json.loads(self.output.getvalue())
+                    row = data if target else data[0]
+                    self.assertEqual((row["state"], row["runtime_version"]), ("running", version))
+                    self.assertEqual(project.read_bytes(), before)
+
+    def test_ls_warns_only_for_selected_unverified_or_different_runs(self):
+        self.assertEqual(self.cli("--version"), 0)
+        installed = self.output.getvalue().split()[1]
+        self.hold_guest()
+        short = self.sandbox()[6:18]
+        self.assertEqual(self.cli("ls", "-q"), 0)
+        self.assertEqual(self.errors.getvalue(), "")
+        different = "10.20.30" if installed != "10.20.30" else "11.0.0"
+        for version in (different, None):
+            self.set_run_version(version)
+            self.assertEqual(self.cli("ls", "--stopped", "-q"), 0)
+            self.assertEqual(self.errors.getvalue(), "")
+            with patch.dict(os.environ, FORCE_COLOR="1"):
+                self.assertEqual(self.cli("ls", "--running", "-q"), 0)
+            self.assertEqual(self.output.getvalue().splitlines(), [short])
+            warning = self.errors.getvalue()
+            self.assertNotIn("\x1b", warning)
+            for value in (short, installed, version or "unknown", "warning"):
+                self.assertIn(value, warning.lower())
+            self.assertEqual(self.cli("ls", short, "--format", "json"), 0)
+            self.assertEqual(json.loads(self.output.getvalue())["state"], "running")
+            self.assertIn(short, self.errors.getvalue())
+            self.terminal_inventory(32, target=short)
+            warning = Text.from_ansi(self.errors.getvalue())
+            self.assert_color(warning, "WARNING:", "yellow")
+            for value in (short, installed, version or "unknown"):
+                self.assertIn(value, warning.plain)
+
     def test_ls_stopped_workspace_summary(self):
         for flags in ([], ["--no-config"]):
             self.assertEqual(self.cli(*flags, "-w", self.workspace), 0)
@@ -1689,7 +2085,7 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(json.loads(self.output.getvalue()), [{
             "id": self.sandbox(), "workspace": str(self.workspace), "access": "rw", "state": "stopped",
             "cpus": None, "memory_bytes": None, "disk_bytes": self.root().stat().st_blocks * 512,
-            "processes": 0, "uptime_seconds": None,
+            "processes": 0, "uptime_seconds": None, "runtime_version": None,
         }])
 
     def test_ls_target_checks_only_selected_workspace(self):
@@ -2302,10 +2698,22 @@ class WorkspaceTests(unittest.TestCase):
         index.write_text(json.dumps({"key": key, "token": instance["token"]}))
         return name, {file: file.read_bytes() for file in (target, index, disk)}
 
+    def create_current_disk_for_inventory(self, files, *, bare=False):
+        # Inventory can report valid disks alongside invalid records, but launch requires a verified set.
+        with ExitStack() as restore:
+            for path in files:
+                saved = path.rename(self.home / path.name)
+                restore.callback(saved.rename, path)
+            self.assertEqual(self.cli("-w", self.workspace), 0)
+            if bare:
+                self.assertEqual(self.cli("--no-config", "-w", self.workspace), 0)
+
     def test_legacy_null_profile_is_never_repurposed(self):
         legacy, files = self.legacy_disk(None)
-        self.assertEqual(self.cli("-w", self.workspace), 0)
-        self.assertEqual(self.cli("--no-config", "-w", self.workspace), 0)
+        for flags in ((), ("--no-config",)):
+            with self.assertRaisesRegex(SystemExit, "unsupported"):
+                self.cli(*flags, "-w", self.workspace)
+        self.create_current_disk_for_inventory(files, bare=True)
         self.assertEqual(len({name for _, name in self.calls("start")}), 3)
         self.assertEqual(self.cli("ls", "--format", "json"), 1)
         self.assertIn("unsupported", self.errors.getvalue())
@@ -2586,7 +2994,9 @@ class WorkspaceTests(unittest.TestCase):
     def test_named_legacy_disks_are_never_adopted_even_without_host_access(self):
         self.enable_roots()
         legacy, files = self.legacy_disk("none")
-        self.assertEqual(self.cli("-w", self.workspace), 0)
+        with self.assertRaisesRegex(SystemExit, "unsupported"):
+            self.cli("-w", self.workspace)
+        self.create_current_disk_for_inventory(files)
         self.assertNotEqual(legacy, self.sandbox(-1))
         with patch("shutil.which", side_effect=lambda name: None if name == "sbx-builder" else f"/fake/{name}"):
             self.assertEqual(self.cli("ls", "--format", "json"), 1)
@@ -2756,6 +3166,7 @@ class WorkspaceTests(unittest.TestCase):
             "approval", "each VM start",
         ):
             self.assertIn(phrase, help_text)
+        self.assertRegex(help_text, r"(?i)(other|all) Workspaces.*(different|mismatched) sbx version.*(stop|shutdown)")
         self.assertNotIn("session", help_text.lower())
         self.assertRegex(help_text, r"(?<!~/)\.sbx/config\.yaml")
         self.assertRegex(help_text, r"(?i)loosen outbound .*without separate approval")
@@ -2796,6 +3207,22 @@ class WorkspaceTests(unittest.TestCase):
                     self.assertIn(phrase, help_text)
         self.run_container.assert_not_called()
 
+    def test_ls_table_shows_runtime_version_after_state_at_each_width(self):
+        self.hold_guest()
+        for version in ("10.20.30", None):
+            self.set_run_version(version)
+            expected = version or "?"
+            for width in (120, 60, 32):
+                for target in (None, self.sandbox()):
+                    with self.subTest(width=width, target=target, version=version):
+                        lines = self.terminal_inventory(width, target=target).plain.splitlines()
+                        if "STATE" in lines[0].split():
+                            self.assertEqual(lines[0].split()[1:3], ["STATE", "VERSION"])
+                            self.assertEqual(lines[1].split()[1:3], ["running", expected])
+                        else:
+                            self.assertEqual(lines[1].split(), ["STATE", "running"])
+                            self.assertEqual(lines[2].split(), ["VERSION", expected])
+
     def test_ls_table_preserves_literal_paths_and_copyable_ids(self):
         workspace = self.workspace.rename(self.home / "한 글 [red]x\x1b[2J\n\t\u202e-end")
         for flags in ([], ["--no-config"]):
@@ -2806,12 +3233,12 @@ class WorkspaceTests(unittest.TestCase):
         redirected = self.output.getvalue().splitlines()
         table = self.terminal_inventory()
         header, row = table.plain.splitlines()
-        self.assertEqual(header.split(), "ID STATE CPUS MEMORY DISK PROCESSES UPTIME WORKSPACE".split())
+        self.assertEqual(header.split(), "ID STATE VERSION CPUS MEMORY DISK PROCESSES UPTIME WORKSPACE".split())
         self.assertTrue(table.get_style_at_offset(Console(), header.index("ID")).bold)
-        fields = row.rstrip().split(maxsplit=7)
-        self.assertEqual(fields[:4], [name[6:18], "stopped", "-", "-"])
-        self.assertNotIn(fields[4], ("-", "?"))
-        self.assertEqual(fields[5:], ["0", "-", r"~/한 글 [red]x\x1b[2J\n\t\u202e-end"])
+        fields = row.rstrip().split(maxsplit=8)
+        self.assertEqual(fields[:5], [name[6:18], "stopped", "-", "-", "-"])
+        self.assertNotIn(fields[5], ("-", "?"))
+        self.assertEqual(fields[6:], ["0", "-", r"~/한 글 [red]x\x1b[2J\n\t\u202e-end"])
         self.assertEqual([line.split() for line in redirected], [header.split(), row.split()])
         self.assertTrue(table.get_style_at_offset(Console(), table.plain.index("stopped")).dim)
         self.assertTrue(row.isprintable())
@@ -2819,8 +3246,8 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(self.output.getvalue().splitlines(), [header, row])
         for width in (40, 42, 64, 68):
             self.assertIn("PROCESSES", self.terminal_inventory(width).plain.split())
-        compact = self.terminal_inventory(48).plain.splitlines()
-        self.assertEqual(compact[0].split(), ["ID", "STATE", "PROCESSES", "WORKSPACE"])
+        compact = self.terminal_inventory(60).plain.splitlines()
+        self.assertEqual(compact[0].split(), ["ID", "STATE", "VERSION", "PROCESSES", "WORKSPACE"])
         self.assertIn(name[6:18], compact[1].split())
 
     def test_empty_inventory_and_invalid_requests_do_not_prepare_container(self):
@@ -5558,8 +5985,9 @@ class WorkspaceTests(unittest.TestCase):
         self.assert_inventory_row(self.sandbox(), "running", None)
         table = self.terminal_inventory()
         fields = table.plain.splitlines()[1].split()
-        self.assertEqual(fields[1:4], ["running", "?", "?"])
-        self.assertEqual(fields[5:7], ["?", "?"])
+        self.assertEqual(fields[1], "running")
+        self.assertEqual(fields[3:5], ["?", "?"])
+        self.assertEqual(fields[6:8], ["?", "?"])
         self.assert_color(table, "running", "green")
         with self.assertRaisesRegex(SystemExit, "sbx stop --force"):
             self.cli("ubuntu", "-w", self.workspace)
@@ -7134,6 +7562,17 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(restart(), 0)
         self.assert_boots(2)
 
+    def test_monitor_retirement_blocks_restart_until_old_run_is_clear(self):
+        self.hold_guest()
+        generation = self.calls("start")[0][1]
+        with (persistent.state_lock("reap-" + generation), patch.object(ownership, "time", wraps=time) as clock):
+            clock.monotonic.side_effect = range(100)
+            clock.sleep.return_value = None
+            with self.assertRaisesRegex(SystemExit, "monitor.*sbx stop"):
+                self.launch_with_answers(["1\n", "yes\n"], "-r", 8080)
+        self.assert_boots(1)
+        self.assertEqual(self.cli("stop", self.sandbox()), 0)
+
     def test_network_change_failure_stopping_does_not_start_or_join(self):
         self.hold_guest()
         self.container.failed_stop_state = "stopped"
@@ -7444,6 +7883,35 @@ class WorkspaceTests(unittest.TestCase):
         self.finish(first, 0)
         self.assertEqual(self.calls("stop"), [["stop", self.calls("start")[0][1]]])
 
+    def test_monitor_retirement_last_launcher_preserves_guest_failure(self):
+        self.container.status = 37
+
+        def leave_monitor(args):
+            if args[0] == "stop":
+                self.enterContext(persistent.state_lock("watch-" + args[1]))
+
+        self.container.before = leave_monitor
+        with patch.object(ownership, "time", wraps=time) as clock:
+            clock.monotonic.side_effect = range(100)
+            clock.sleep.return_value = None
+            self.assertEqual(self.cli("-w", self.workspace, is_terminal=True), 37)
+        self.assertIn("monitor", self.errors.getvalue())
+        self.assertNotIn("Stopped", self.errors.getvalue())
+        self.assert_retired(1)
+
+    def test_monitor_retirement_last_launcher_checks_reaper_receipt(self):
+        child, release = self.hold_guest()
+        scope = ownership.Scope(self.sandbox(), self.calls("start")[0][1])
+        process = self.calls("release")[0][1]["process"]
+        (self.home / process).write_text("37")
+        with persistent.state_lock("reap-" + scope.generation):
+            self.assertFalse(self.reconcile(scope))
+            release.unlink()
+            _, errors = child.communicate(timeout=9)
+        self.assertEqual(child.returncode, 37, errors)
+        self.assertIn("monitor", errors)
+        self.assertEqual(self.cli("stop", scope.vm_id), 0)
+
     def test_terminal_cleanup_warning_preserves_guest_failure(self):
         self.container.status = 37
         self.container.failed_stop_state = "running"
@@ -7471,8 +7939,10 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(len(self.calls("stop")), 4)
 
     def create_idle_vm(self):
+        previous = self.calls("clean") if (self.home / "calls").exists() else []
+
         def interrupt(event):
-            if event[0] == "inventory" and self.calls("clean"):
+            if event[0] == "inventory" and self.calls("clean") != previous:
                 raise KeyboardInterrupt
 
         with patch.object(self.container, "before", interrupt), self.assertRaises(KeyboardInterrupt):
@@ -7495,6 +7965,372 @@ class WorkspaceTests(unittest.TestCase):
         child = self.process("-w", self.workspace, WAIT="guest", NAME=marker, **env)
         return child, self.wait_for(child, marker)
 
+    def test_stop_all_requires_one_selector_and_accepts_empty_inventory(self):
+        for args in ((), ("-f",), ("-a", "012345abcdef"), ("012345abcdef", "--all", "--force")):
+            with self.subTest(args=args), self.assertRaises(SystemExit) as error:
+                self.cli("stop", *args)
+            self.assertEqual(error.exception.code, 2)
+        self.run_container.assert_not_called()
+        (self.home / "calls").touch()
+        for args in (("-a",), ("--all",), ("-af",), ("-fa",), ("--all", "--force")):
+            with self.subTest(args=args):
+                self.assertEqual(self.cli("stop", *args), 0)
+                self.assertRegex(self.output.getvalue() + self.errors.getvalue(), r"(?i)all workspaces.*stopped")
+        self.assertFalse(self.calls("stop", "delete"))
+
+    def test_stop_all_retires_each_idle_run_and_preserves_disks(self):
+        first = self.create_idle_vm()
+        other = self.home / "other-workspace"
+        other.mkdir()
+        with patch.object(self, "workspace", other):
+            second = self.create_idle_vm()
+        disks = {}
+        for name in (first, second):
+            disk = self.home / ".sbx/state" / f"{name}.ext4"
+            disk.write_bytes(f"guest data for {name}".encode())
+            disks[disk] = disk.stat(), disk.read_bytes()
+        runs = [call[1] for call in self.calls("start")]
+        self.assertEqual(self.cli("stop", "-a"), 0)
+        for verb in ("stop", "delete"):
+            self.assertCountEqual(self.calls(verb), [[verb, run] for run in runs])
+        for disk, (before, contents) in disks.items():
+            after = disk.stat()
+            self.assertEqual((after.st_dev, after.st_ino), (before.st_dev, before.st_ino))
+            self.assertEqual(disk.read_bytes(), contents)
+        self.assertEqual(self.cli("stop", "-af"), 0)
+
+    def test_stop_all_preflights_busy_peers_before_stopping_idle_runs(self):
+        self.create_idle_vm()
+        busy = self.home / "busy-workspace"
+        busy.mkdir()
+        child = self.process("-w", busy, WAIT="guest", NAME="busy")
+        self.wait_for(child, "busy")
+        key, _ = persistent.project_identity(busy)
+        with persistent.state_lock(key) as state:
+            name = persistent.read_project(state, key)["instance"]["id"]
+        for live in (True, False):
+            if not live:
+                child.kill()
+                self.finish(child, -9)
+            with self.assertRaises(SystemExit) as error:
+                self.cli("stop", "--all")
+            details = self.errors.getvalue() + str(error.exception)
+            self.assertRegex(details, r"(?i)1 (?:recorded |active )?Process(?:es)?\b|Processes: 1\b")
+            for text in (name, busy.name, "sbx ps", "sbx stop -af"):
+                self.assertIn(text, details)
+            self.assertFalse(self.calls("stop", "delete"))
+
+    def test_stop_all_does_not_consume_pending_release(self):
+        def interrupt(command, **options):
+            if command[1] == "workspace-invoke":
+                op = json.loads(options["input"])["operation"]
+                if json.loads((self.home / (op + ".json")).read_text())["action"] == "release":
+                    self.container(command, **options)
+                    raise KeyboardInterrupt
+            return self.container(command, **options)
+
+        with patch("subprocess.run", side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
+            self.cli("-w", self.workspace)
+        project, = self.home.glob(".sbx/state/project-*.json")
+        before = project.read_bytes()
+        reply = self.home / (json.loads(before)["intent"]["id"] + ".reply")
+        contents = reply.read_bytes()
+        with patch.object(persistent, "get_version", return_value="10.20.31"), self.assertRaises(SystemExit):
+            self.launch_with_answers(["y\n"])
+        self.assertEqual(project.read_bytes(), before)
+        self.assertEqual(reply.read_bytes(), contents)
+        with self.assertRaises(SystemExit) as error:
+            self.force_stop("--all", "\n")
+        self.assertEqual(project.read_bytes(), before)
+        self.assertEqual(reply.read_bytes(), contents)
+        self.assertIn(f"sbx stop -f {self.sandbox()}", self.errors.getvalue() + str(error.exception))
+        with self.assertRaisesRegex(SystemExit, "cancelled"):
+            self.force_stop(self.sandbox(), "\n")
+        self.assertEqual(project.read_bytes(), before)
+        self.assertEqual(reply.read_bytes(), contents)
+        self.assertEqual(self.force_stop(self.sandbox(), "y\n"), 0)
+        self.assert_retired(1)
+
+    def test_stop_all_force_confirms_once_for_running_and_stale_runs(self):
+        self.lose_owner(self.workspace)
+        stale = self.sandbox()
+        self.disconnect_gateway(self.calls("start")[0][1])
+        row = json.loads(self.disk().read_text())
+        row["status"]["state"] = "stopped"
+        self.disk().write_text(json.dumps(row))
+        other = self.home / "live-workspace"
+        other.mkdir()
+        child = self.process("-w", other, WAIT="guest", NAME="live")
+        self.wait_for(child, "live")
+        projects = {path: path.read_bytes() for path in self.home.glob(".sbx/state/project-*.json")}
+        for stream in ("input_tty", "error_tty"):
+            with self.assertRaisesRegex(SystemExit, "terminal"):
+                self.force_stop("--all", "y\n", **{stream: False})
+        for answer in ("", "\n", "yes"):
+            with self.assertRaisesRegex(SystemExit, "cancelled"):
+                self.force_stop("-a", answer)
+        self.assertEqual({path: path.read_bytes() for path in projects}, projects)
+        self.assertFalse(self.calls("clean", "stop", "delete"))
+
+        def approve():
+            preview = Text.from_ansi(self.errors.getvalue()).plain
+            for value in ("ID", "VERSION", "STATE", "PROCESSES", "WORKSPACE", stale, other.name,
+                          "stale", "running", "unsaved", "disk", "unseen", "[y/N]"):
+                self.assertIn(value, preview)
+            for data in projects.values():
+                record = json.loads(data)
+                self.assertIn(record["instance"]["id"], preview)
+                self.assertIn(record["runtime_version"], preview)
+            for path in self.home.glob(".sbx/state/*.lock"):
+                if path.name.startswith(("project-", "disk-", "startup.")):
+                    with path.open() as competitor:
+                        fcntl.flock(competitor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return "yes\n"
+
+        answer = Mock(side_effect=approve)
+        self.assertEqual(self.force_stop("-a", answer), 0)
+        answer.assert_called_once()
+        result = Text.from_ansi(self.errors.getvalue()).plain.split("[y/N]")[-1]
+        self.assertRegex(result, rf"(?i)(cleared|recovered).*{stale}")
+        self.assertNotIn(f"Stopped {stale}", result)
+        self.assertEqual(self.calls("stop"), [["stop", self.calls("start")[1][1]]])
+        self.assertEqual(len(self.calls("delete")), 2)
+        for path in projects:
+            self.assertIsNone(json.loads(path.read_text())["run_id"])
+
+    def test_stop_all_rejects_new_target_before_first_mutation(self):
+        self.create_idle_vm()
+        other = self.home / "arriving-workspace"
+        other.mkdir()
+
+        def add_target():
+            with patch.object(self, "workspace", other):
+                self.create_idle_vm()
+            return "y\n"
+
+        with self.assertRaisesRegex(SystemExit, "changed"):
+            self.force_stop("--all", add_target)
+        self.assertFalse(self.calls("stop", "delete"))
+
+    def test_stop_all_preflights_guest_before_prompt_and_rechecks_after_consent(self):
+        self.hold_guest()
+        answer = Mock(return_value="y\n")
+
+        def uncertain(action, reply):
+            return {"state": "prepared"} if action == "status" else reply
+
+        with patch.object(self.container, "mutate", uncertain), self.assertRaises(SystemExit):
+            self.force_stop("--all", answer)
+        answer.assert_not_called()
+        self.assertFalse(self.calls("clean", "stop", "delete"))
+
+        def change_status(action, reply):
+            if action == "status" and answer.called:
+                return {"state": "exited", "exit": 0}
+            return reply
+
+        with patch.object(self.container, "mutate", change_status), self.assertRaisesRegex(SystemExit, "changed"):
+            self.force_stop("--all", answer)
+        answer.assert_called_once()
+        self.assertFalse(self.calls("clean", "stop", "delete"))
+
+    def test_stop_all_reports_failure_and_finishes_independent_target(self):
+        self.create_idle_vm()
+        other = self.home / "other-workspace"
+        other.mkdir()
+        with patch.object(self, "workspace", other):
+            self.create_idle_vm()
+
+        def workspace_runs():
+            records = [json.loads(path.read_text()) for path in self.home.glob(".sbx/state/project-*.json")]
+            return [(record["instance"]["id"], record["run_id"]) for record in records]
+
+        names = {run: name for name, run in workspace_runs()}
+        attempted = []
+
+        def fail_first_stop(args):
+            if args[0] == "stop":
+                attempted.append(args[1])
+                self.container.failed_stop_state = "running" if len(attempted) == 1 else None
+
+        with patch.object(self.container, "before", fail_first_stop):
+            self.assertNotEqual(self.cli("stop", "-a"), 0)
+        self.assertCountEqual(attempted, names.keys())
+        failed, stopped = (names[run] for run in attempted)
+        self.assertEqual(self.calls("delete"), [["delete", attempted[1]]])
+        messages = self.errors.getvalue()
+        self.assertRegex(messages, rf"{failed}.*stop failed")
+        self.assertNotIn(f"Stopped {failed}", messages)
+        self.assertIn(f"Stopped {stopped}", messages)
+        self.assertNotRegex(messages, rf"{stopped}.*stop failed")
+        self.assertCountEqual(workspace_runs(), [(failed, attempted[0]), (stopped, None)])
+
+    def test_stop_all_stops_when_new_run_arrives_during_execution(self):
+        self.create_idle_vm()
+        second = self.home / "second-workspace"
+        second.mkdir()
+        with patch.object(self, "workspace", second):
+            self.create_idle_vm()
+        other = self.home / "arriving-workspace"
+        other.mkdir()
+        arrivals = []
+
+        def arrive(args):
+            if args[0] == "stop" and not arrivals:
+                with patch.object(self, "workspace", other):
+                    arrivals.append(self.create_idle_vm())
+
+        with patch.object(self.container, "before", arrive):
+            self.assertNotEqual(self.cli("stop", "--all"), 0)
+        self.assertEqual(len(arrivals), 1)
+        self.assertEqual(len(self.calls("stop")), 1)
+        self.assertEqual(len(self.calls("delete")), 1)
+
+    def test_stop_all_shows_unknown_version_and_rejects_lease_loss_during_consent(self):
+        child, _ = self.hold_guest()
+        project, = self.home.glob(".sbx/state/project-*.json")
+        with persistent.state_lock(project.stem) as state:
+            record = persistent.read_project(state, project.stem)
+            del record["runtime_version"]
+            persistent.save_project(state, project.stem, record)
+
+        def lose_lease():
+            self.assertRegex(Text.from_ansi(self.errors.getvalue()).plain, r"VERSION\s+\?")
+            child.kill()
+            self.finish(child, -9)
+            return "y\n"
+
+        with patch.dict(os.environ, COLUMNS="80"), self.assertRaisesRegex(SystemExit, "changed"):
+            self.force_stop("-a", lose_lease)
+        self.assertFalse(self.calls("clean", "stop", "delete"))
+        self.assertEqual(self.force_stop("--all", "y\n"), 0)
+        self.assert_retired(1)
+
+    def test_stop_all_blocks_unverified_reservation_without_inventing_owner(self):
+        self.create_idle_vm()
+        other = self.home / "other-workspace"
+        other.mkdir()
+        with patch.object(self, "workspace", other):
+            orphan = self.create_idle_vm()
+        key, _ = persistent.project_identity(other)
+        (self.home / ".sbx/state" / f"{key}.json").unlink()
+        with self.assertRaises(SystemExit) as error:
+            self.cli("stop", "-a")
+        self.assertIn(orphan, self.errors.getvalue() + str(error.exception))
+        self.assertFalse(self.calls("stop", "delete"))
+
+    def test_stop_all_rechecks_other_launcher_before_mutating_first_guest(self):
+        other = self.home / "other-workspace"
+        other.mkdir()
+        owners = {}
+        for path in (self.workspace, other):
+            child = self.process("-w", path, WAIT="guest", NAME="held-" + path.name)
+            self.wait_for(child, "held-" + path.name)
+            owners[self.calls("release")[-1][1]["process"]] = child
+        observed = set()
+
+        def lose_other_owner(event):
+            if event[0] != "status":
+                return
+            process = event[1]["process"]
+            if observed and process not in observed:
+                self.container.before = lambda args: None
+                peer = next(child for nonce, child in owners.items() if nonce != process)
+                peer.kill()
+                self.finish(peer, -9)
+            observed.add(process)
+
+        def approve():
+            self.container.before = lose_other_owner
+            return "y\n"
+
+        with patch.object(self.container, "before", lambda args: None):
+            self.assertNotEqual(self.force_stop("--all", approve), 0)
+        self.assertFalse(self.calls("clean", "stop", "delete"))
+
+    def release_after_contention(self, clock, competitor):
+        elapsed = 0
+
+        def advance(delay):
+            nonlocal elapsed
+            with persistent.state_lock("startup", wait=False), persistent.state_lock("admission", wait=False):
+                elapsed += delay
+                self.assertLess(elapsed, 30)
+                if elapsed >= 1:
+                    competitor.close()
+
+        clock.monotonic.side_effect = lambda: elapsed
+        clock.sleep.side_effect = advance
+
+    def test_stop_all_tolerates_brief_workspace_contention_but_refuses_a_held_lock(self):
+        name = self.create_idle_vm()
+        key, _ = persistent.project_identity(self.workspace)
+        competitor = self.enterContext(ExitStack())
+        competitor.enter_context(persistent.state_lock(key))
+        with patch.object(persistent, "time", wraps=time) as clock:
+            clock.monotonic.side_effect = range(100)
+            clock.sleep.return_value = None
+            with self.assertRaises(SystemExit) as error:
+                self.cli("stop", "--all")
+        self.assertIn(name, self.errors.getvalue() + str(error.exception))
+        self.assertFalse(self.calls("stop", "delete"))
+
+        with patch.object(persistent, "time", wraps=time) as clock:
+            self.release_after_contention(clock, competitor)
+            self.assertEqual(self.cli("stop", "-a"), 0)
+        self.assert_retired(1)
+
+    def test_stop_all_can_limit_preflight_and_execution_to_selected_runs(self):
+        name = self.create_idle_vm()
+        run = self.calls("start")[0][1]
+        other = self.home / "other-workspace"
+        other.mkdir()
+        child = self.process("-w", other, WAIT="guest", NAME="other")
+        self.wait_for(child, "other")
+
+        def selected(record):
+            return record["instance"]["id"] == name
+
+        with redirect_stderr(io.StringIO()) as messages:
+            self.assertEqual(persistent.stop_all(Path("/fake/container"), force=False, select=selected), 0)
+            self.assertEqual(persistent.stop_all(Path("/fake/container"), force=False, select=selected), 0)
+        self.assertNotIn("All workspaces are stopped", messages.getvalue())
+        self.assertEqual(self.calls("stop", "delete"), [["stop", run], ["delete", run]])
+        self.assertIsNone(child.poll())
+
+    def test_stop_all_checks_stopped_monitor_before_touching_running_peer(self):
+        self.assertEqual(self.cli("-w", self.workspace), 0)
+        generation = self.calls("start")[0][1]
+        endpoint = self.root().parent / f"{generation}.sock"
+        other = self.home / "other-workspace"
+        other.mkdir()
+        with patch.object(self, "workspace", other):
+            self.create_idle_vm()
+        endpoint.touch()
+        before = self.calls("stop", "delete")
+        with patch.object(ownership, "time", wraps=time) as clock:
+            clock.monotonic.side_effect = range(100)
+            clock.sleep.return_value = None
+            with self.assertRaises(SystemExit):
+                self.cli("stop", "--all")
+        self.assertIn("monitor", self.errors.getvalue())
+        self.assertEqual(self.calls("stop", "delete"), before)
+        self.assertTrue(endpoint.exists())
+
+    def test_stop_all_leaves_ephemeral_guest_running(self):
+        self.create_idle_vm()
+        run = self.calls("start")[0][1]
+        checked = []
+
+        def stop_persistent(args):
+            if args[:2] == ["exec", "-it"]:
+                checked.append(self.cli("stop", "--all"))
+                self.assertEqual(self.calls("stop", "delete"), [["stop", run], ["delete", run]])
+
+        with patch.object(self.container, "before", stop_persistent):
+            self.assertEqual(self.cli("-e", "-w", self.workspace), 0)
+        self.assertEqual(checked, [0])
+
     def test_stop_active_suggests_force_for_live_or_lost_launchers(self):
         first, _ = self.hold_guest()
         name = self.sandbox()
@@ -7508,6 +8344,128 @@ class WorkspaceTests(unittest.TestCase):
         self.assertIn(f"sbx stop --force {name}", str(error.exception))
         self.assertIn(f"sbx ps {name}", str(error.exception))
         self.assertFalse(self.calls("stop", "delete"))
+
+    def test_monitor_retirement_releases_workspace_locks_and_checks_only_stopped_run(self):
+        name = self.create_idle_vm()
+        generation = self.calls("start")[0][1]
+        directory = self.root().parent
+        monitors = self.enterContext(ExitStack())
+        monitors.enter_context(persistent.state_lock("watch-" + generation))
+        self.enterContext(persistent.state_lock("watch-" + change_last_hex_digit(generation)))
+        project, = directory.glob("project-*.lock")
+        disk, = directory.glob("disk-*.lock")
+        endpoint = directory / f"{generation}.sock"
+        elapsed = 0
+
+        def retire(delay):
+            nonlocal elapsed
+            for path in (project, disk):
+                with path.open() as competitor:
+                    fcntl.flock(competitor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertNotIn("Stopped", self.errors.getvalue())
+            previous = elapsed
+            elapsed += delay
+            self.assertLessEqual(elapsed, 5.1)
+            if previous < 1 <= elapsed:
+                monitors.close()
+                monitors.enter_context(persistent.state_lock("reap-" + generation))
+            elif previous < 2 <= elapsed:
+                endpoint.touch()
+                monitors.close()
+            elif previous < 4.9 <= elapsed:
+                endpoint.unlink()
+
+        with patch.object(ownership, "time", wraps=time) as clock:
+            clock.monotonic.side_effect = lambda: elapsed
+            clock.sleep.side_effect = retire
+            self.assertEqual(self.cli("stop", name, is_terminal=True), 0)
+        self.assertGreaterEqual(elapsed, 4.9)
+        self.assertIn("Stopped", self.errors.getvalue())
+        for role in ("watch", "reap"):
+            self.assertTrue((directory / f"{role}-{generation}.lock").is_file())
+
+    def test_monitor_retirement_timeout_and_retry(self):
+        name = self.create_idle_vm()
+        generation = self.calls("start")[0][1]
+        project, = self.root().parent.glob("project-*.json")
+        endpoint = project.parent / f"{generation}.sock"
+        endpoint.touch()
+        elapsed = 0
+
+        def advance(delay):
+            nonlocal elapsed
+            elapsed += delay
+            self.assertLessEqual(elapsed, 5.1)
+
+        with patch.object(ownership, "time", wraps=time) as clock:
+            clock.monotonic.side_effect = lambda: elapsed
+            clock.sleep.side_effect = advance
+            for attempt in (lambda: self.force_stop(name, "y\n"), lambda: self.cli("stop", name),
+                            lambda: self.cli("stop", "-f", name)):
+                elapsed = 0
+                with self.assertRaisesRegex(SystemExit, "monitor.*sbx stop"):
+                    attempt()
+                self.assertGreaterEqual(elapsed, 5)
+                self.assertNotIn("Stopped", self.errors.getvalue())
+                record = json.loads(project.read_text())
+                self.assertIsNone(record["run_id"])
+                self.assertEqual(record["last_run"], generation)
+                self.assertTrue(self.root().exists())
+                self.assertTrue(endpoint.exists())
+        endpoint.unlink()
+        self.assertEqual(self.cli("stop", name), 0)
+        self.assert_retired(1)
+
+    def test_monitor_retirement_live_runner_waits_for_automatic_cleanup(self):
+        from integration_network import NetworkIntegrationTests
+
+        self.assertEqual(self.cli("-w", self.workspace), 0)
+        runner = NetworkIntegrationTests()
+        runner.workspace = self.workspace
+        runner.disk = self.sandbox()
+        runner.state = self.root().parent
+        generation = self.calls("start")[0][1]
+        endpoint = self.root().parent / f"{generation}.sock"
+        endpoint.touch()
+        with patch("integration_network.time", wraps=time) as clock:
+            clock.sleep.side_effect = lambda delay: endpoint.unlink()
+            self.assertTrue(runner.wait_for_owner_cleanup(generation))
+        self.assertFalse(endpoint.exists())
+
+    def test_monitor_retirement_inventory_and_removal(self):
+        self.assertEqual(self.cli("-w", self.workspace), 0)
+        name = self.sandbox()
+        generation = self.calls("start")[0][1]
+        project, = self.root().parent.glob("project-*.json")
+        before = project.read_bytes()
+        with persistent.state_lock("reap-" + generation):
+            self.assertEqual(self.cli("ls", "--format", "json"), 1)
+            row, = json.loads(self.output.getvalue())
+            self.assertEqual((row["state"], row["processes"]), ("stopped", 0))
+            self.assertIn("sbx stop", self.errors.getvalue())
+            with self.assertRaisesRegex(SystemExit, "monitor"):
+                self.cli("rm", name)
+        self.assertEqual(project.read_bytes(), before)
+        self.assertTrue(self.root().exists())
+        self.confirm("rm", name)
+
+    def test_monitor_retirement_removal_rechecks_after_prompt(self):
+        self.assertEqual(self.cli("-w", self.workspace), 0)
+        name = self.sandbox()
+        generation = self.calls("start")[0][1]
+        endpoint = self.root().parent / f"{generation}.sock"
+        terminal = io.StringIO()
+        terminal.isatty = lambda: True
+
+        def answer():
+            endpoint.touch()
+            return name + "\n"
+
+        terminal.readline = answer
+        with patch("sys.stdin", terminal), self.assertRaisesRegex(SystemExit, "monitor"):
+            self.cli("rm", name)
+        self.assertTrue(self.root().exists())
+        self.assertTrue(endpoint.exists())
 
     def test_force_stop_on_stopped_disk_is_a_no_op_in_either_flag_position(self):
         self.assertEqual(self.cli("-w", self.workspace), 0)

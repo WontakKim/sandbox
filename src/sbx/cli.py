@@ -1,7 +1,6 @@
 import argparse
 from gettext import gettext
 import os
-from pathlib import Path
 import shutil
 import sys
 from typing import Never, TextIO
@@ -16,6 +15,7 @@ from .workspace.launch import get_container, get_defaults, launch, prepare_conta
 from .settings import BUILTIN_IMAGES, validate_user_name
 from .state import get_private_root, state_lock
 from .terminal import print_table
+from .version import get_version
 
 
 class ArgumentParser(argparse.ArgumentParser):
@@ -35,20 +35,6 @@ class ArgumentParser(argparse.ArgumentParser):
             detail = gettext("%(prog)s: error: %(message)s\n") % {"prog": self.prog, "message": message}
         write_stderr(self.format_usage() + detail)
         self.exit(2)
-
-
-def get_version() -> str:
-    package_root = Path(__file__).resolve().parents[1]
-    if package_root.name in ("src", "libexec"):
-        import tomllib
-
-        project_root = package_root.parent if package_root.name == "src" else package_root
-        with (project_root / "pyproject.toml").open("rb") as project:
-            return tomllib.load(project)["project"]["version"]
-
-    from importlib.metadata import version
-
-    return version("sbx")
 
 
 def parse_id_for_terminal(value: str) -> str:
@@ -150,7 +136,8 @@ def _run() -> int:
             parser.set_defaults(format="table")
         parser.set_defaults(action=verb)
         if verb == "stop":
-            parser.description = "Stop an idle Workspace VM and keep its guest disk."
+            parser.description = "Specify ID or --all. Stop idle Workspace VMs and keep their guest disks."
+            parser.add_argument("-a", "--all", action="store_true", help="select all persistent Workspaces")
             parser.add_argument(
                 "-f", "--force", action="store_const", dest="action", const="force",
                 help="confirm ending all Processes and their descendants or recover an interrupted run; "
@@ -161,8 +148,10 @@ def _run() -> int:
                 "Type the exact ID you supplied to permanently delete a stopped disk and all its Snapshots."
             )
         parse_id = parse_id_for_terminal if is_terminal_stream(sys.stderr) else persistent.parse_id
-        parser.add_argument("id", type=parse_id, metavar="ID", nargs="?" if verb in ("ls", "ps") else None)
+        parser.add_argument("id", type=parse_id, metavar="ID", nargs=None if verb == "rm" else "?")
         args = parser.parse_args(sys.argv[2:])
+        if verb == "stop" and args.all == bool(args.id):
+            parser.error("specify either ID or --all")
     elif verb == "build":
         parser = ArgumentParser(
             prog="sbx build", allow_abbrev=False,
@@ -198,6 +187,9 @@ def _run() -> int:
                 "of the same Image share a Container. The last Process stops that\n"
                 "Container. The last Container stops the VM. The disk can retain credentials.\n"
                 "Switching config modes on a running VM requires a confirmed restart.\n"
+                "Persistent launches also check other Workspaces. If a run uses a\n"
+                "different sbx version, save everyone's work before confirming shutdown.\n"
+                "Stopping the listed VMs ends all jobs but keeps their disks.\n"
                 "All modes share your writable checkout. sbx creates its top-level .sbx\n"
                 "directory if missing. Only /workspace/.sbx is read-only, not nested copies.\n\n"
                 "Launch only workspaces you trust. Review the selected workspace's\n"
@@ -238,6 +230,7 @@ def _run() -> int:
                 "                         when unique. Use sbx ls ID for retained slots.\n"
                 "  sbx ps [ID]            Show Processes and Mac terminals across Workspaces or in one.\n"
                 "  sbx stop ID            Stop an idle VM and keep its disk.\n"
+                "  sbx stop -a            Stop all persistent VMs if idle; -af asks once to end work.\n"
                 "  sbx stop ID --force    Confirm ending all active Processes and their descendants.\n"
                 "                         Also use -f or --force to recover after launcher loss.\n"
                 "  sbx rm ID              Delete a stopped disk and all its Snapshots.\n\n"
@@ -306,6 +299,8 @@ def _run() -> int:
         if verb == "ps":
             return list_processes(container, args.format, args.id, args.image)
         prepare_container(container)
+        if verb == "stop" and args.all:
+            return persistent.stop_all(container, force=args.action == "force")
         if verb in ("stop", "rm"):
             return persistent.manage(container, args.action, args.id)
         with state_lock("images") as state:
