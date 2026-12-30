@@ -34,7 +34,7 @@ Run `sbx --version` (or `sbx -v`) to check the CLI version. From a checkout, use
 - `command -v sbx-builder`
 - `command -v sbx-runtime`
 
-After verifying your backups, exit all guest commands and [check that the VMs have stopped](manage-disks.md#decide-what-to-do) before replacing any binaries. Both Homebrew installations share the same `sbx` keg, so [remove the old installation](#remove-a-homebrew-installation) before switching taps. Once you've switched, repeat the `command -v` checks above.
+After verifying your backups, exit all guest commands and [check that the VMs have stopped](manage-disks.md#decide-what-to-do) before switching installations. Both Homebrew installations share the same `sbx` keg, so [remove the old installation](#remove-a-homebrew-installation) before switching taps. Once you've switched, repeat the `command -v` checks above.
 
 Use Homebrew 7 for either tap. Both taps build from source, so check that `swift --version` reports Swift 6.2 or later before installing or upgrading. Homebrew installs Go for the build, Python 3.14 and Container, but **doesn't pin Container to 1.8.0**. Review the dependency plan **before installing or upgrading**: if Homebrew would replace Container 1.8.0 with an incompatible version, stop and follow the checkout instructions with compatible helpers instead.
 
@@ -181,7 +181,11 @@ Follow the quick start for the published version. Earlier releases may not inclu
 
 ## Update a Homebrew installation
 
-Exit all guest commands and verify that the VMs have stopped before updating. Homebrew links the CLI and Mac helpers, keeping Linux tools off `PATH`. After either update path below, run `container --version` and `sbx images` again to verify the installation.
+Updating `sbx` from the same tap doesn’t require you to stop persistent VMs first. The update doesn’t stop them for you. **Save everyone’s work.** To avoid leaving running commands without their original helpers, exit them and [check that their VMs have stopped](manage-disks.md#decide-what-to-do) before updating if possible. Exit disposable VMs (`-e`) separately. If you can’t verify a run, [check recovery](recover-a-workspace.md) before updating.
+
+On the next persistent launch, this CLI checks [recorded runtime versions](manage-disks.md#resolve-a-runtime-version-mismatch) and asks before stopping mismatched runs. An unknown version blocks launch. The check doesn’t cover unrecorded runs or disposable VMs, and older binaries may not perform it.
+
+Keep Container at 1.8.0. After either update path below, run `container --version` and `sbx images` again to verify the installation.
 
 ### Local build
 

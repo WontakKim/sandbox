@@ -1039,6 +1039,24 @@ def close_client(child: subprocess.Popen) -> None:
         child.wait()
 
 
+def runtime_records(directory: int) -> dict[str, dict]:
+    try:
+        records = stop_records(directory, None)
+        for item in records.values():
+            if item["run_id"]:
+                get_disk(item).verify_file()
+                if not is_network_snapshot(item.get("network")):
+                    raise SystemExit(f"sbx: cannot verify network settings for {item['instance']['id']}")
+            elif "last_run" in item:
+                check_stopped_gateway(directory, item["last_run"])
+                ownership.check_retired(directory, ownership.Scope(item["instance"]["id"], item["last_run"]))
+        return records
+    except (OSError, SystemExit) as error:
+        if isinstance(error, SystemExit) and isinstance(error.code, int):
+            raise
+        raise SystemExit(f"{error}; preserve ~/.sbx/state and check sbx ls before retrying") from None
+
+
 def launch(
     container: Path, image: str, host_cas: HostCAs | None, identity: os.stat_result,
     checked_workspace: Callable[[], Path], request: NetworkRequest, policy: bytes | None, grants: tuple[ShareGrant, ...],
@@ -1047,11 +1065,51 @@ def launch(
 ) -> int:
     runtime_version = get_version()
     workspace = checked_workspace()
+    key, project = project_identity(workspace)
     runtime = runtime_executable()
     network = network_executable()
+
+    def mismatch(item: dict) -> bool:
+        if not item["run_id"]:
+            return False
+        if "runtime_version" not in item:
+            name = item["instance"]["id"]
+            raise SystemExit(f"sbx: unknown runtime version for {name}; check sbx ls and sbx stop {name}")
+        return item["runtime_version"] != runtime_version
+
+    @contextmanager
+    def admission():
+        # Serialize only local validation and publication, never guest operations or prompts.
+        with state_lock("admission") as directory:
+            if any(mismatch(item) for item in runtime_records(directory).values()):
+                raise SystemExit("sbx: runtime versions changed; check sbx ls and stop incompatible runs before retrying")
+            yield
+
+    with state_lock("admission") as directory:
+        initial = runtime_records(directory)
+    conflicts = {origin: item for origin, item in initial.items() if mismatch(item)}
+    target = initial.get(key)
+    del initial
+    if conflicts:
+        write_stderr(f"Installed sbx {runtime_version} differs from recorded runs. "
+                     "To stop them separately, check sbx ls and use sbx stop ID.\n")
+
+        def approve_shutdown(targets: list[StopTarget]) -> None:
+            if {item.key: item.record for item in targets} != conflicts:
+                raise SystemExit("sbx: selected Workspaces changed; check sbx ls and retry")
+            confirm_stops(targets, launching=True)
+            if checked_workspace() != workspace or not has_current_host_cas(host_cas):
+                raise SystemExit("sbx: launch settings changed; retry")
+            with state_lock(key, wait=False) as directory:
+                if read_project(directory, key) != target:
+                    raise SystemExit("sbx: requested Workspace changed; check sbx ls and retry")
+
+        if stop_all(container, force=True, select=mismatch, approve=approve_shutdown):
+            raise SystemExit("sbx: shutdown incomplete; check sbx ls before retrying")
+        if checked_workspace() != workspace:
+            raise SystemExit("sbx: workspace path changed during setup")
     fresh = request.snapshot()
     access = project_access(workspace, request.project_grants(), grants)
-    key, project = project_identity(workspace)
     trust = host_cas.fingerprint if host_cas is not None else None
     terminal = read_terminal()
     process = uuid4().hex
@@ -1088,6 +1146,14 @@ def launch(
             if (record is None and access and latest is not None) or current != latest:
                 raise SystemExit("sbx: sandbox changed during confirmation; retry")
             record = latest
+        if conflicts:
+            if key in conflicts:
+                is_expected = (record and not record["run_id"] and record.get("last_run") == target["run_id"]
+                               and record["instance"] == target["instance"] and record["disk"] == target["disk"])
+            else:
+                is_expected = record == target
+            if not is_expected:
+                raise SystemExit("sbx: requested Workspace changed; check sbx ls and retry")
         if checked_workspace() != workspace:
             raise SystemExit("sbx: workspace path changed during setup")
         is_new = record is None
@@ -1104,6 +1170,8 @@ def launch(
             intent = record["intent"]
             if intent and intent["operation"] not in GUEST_MUTATIONS:
                 raise SystemExit(f"sbx: unresolved {intent['operation']} for {instance['id']}")
+            if mismatch(record):
+                raise SystemExit("sbx: runtime version changed; check sbx ls before retrying")
             locks.enter_context(lock_disk(state, record))
             if intent and not Run(container, state, key, record).recover_reply():
                 raise SystemExit(f"sbx: unresolved {intent['operation']} for {instance['id']}; "
@@ -1312,6 +1380,8 @@ def launch(
                 check_settings()
             verify_guest_mounts(container, record["run_id"], run.vm.instance.mounts)
             check_running()
+            with admission():
+                run.check()
         else:
             if not is_new:
                 progress.operation(sandbox, "Starting", "Started")
@@ -1328,7 +1398,8 @@ def launch(
                 check_settings()
                 check_record(state, key, record)
                 record = candidate
-                run.begin("create")
+                with admission():
+                    run.begin("create")
                 run.vm.create()
             if is_new:
                 progress.operation(sandbox, "Starting", "Started")
@@ -1631,7 +1702,7 @@ def preflight_stops(container: Path, action: str, select: Callable[[dict], bool]
     return targets
 
 
-def confirm_stops(targets: list[StopTarget]) -> None:
+def confirm_stops(targets: list[StopTarget], *, launching: bool = False) -> None:
     if not is_terminal_stream(sys.stdin) or not is_terminal_stream(sys.stderr):
         raise SystemExit("sbx: confirmation requires input and stderr on a terminal")
     rows = [(target.name, target.record.get("runtime_version", "?"),
@@ -1644,15 +1715,19 @@ def confirm_stops(targets: list[StopTarget]) -> None:
         "all Processes and descendants, including background jobs. You may lose unsaved work. Clearing "
         "stale runs cannot restore it. sbx keeps all guest disks.", is_warning=True,
     )
-    if read_confirmation(warning + "\nStop or clear all listed runs? [y/N] ").lower() not in ("y\n", "yes\n"):
+    question = "Stop or clear all listed runs" + (" and continue this launch" if launching else "")
+    if read_confirmation(f"{warning}\n{question}? [y/N] ").lower() not in ("y\n", "yes\n"):
         raise SystemExit("sbx: cancelled")
 
 
-def stop_all(container: Path, *, force: bool, select: Callable[[dict], bool] | None = None) -> int:
+def stop_all(container: Path, *, force: bool, select: Callable[[dict], bool] | None = None,
+             approve: Callable[[list[StopTarget]], None] | None = None) -> int:
     """Reapply select to verified records on every scan. Never extend consent to a new run."""
     action = "force" if force else "stop"
     targets = preflight_stops(container, action, select)
-    if targets and force:
+    if force and approve:
+        approve(targets)
+    elif force and targets:
         confirm_stops(targets)
     if targets and preflight_stops(container, action, select) != targets:
         raise SystemExit("sbx: selected Workspaces changed; check sbx ls and retry")

@@ -128,6 +128,15 @@ Use `-f` or `--force` before or after the ID. If the run was interrupted or the 
 
 If the VM or Process list changes during confirmation, check `sbx ls` before retrying. If `sbx` can’t verify every Process, let live commands finish normally. Don’t delete state files to bypass the check.
 
+## Resolve a runtime version mismatch
+
+Before starting or joining a persistent VM, `sbx` checks recorded runs across **all** your persistent Workspaces. The version must match `sbx --version` exactly, even after a patch update or downgrade. Disposable launches (`-e`) skip this check.
+
+1. **Save everyone’s work first.** Review the installed version and each listed Workspace. Stopping a running VM ends all Processes and background jobs. Clearing a stale run can’t recover lost work. Both actions keep the disks.
+2. Press Enter to cancel. Or, with stdin and stderr attached to a terminal, answer `y` to stop or clear only the listed mismatched runs and continue your original launch. This doesn’t approve new access or a separate restart.
+3. If the launch fails, run `sbx ls` and `sbx ps` again. Some VMs may already have stopped. A changed selection, incomplete cleanup, unknown version (`?`) or unverifiable state can block launch. Without a terminal, `sbx` won’t confirm shutdown for you.
+4. Exit commands normally where possible. Use `sbx stop ID` for an idle VM or to recheck cleanup. If a run is stale or uncertain, [check recovery](recover-a-workspace.md) before forcing a stop. Don’t edit the records to supply a version.
+
 ## Stop all persistent Workspaces
 
 Use `sbx stop -a` or `sbx stop --all` instead of specifying an ID. This keeps the guest disks and excludes disposable VMs. `sbx` checks every persistent Workspace, including cleanup for stopped VMs. If any check fails or any Process is active or uncertain, it stops none. If there’s nothing to stop, the command succeeds without a prompt.

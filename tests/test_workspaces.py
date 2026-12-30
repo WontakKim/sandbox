@@ -1807,6 +1807,219 @@ class WorkspaceTests(unittest.TestCase):
             persistent.save_project(state, project.stem, record)
         return project
 
+    def test_version_gate_requires_visible_consent_even_for_patch_downgrade(self):
+        self.hold_guest()
+        project = self.set_run_version("10.20.31")
+        before = project.read_bytes()
+        with patch.object(persistent, "get_version", return_value="10.20.30"):
+            with self.assertRaises(SystemExit) as error:
+                self.cli("-w", self.workspace)
+            for detail in ("terminal", "sbx ls", "sbx stop"):
+                self.assertIn(detail, str(error.exception) + self.errors.getvalue())
+            with self.assertRaisesRegex(SystemExit, "cancelled"):
+                self.launch_with_answers(["\n"], "codex")
+            preview = self.errors.getvalue()
+            for detail in ("10.20.30", "10.20.31", self.sandbox(), self.workspace.name, "unsaved", "disk",
+                           "[y/N]", "continue", "sbx ls", "sbx stop"):
+                self.assertIn(detail, preview)
+        self.assertEqual(project.read_bytes(), before)
+        self.assertFalse(self.calls("stop", "delete"))
+        self.assertEqual(len(self.calls("release")), 1)
+
+    def test_version_gate_continues_custom_launch_without_touching_compatible_peer(self):
+        peer = self.home / "peer"
+        peer.mkdir()
+        with patch.object(self, "workspace", peer):
+            compatible = self.create_idle_vm()
+        self.hold_guest()
+        key, _ = persistent.project_identity(self.workspace)
+        with persistent.state_lock(key) as state:
+            record = persistent.read_project(state, key)
+            persistent.save_project(state, key, dict(record, runtime_version="10.20.31"))
+        self.build_studio(["/bin/bash", "-l"])
+        self.assertEqual(self.cli("-e", "-w", self.workspace), 0)
+        old_run = record["run_id"]
+        peer_run = self.calls("start")[0][1]
+        previous = len(self.calls("workspace-invoke"))
+        terminal = io.StringIO("yes\n")
+        terminal.isatty = lambda: True
+        with patch("sys.stdin", terminal):
+            self.assertEqual(self.cli("studio", "-w", self.workspace, "--", "--noprofile", is_terminal=True), 0)
+        preview = self.errors.getvalue()
+        self.assertEqual(preview.count("[y/N]"), 1)
+        self.assertNotIn(compatible, preview)
+        invoked = [request["run"]["id"] for _, request in self.calls("workspace-invoke")[previous:]]
+        self.assertIn(old_run, invoked)
+        self.assertNotIn(peer_run, invoked)
+        run, command = self.container.guest_commands[-1]
+        self.assertEqual(command, ["/bin/bash", "-l", "--noprofile"])
+        self.assertNotEqual(run, old_run)
+        self.assertEqual(self.calls("stop"), [["stop", old_run], ["stop", run]])
+        self.assertEqual(len(self.calls("workspace-provision")), 2)
+
+    def test_version_gate_requires_stopped_monitors_and_gateway_to_retire(self):
+        self.assertEqual(self.cli("-w", self.workspace), 0)
+        generation = self.calls("start")[0][1]
+        endpoint = self.root().parent / f"{generation}.sock"
+        endpoint.touch()
+        other = self.home / "other"
+        other.mkdir()
+        for path in (self.workspace, other):
+            with self.subTest(path=path), self.assertRaisesRegex(SystemExit, "monitor"):
+                self.cli("-w", path)
+        endpoint.unlink()
+        with persistent.state_lock("fixture") as state, persistent.open_lease(state, "network-" + generation):
+            with self.assertRaisesRegex(SystemExit, "network"):
+                self.cli("-w", other)
+        self.assertEqual(len(self.calls("workspace-create")), 1)
+
+    def test_version_gate_rechecks_before_join_and_create(self):
+        peer = self.home / "peer"
+        peer.mkdir()
+        with patch.object(self, "workspace", peer):
+            self.create_idle_vm()
+        key, _ = persistent.project_identity(peer)
+        self.hold_guest()
+        other = self.home / "other"
+        other.mkdir()
+        with persistent.state_lock("fixture") as state:
+            original = persistent.read_project(state, key)
+
+            def change_peer(event):
+                if event[0] == trigger:
+                    persistent.save_project(state, key, dict(original, runtime_version="10.20.31"))
+
+            for path, trigger in ((self.workspace, "workspace-verify"), (other, "workspace-detached")):
+                persistent.save_project(state, key, original)
+                with self.subTest(path=path), patch.object(self.container, "before", change_peer):
+                    with self.assertRaisesRegex(SystemExit, "sbx ls"):
+                        self.cli("codex", "-w", path)
+                    self.assertEqual(len(self.calls("workspace-create")), 2)
+                    self.assertEqual(len(self.calls("release")), 2)
+                    self.assertFalse(self.calls("stop"))
+
+    def test_version_gate_rejects_unverifiable_active_disk_even_for_compatible_peer(self):
+        self.create_idle_vm()
+        self.root().chmod(0o644)
+        other = self.home / "other"
+        other.mkdir()
+        with self.assertRaisesRegex(SystemExit, "disk"):
+            self.cli("-w", other)
+        self.assertEqual(len(self.calls("workspace-provision")), 1)
+        self.assertFalse(self.calls("stop"))
+
+    def test_version_gate_refuses_malformed_mismatch_without_stopping_it(self):
+        self.create_idle_vm()
+        project = self.set_run_version("10.20.31")
+        with persistent.state_lock(project.stem) as state:
+            record = persistent.read_project(state, project.stem)
+            del record["network"]
+            persistent.save_project(state, project.stem, record)
+        before = project.read_bytes()
+        with self.assertRaisesRegex(SystemExit, "network"):
+            self.launch_with_answers(["y\n"])
+        self.assertEqual(project.read_bytes(), before)
+        self.assertFalse(self.calls("stop"))
+
+    def test_version_gate_blocks_bad_records_with_safe_guidance(self):
+        self.create_idle_vm()
+        project, = self.home.glob(".sbx/state/project-*.json")
+        other = self.home / "other"
+        other.mkdir()
+        for path in (project, project.parent / (self.sandbox() + ".json")):
+            before = path.read_bytes()
+            path.write_text("{}")
+            with self.assertRaises(SystemExit) as error:
+                self.cli("-w", other)
+            self.assertIn("sbx ls", str(error.exception) + self.errors.getvalue())
+            self.assertEqual(path.read_text(), "{}")
+            path.write_bytes(before)
+        self.assertEqual(len(self.calls("workspace-provision")), 1)
+        self.assertFalse(self.calls("stop"))
+
+    def test_version_gate_revalidates_requested_workspace_before_stopping_peers(self):
+        self.create_idle_vm()
+        self.set_run_version("10.20.31")
+        other = self.home / "other"
+        other.mkdir()
+
+        def change_settings():
+            self.write_project_config("default_image: codex")
+            return "y\n"
+
+        with patch.object(self, "workspace", other), self.assertRaisesRegex(SystemExit, "changed"):
+            self.launch_with_answers([change_settings])
+        self.assertFalse(self.calls("stop"))
+
+    def test_version_gate_rejects_new_target_during_confirmation(self):
+        self.create_idle_vm()
+        self.set_run_version("10.20.31")
+        other = self.home / "other"
+        other.mkdir()
+
+        def create_target():
+            with patch.object(persistent, "get_version", return_value="10.20.31"):
+                self.assertEqual(self.cli("-w", other), 0)
+            return "y\n"
+
+        with patch.object(self, "workspace", other), self.assertRaisesRegex(SystemExit, "changed"):
+            self.launch_with_answers([create_target])
+        self.assertEqual(len(self.calls("release")), 2)
+        self.assertNotIn(["stop", self.calls("start")[0][1]], self.calls("stop"))
+
+    def test_version_gate_rejects_changed_selection_and_waits_for_retirement(self):
+        self.create_idle_vm()
+        self.set_run_version("10.20.31")
+        generation = self.calls("start")[0][1]
+        other = self.home / "other"
+        other.mkdir()
+
+        def change_version():
+            self.set_run_version("10.20.32")
+            return "y\n"
+
+        with patch.object(self, "workspace", other):
+            with self.assertRaisesRegex(SystemExit, "changed"):
+                self.launch_with_answers([change_version])
+            self.assertFalse(self.calls("stop"))
+            with persistent.state_lock("reap-" + generation), patch.object(ownership, "time", wraps=time) as clock:
+                clock.monotonic.side_effect = range(100)
+                clock.sleep.return_value = None
+                terminal = io.StringIO("y\n")
+                terminal.isatty = lambda: True
+                with patch("sys.stdin", terminal), self.assertRaises(SystemExit):
+                    self.cli("-w", other, is_terminal=True)
+            self.assertIn("monitor", self.errors.getvalue())
+            self.assertEqual(self.calls("stop"), [["stop", generation]])
+            self.assertEqual(len(self.calls("workspace-provision")), 1)
+            self.assertEqual(self.cli("-w", other), 0)
+
+    def test_version_gate_stop_failure_cancels_launch(self):
+        self.create_idle_vm()
+        self.set_run_version("10.20.31")
+        self.container.failed_stop_state = "running"
+        with self.assertRaises(SystemExit):
+            self.launch_with_answers(["y\n"])
+        self.assertEqual(len(self.calls("stop")), 1)
+        self.assertEqual(len(self.calls("release")), 1)
+        self.assertIn("sbx ls", self.errors.getvalue())
+
+    def test_version_gate_unknown_run_blocks_join_and_unrelated_launch(self):
+        self.hold_guest()
+        project = self.set_run_version(None)
+        before = project.read_bytes()
+        other = self.home / "other"
+        other.mkdir()
+        for args in (("codex", "-w", self.workspace), ("-w", other, "--no-config")):
+            with self.assertRaises(SystemExit) as error:
+                self.cli(*args)
+            for detail in ("unknown", self.sandbox(), "sbx ls", "sbx stop"):
+                self.assertIn(detail, str(error.exception) + self.errors.getvalue())
+            self.assertEqual(project.read_bytes(), before)
+            self.assertEqual(len(self.calls("release")), 1)
+            self.assertEqual(len(self.calls("workspace-provision")), 1)
+            self.assertFalse(self.calls("stop", "delete"))
+
     def test_ls_json_reports_only_the_recorded_runtime_version(self):
         self.hold_guest()
         for version in ("10.20.30", None):
@@ -2468,10 +2681,22 @@ class WorkspaceTests(unittest.TestCase):
         index.write_text(json.dumps({"key": key, "token": instance["token"]}))
         return name, {file: file.read_bytes() for file in (target, index, disk)}
 
+    def create_current_disk_for_inventory(self, files, *, bare=False):
+        # Inventory can report valid disks alongside invalid records, but launch requires a verified set.
+        with ExitStack() as restore:
+            for path in files:
+                saved = path.rename(self.home / path.name)
+                restore.callback(saved.rename, path)
+            self.assertEqual(self.cli("-w", self.workspace), 0)
+            if bare:
+                self.assertEqual(self.cli("--no-config", "-w", self.workspace), 0)
+
     def test_legacy_null_profile_is_never_repurposed(self):
         legacy, files = self.legacy_disk(None)
-        self.assertEqual(self.cli("-w", self.workspace), 0)
-        self.assertEqual(self.cli("--no-config", "-w", self.workspace), 0)
+        for flags in ((), ("--no-config",)):
+            with self.assertRaisesRegex(SystemExit, "unsupported"):
+                self.cli(*flags, "-w", self.workspace)
+        self.create_current_disk_for_inventory(files, bare=True)
         self.assertEqual(len({name for _, name in self.calls("start")}), 3)
         self.assertEqual(self.cli("ls", "--format", "json"), 1)
         self.assertIn("unsupported", self.errors.getvalue())
@@ -2752,7 +2977,9 @@ class WorkspaceTests(unittest.TestCase):
     def test_named_legacy_disks_are_never_adopted_even_without_host_access(self):
         self.enable_roots()
         legacy, files = self.legacy_disk("none")
-        self.assertEqual(self.cli("-w", self.workspace), 0)
+        with self.assertRaisesRegex(SystemExit, "unsupported"):
+            self.cli("-w", self.workspace)
+        self.create_current_disk_for_inventory(files)
         self.assertNotEqual(legacy, self.sandbox(-1))
         with patch("shutil.which", side_effect=lambda name: None if name == "sbx-builder" else f"/fake/{name}"):
             self.assertEqual(self.cli("ls", "--format", "json"), 1)
@@ -2922,6 +3149,7 @@ class WorkspaceTests(unittest.TestCase):
             "approval", "each VM start",
         ):
             self.assertIn(phrase, help_text)
+        self.assertRegex(help_text, r"(?i)(other|all) Workspaces.*(different|mismatched) sbx version.*(stop|shutdown)")
         self.assertNotIn("session", help_text.lower())
         self.assertRegex(help_text, r"(?<!~/)\.sbx/config\.yaml")
         self.assertRegex(help_text, r"(?i)loosen outbound .*without separate approval")
@@ -7783,6 +8011,10 @@ class WorkspaceTests(unittest.TestCase):
         before = project.read_bytes()
         reply = self.home / (json.loads(before)["intent"]["id"] + ".reply")
         contents = reply.read_bytes()
+        with patch.object(persistent, "get_version", return_value="10.20.31"), self.assertRaises(SystemExit):
+            self.launch_with_answers(["y\n"])
+        self.assertEqual(project.read_bytes(), before)
+        self.assertEqual(reply.read_bytes(), contents)
         with self.assertRaises(SystemExit) as error:
             self.force_stop("--all", "\n")
         self.assertEqual(project.read_bytes(), before)
@@ -8024,11 +8256,11 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(self.cli("-w", self.workspace), 0)
         generation = self.calls("start")[0][1]
         endpoint = self.root().parent / f"{generation}.sock"
-        endpoint.touch()
         other = self.home / "other-workspace"
         other.mkdir()
         with patch.object(self, "workspace", other):
             self.create_idle_vm()
+        endpoint.touch()
         before = self.calls("stop", "delete")
         with patch.object(ownership, "time", wraps=time) as clock:
             clock.monotonic.side_effect = range(100)
