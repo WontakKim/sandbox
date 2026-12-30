@@ -65,11 +65,16 @@ struct Runtime {
                 try output.write(contentsOf: message)
             }
             switch request.action {
-            case .provision(let generation):
+            case .provision(let generation, let source):
                 failure = .generation
                 _ = try await generation.localImage()
                 failure = .disk
-                let identity = try disk.provisionWorkspace()
+                let identity: DiskIdentity
+                if let source {
+                    identity = try await disk.clone(source, inventory: client.list(), containers: containers)
+                } else {
+                    identity = try disk.provisionWorkspace()
+                }
                 failure = .inventory
                 _ = try await attachment(identity)
                 try respond(encoder.encode(identity))
@@ -132,7 +137,7 @@ struct Runtime {
 
 struct Request {
     enum Action {
-        case provision(Generation)
+        case provision(Generation, PreparedSource?)
         case create(DiskIdentity, Owner)
         case images([Generation])
         case verify(DiskIdentity, Owner?, [Generation])
@@ -146,6 +151,7 @@ struct Request {
         let workload: Generation?
         let base: Generation?
         let disk: DiskIdentity?
+        let source: PreparedSource?
         let run: Run?
         let operation: String?
     }
@@ -182,8 +188,12 @@ struct Request {
         case "workspace-images":
             action = .images(try pins(["sandbox", "generation"]))
         case "workspace-provision":
-            guard keys == ["sandbox", "generation"], let generation = fields.generation else { throw RuntimeError.request }
-            action = .provision(generation)
+            let required: Set<String> = ["sandbox", "generation"]
+            guard let generation = fields.generation,
+                  keys == required || (keys == required.union(["source"]) && fields.source?.isValid == true) else {
+                throw RuntimeError.request
+            }
+            action = .provision(generation, fields.source)
         case "workspace-detached":
             guard keys == ["sandbox", "disk"], let disk = fields.disk else { throw RuntimeError.request }
             action = .verify(disk, nil, [])
@@ -194,6 +204,10 @@ struct Request {
             let required: Set<String> = ["sandbox", "disk", "generation", "run", "workspace", "mounts", "ssh"]
             guard keys.isSuperset(of: required) else { throw RuntimeError.request }
             let owner = Owner(generation: generation, run: run, launch: try decoder.decode(Launch.self, from: data))
+            if sandbox.hasPrefix("sbx-s-") {
+                guard owner.launch.mounts.isEmpty, !owner.launch.ssh,
+                      operation != "workspace-prepare", operation != "workspace-release" else { throw RuntimeError.request }
+            }
             if operation == "workspace-create" {
                 guard keys == required else { throw RuntimeError.request }
                 action = .create(disk, owner)

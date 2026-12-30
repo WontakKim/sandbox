@@ -18,7 +18,7 @@ from ..settings import is_image_path
 from ..state import check_private_file, get_private_root
 from .container import BindMount, Instance, require_unique_keys
 from .process import check_status
-from .disk import Disk, _launch, _owner, _provision, is_generation, runtime_executable
+from .disk import Disk, SEED_ID, _launch, _owner, _provision, is_generation, runtime_executable
 
 
 _CREATE_TOOLS = '''
@@ -139,6 +139,12 @@ def _valid_identity(identity: dict) -> bool:
             and ("/" not in command[0] or is_image_path(command[0])))
 
 
+def _valid_generation(generation: dict) -> bool:
+    stage = r"sbx/(?:(?!sbx-)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?:|sbx-trust:[a-f0-9]{64}-)[0-9a-f]{32}"
+    return (is_generation(generation) and isinstance(generation["stage"], str)
+            and re.fullmatch(stage, generation["stage"]) and _valid_identity(generation["identity"]))
+
+
 def _parent(identity: dict) -> str:
     # OCI ChainID commits to the unpacked layers in order, not the manifest digest.
     parent, *layers = identity["layers"]
@@ -190,6 +196,10 @@ def _valid_reply(action: str, reply: dict, container: str | None, slot: str | No
             "workspace mount or target does not match the reviewed grants", "context deadline exceeded",
             f"workspace {action} failed; verify the running workspace before retrying",
         )
+    if action == "prepare-image":
+        return _valid_identity(identity) and reply == {
+            "state": "prepared", "identity": identity, "parent": _parent(identity),
+        }
     if action == "ensure":
         return (reply.keys() == {"state", "container", "slot", "parent", "pid", "start"}
                 and reply["state"] == "running" and _valid_stamp(reply)
@@ -210,9 +220,9 @@ def _valid_reply(action: str, reply: dict, container: str | None, slot: str | No
     return action in states and reply == {"state": states[action]}
 
 
-def provision(sandbox: str, generation: dict) -> Disk:
+def provision(sandbox: str, generation: dict, *, source: dict | None = None) -> Disk:
     _check_anchor(generation)
-    return _provision(sandbox, generation)
+    return _provision(sandbox, generation, source)
 
 
 def require_detached(disk: Disk) -> None:
@@ -447,6 +457,20 @@ class Workspace:
     def bootstrap(self, operation: str) -> dict:
         return self._submit(operation, "bootstrap", mounts=_mounts(self.instance.mounts), ssh=self.instance.forward_agent)
 
+    def _require_seed(self) -> None:
+        if not SEED_ID.fullmatch(self.disk.sandbox) or self.instance.mounts or self.instance.forward_agent:
+            raise NotSubmitted("sbx: expected a dedicated preparation disk without host grants")
+
+    def bootstrap_seed(self, operation: str) -> dict:
+        self._require_seed()
+        return self._submit(operation, "bootstrap", seed=True, mounts=[], ssh=False)
+
+    def prepare_image(self, operation: str, generation: dict) -> dict:
+        self._require_seed()
+        if not _valid_generation(generation):
+            raise NotSubmitted("sbx: invalid preparation image generation")
+        return self._submit(operation, "prepare-image", identity=generation["identity"], stage=generation["stage"])
+
     def inventory(self, operation: str) -> dict:
         if not _token(operation):
             raise NotSubmitted("sbx: invalid operation token")
@@ -460,9 +484,7 @@ class Workspace:
 
     def ensure(self, operation: str, container: str, slot: str, generation: dict, *, mounts: tuple[BindMount, ...],
                ssh: bool, create: bool, previous: dict[str, str]) -> dict:
-        stage = r"sbx/(?:(?!sbx-)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?:|sbx-trust:[a-f0-9]{64}-)[0-9a-f]{32}"
-        if not (_token(slot) and is_generation(generation) and isinstance(generation["stage"], str)
-                and re.fullmatch(stage, generation["stage"]) and _valid_identity(generation["identity"])):
+        if not (_token(slot) and _valid_generation(generation)):
             raise NotSubmitted("sbx: invalid workspace slot or image generation")
         if (create is not True or type(ssh) is not bool or (ssh and not self.instance.forward_agent)
                 or not isinstance(mounts, tuple) or not all(m in self.instance.mounts for m in mounts)

@@ -32,6 +32,17 @@ private let startup = ImageConfig(user: "sandbox", env: ["HOME=/home/sandbox", "
         _ = try Request(operation: operation, data: JSONSerialization.data(withJSONObject: fields))
     }
     try decode("workspace-provision", ["sandbox": sandbox, "generation": generationFields])
+    let key = String(repeating: "a", count: 64)
+    let workspace = "workspace/workspace-" + String(key.prefix(48))
+    var clone: [String: Any] = ["sandbox": sandbox, "generation": generationFields]
+    for scope in ["builtin", "global/ruby", workspace] {
+        clone["source"] = ["bundle": "\(scope)/\(key)", "disk": disk["disk"]!]
+        try decode("workspace-provision", clone)
+    }
+    for scope in ["../runtime", "global/..", "global/a/b", "workspace/invalid", "builtin/"] {
+        clone["source"] = ["bundle": "\(scope)/\(key)", "disk": disk["disk"]!]
+        #expect(throws: RuntimeError.request) { try decode("workspace-provision", clone) }
+    }
     try decode("workspace-detached", disk)
     #expect(throws: RuntimeError.request) { try decode("workspace-provision", fields) }
     #expect(throws: RuntimeError.request) { try decode("workspace-detached", fields) }
@@ -49,6 +60,14 @@ private let startup = ImageConfig(user: "sandbox", env: ["HOME=/home/sandbox", "
     fields["workspace"] = "/workspace"
     fields["mounts"] = []
     fields["ssh"] = false
+    var seed = fields
+    seed["sandbox"] = "sbx-s-" + String(sandbox.suffix(32))
+    try decode("workspace-create", seed)
+    seed["ssh"] = true
+    #expect(throws: RuntimeError.request) { try decode("workspace-create", seed) }
+    seed["ssh"] = false
+    seed["mounts"] = [["source": "/data", "destination": "/mnt/data", "writable": false, "kind": "directory"]]
+    #expect(throws: RuntimeError.request) { try decode("workspace-create", seed) }
     var combined = fields
     combined["workload"] = trust
     combined["base"] = custom
@@ -99,6 +118,9 @@ private let startup = ImageConfig(user: "sandbox", env: ["HOME=/home/sandbox", "
         var message = invoke
         message["request"] = body
         try decode("workspace-" + action, message)
+        var seedProcess = message
+        seedProcess["sandbox"] = seed["sandbox"]
+        #expect(throws: RuntimeError.request) { try decode("workspace-" + action, seedProcess) }
         var changes: [[String: Any]] = [["action": "shutdown"], ["generation": "other"], ["process": operation],
                                         ["container": "../task"], ["script": "arbitrary"]]
         if action == "prepare" {

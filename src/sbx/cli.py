@@ -6,6 +6,7 @@ import shutil
 import sys
 from typing import Never, TextIO
 
+from . import cache
 from .diagnostics import format_diagnostic, is_terminal as is_terminal_stream, write_stderr
 from .host_cas import get_host_cas
 from .image.definitions import load_workspace_definition, workspace_image_name
@@ -330,7 +331,17 @@ def _run() -> int:
                 return persistent.stop_all(container, force=args.action == "force")
             return persistent.manage(container, args.action, args.id)
         with state_lock("images") as state:
-            build_selected_image(container, state, image, definition, host_cas)
+            base, selected = build_selected_image(container, state, image, definition, host_cas)
+            try:
+                cache.prepare_bundle(container, state, image, base, selected, host_cas,
+                                     workspace=workspace if options.image is None else None)
+            except (OSError, SystemExit) as error:
+                message = "sbx: image build succeeded, but cache preparation failed"
+                if isinstance(error, SystemExit) and isinstance(error.code, int):
+                    write_stderr(message + "\n")
+                    raise
+                detail = str(error).removeprefix("sbx: ")
+                raise SystemExit(f"{message}: {detail}") from None
         return 0
     except OSError as error:
         raise SystemExit(f"sbx: cannot launch container: {error}") from None

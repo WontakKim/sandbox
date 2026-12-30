@@ -48,6 +48,7 @@ class BuildCase(unittest.TestCase):
         self.enterContext(patch("shutil.which", side_effect=lambda name: f"/fake/{name}"))
         self.enterContext(patch("signal.signal"))
         self.enterContext(patch("subprocess.run", side_effect=self.container))
+        self.prepare_cache = self.enterContext(patch("sbx.cache.prepare_bundle", autospec=True))
         self.host_cas = b""
         self.exports = 0
         self.calls = []
@@ -154,6 +155,36 @@ class BuildCase(unittest.TestCase):
 
 
 class BuildTests(BuildCase):
+    def test_build_prepares_the_published_pins_under_the_image_lock(self):
+        def check(container, state, name, base, selected, host_cas, *, workspace=None):
+            with self.assertRaises(SystemExit), state_lock("images", wait=False):
+                self.fail("image lock released before preparation")
+            self.assertEqual(current_image(container, state, name), base)
+            self.assertEqual(selected, base)
+            self.assertIsNone(host_cas)
+
+        self.prepare_cache.side_effect = check
+        self.write_recipe("dev")
+        workspace = self.home / "project"
+        (workspace / ".sbx").mkdir(parents=True)
+        (workspace / ".sbx/Containerfile").write_bytes(USER_RECIPE)
+        for image in ("ubuntu", "dev", None):
+            with self.subTest(image=image):
+                self.prepare_cache.reset_mock()
+                args = ["-w", str(workspace)] if image is None else [image]
+                self.assertEqual(self.build(*args, "--no-config"), 0)
+                self.prepare_cache.assert_called_once()
+                self.assertEqual(self.prepare_cache.call_args.kwargs.get("workspace"), workspace if image is None else None)
+
+    def test_preparation_failure_preserves_successful_image_for_automatic_retry(self):
+        self.prepare_cache.side_effect = SystemExit("sbx: cannot confirm disk detachment")
+        with self.assertRaisesRegex(SystemExit, "build succeeded.*cache preparation failed.*detachment"):
+            self.build("ubuntu", "--no-config")
+        with state_lock("images") as state:
+            pair = resolve_generation(Path("/fake/container"), state, "ubuntu", None)
+        self.assertEqual(pair, self.prepare_cache.call_args.args[3:5])
+        self.assertEqual(len(self.builds), 1)
+
     def test_workspace_build_uses_captured_inputs_and_isolates_identical_definitions(self):
         workspaces = [self.home / name for name in ("one", "two")]
         recipe = USER_RECIPE + b"COPY data /tmp/data\n"

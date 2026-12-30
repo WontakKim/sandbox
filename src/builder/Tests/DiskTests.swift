@@ -117,6 +117,86 @@ private let sandbox = "sbx-p-" + String(repeating: "1", count: 32)
     }
 }
 
+@Test func seedDiskIsNeverVisibleAsRuntimeStorage() throws {
+    let manager = FileManager.default
+    let home = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString).resolvingSymlinksInPath()
+    let root = home.appendingPathComponent(".sbx")
+    try manager.createDirectory(at: root.appendingPathComponent("state"), withIntermediateDirectories: true,
+                                attributes: [.posixPermissions: 0o700])
+    defer { try? manager.removeItem(at: home) }
+    let seed = "sbx-s-" + String(sandbox.suffix(32))
+    let disk = try Disk(home: home.path, sandbox: seed)
+    let identity = try disk.provisionWorkspace()
+    var info = stat()
+    try #require(lstat(root.appendingPathComponent("cache/staging/\(seed)/disk.ext4").path, &info) == 0)
+    #expect(DiskIdentity(info) == identity)
+    #expect(!manager.fileExists(atPath: root.appendingPathComponent("runtime").path))
+    try disk.verify(identity)
+    let reader = try EXT4.EXT4Reader(blockDevice: .init(disk.path))
+    #expect(try reader.listDirectory("/").allSatisfy { $0 == "lost+found" })
+}
+
+@Test func cloneDiskRequiresDetachedReadOnlyBundleAndExclusiveDestination() throws {
+    let manager = FileManager.default
+    let home = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? manager.removeItem(at: home) }
+    let root = home.appendingPathComponent(".sbx")
+    let containers = home.appendingPathComponent("containers")
+    let bundle = "builtin/" + String(repeating: "a", count: 64)
+    let directory = root.appendingPathComponent("cache/prepared/\(bundle)")
+    for path in [root.appendingPathComponent("state"), containers, directory] {
+        try manager.createDirectory(at: path, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    }
+    let seed = try Disk(home: home.path, sandbox: "sbx-s-" + String(sandbox.suffix(32)))
+    let original = try seed.provisionWorkspace()
+    let content = Data("prepared".utf8)
+    let writer = try FileHandle(forWritingTo: URL(filePath: seed.path))
+    try writer.write(contentsOf: content)
+    try writer.close()
+    let path = directory.appendingPathComponent("disk.ext4")
+    try manager.moveItem(atPath: seed.path, toPath: path.path)
+    let target = try Disk(home: home.path, sandbox: sandbox)
+    func clone(_ destination: Disk, _ id: DiskIdentity) throws -> DiskIdentity {
+        try destination.clone(.init(bundle: bundle, disk: id), inventory: [], containers: containers)
+    }
+    #expect(throws: RuntimeError.disk) { try clone(seed, original) }
+    try manager.setAttributes([.posixPermissions: 0o400], ofItemAtPath: path.path)
+    let unknown = containers.appendingPathComponent("unknown")
+    try manager.createDirectory(at: unknown, withIntermediateDirectories: false)
+    #expect(throws: RuntimeError.inventory) { try clone(seed, original) }
+    try manager.removeItem(at: unknown)
+    let alias = home.appendingPathComponent("alias")
+    try manager.moveItem(at: directory, to: alias)
+    try manager.createSymbolicLink(at: directory, withDestinationURL: alias)
+    #expect(throws: RuntimeError.disk) { try clone(seed, original) }
+    try manager.removeItem(at: directory)
+    try manager.moveItem(at: alias, to: directory)
+    try manager.linkItem(at: path, to: alias)
+    #expect(throws: RuntimeError.disk) { try clone(seed, original) }
+    try manager.removeItem(at: alias)
+    let derived = try clone(seed, original)
+    #expect(derived != original)
+    #expect(throws: RuntimeError.disk) { try clone(target, derived) }
+    let runtime = try clone(target, original)
+    #expect(runtime != derived && runtime != original)
+    #expect(throws: RuntimeError.disk) { try clone(target, original) }
+    try target.verify(runtime)
+    try seed.verify(derived)
+    for path in [seed.path, target.path] {
+        let copy = try FileHandle(forReadingFrom: URL(filePath: path))
+        #expect(try copy.read(upToCount: content.count) == content)
+        try copy.close()
+    }
+    let marker = Data("new snapshot".utf8)
+    try marker.write(to: URL(filePath: seed.path))
+    let pristine = try EXT4.EXT4Reader(blockDevice: .init(path.path))
+    #expect(try pristine.listDirectory("/").allSatisfy { $0 == "lost+found" })
+    try manager.removeItem(at: path)
+    let reader = try EXT4.EXT4Reader(blockDevice: .init(target.path))
+    #expect(try reader.listDirectory("/").allSatisfy { $0 == "lost+found" })
+    #expect(try Data(contentsOf: URL(filePath: seed.path)) == marker)
+}
+
 @Test func diskRequiresOwnedPrivateState() throws {
     let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     let state = home.appendingPathComponent(".sbx/state")

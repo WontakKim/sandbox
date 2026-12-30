@@ -13,15 +13,24 @@ struct DiskIdentity: Codable, Equatable {
     }
 }
 
+struct PreparedSource: Decodable {
+    let bundle: String
+    let disk: DiskIdentity
+
+    var isValid: Bool {
+        bundle.wholeMatch(of: #/(builtin|global/[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?|workspace/workspace-[0-9a-f]{48})/[0-9a-f]{64}/#) != nil
+    }
+}
+
 struct Disk {
     private let root: URL
     private let rootDirectory: FileHandle
     private let state: FileHandle
-    private let sandbox: String
+    private let components: [String]
     let path: String
 
     init(home: String, sandbox: String) throws {
-        guard sandbox.wholeMatch(of: /sbx-p-[0-9a-f]{32}/) != nil, home.hasPrefix("/"),
+        guard sandbox.wholeMatch(of: /sbx-[ps]-[0-9a-f]{32}/) != nil, home.hasPrefix("/"),
               !home.split(separator: "/").contains("..") else { throw RuntimeError.request }
         guard let resolved = realpath(home, nil) else { throw RuntimeError.disk }
         defer { free(resolved) }
@@ -32,9 +41,18 @@ struct Disk {
         let fd = openat(base, "state", O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
         guard fd >= 0 else { throw RuntimeError.disk }
         state = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-        self.sandbox = sandbox
-        path = root.appendingPathComponent("runtime/\(sandbox)/disk.ext4").path
+        components = sandbox.hasPrefix("sbx-s-") ? ["cache", "staging", sandbox] : ["runtime", sandbox]
+        path = root.appendingPathComponent(components.joined(separator: "/") + "/disk.ext4").path
         try verifyState()
+    }
+
+    private init(target: Disk, source: PreparedSource) throws {
+        guard source.isValid else { throw RuntimeError.request }
+        root = target.root
+        rootDirectory = target.rootDirectory
+        state = target.state
+        components = ["cache", "prepared"] + source.bundle.split(separator: "/").map(String.init)
+        path = root.appendingPathComponent(components.joined(separator: "/") + "/disk.ext4").path
     }
 
     private func verifyState() throws {
@@ -68,9 +86,13 @@ struct Disk {
             return fd
         }
 
-        let runtime = try child(rootDirectory.fileDescriptor, "runtime")
-        defer { close(runtime) }
-        return try child(runtime, sandbox)
+        var directory = rootDirectory.fileDescriptor
+        for name in components {
+            let parent = directory
+            defer { if parent != rootDirectory.fileDescriptor { close(parent) } }
+            directory = try child(parent, name)
+        }
+        return directory
     }
 
     func provisionWorkspace() throws -> DiskIdentity {
@@ -89,6 +111,38 @@ struct Disk {
         let identity = DiskIdentity(info)
         try verify(identity)
         return identity
+    }
+
+    func clone(_ source: PreparedSource, inventory: [ContainerSnapshot], containers: URL) throws -> DiskIdentity {
+        let prepared = try Disk(target: self, source: source)
+        _ = try prepared.attachment(source.disk, owner: nil, inventory: inventory, containers: containers)
+        let directory = try prepared.openDiskDirectory(create: false)
+        defer { close(directory) }
+        let input = openat(directory, "disk.ext4", O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        guard input >= 0 else { throw RuntimeError.disk }
+        defer { close(input) }
+        var info = stat()
+        var volume = statfs()
+        guard fstat(input, &info) == 0, DiskIdentity(info) == source.disk,
+              fstatfs(input, &volume) == 0,
+              withUnsafeBytes(of: volume.f_fstypename, { $0.starts(with: "apfs\0".utf8) }) else {
+            throw RuntimeError.disk
+        }
+        let destination = try openDiskDirectory(create: true)
+        defer { close(destination) }
+        try prepared.verify(source.disk)
+        // fclonefileat fails on an existing destination; never fall back to copying or linking.
+        guard fclonefileat(input, destination, "disk.ext4", 0) == 0 else { throw RuntimeError.disk }
+        let output = openat(destination, "disk.ext4", O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        guard output >= 0 else { throw RuntimeError.disk }
+        defer { close(output) }
+        var copy = stat()
+        guard fstat(output, &copy) == 0, copy.st_uid == geteuid(), copy.st_mode == S_IFREG | 0o400,
+              copy.st_nlink == 1, copy.st_size == info.st_size, DiskIdentity(copy) != source.disk,
+              fchmod(output, 0o600) == 0, fsync(output) == 0, fsync(destination) == 0 else { throw RuntimeError.disk }
+        try prepared.verify(source.disk)
+        try verify(DiskIdentity(copy))
+        return DiskIdentity(copy)
     }
 
     func validateSources(_ launch: Launch) throws {
@@ -113,8 +167,9 @@ struct Disk {
         let directory = try openDiskDirectory(create: false)
         defer { close(directory) }
         var info = stat()
+        let mode: mode_t = components.starts(with: ["cache", "prepared"]) ? 0o400 : 0o600
         guard fstatat(directory, "disk.ext4", &info, AT_SYMLINK_NOFOLLOW) == 0,
-              info.st_mode == S_IFREG | 0o600, info.st_uid == geteuid(), info.st_nlink == 1,
+              info.st_mode == S_IFREG | mode, info.st_uid == geteuid(), info.st_nlink == 1,
               DiskIdentity(info) == expected, lstat(path, &info) == 0, DiskIdentity(info) == expected else {
             throw RuntimeError.disk
         }

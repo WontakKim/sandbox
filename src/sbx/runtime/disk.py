@@ -1,5 +1,5 @@
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 import json
 import os
@@ -15,6 +15,7 @@ from .container import Instance, canonical_path, require_unique_keys, validate_s
 
 DISK_FILE = "disk.ext4"
 DISK_ID = re.compile(r"sbx-p-[0-9a-f]{32}")
+SEED_ID = re.compile(r"sbx-s-[0-9a-f]{32}")
 
 
 @contextmanager
@@ -38,11 +39,19 @@ def _locked_root(state: int) -> Iterator[int]:
         yield root
 
 
+def _disk_path(sandbox: str) -> Path:
+    if SEED_ID.fullmatch(sandbox):
+        return Path("cache/staging") / sandbox
+    return Path("runtime") / sandbox
+
+
 @contextmanager
 def _disk_directory(sandbox: str) -> Iterator[int]:
-    with _directory(get_private_root()) as root, _directory("runtime", root) as runtime:
-        with _directory(sandbox, runtime) as directory:
-            yield directory
+    with ExitStack() as stack:
+        directory = stack.enter_context(_directory(get_private_root()))
+        for part in _disk_path(sandbox).parts:
+            directory = stack.enter_context(_directory(part, directory))
+        yield directory
 
 
 def _has_disk(runtime: int, sandbox: str) -> bool:
@@ -62,7 +71,8 @@ def runtime_disk_ids(state: int) -> set[str]:
 
 
 def disk_exists(state: int, sandbox: str) -> bool:
-    _validate_sandbox(sandbox)
+    if not isinstance(sandbox, str) or not DISK_ID.fullmatch(sandbox):
+        raise SystemExit("sbx: invalid sandbox disk ID")
     with _locked_root(state) as root:
         if get_entry_info("runtime", dir_fd=root) is None:
             return False
@@ -88,7 +98,7 @@ class Disk:
     @property
     def path(self) -> Path:
         home = canonical_path(Path.home().resolve(strict=True))
-        return home / ".sbx/runtime" / self.sandbox / DISK_FILE
+        return home / ".sbx" / _disk_path(self.sandbox) / DISK_FILE
 
     def verify_file(self) -> None:
         try:
@@ -121,6 +131,8 @@ class Disk:
 
     def remove_file(self, state: int, fd: int | None) -> None:
         """After verified detachment, use None only to finish an interrupted unlink."""
+        if not DISK_ID.fullmatch(self.sandbox):
+            raise SystemExit("sbx: expected a runtime disk")
         with _locked_root(state) as root, _directory("runtime", root) as runtime:
             if fd is None and get_entry_info(self.sandbox, dir_fd=runtime) is None:
                 os.fsync(runtime)
@@ -169,7 +181,7 @@ def _owner(instance: Instance) -> dict:
 
 
 def _validate_sandbox(sandbox: str) -> None:
-    if not isinstance(sandbox, str) or not DISK_ID.fullmatch(sandbox):
+    if not isinstance(sandbox, str) or not (DISK_ID.fullmatch(sandbox) or SEED_ID.fullmatch(sandbox)):
         raise SystemExit("sbx: invalid sandbox disk ID")
 
 
@@ -220,9 +232,10 @@ def _invoke(action: str, sandbox: str, **fields) -> dict:
         raise SystemExit(f"sbx: invalid sbx-runtime {action} response") from None
 
 
-def _provision(sandbox: str, generation: dict) -> Disk:
+def _provision(sandbox: str, generation: dict, source: dict | None) -> Disk:
     _validate_sandbox(sandbox)
-    result = _invoke("workspace-provision", sandbox, generation=generation)
+    fields = {"source": source} if source is not None else {}
+    result = _invoke("workspace-provision", sandbox, generation=generation, **fields)
     try:
         disk = Disk(sandbox, **result)
     except TypeError:

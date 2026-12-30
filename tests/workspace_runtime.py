@@ -217,11 +217,15 @@ class Container:
     @contextmanager
     def tools(self):
         from unittest.mock import patch
+        from sbx.cache import prepare_bundle
+
+        # LaunchCase also uses BuildCase's autospecced build boundary.
+        cache = nullcontext() if hasattr(prepare_bundle, "mock") else patch("sbx.cache.prepare_bundle", autospec=True)
         directory = self.root / "bin"
         directory.mkdir(exist_ok=True)
         install_guest_tools(directory)
         (directory / "sbx-runtime").touch()
-        with (patch("sbx.runtime.workspace.runtime_executable", return_value=directory / "sbx-runtime"),
+        with (cache, patch("sbx.runtime.workspace.runtime_executable", return_value=directory / "sbx-runtime"),
               patch("sbx.runtime.workspace._exchange", self.exchange)):
             yield
 
