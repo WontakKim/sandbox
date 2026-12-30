@@ -68,7 +68,7 @@ func TestPinnedSlot(t *testing.T) {
 
 func TestContainerAccounting(t *testing.T) {
 	slot := slotRecord{Slot: instance, Identity: imageIdentity{Manifest: digest.FromString("base").String()}}
-	binding := containers.Container{ID: processID, Image: slot.imageName(), SnapshotKey: slot.key(), Snapshotter: "overlayfs", Labels: map[string]string{"sbx.generation": generation}}
+	binding := containers.Container{ID: processID, Image: slot.Identity.imageName(), SnapshotKey: slot.key(), Snapshotter: "overlayfs", Labels: map[string]string{"sbx.generation": generation}}
 	known := map[string]slotRecord{slot.key(): slot}
 	if err := checkBindings(known, []containers.Container{binding}); err != nil {
 		t.Fatal(err)

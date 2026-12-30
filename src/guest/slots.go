@@ -29,26 +29,49 @@ type slotRecord struct {
 	Parent   string        `json:"parent"`
 }
 
-func (s slotRecord) key() string       { return "slot-" + s.Slot }
-func (s slotRecord) imageName() string { return "sbx.local/image@" + s.Identity.Manifest }
+func (s slotRecord) key() string { return "slot-" + s.Slot }
 
-func bindSlot(ctx context.Context, store snapshots.Snapshotter, key string, id imageIdentity, create bool) (slotRecord, error) {
-	slot := slotRecord{Slot: key, Identity: id}
-	if !token.MatchString(key) || !validDigest(id.Index) || !validDigest(id.Manifest) || len(id.Layers) == 0 {
-		return slot, badImage
+func (id imageIdentity) imageName() string {
+	// Different host indexes can select the same platform manifest.
+	return "sbx.local/image-" + strings.TrimPrefix(id.Index, "sha256:") + "@" + id.Manifest
+}
+
+func (id imageIdentity) chainID() (string, error) {
+	if !validDigest(id.Index) || !validDigest(id.Manifest) || len(id.Layers) == 0 || len(id.Command) == 0 {
+		return "", badImage
 	}
 	var layers []digest.Digest
 	for _, layer := range id.Layers {
 		if !validDigest(layer) {
-			return slot, badImage
+			return "", badImage
 		}
 		layers = append(layers, digest.Digest(layer))
 	}
-	slot.Parent = identity.ChainID(layers).String()
-	parent, err := store.Stat(ctx, slot.Parent)
-	if err != nil || parent.Name != slot.Parent || parent.Kind != snapshots.KindCommitted {
-		return slot, conflict
+	return identity.ChainID(layers).String(), nil
+}
+
+func committedParent(ctx context.Context, store snapshots.Snapshotter, id imageIdentity) (string, error) {
+	chain, err := id.chainID()
+	if err != nil {
+		return "", err
 	}
+	parent, err := store.Stat(ctx, chain)
+	if err != nil || parent.Name != chain || parent.Kind != snapshots.KindCommitted {
+		return "", conflict
+	}
+	return chain, nil
+}
+
+func bindSlot(ctx context.Context, store snapshots.Snapshotter, key string, id imageIdentity, create bool) (slotRecord, error) {
+	slot := slotRecord{Slot: key, Identity: id}
+	if !token.MatchString(key) {
+		return slot, badImage
+	}
+	parent, err := committedParent(ctx, store, id)
+	if err != nil {
+		return slot, err
+	}
+	slot.Parent = parent
 	encoded, err := json.Marshal(id)
 	if err != nil {
 		return slot, err
@@ -117,7 +140,7 @@ func checkBindings(slots map[string]slotRecord, objects []containers.Container) 
 	seen := map[string]bool{}
 	for _, obj := range objects {
 		slot, ok := slots[obj.SnapshotKey]
-		if !ok || seen[obj.SnapshotKey] || !token.MatchString(obj.ID) || !token.MatchString(obj.Labels[generationLabel]) || obj.Image != slot.imageName() || obj.Snapshotter != snapshotter {
+		if !ok || seen[obj.SnapshotKey] || !token.MatchString(obj.ID) || !token.MatchString(obj.Labels[generationLabel]) || obj.Image != slot.Identity.imageName() || obj.Snapshotter != snapshotter {
 			return conflict
 		}
 		seen[obj.SnapshotKey] = true
