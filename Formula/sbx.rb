@@ -3,9 +3,9 @@ class Sbx < Formula
 
   desc "Run project sandboxes in Linux VMs on Apple Silicon"
   # Begin stable release (scripts/release.py)
-  url "https://github.com/WontakKim/sandbox/archive/f45623cb675d366308911e73e1f0dc001cb7c383.tar.gz"
-  version "0.7.3"
-  sha256 "fd41daf4633bdd98217b202cd04b9cc4657c5a2c16ef461d0640106f370f44fe"
+  url "https://github.com/WontakKim/sandbox/archive/e253219f14891c068f494aaba0c6080cbc32d4a4.tar.gz"
+  version "0.8.0"
+  sha256 "501b42de25675d2c3b8b9fb5128c5c37ac734b186b1081a4829c2bf7f7c7b1cb"
   # End stable release
   head "file://#{File.dirname(__dir__)}", using: :git, branch: "main"
 
