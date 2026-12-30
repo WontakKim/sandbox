@@ -63,7 +63,7 @@ From this workspace, `sbx` and `sbx -e` open Bash with `MODE=test` and `REGION=l
 
 - `sbx build IMAGE` validates only the Mac file. It builds the image you name without looking up or mounting share sources or importing Process variables or Git identity.
 - **`--no-config` skips configured network restrictions too.** It bypasses Mac and project configuration, additional and built-in host shares, Git defaults, and host CA import. A persistent launch with `--no-config` selects a separate slot on the same disk. Switching modes on a running VM requires a [confirmed restart](setting-lifetimes.md#review-changes-to-a-running-vm). `/workspace` remains writable and [built-in network exclusions](#built-in-exclusions) still apply.
-- Help, inventory, and disk management don't require valid launch defaults. `sbx ls` checks trust for each configured slot against its recorded Workspace without importing Process variables or creating a workspace `.sbx` directory. If verification fails, it marks that row [`stale-trust`](../how-tos/manage-disks.md#replace-a-disk-safely).
+- Help, inventory, and disk management don't require valid launch defaults. `sbx ls ID` checks trust for each configured slot against its recorded Workspace without importing Process variables or creating a workspace `.sbx` directory. If verification fails, it marks that row [`stale-trust`](../how-tos/manage-disks.md#replace-a-disk-safely).
 
 ## Additional host paths
 

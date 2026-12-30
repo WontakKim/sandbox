@@ -37,7 +37,7 @@ Open three Mac terminal tabs:
    sbx ls
    ```
 
-   Find your Workspace’s `ubuntu` row with `TRUST` `host` or `off`, `STATE` `running` and `PROCESSES` `1`. Note the `ID`. Other Images or a `bare` Ubuntu slot can have the same ID and state but their own counts. Follow the **same row** throughout.
+   Find your Workspace’s row with `STATE` `running` and `PROCESSES` `1`. Note the `ID` and follow that row throughout. To check the Image, run `sbx ls ID` with the displayed ID. The `ubuntu` slot with `TRUST` `host` or `off` should have one Process.
 
 If `PROCESSES` shows `?`, [check whether recovery is safe](../how-tos/recover-a-workspace.md) before continuing.
 
@@ -85,7 +85,7 @@ If `PROCESSES` shows `?`, [check whether recovery is safe](../how-tos/recover-a-
 
    This is the last Process in the only active Container, so exit progress may show `Stopped`.
 
-5. **C · Mac** — Run `sbx ls`. After cleanup, expect `stopped` and `0` for every row with that ID.
+5. **C · Mac** — Run `sbx ls`. After cleanup, expect `stopped` and `0` for that ID.
 
 ## 4. Reopen the project
 
@@ -97,7 +97,7 @@ If `PROCESSES` shows `?`, [check whether recovery is safe](../how-tos/recover-a-
 
 2. **A · Guest** — Run `pwd`. Expect `/workspace` rather than `/tmp`—you started a fresh shell on the retained Snapshot instead of resuming the earlier shell.
 
-3. **C · Mac** — Run `sbx ls`. Expect the original Ubuntu row, now back to `running` and `1`.
+3. **C · Mac** — Run `sbx ls`. Expect the original Workspace row, now back to `running` and `1`.
 
 Compare the row in tab C against the full sequence:
 

@@ -790,8 +790,8 @@ class WorkspaceTests(unittest.TestCase):
 
         with patch("subprocess.run", side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
             self.cli("-w", self.workspace)
-        self.assertEqual(self.cli("ls"), 0)
-        self.assert_inventory_row(self.sandbox(), "unresolved-clean", "unknown")
+        self.assertEqual(self.cli("ls", self.sandbox(), "--format", "json"), 0)
+        self.assert_inventory_row(self.sandbox(), "unresolved-clean", None)
         self.assertFalse(self.calls("retire", "stop", "delete"))
 
     def test_host_exit_code_is_bound_to_the_verified_guest_receipt(self):
@@ -862,7 +862,7 @@ class WorkspaceTests(unittest.TestCase):
                 self.assertTrue(os.path.samestat(info, disk.stat()))
                 self.assertEqual(disk.read_bytes(), b"guest data")
                 self.assertFalse(list(self.home.glob("vm-*")))
-                self.assertEqual(self.cli("ls"), 0)
+                self.assertEqual(self.cli("ls", name, "--format", "json"), 0)
                 self.assert_inventory_row(name, "stopped", 0, trust="bare" if flags else "host")
                 first, second = [args[1] for args in self.calls("workspace-create", "create")[-2:]]
                 self.assertNotEqual(first["run"]["id"], second["run"]["id"])
@@ -895,8 +895,8 @@ class WorkspaceTests(unittest.TestCase):
         for args in (("-w", self.workspace), ("rm", name), ("stop", name)):
             with self.assertRaisesRegex(SystemExit, "disk"):
                 self.cli(*args)
-        self.assertEqual(self.cli("ls"), 1)
-        self.assert_inventory_row(name, "unknown", "unknown")
+        self.assertEqual(self.cli("ls", name, "--format", "json"), 1)
+        self.assert_inventory_row(name, "unknown", None)
         self.assertTrue(path.exists())
         old.replace(path)
         self.confirm("rm", name, answer="", rejection="cancelled")
@@ -1037,7 +1037,7 @@ class WorkspaceTests(unittest.TestCase):
                 self.confirm("stop", "--force", name, answer="", rejection="cancelled")
                 self.confirm("stop", "--force", name)
                 self.assert_no_leases()
-                self.assertEqual(self.cli("ls"), 0)
+                self.assertEqual(self.cli("ls", name, "--format", "json"), 0)
                 self.assert_inventory_row(name, "stopped", 0, workspace=workspace)
                 self.assertFalse(list(self.home.glob("vm-*")))
                 self.assertTrue(os.path.samestat(root, self.root(-1).stat()))
@@ -1182,19 +1182,26 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(disk.read_bytes(), b"other data")
         self.assertTrue((self.home / "saved").is_file())
 
+    def assert_stale_listing(self):
+        self.assertEqual(self.cli("ls", "--format", "json"), 1)
+        row, = json.loads(self.output.getvalue())
+        self.assertEqual((row["id"], row["state"], row["processes"]), (self.sandbox(), "stale", None))
+        self.assertIn(f"sbx stop -f {self.sandbox()[6:18]}", self.errors.getvalue())
+        self.assertEqual(self.cli("ls", self.sandbox(), "--format", "json"), 1)
+        self.assert_inventory_row(self.sandbox(), "stale", None)
+
     def test_recorded_run_that_disappears_cannot_reopen_until_recovered(self):
         child, _ = self.hold_guest()
         child.kill()
         self.finish(child, -9)
         self.disconnect_gateway(self.calls("start")[0][1])
         self.disk().unlink()
-        self.assertEqual(self.cli("ls"), 1)
-        self.assert_inventory_row(self.sandbox(), "unknown", "unknown")
+        self.assert_stale_listing()
         with self.assertRaises(SystemExit):
             self.cli("-w", self.workspace)
         self.assertFalse(self.calls("stop", "delete"))
         self.assert_stale_cleanup("absent")
-        self.assertEqual(self.cli("ls"), 0)
+        self.assertEqual(self.cli("ls", self.sandbox(), "--format", "json"), 0)
         self.assert_inventory_row(self.sandbox(), "stopped", 0)
         self.assertTrue(self.root().exists())
 
@@ -1207,6 +1214,7 @@ class WorkspaceTests(unittest.TestCase):
         # A powered-off guest retains its slots but has no in-memory tasks or processes.
         guest = self.home / ("guest-" + self.sandbox())
         guest.write_text(json.dumps({**json.loads(guest.read_text()), "tasks": {}, "processes": {}}))
+        self.assert_stale_listing()
         self.assert_stale_cleanup("stopped")
         self.assertFalse(self.calls("stop"))
         self.assertEqual(len(self.calls("delete")), 1)
@@ -1339,7 +1347,7 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(len(self.calls("clean")), 1)
         self.confirm("stop", "--force", name)
         self.assert_no_leases()
-        self.assertEqual(self.cli("ls"), 0)
+        self.assertEqual(self.cli("ls", name, "--format", "json"), 0)
         self.assert_inventory_row(name, "stopped", 0)
         self.assert_retired(1)
 
@@ -1375,11 +1383,151 @@ class WorkspaceTests(unittest.TestCase):
         ):
             return sbx.main()
 
-    def terminal_inventory(self, width=120, status=0, **environment):
+    def test_ls_stopped_workspace_summary(self):
+        for flags in ([], ["--no-config"]):
+            self.assertEqual(self.cli(*flags, "-w", self.workspace), 0)
+        self.assertEqual(self.cli("ls", "--format", "json"), 0)
+        self.assertEqual(json.loads(self.output.getvalue()), [{
+            "id": self.sandbox(), "workspace": str(self.workspace), "access": "rw", "state": "stopped",
+            "cpus": None, "memory_bytes": None, "disk_bytes": self.root().stat().st_blocks * 512,
+            "processes": 0, "uptime_seconds": None,
+        }])
+
+    def test_ls_target_checks_only_selected_workspace(self):
+        for flags in ([], ["--no-config"]):
+            self.assertEqual(self.cli(*flags, "-w", self.workspace), 0)
+        other = self.home / "other"
+        other.mkdir()
+        self.assertEqual(self.cli("-w", other), 0)
+        self.root(1).unlink()
+        name = self.sandbox()
+        for target in (name, name[6:18]):
+            self.assertEqual(self.cli("ls", target, "--format", "json"), 0)
+            row = json.loads(self.output.getvalue())
+            self.assertEqual(row["id"], name)
+            self.assertCountEqual(row["slots"], [
+                {"image": "ubuntu", "trust": trust, "processes": 0, "notes": []} for trust in ("host", "bare")
+            ])
+        index = self.root().with_suffix(".json")
+        index.write_text(json.dumps({**json.loads(index.read_text()), "token": "secret"}))
+        self.assertEqual(self.cli("ls", name, "--format", "json"), 1)
+        self.assertNotIn("secret", self.errors.getvalue() + self.output.getvalue())
+        self.assertIn("index", self.errors.getvalue())
+
+    def test_ls_counts_active_processes_across_retained_slots(self):
+        self.assertEqual(self.cli("--no-config", "-w", self.workspace), 0)
+        self.hold_guest()
+        second = self.process("codex", "-w", self.workspace, WAIT="guest", NAME="other")
+        self.wait_for(second, "other")
+        name = self.sandbox()
+        self.assertEqual(self.cli("ls", "--format", "table"), 0)
+        header, row = self.output.getvalue().splitlines()
+        self.assertEqual(row.split()[header.split().index("PROCESSES")], "2")
+        self.assertEqual(self.cli("ls", name, "--format", "json"), 0)
+        details = json.loads(self.output.getvalue())
+        self.assertEqual(details["processes"], 2)
+        self.assertCountEqual([(slot["image"], slot["trust"], slot["processes"]) for slot in details["slots"]],
+                              [("ubuntu", "bare", 0), ("ubuntu", "host", 1), ("codex", "host", 1)])
+
+    def test_ls_verified_running_resources(self):
+        self.hold_guest()
+        vm = json.loads(self.disk().read_text())
+        vm["configuration"]["resources"] = {"cpus": 3, "memoryInBytes": 2**31}
+        started = int(time.time()) - 125
+        vm["status"]["startedDate"] = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(started))
+        self.disk().write_text(json.dumps(vm))
+        self.assertEqual(self.cli("ls", "--format", "json"), 0)
+        row, = json.loads(self.output.getvalue())
+        self.assertEqual((row["state"], row["cpus"], row["memory_bytes"], row["processes"]), ("running", 3, 2**31, 1))
+        self.assertGreaterEqual(row["uptime_seconds"], 125)
+        self.assertLessEqual(row["uptime_seconds"], int(time.time()) - started)
+        vm["configuration"]["resources"] = {"cpus": True, "memoryInBytes": -1}
+        vm["status"]["startedDate"] = "invalid"
+        self.disk().write_text(json.dumps(vm))
+        self.assertEqual(self.cli("ls", "--format", "json"), 0)
+        row, = json.loads(self.output.getvalue())
+        self.assertEqual((row["cpus"], row["memory_bytes"], row["uptime_seconds"]), (None, None, None))
+
+    def test_ls_filters_quiet_workspace_ids(self):
+        other = self.home / "other"
+        other.mkdir()
+        for flags in ([], ["--no-config"]):
+            self.assertEqual(self.cli(*flags, "-w", other), 0)
+        self.hold_guest()
+        for option, flag, index in (("--running", "-q", 1), ("--stopped", "--quiet", 0)):
+            self.assertEqual(self.cli("ls", option, flag), 0)
+            self.assertEqual(self.output.getvalue().splitlines(), [self.sandbox(index)[6:18]])
+        self.assertEqual(self.cli("ls", "--running", "--format", "json"), 0)
+        row, = json.loads(self.output.getvalue())
+        self.assertEqual(row["id"], self.sandbox(1))
+        for args in (("--running", "--stopped"), ("-s",), ("-q", "--format", "json")):
+            with self.assertRaises(SystemExit) as error:
+                self.cli("ls", *args)
+            self.assertEqual(error.exception.code, 2)
+
+    def test_ls_busy_locks_do_not_block_other_workspaces(self):
+        other = self.home / "other"
+        other.mkdir()
+        for workspace in (self.workspace, other):
+            self.assertEqual(self.cli("-w", workspace), 0)
+        key, _ = persistent.project_identity(self.workspace)
+        flock = fcntl.flock
+
+        def bounded_lock(fd, operation):
+            if operation == fcntl.LOCK_EX:
+                self.fail("blocking lock during inventory")
+            return flock(fd, operation)
+
+        for lock in (key, "startup"):
+            with persistent.state_lock(lock), patch("fcntl.flock", bounded_lock):
+                self.assertEqual(self.cli("ls", "--format", "json"), 1)
+                self.assertIn(lock, self.errors.getvalue())
+                ids = [row["id"] for row in json.loads(self.output.getvalue())]
+                self.assertEqual(ids, [self.sandbox(1)] if lock == key else [])
+
+    def test_ls_failed_peer_check_keeps_other_workspaces(self):
+        other = self.home / "other"
+        other.mkdir()
+        for workspace in (self.workspace, other):
+            self.assertEqual(self.cli("-w", workspace), 0)
+        failures = [1]
+
+        def fail_first_listing(command, **kwargs):
+            if command[1] == "list" and failures:
+                return subprocess.CompletedProcess(command, failures.pop(), b"", b"private-marker")
+            return self.container(command, **kwargs)
+
+        with patch("subprocess.run", side_effect=fail_first_listing):
+            self.assertEqual(self.cli("ls", "--format", "json"), 1)
+        rows = json.loads(self.output.getvalue())
+        self.assertCountEqual([row["state"] for row in rows], ["unknown", "stopped"])
+        self.assertIn("container", self.errors.getvalue())
+        self.assertNotIn("private-marker", self.errors.getvalue() + self.output.getvalue())
+
+    def test_ls_bounds_container_and_trust_checks(self):
+        self.assertEqual(self.cli("-w", self.workspace), 0)
+        for action in ("list", "host-cas"):
+            def timeout(command, **kwargs):
+                if command[1] == action:
+                    self.assertGreater(kwargs.get("timeout") or 0, 0, action)
+                    raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+                return self.container(command, **kwargs)
+
+            with patch("subprocess.run", side_effect=timeout):
+                self.assertEqual(self.cli("ls", self.sandbox(), "--format", "json"), int(action == "list"))
+            row = json.loads(self.output.getvalue())
+            if action == "list":
+                self.assertEqual(row["state"], "unknown")
+                self.assertIn("timed out", self.errors.getvalue())
+            else:
+                self.assertEqual(row["slots"][0]["notes"], ["stale-trust"])
+
+    def terminal_inventory(self, width=120, status=0, target=None, **environment):
         with patch.dict(os.environ, {
             "HOME": str(self.home), "TERM": "xterm", "COLUMNS": str(width), **environment,
         }, clear=True):
-            self.assertEqual(self.cli("ls", is_terminal=True), status, self.errors.getvalue())
+            args = ["ls", target] if target else ["ls"]
+            self.assertEqual(self.cli(*args, is_terminal=True), status, self.errors.getvalue())
         return Text.from_ansi(self.output.getvalue())
 
     def assert_color(self, table, label, color):
@@ -1389,14 +1537,14 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(style.color.number, Color.parse(color).number)
 
     def assert_inventory_row(self, name, status, count, *notices, image="ubuntu", trust="host", workspace=None):
-        rows = (line.split(maxsplit=6) for line in self.output.getvalue().splitlines())
-        matches = [row for row in rows if row[:3] == [name, image, trust]]
-        self.assertEqual(len(matches), 1, self.output.getvalue())
-        row = matches[0]
-        self.assertEqual(row[:6], [name, image, trust, "rw", status, str(count)])
-        path, end = json.JSONDecoder().raw_decode(row[6])
-        self.assertEqual(path, str(workspace or self.workspace))
-        self.assertCountEqual(row[6][end:].split(), notices)
+        row = json.loads(self.output.getvalue())
+        self.assertEqual((row["id"], row["state"], row["access"]), (name, status, "rw"))
+        self.assertEqual(row["workspace"], str(workspace or self.workspace))
+        self.assertEqual(row["processes"], count)
+        matches = [slot for slot in row["slots"] if slot["image"] == image and slot["trust"] == trust]
+        self.assertEqual(len(matches), 1, row)
+        self.assertEqual(matches[0]["processes"], count)
+        self.assertCountEqual(matches[0]["notes"], notices)
 
     def enable_roots(self):
         self.addCleanup(os.umask, os.umask(0o077))
@@ -1630,7 +1778,7 @@ class WorkspaceTests(unittest.TestCase):
     def test_no_arguments_use_the_current_workspace(self):
         with chdir(self.workspace):
             self.assertEqual(self.cli(), 0)
-        self.assertEqual(self.cli("ls"), 0)
+        self.assertEqual(self.cli("ls", self.sandbox(), "--format", "json"), 0)
         self.assert_inventory_row(self.sandbox(), "stopped", 0)
 
     def test_persistent_guest_arguments_do_not_select_a_workspace_or_change_the_disk_command(self):
@@ -1644,7 +1792,7 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(self.container.guest_commands, [
             (first, ["/bin/bash", "ls"]), (second, ["/bin/bash"]), (third, ["/bin/bash"]),
         ])
-        self.assertEqual(self.cli("ls"), 0)
+        self.assertEqual(self.cli("ls", name, "--format", "json"), 0)
         self.assert_inventory_row(name, "stopped", 0)
 
     def test_image_name_selects_the_image_even_when_a_directory_matches(self):
@@ -1653,7 +1801,7 @@ class WorkspaceTests(unittest.TestCase):
             self.assertEqual(self.cli("claude"), 0)
         name = self.calls("start")[0][1]
         self.assertEqual(self.container.guest_commands, [(name, ["claude"])])
-        self.assertEqual(self.cli("ls"), 0)
+        self.assertEqual(self.cli("ls", self.sandbox(), "--format", "json"), 0)
         self.assert_inventory_row(self.sandbox(), "stopped", 0, image="claude")
 
     def test_default_image_resumes_named_disk(self):
@@ -1812,7 +1960,7 @@ class WorkspaceTests(unittest.TestCase):
                 config = self.home / ".sbx" / filename
                 config.write_text("private-marker: [")
                 config.chmod(0o600)
-                self.assertEqual(self.cli("ls"), 0)
+                self.assertEqual(self.cli("ls", name, "--format", "json"), 0)
                 self.assert_inventory_row(name, "stopped", 0, "stale-trust")
                 self.assertNotIn("private-marker", self.output.getvalue() + self.errors.getvalue())
                 self.assertEqual(self.cli("stop", name), 0)
@@ -1867,9 +2015,11 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(self.cli("-w", self.workspace), 0)
         self.assertEqual(self.cli("--no-config", "-w", self.workspace), 0)
         self.assertEqual(len({name for _, name in self.calls("start")}), 3)
-        self.assertEqual(self.cli("ls"), 1)
+        self.assertEqual(self.cli("ls", "--format", "json"), 1)
         self.assertIn("unsupported", self.errors.getvalue())
         self.assertNotIn(legacy, self.output.getvalue())
+        self.assertIn(self.sandbox(1), [row["id"] for row in json.loads(self.output.getvalue())])
+        self.assertEqual(self.cli("ls", self.sandbox(1), "--format", "json"), 0)
         self.assert_inventory_row(self.sandbox(1), "stopped", 0)
         self.assert_inventory_row(self.sandbox(1), "stopped", 0, trust="bare")
         for args in (("stop", legacy), ("rm", legacy)):
@@ -1890,7 +2040,7 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(len(self.calls("workspace-provision")), 1)
         self.assertEqual(len(self.calls("build")), 1)
         self.assert_retired(4)
-        self.assertEqual(self.cli("ls"), 0)
+        self.assertEqual(self.cli("ls", self.sandbox(), "--format", "json"), 0)
         self.assert_inventory_row(self.sandbox(), "stopped", 0)
         self.assert_inventory_row(self.sandbox(), "stopped", 0, trust="bare")
 
@@ -1936,8 +2086,8 @@ class WorkspaceTests(unittest.TestCase):
         with patch("workspace_runtime.image", side_effect=cached_agent):
             self.assertEqual(self.cli("build", "codex"), 0)
         self.assertEqual(latest.read_bytes(), original)
-        self.assertEqual(self.cli("ls"), 0)
         name = self.sandbox()
+        self.assertEqual(self.cli("ls", name, "--format", "json"), 0)
         self.assert_inventory_row(name, "stopped", 0, "update", image="codex")
         self.assertEqual(self.cli("codex", "-w", alias), 0)
         self.assertEqual(self.cli("build", "codex", "--no-config"), 0)
@@ -1976,7 +2126,7 @@ class WorkspaceTests(unittest.TestCase):
                 before = self.calls("build", "workspace-create", "create", "start", "exec", "stop", "delete")
                 config.write_text(f"trust_host_cas: {str(not enabled).lower()}")
                 self.assert_stale_trust(name)
-                self.assertEqual(self.cli("ls"), 0)
+                self.assertEqual(self.cli("ls", name, "--format", "json"), 0)
                 self.assert_inventory_row(name, "stopped", 0, "stale-trust", trust="host" if enabled else "off")
                 roots.write_bytes(CA)
                 self.assert_stale_trust(name)
@@ -2015,14 +2165,16 @@ class WorkspaceTests(unittest.TestCase):
         os.environ.pop("MISSING_IMPORT", None)
         project.write_text("trust_host_cas: true\nenv: [MISSING_IMPORT]")
         with chdir(other):
-            self.assertEqual(self.cli("ls"), 0)
+            self.assertEqual(self.cli("ls", enabled, "--format", "json"), 0)
         self.assert_inventory_row(enabled, "stopped", 0)
+        self.assertEqual(self.cli("ls", disabled, "--format", "json"), 0)
         self.assert_inventory_row(disabled, "stopped", 0, trust="off", workspace=other)
         self.assertFalse((other / ".sbx").exists())
         project.write_text("trust_host_cas: false")
         self.assert_stale_trust(enabled)
-        self.assertEqual(self.cli("ls"), 0)
+        self.assertEqual(self.cli("ls", enabled, "--format", "json"), 0)
         self.assert_inventory_row(enabled, "stopped", 0, "stale-trust")
+        self.assertEqual(self.cli("ls", disabled, "--format", "json"), 0)
         self.assert_inventory_row(disabled, "stopped", 0, trust="off", workspace=other)
 
     def test_inventory_marks_unverifiable_workspace_trust_without_blocking_management(self):
@@ -2031,7 +2183,7 @@ class WorkspaceTests(unittest.TestCase):
         configured, bare = self.sandbox_boots()
 
         def check_inventory():
-            self.assertEqual(self.cli("ls"), 0)
+            self.assertEqual(self.cli("ls", configured, "--format", "json"), 0)
             self.assert_inventory_row(configured, "stopped", 0, "stale-trust")
             self.assert_inventory_row(bare, "stopped", 0, trust="bare")
             self.assertNotIn("private-marker", self.output.getvalue() + self.errors.getvalue())
@@ -2064,44 +2216,48 @@ class WorkspaceTests(unittest.TestCase):
             original = path.read_bytes()
             path.write_text("private-marker")
             with self.subTest(record=path.name):
-                self.assertEqual(self.cli("ls"), 1)
+                self.run_container.reset_mock()
+                self.assertEqual(self.cli("ls", "--format", "json"), 0)
+                self.assertCountEqual([row["id"] for row in json.loads(self.output.getvalue())],
+                                      [self.sandbox(), self.sandbox(1)])
+                self.assertNotIn("host-cas", [call.args[0][1] for call in self.run_container.call_args_list])
+                self.assertEqual(self.cli("ls", self.sandbox(), "--format", "json"), 1)
                 self.assertIn(path.stem, self.errors.getvalue())
                 self.assertNotIn("private-marker", self.output.getvalue() + self.errors.getvalue())
                 self.assert_inventory_row(self.sandbox(), "stopped", 0)
-                for index, workspace in enumerate((self.workspace, other)):
-                    self.assert_inventory_row(self.sandbox(index), "stopped", 0, "update", image="codex",
-                                              trust="bare", workspace=workspace)
+                self.assert_inventory_row(self.sandbox(), "stopped", 0, "update", image="codex", trust="bare")
+                self.assertEqual(self.cli("ls", self.sandbox(1), "--format", "json"), 0)
+                self.assert_inventory_row(self.sandbox(1), "stopped", 0, "update", image="codex",
+                                          trust="bare", workspace=other)
             path.write_bytes(original)
 
     def test_trust_inventory_compares_against_ordinary_base_independently_of_trust(self):
         anchor = self.enable_roots()
         self.assertEqual(self.cli("-w", self.workspace), 0)
         name = self.sandbox()
-        self.assertEqual(self.cli("ls"), 0)
+        self.assertEqual(self.cli("ls", name, "--format", "json"), 0)
         self.assert_inventory_row(name, "stopped", 0)
         self.assertEqual(self.cli("build", "ubuntu", "--no-config"), 0)
-        self.assertEqual(self.cli("ls"), 0)
+        self.assertEqual(self.cli("ls", name, "--format", "json"), 0)
         self.assert_inventory_row(name, "stopped", 0, "update")
         self.assertEqual(self.cli("-w", self.workspace), 0)
         self.assert_boots(2)
         self.assertEqual(len(self.calls("build")), 3)
         anchor.write_bytes(OTHER_CA)
-        self.assertEqual(self.cli("ls"), 0)
+        self.assertEqual(self.cli("ls", name, "--format", "json"), 0)
         self.assert_inventory_row(name, "stopped", 0, "update", "stale-trust")
-        self.assertEqual(self.output.getvalue(), (
-            f"{name} ubuntu host rw stopped 0 {json.dumps(str(self.workspace))} stale-trust update\n"
-        ))
         self.assertEqual(self.cli("--no-config", "-w", self.workspace), 0)
-        table = self.terminal_inventory()
-        header, *rows = table.plain.splitlines()
-        self.assertEqual(header.split(), ["ID", "IMAGE", "TRUST", "STATE", "PROCESSES", "WORKSPACE", "NOTES"])
-        trusted, = (row for row in rows if row.startswith(name[6:18]) and row.split()[2] == "host")
-        self.assertEqual(trusted.split()[2], "host")
-        self.assertCountEqual(trusted.split()[-2:], ["stale-trust", "update"])
-        self.assertTrue(any(row.split()[2] == "bare" and row.split()[-1] == "-" for row in rows))
+        table = self.terminal_inventory(target=name)
+        lines = [line.split() for line in table.plain.splitlines() if line.strip()]
+        self.assertIn(["ID", name[6:18]], lines)
+        self.assertIn(["STATE", "stopped"], lines)
+        self.assertIn(["PROCESSES", "0"], lines)
+        self.assertIn(["IMAGE", "TRUST", "PROCESSES", "NOTES"], lines)
+        self.assertIn(["ubuntu", "host", "0", "stale-trust", "update"], lines)
+        self.assertIn(["ubuntu", "bare", "0", "-"], lines)
         for width in (80, 48, 32):
             with self.subTest(width=width):
-                table = self.terminal_inventory(width)
+                table = self.terminal_inventory(width, target=name)
                 self.assert_color(table, "stale-trust", "red")
                 self.assert_color(table, "update", "yellow")
 
@@ -2124,14 +2280,16 @@ class WorkspaceTests(unittest.TestCase):
                 anchor.write_bytes(OTHER_CA)
             for width in (59, 62, 72, 73, 80):
                 with self.subTest(width=width, has_notes=has_notes):
-                    text = self.terminal_inventory(width).plain
+                    text = self.terminal_inventory(width, target=short).plain
                     self.assertLessEqual(max(map(cell_len, text.splitlines())), width)
                     for word in (short, "ID", "IMAGE", "TRUST", "STATE", "PROCESSES", "WORKSPACE"):
                         self.assertIn(word, text.split())
                     if has_notes:
                         for word in ("NOTES", "stale-trust", "update"):
                             self.assertIn(word, text.split())
-                    self.assertEqual((text.count("q"), text.count("z"), text.count("한")), (63, 63, 32))
+                    self.assertEqual((text.count("q"), text.count("한")), (63, 32))
+                    summary = self.terminal_inventory(width).plain
+                    self.assertEqual((summary.count("z"), summary.count("한")), (63, 32))
 
     def test_named_legacy_disks_are_never_adopted_even_without_host_access(self):
         self.enable_roots()
@@ -2139,8 +2297,10 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(self.cli("-w", self.workspace), 0)
         self.assertNotEqual(legacy, self.sandbox(-1))
         with patch("shutil.which", side_effect=lambda name: None if name == "sbx-builder" else f"/fake/{name}"):
-            self.assertEqual(self.cli("ls"), 1)
+            self.assertEqual(self.cli("ls", "--format", "json"), 1)
             self.assertIn("unsupported", self.errors.getvalue())
+            self.assertIn(self.sandbox(-1), [row["id"] for row in json.loads(self.output.getvalue())])
+            self.assertEqual(self.cli("ls", self.sandbox(-1), "--format", "json"), 0)
             self.assert_inventory_row(self.sandbox(-1), "stopped", 0, "stale-trust")
             for args in (("stop", legacy), ("rm", legacy)):
                 with self.assertRaisesRegex(SystemExit, "unsupported"):
@@ -2258,7 +2418,7 @@ class WorkspaceTests(unittest.TestCase):
         self.assert_single_guest()
         self.assertEqual(self.calls("stop", "delete"), [])
         (self.home / ".sbx/config.toml").write_text("private-marker = [")
-        self.assertEqual(self.cli("ls"), 0)
+        self.assertEqual(self.cli("ls", name, "--format", "json"), 0)
         self.assert_inventory_row(name, "running", 1, "stale-trust")
         self.assertNotIn("private-marker", self.output.getvalue() + self.errors.getvalue())
         marker.unlink()
@@ -2327,6 +2487,9 @@ class WorkspaceTests(unittest.TestCase):
                     self.cli(verb, "--help")
                 self.assertEqual(exit_status.exception.code, 0)
                 help_text = " ".join(self.output.getvalue().split())
+                if verb == "ls":
+                    for phrase in ("--running", "--stopped", "--quiet", "--format", "slots", "allocated", "unknown"):
+                        self.assertIn(phrase, help_text)
                 if verb == "stop":
                     for phrase in ("-f", "--force", "descendants", "recover", "guest disk"):
                         self.assertIn(phrase, help_text)
@@ -2337,25 +2500,32 @@ class WorkspaceTests(unittest.TestCase):
                     self.assertIn(phrase, help_text)
         self.run_container.assert_not_called()
 
-    def test_terminal_inventory_shows_compact_ids_and_literal_workspaces_only_on_tty(self):
+    def test_ls_table_preserves_literal_paths_and_copyable_ids(self):
         workspace = self.workspace.rename(self.home / "한 글 [red]x\x1b[2J\n\t\u202e-end")
-        self.assertEqual(self.cli("-w", workspace), 0)
+        for flags in ([], ["--no-config"]):
+            self.assertEqual(self.cli(*flags, "-w", workspace), 0)
         name = self.sandbox()
-        with patch.dict(os.environ, FORCE_COLOR="1"):
+        with patch.dict(os.environ, FORCE_COLOR="1", COLUMNS="48"):
             self.assertEqual(self.cli("ls"), 0)
-        self.assertEqual(self.output.getvalue(), f"{name} ubuntu host rw stopped 0 {json.dumps(str(workspace))}\n")
-
+        redirected = self.output.getvalue().splitlines()
         table = self.terminal_inventory()
         header, row = table.plain.splitlines()
-        self.assertEqual(header.split(), ["ID", "IMAGE", "TRUST", "STATE", "PROCESSES", "WORKSPACE"])
+        self.assertEqual(header.split(), "ID STATE CPUS MEMORY DISK PROCESSES UPTIME WORKSPACE".split())
         self.assertTrue(table.get_style_at_offset(Console(), header.index("ID")).bold)
-        self.assertEqual(row.rstrip().split(maxsplit=5), [
-            name[6:18], "ubuntu", "host", "stopped", "0", r"~/한 글 [red]x\x1b[2J\n\t\u202e-end",
-        ])
+        fields = row.rstrip().split(maxsplit=7)
+        self.assertEqual(fields[:4], [name[6:18], "stopped", "-", "-"])
+        self.assertNotIn(fields[4], ("-", "?"))
+        self.assertEqual(fields[5:], ["0", "-", r"~/한 글 [red]x\x1b[2J\n\t\u202e-end"])
+        self.assertEqual([line.split() for line in redirected], [header.split(), row.split()])
         self.assertTrue(table.get_style_at_offset(Console(), table.plain.index("stopped")).dim)
         self.assertTrue(row.isprintable())
         self.terminal_inventory(NO_COLOR="", FORCE_COLOR="1")
         self.assertEqual(self.output.getvalue().splitlines(), [header, row])
+        for width in (40, 42, 64, 68):
+            self.assertIn("PROCESSES", self.terminal_inventory(width).plain.split())
+        compact = self.terminal_inventory(48).plain.splitlines()
+        self.assertEqual(compact[0].split(), ["ID", "STATE", "PROCESSES", "WORKSPACE"])
+        self.assertIn(name[6:18], compact[1].split())
 
     def test_empty_inventory_and_invalid_requests_do_not_prepare_container(self):
         self.assertEqual(self.cli("ls"), 0)
@@ -2386,8 +2556,8 @@ class WorkspaceTests(unittest.TestCase):
         self.assertFalse(request["ssh"])
         self.assertEqual(self.run_container.call_args.args[0], [Path("/fake/sbx-runtime"), "workspace-create"])
         instance = request["sandbox"]
-        self.assertEqual(self.cli("ls"), 0)
-        self.assert_inventory_row(instance, "unresolved-create", "unknown")
+        self.assertEqual(self.cli("ls", instance, "--format", "json"), 0)
+        self.assert_inventory_row(instance, "unresolved-create", None)
         for width in (80, 64, 48):
             with self.subTest(width=width):
                 table = self.terminal_inventory(width)
@@ -2810,7 +2980,7 @@ class WorkspaceTests(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "share"):
             self.cli("-w", self.workspace)
         self.assertEqual(self.calls("workspace-create", "create", "start", "exec", "stop", "delete"), before)
-        self.assertEqual(self.cli("ls"), 0)
+        self.assertEqual(self.cli("ls", name, "--format", "json"), 0)
         self.assert_inventory_row(name, "stopped", 0)
         self.assertEqual(self.cli("stop", name), 0)
         self.confirm("rm", name)
@@ -3060,8 +3230,8 @@ class WorkspaceTests(unittest.TestCase):
         self.container.before = race_start
         with self.assertRaisesRegex(SystemExit, "changed"):
             self.launch_with_answers(["y\n"])
-        self.assertEqual(self.cli("ls"), 0)
-        self.assert_inventory_row(self.sandbox(), "unresolved-start", "unknown")
+        self.assertEqual(self.cli("ls", self.sandbox(), "--format", "json"), 0)
+        self.assert_inventory_row(self.sandbox(), "unresolved-start", None)
         self.assertEqual(len(self.container.guest_commands), 1)
 
     def test_share_replacement_interrupted_proof_cannot_persist_project_approval(self):
@@ -3132,8 +3302,8 @@ class WorkspaceTests(unittest.TestCase):
         with self.assertRaises(SystemExit) as failure:
             self.launch_with_answers(["y\n"])
         self.assertEqual(failure.exception.code, 9)
-        self.assertEqual(self.cli("ls"), 0)
-        self.assert_inventory_row(name, "unresolved-start", "unknown")
+        self.assertEqual(self.cli("ls", name, "--format", "json"), 0)
+        self.assert_inventory_row(name, "unresolved-start", None)
         with self.assertRaisesRegex(SystemExit, "unresolved start"):
             self.launch_with_answers([])
         self.assert_boots(2, retired=1)
@@ -3402,7 +3572,7 @@ class WorkspaceTests(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "settings changed"):
             self.launch_with_answers(["1\n", "yes\n"])
         self.assertFalse(self.calls("stop", "delete"))
-        self.assertEqual(self.cli("ls"), 0)
+        self.assertEqual(self.cli("ls", self.sandbox(), "--format", "json"), 0)
         self.assert_inventory_row(self.sandbox(), "running", 1)
 
     def test_mount_review_collision_after_stop_keeps_disk_without_fallback_or_new_grants(self):
@@ -3419,7 +3589,7 @@ class WorkspaceTests(unittest.TestCase):
         self.assertIn("sbx ls", warning)
         self.assert_boots(2)
         self.assertTrue(os.path.samestat(root, self.root().stat()))
-        self.assertEqual(self.cli("ls"), 0)
+        self.assertEqual(self.cli("ls", self.sandbox(), "--format", "json"), 0)
         self.assert_inventory_row(self.sandbox(), "stopped", 0)
         with self.assertRaisesRegex(SystemExit, "approval"):
             self.cli("-w", self.workspace)
@@ -3623,14 +3793,14 @@ class WorkspaceTests(unittest.TestCase):
             self.cli("-w", self.workspace)
         self.assertFalse(self.calls("start", "exec"))
         self.assert_no_leases()
-        self.assertEqual(self.cli("ls"), 0)
-        self.assert_inventory_row(self.sandbox(), "unresolved-create", "unknown")
+        self.assertEqual(self.cli("ls", self.sandbox(), "--format", "json"), 0)
+        self.assert_inventory_row(self.sandbox(), "unresolved-create", None)
         with self.assertRaisesRegex(SystemExit, "verify the workspace VM"):
             self.cli("stop", "--force", self.sandbox())
         self.container.before = lambda args: None
         self.disk().write_text(original[0])
         self.confirm("stop", "--force", self.sandbox())
-        self.assertEqual(self.cli("ls"), 0)
+        self.assertEqual(self.cli("ls", self.sandbox(), "--format", "json"), 0)
         self.assert_inventory_row(self.sandbox(), "stopped", 0)
 
     def test_share_rechecks_same_file_link_hops_between_create_and_start(self):
@@ -3651,7 +3821,7 @@ class WorkspaceTests(unittest.TestCase):
             self.cli("-w", self.workspace)
         self.assertFalse(self.calls("start", "exec"))
         self.assert_no_leases()
-        self.assertEqual(self.cli("ls"), 0)
+        self.assertEqual(self.cli("ls", self.sandbox(), "--format", "json"), 0)
         self.assert_inventory_row(self.sandbox(), "stopped", 0)
 
     def test_share_rechecks_source_after_slow_image_and_disk_checks(self):
@@ -3887,7 +4057,7 @@ class WorkspaceTests(unittest.TestCase):
             except SystemExit as error:
                 failures.append(str(error))
             self.assertFalse(self.calls("stop", "delete"))
-            self.assertEqual(self.cli("ls"), 0)
+            self.assertEqual(self.cli("ls", self.sandbox(), "--format", "json"), 0)
             self.assert_inventory_row(self.sandbox(), "running", 1)
             return 0
 
@@ -4016,7 +4186,7 @@ class WorkspaceTests(unittest.TestCase):
         self.assert_share_flags(self.calls("workspace-create", "create")[-1])
         self.assert_boots(5)
         self.assert_no_leases()
-        self.assertEqual(self.cli("ls"), 0)
+        self.assertEqual(self.cli("ls", name, "--format", "json"), 0)
         self.assert_inventory_row(name, "stopped", 0, image="claude")
         self.assertEqual(self.cli("stop", name), 0)
         self.confirm("rm", name)
@@ -4042,8 +4212,8 @@ class WorkspaceTests(unittest.TestCase):
             self.cli("-w", self.workspace)
         name = self.sandbox()
         disk = self.root().stat()
-        self.assertEqual(self.cli("ls"), 0)
-        self.assert_inventory_row(name, "unresolved-create", "unknown")
+        self.assertEqual(self.cli("ls", name, "--format", "json"), 0)
+        self.assert_inventory_row(name, "unresolved-create", None)
         self.share_file(".ssh/known_hosts")
         for args in (("stop", "--force", name), ("rm", name), ("-w", self.workspace)):
             with self.subTest(args=args), self.assertRaisesRegex(SystemExit, "unresolved create"):
@@ -4082,7 +4252,7 @@ class WorkspaceTests(unittest.TestCase):
                 actions = [call.args[0][1:] for call in self.run_container.call_args_list]
                 self.assertEqual([call for call in actions if call[0] in ("start", "exec", "stop", "delete")], expected)
                 self.assert_no_leases()
-                self.assertEqual(self.cli("ls"), 0)
+                self.assertEqual(self.cli("ls", name, "--format", "json"), 0)
                 self.assert_inventory_row(name, "stopped", 0)
                 self.confirm("rm", name)
 
@@ -4109,7 +4279,7 @@ class WorkspaceTests(unittest.TestCase):
                              [".sbx mount", "mount type"] * 2)
             self.assertEqual(len([call for call in self.calls("exec") if call[1] == "-it"]), 1)
             self.assertFalse(self.calls("stop", "delete"))
-            self.assertEqual(self.cli("ls"), 0)
+            self.assertEqual(self.cli("ls", name, "--format", "json"), 0)
             self.assert_inventory_row(name, "running", 1)
         finally:
             marker.unlink()
@@ -4407,7 +4577,7 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(self.calls("stop", "delete"),
                          [["stop", persistent[1]], ["delete", persistent[1]], ["delete", "--force", ephemeral[1]]])
         self.assert_no_leases()
-        self.assertEqual(self.cli("ls"), 0)
+        self.assertEqual(self.cli("ls", self.sandbox(), "--format", "json"), 0)
         self.assert_inventory_row(self.sandbox(), "stopped", 0)
 
     def test_share_inspect_rechecks_actual_mounts_at_admission(self):
@@ -4677,7 +4847,7 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(self.container.guest_commands, [(instance, ["/bin/bash"])])
         self.assertFalse((self.home / client[-1]).exists())
         self.assertEqual(stop, ["stop", instance])
-        self.assertEqual(self.cli("ls"), 0)
+        self.assertEqual(self.cli("ls", self.sandbox(), "--format", "json"), 0)
         self.assertEqual(delete, ["delete", instance])
         self.assert_inventory_row(self.sandbox(), "stopped", 0)
         self.assertEqual(self.cli("ubuntu", "-w", self.workspace), 1)
@@ -4702,7 +4872,7 @@ class WorkspaceTests(unittest.TestCase):
         variant = self.home / self.workspace.name.swapcase()
         self.assertEqual(self.cli("ubuntu", "-w", alias), 0)
         self.assertEqual(self.cli("build", "ubuntu"), 0)
-        self.assertEqual(self.cli("ls"), 0)
+        self.assertEqual(self.cli("ls", self.sandbox(), "--format", "json"), 0)
         self.assert_inventory_row(self.sandbox(), "stopped", 0, "update")
         for path, code in ((self.workspace, 143), (variant if variant.exists() else alias, 255)):
             self.container.status = code
@@ -4813,7 +4983,7 @@ class WorkspaceTests(unittest.TestCase):
                     expected = ["delete", "--force", name] if mode else ["delete", name]
                     self.assertEqual(self.calls("stop", "delete")[-1], expected)
                     self.assert_no_leases()
-        self.assertEqual(self.cli("ls"), 0)
+        self.assertEqual(self.cli("ls", self.sandbox(), "--format", "json"), 0)
         self.assert_inventory_row(self.sandbox(), "stopped", 0)
 
     def test_workspace_settings_link_swap_during_mount_check_blocks_guest_access(self):
@@ -4839,7 +5009,7 @@ class WorkspaceTests(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, r"\.sbx"):
             self.cli("-w", self.workspace)
         self.assertFalse(self.calls("stop", "delete"))
-        self.assertEqual(self.cli("ls"), 0)
+        self.assertEqual(self.cli("ls", self.sandbox(), "--format", "json"), 0)
         self.assert_inventory_row(self.sandbox(), "running", 1)
         self.assertEqual(len([call for call in self.calls("exec") if call[1] == "-it"]), 1)
         marker.unlink()
@@ -4862,8 +5032,8 @@ class WorkspaceTests(unittest.TestCase):
 
         with self.subTest(status="running"):
             refused()
-        self.assertEqual(self.cli("ls"), 1)
-        self.assert_inventory_row(name, "unknown", "unknown")
+        self.assertEqual(self.cli("ls", name, "--format", "json"), 1)
+        self.assert_inventory_row(name, "unknown", None)
         first.kill()
         self.finish(first, -9)
         with self.assertRaisesRegex(SystemExit, "verify the workspace VM"):
@@ -4871,7 +5041,7 @@ class WorkspaceTests(unittest.TestCase):
         self.assertFalse(self.calls("stop", "delete"))
         self.disk().write_text(original)
         self.confirm("stop", "--force", name)
-        self.assertEqual(self.cli("ls"), 0)
+        self.assertEqual(self.cli("ls", name, "--format", "json"), 0)
         self.assert_inventory_row(name, "stopped", 0)
         self.assertEqual(self.cli("-w", self.workspace), 0)
         self.assert_boots(2)
@@ -4891,8 +5061,8 @@ class WorkspaceTests(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "verify the workspace VM"):
             self.cli("-w", self.workspace)
         self.assertEqual(self.calls("workspace-create", "create", "start", "stop", "exec", "delete"), before)
-        self.assertEqual(self.cli("ls"), 1)
-        self.assert_inventory_row(name, "unknown", "unknown")
+        self.assertEqual(self.cli("ls", name, "--format", "json"), 1)
+        self.assert_inventory_row(name, "unknown", None)
         with self.assertRaisesRegex(SystemExit, "verify the workspace VM"):
             self.cli("stop", "--force", name)
         self.assertFalse(self.calls("stop", "delete"))
@@ -4952,8 +5122,8 @@ class WorkspaceTests(unittest.TestCase):
         row = json.loads(self.disk().read_text())
         row["configuration"]["mounts"][0]["options"] = ["ro"]
         self.disk().write_text(json.dumps(row))
-        self.assertEqual(self.cli("ls"), 1)
-        self.assert_inventory_row(self.sandbox(), "unknown", "unknown")
+        self.assertEqual(self.cli("ls", self.sandbox(), "--format", "json"), 1)
+        self.assert_inventory_row(self.sandbox(), "unknown", None)
         problem = "cannot verify the workspace VM configuration"
         self.assertEqual(self.errors.getvalue(), f"sbx: {problem}\n")
         table = self.terminal_inventory(status=1)
@@ -4986,13 +5156,15 @@ class WorkspaceTests(unittest.TestCase):
         self.terminal_inventory(status=1, NO_COLOR="1")
         self.assertEqual(self.errors.getvalue(), message + "\n")
 
-    def test_missing_disk_is_red_on_terminal_but_keeps_the_unknown_pipe_record(self):
+    def test_missing_disk_is_red_and_has_no_allocation(self):
         self.assertEqual(self.cli("-w", self.workspace), 0)
         name = self.sandbox()
         self.root().unlink()
-        self.assertEqual(self.cli("ls"), 1)
-        self.assertEqual(self.output.getvalue(),
-                         f"{name} ubuntu host rw unknown unknown {json.dumps(str(self.workspace))}\n")
+        self.assertEqual(self.cli("ls", name, "--format", "json"), 1)
+        row = json.loads(self.output.getvalue())
+        self.assertEqual((row["id"], row["state"], row["disk_bytes"], row["processes"]), (name, "missing", None, None))
+        self.assert_inventory_row(name, "missing", None)
+        self.assertNotIn("stop -f", self.errors.getvalue())
         self.assertIn("disk", self.errors.getvalue())
         table = self.terminal_inventory(status=1)
         self.assert_color(table, "missing", "red")
@@ -5086,10 +5258,12 @@ class WorkspaceTests(unittest.TestCase):
         self.assertTrue(os.get_blocking(terminal))
         self.assertEqual(termios.tcgetattr(terminal), settings)
         self.assertIn("uncertain", warning)
-        self.assertEqual(self.cli("ls"), 0)
-        self.assert_inventory_row(self.sandbox(), "running", "unknown")
+        self.assertEqual(self.cli("ls", self.sandbox(), "--format", "json"), 0)
+        self.assert_inventory_row(self.sandbox(), "running", None)
         table = self.terminal_inventory()
-        self.assertEqual(table.plain.splitlines()[1].split()[3:5], ["running", "?"])
+        fields = table.plain.splitlines()[1].split()
+        self.assertEqual(fields[1:4], ["running", "?", "?"])
+        self.assertEqual(fields[5:7], ["?", "?"])
         self.assert_color(table, "running", "green")
         with self.assertRaisesRegex(SystemExit, "sbx stop --force"):
             self.cli("ubuntu", "-w", self.workspace)
@@ -5279,8 +5453,8 @@ class WorkspaceTests(unittest.TestCase):
         child.terminate()
         self.finish(child, 143)
         self.assertEqual(self.calls("stop", "delete"), [])
-        self.assertEqual(self.cli("ls"), 0)
-        self.assert_inventory_row(name, "running", "unknown")
+        self.assertEqual(self.cli("ls", name, "--format", "json"), 0)
+        self.assert_inventory_row(name, "running", None)
         self.wait_for_publication(port, True)
         self.confirm("stop", "--force", name)
         with socket.socket() as probe:
@@ -5336,12 +5510,12 @@ class WorkspaceTests(unittest.TestCase):
         b = self.wait_for(second, "second")
         self.assertEqual(len(self.calls("build", "workspace-create", "create", "start")), 3)
         name = self.sandbox()
-        self.assertEqual(self.cli("ls"), 0)
+        self.assertEqual(self.cli("ls", name, "--format", "json"), 0)
         self.assert_inventory_row(name, "running", 2)
         a.unlink()
         self.finish(first, 37)
         self.assertEqual(self.calls("stop", "delete"), [])
-        self.assertEqual(self.cli("ls"), 0)
+        self.assertEqual(self.cli("ls", name, "--format", "json"), 0)
         self.assert_inventory_row(name, "running", 1)
         b.unlink()
         self.finish(second, 1)
@@ -6485,7 +6659,7 @@ class WorkspaceTests(unittest.TestCase):
                     self.launch_with_answers(replies, "-r", 8080)
                 self.assertEqual(self.calls("exec"), before)
                 self.assertFalse(self.calls("stop", "delete"))
-                self.assertEqual(self.cli("ls"), 0)
+                self.assertEqual(self.cli("ls", self.sandbox(), "--format", "json"), 0)
                 self.assert_inventory_row(self.sandbox(), "running", 2)
 
     def test_network_change_unsafe_incomplete_run_does_not_offer_fallback(self):
@@ -6649,7 +6823,7 @@ class WorkspaceTests(unittest.TestCase):
                 self.assertIn(peer, queried)
                 self.assertIn("Active Processes: 2", self.errors.getvalue())
                 self.assertEqual(self.calls(*mutations), before)
-                self.assertEqual(self.cli("ls"), 0)
+                self.assertEqual(self.cli("ls", self.sandbox(), "--format", "json"), 0)
                 self.assert_inventory_row(self.sandbox(), "running", 2)
 
     def test_network_change_restart_requires_every_peer_status(self):
@@ -6674,8 +6848,8 @@ class WorkspaceTests(unittest.TestCase):
         run = self.calls("start")[0][1]
         self.assertEqual(self.calls("start", "stop", "delete"), [["start", run], ["stop", run]])
         self.assertEqual(len([call for call in self.calls("exec") if call[1] == "-it"]), 1)
-        self.assertEqual(self.cli("ls"), 0)
-        self.assert_inventory_row(name, "unresolved-stop", "unknown")
+        self.assertEqual(self.cli("ls", name, "--format", "json"), 0)
+        self.assert_inventory_row(name, "unresolved-stop", None)
 
     def test_network_change_failure_gateway_stops_without_fallback_or_guest(self):
         self.hold_guest()
@@ -6687,7 +6861,7 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(len(self.calls("network")), 2)
         self.assertEqual(len([call for call in self.calls("exec") if call[1] == "-it"]), 1)
         self.assert_no_leases()
-        self.assertEqual(self.cli("ls"), 0)
+        self.assertEqual(self.cli("ls", name, "--format", "json"), 0)
         self.assert_inventory_row(name, "stopped", 0)
 
     def test_network_change_failure_start_reports_unconfirmed_outcome_without_retrying(self):
@@ -6706,8 +6880,8 @@ class WorkspaceTests(unittest.TestCase):
         self.assert_boots(2, retired=1)
         self.assertEqual(len(self.calls("network")), 1)
         self.assertEqual(len([call for call in self.calls("exec") if call[1] == "-it"]), 1)
-        self.assertEqual(self.cli("ls"), 0)
-        self.assert_inventory_row(name, "unresolved-start", "unknown")
+        self.assertEqual(self.cli("ls", name, "--format", "json"), 0)
+        self.assert_inventory_row(name, "unresolved-start", None)
 
     def assert_restart_aborts_after_stop(self, change, message):
         self.hold_guest()
@@ -6726,7 +6900,7 @@ class WorkspaceTests(unittest.TestCase):
 
     def test_network_change_race_during_stop_does_not_start_with_stale_consent(self):
         self.assert_restart_aborts_after_stop(lambda: self.write_network_policy("{default: deny}"), "settings changed")
-        self.assertEqual(self.cli("ls"), 0)
+        self.assertEqual(self.cli("ls", self.sandbox(), "--format", "json"), 0)
         self.assert_inventory_row(self.sandbox(), "stopped", 0)
 
     def test_network_change_race_trust_loss_during_stop_keeps_the_disk_idle(self):
@@ -6854,7 +7028,7 @@ class WorkspaceTests(unittest.TestCase):
                 with self.subTest(replacement=replacement), self.assertRaisesRegex(SystemExit, "network"):
                     self.cli("-w", self.workspace)
             self.assertEqual(self.calls("workspace-create", "create", "start", "network", "exec", "stop", "delete"), before)
-            self.assertEqual(self.cli("ls"), 0)
+            self.assertEqual(self.cli("ls", name, "--format", "json"), 0)
             self.assert_inventory_row(name, "running", 1)
         finally:
             marker.unlink()
@@ -6994,8 +7168,8 @@ class WorkspaceTests(unittest.TestCase):
                 self.assertEqual(result, code or 9)
                 self.assertIn("cleanup", self.errors.getvalue())
                 name = self.sandbox(-1)
-                self.assertEqual(self.cli("ls"), 0)
-                self.assert_inventory_row(name, "unresolved-stop", "unknown", workspace=directory)
+                self.assertEqual(self.cli("ls", name, "--format", "json"), 0)
+                self.assert_inventory_row(name, "unresolved-stop", None, workspace=directory)
                 with self.assertRaisesRegex(SystemExit, "stop"):
                     self.cli("ubuntu", "-w", directory)
         self.assertEqual(len(self.calls("stop")), 4)
@@ -7093,7 +7267,7 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(self.force_stop(name, "y\n"), 0)
         self.assert_retired(1)
         self.assert_no_leases()
-        self.assertEqual(self.cli("ls"), 0)
+        self.assertEqual(self.cli("ls", name, "--format", "json"), 0)
         self.assert_inventory_row(name, "stopped", 0)
         self.assertEqual(self.cli("-w", self.workspace), 0)
         self.assert_boots(2)
@@ -7116,8 +7290,8 @@ class WorkspaceTests(unittest.TestCase):
         with self.assertRaises(SystemExit) as error:
             self.force_stop(name, "y\n")
         self.assertEqual(error.exception.code, 9)
-        self.assertEqual(self.cli("ls"), 0)
-        self.assert_inventory_row(name, "unresolved-stop", "unknown")
+        self.assertEqual(self.cli("ls", name, "--format", "json"), 0)
+        self.assert_inventory_row(name, "unresolved-stop", None)
         with self.assertRaisesRegex(SystemExit, "unresolved stop"):
             self.cli("-w", self.workspace)
         state = self.home / ".sbx/state"
@@ -7135,8 +7309,8 @@ class WorkspaceTests(unittest.TestCase):
             with self.assertRaisesRegex(SystemExit, "network"):
                 self.force_stop(name, "y\n")
             self.assertTrue(lease.exists())
-        self.assertEqual(self.cli("ls"), 0)
-        self.assert_inventory_row(name, "unresolved-stop", "unknown")
+        self.assertEqual(self.cli("ls", name, "--format", "json"), 0)
+        self.assert_inventory_row(name, "unresolved-stop", None)
 
     def test_force_stop_rechecks_same_disk_after_another_run_during_confirmation(self):
         name = self.create_idle_vm()
@@ -7151,7 +7325,7 @@ class WorkspaceTests(unittest.TestCase):
 
         with self.assertRaisesRegex(SystemExit, "changed"):
             self.force_stop(name, restart)
-        self.assertEqual(self.cli("ls"), 0)
+        self.assertEqual(self.cli("ls", name, "--format", "json"), 0)
         self.assert_inventory_row(name, "running", 0)
 
     def test_force_stop_rechecks_leases_after_waiting_for_exec_delivery(self):
@@ -7167,8 +7341,8 @@ class WorkspaceTests(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "uncertain"):
             self.force_stop(name, "y\n")
         self.assertFalse(self.calls("stop", "delete"))
-        self.assertEqual(self.cli("ls"), 0)
-        self.assert_inventory_row(name, "running", "unknown")
+        self.assertEqual(self.cli("ls", name, "--format", "json"), 0)
+        self.assert_inventory_row(name, "running", None)
 
     def test_force_stop_rechecks_ownership_after_waiting_for_exec_delivery(self):
         self.hold_guest()
@@ -7214,7 +7388,7 @@ class WorkspaceTests(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "changed"):
             self.force_stop(name, replace_peer)
         self.assertFalse(self.calls("stop", "delete"))
-        self.assertEqual(self.cli("ls"), 0)
+        self.assertEqual(self.cli("ls", name, "--format", "json"), 0)
         self.assert_inventory_row(name, "running", 2)
 
     def test_force_stop_late_transport_failure_cannot_quarantine_a_new_run(self):
@@ -7234,7 +7408,7 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(self.calls("stop", "delete", "exec"), before)
         self.assertEqual(first.returncode, status, errors)
         self.assertNotRegex(errors, "recover|uncertain|cleanup failed|Traceback")
-        self.assertEqual(self.cli("ls"), 0)
+        self.assertEqual(self.cli("ls", name, "--format", "json"), 0)
         self.assert_inventory_row(name, "running", 1)
         end.unlink()
         self.finish(replacement, 0)
@@ -7250,7 +7424,7 @@ class WorkspaceTests(unittest.TestCase):
         before = self.calls("exec", "stop", "delete")
         self.assertFalse(self.reconcile(ownership.Scope(name, original["run_id"])))
         self.assertEqual(self.calls("exec", "stop", "delete"), before)
-        self.assertEqual(self.cli("ls"), 0)
+        self.assertEqual(self.cli("ls", name, "--format", "json"), 0)
         self.assert_inventory_row(name, "running", 1)
 
     def test_stop_idle_owned_disk_without_workspace_or_image(self):
@@ -7469,12 +7643,17 @@ class WorkspaceTests(unittest.TestCase):
         state = self.home / ".sbx/state"
         retired = name[:-1] + ("1" if name.endswith("0") else "0")
         (state / f"{previous}.json").rename(state / f"{retired}.json")
+        self.assertEqual(self.cli("ls", "-q"), 0)
+        self.assertEqual(self.output.getvalue().splitlines(), [name])
+        self.assertEqual(self.cli("ls", short), 1)
+        self.assertIn("ambiguous", self.errors.getvalue())
+        self.assertFalse(self.output.getvalue())
         for width in (120, 80, 48, 32):
             with self.subTest(width=width):
                 table = self.terminal_inventory(width).plain
                 self.assertIn(name, table.split())
                 self.assertNotIn(retired, table)
-                for label in ("ID", "IMAGE", "TRUST", "STATE", "PROCESSES", "WORKSPACE", "stopped"):
+                for label in ("ID", "STATE", "PROCESSES", "WORKSPACE", "stopped"):
                     self.assertIn(label, table)
         before = self.calls("inspect", "stop", "delete")
         for args in (("stop",), ("stop", "-f"), ("stop", "--force"), ("rm",)):
@@ -7633,8 +7812,8 @@ class WorkspaceTests(unittest.TestCase):
                         else:
                             self.container(["/fake/container", *request], cwd=directory)
                     before = self.calls("workspace-create", "create", "start", "exec", "stop", "delete")
-                    self.assertEqual(self.cli("ls"), 0)
-                    self.assert_inventory_row(name, f"unresolved-{action}", "unknown", workspace=directory)
+                    self.assertEqual(self.cli("ls", name, "--format", "json"), 0)
+                    self.assert_inventory_row(name, f"unresolved-{action}", None, workspace=directory)
                     for args in (("ubuntu", "-w", directory), ("stop", name), ("rm", name), ("stop", name, "--force")):
                         with self.assertRaisesRegex(SystemExit, action):
                             self.cli(*args)

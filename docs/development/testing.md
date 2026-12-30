@@ -137,7 +137,7 @@ Bash receives separate arguments after `--` in disposable and shared VMs. A rest
 - **Mount changes:** The guest builds a small Debian package and installs it with `dpkg` under its own home without root or downloads. This checks persistence of user files and package records, not system-wide `apt` installs. Its command, package record, and a guest-only file must survive adding, removing, and restoring file and directory shares, changing access modes, and switching sources. The suite checks live mount options in `/proc/self/mountinfo` and writes through to the Mac only when permitted.
 - **Shared restart:** With two Processes open, continuing with current settings or declining a restart must leave a new project share and reverse port unavailable. Confirming applies both to one new Process.
 - **Conflicting targets:** An occupied target can prevent startup after the old Processes end. The suite also checks that `sbx` rejects a target aliased by a guest link. Reopening without those shares must leave the guest file and link intact.
-- **Configuration modes:** Switching from configured Ubuntu (`off`) to `--no-config` (`bare`) requires a confirmed restart without a continue option. Both slots keep distinct guest home files on one disk across reopens. `sbx ls` must count Processes only on the active row.
+- **Configuration modes:** Switching from configured Ubuntu (`off`) to `--no-config` (`bare`) requires a confirmed restart without a continue option. Both slots keep distinct guest home files on one disk across reopens. `sbx ls` must show one Workspace total. `sbx ls ID` must attribute those Processes only to the active slot.
 - **Launcher loss with a peer:** The runner kills one of its two launchers. The surviving shell must still work in the same VM after the other Process and its background child are gone.
 - **[Recovery](../how-tos/recover-a-workspace.md) after the last launcher exits:** The runner terminates its launcher and waits for cleanup. It exercises confirmed `sbx stop --force ID` only if the monitors have exited with a verified lost owner still recorded. It also checks that a held disk lock blocks another launch before attachment and that reopening preserves a guest file.
 
@@ -163,7 +163,7 @@ If either Workspace check reports `cleanup not confirmed`, **keep the reported t
     .venv/bin/python -I -B .venv/bin/sbx ls
   ```
 
-  Match the Workspace to `$test_root/workspace` and verify the disk ID across all rows. For [disk management](../how-tos/manage-disks.md#decide-what-to-do), repeat the same command with only `ls` replaced by the appropriate subcommand and arguments. If a guard refuses or ownership remains uncertain, preserve the directory and seek operator assistance.
+  Match the Workspace to `$test_root/workspace` and verify the disk ID in that row. For [disk management](../how-tos/manage-disks.md#decide-what-to-do), repeat the same command with only `ls` replaced by the appropriate subcommand and arguments. If a guard refuses or ownership remains uncertain, preserve the directory and seek operator assistance.
 
 - **Disposable VM (`-e` or the skill test):** It won't appear in `sbx ls`. [Check the disposable guest](../how-tos/manage-disks.md#check-a-disposable-guest) in Apple Container. Confirm the exact ID, ownership, and mount from `<reported-directory>/workspace` before taking action.
 

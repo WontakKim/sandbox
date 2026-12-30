@@ -379,12 +379,20 @@ esac
     def verify_rows(self, status, count):
         # Every persistent scenario starts configured, even when it later adds a bare Snapshot.
         self.assertIn("off", self.modes)
-        rows = run(*CLI, "ls", cwd=self.workspace).stdout.splitlines()
+        summary, = json.loads(run(*CLI, "ls", "--format", "json", cwd=self.workspace).stdout)
+        self.assertEqual(summary["id"], self.disk)
+        self.assertEqual(summary["workspace"], str(self.workspace))
+        self.assertEqual(summary["access"], "rw")
+        self.assertEqual((summary["state"], summary["processes"]), (status, count))
+        details = json.loads(run(*CLI, "ls", self.disk, "--format", "json", cwd=self.workspace).stdout)
+        slots = details.pop("slots")
+        for field in ("id", "workspace", "access", "state", "processes"):
+            self.assertEqual(details[field], summary[field])
         expected = []
         for mode in self.modes:
-            total = count if mode == self.active_mode else 0
-            expected.append([self.disk, "ubuntu", mode, "rw", status, str(total), json.dumps(str(self.workspace))])
-        self.assertCountEqual([row.split(maxsplit=6) for row in rows], expected)
+            total = count if count is None or mode == self.active_mode else 0
+            expected.append({"image": "ubuntu", "trust": mode, "processes": total, "notes": []})
+        self.assertCountEqual(slots, expected)
 
     def remove_directory(self, root):
         if self.keep:
@@ -1079,7 +1087,7 @@ cp SKILL.md workspace/probe
         self.assertEqual(shell.process.wait(timeout=15), 143)
         if not self.wait_for_owner_cleanup(original):
             self.assertEqual(self.target(), ("running", 1, original))
-            self.verify_rows("running", "unknown")
+            self.verify_rows("running", None)
             refused(f"sbx stop --force {self.disk}")
             self.assertEqual(self.target(), ("running", 1, original))
             recover = Terminal(self, "stop", "--force", self.disk)

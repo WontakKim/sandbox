@@ -11,6 +11,7 @@ from .host_cas import get_host_cas
 from .image.inventory import get_image_inventory
 from .image.selection import build_selected_image, load_build_definition
 from .workspace import persistent
+from .workspace.inventory import list_projects
 from .workspace.launch import get_container, get_defaults, launch, prepare_container
 from .settings import BUILTIN_IMAGES, validate_user_name
 from .state import get_private_root, state_lock
@@ -122,10 +123,20 @@ def _run() -> int:
             ),
         )
         if verb == "ls":
+            states = parser.add_mutually_exclusive_group()
+            for state in ("running", "stopped"):
+                states.add_argument(f"--{state}", dest="state", action="store_const", const=state,
+                                    help=f"show only {state} Workspaces")
+            output = parser.add_mutually_exclusive_group()
+            output.add_argument("-q", "--quiet", dest="format", action="store_const", const="quiet",
+                                help="print only Workspace IDs")
+            output.add_argument("--format", choices=("table", "json"))
+            parser.set_defaults(format="table")
             parser.description = (
-                "List persistent Workspaces by Image and config mode. Each ID covers all rows for that disk. "
-                "On a terminal, ? means the Process count is uncertain. "
-                "stale-trust means host trust changed or couldn't be verified for that workspace."
+                "List persistent Workspace VMs, allocated resources and Process counts. "
+                "Specify an ID to inspect retained Image and config slots. "
+                "In tables, ? means unknown and - means not applicable. "
+                "Use --format json for full IDs, bytes and seconds."
             )
         parser.set_defaults(action=verb)
         if verb == "stop":
@@ -139,9 +150,8 @@ def _run() -> int:
             parser.description = (
                 "Type the exact ID you supplied to permanently delete a stopped disk and all its Snapshots."
             )
-        if verb != "ls":
-            parse_id = parse_id_for_terminal if is_terminal_stream(sys.stderr) else persistent.parse_id
-            parser.add_argument("id", type=parse_id, metavar="ID")
+        parse_id = parse_id_for_terminal if is_terminal_stream(sys.stderr) else persistent.parse_id
+        parser.add_argument("id", type=parse_id, metavar="ID", nargs="?" if verb == "ls" else None)
         args = parser.parse_args(sys.argv[2:])
     elif verb == "build":
         parser = ArgumentParser(
@@ -214,8 +224,8 @@ def _run() -> int:
                 "Commands:\n"
                 "  sbx images             List image sources and local tag status.\n"
                 "  sbx build IMAGE        Build a packaged or trusted user image.\n"
-                "  sbx ls                 Show IDs and Process counts. Terminals show short IDs\n"
-                "                         when unique; redirected output always uses full IDs.\n"
+                "  sbx ls                 Show Workspace VMs and resources with short IDs\n"
+                "                         when unique. Use sbx ls ID for retained slots.\n"
                 "  sbx stop ID            Stop an idle VM and keep its disk.\n"
                 "  sbx stop ID --force    Confirm ending all active Processes and their descendants.\n"
                 "                         Also use -f or --force to recover after launcher loss.\n"
@@ -281,7 +291,7 @@ def _run() -> int:
     container = get_container()
     try:
         if verb == "ls":
-            return persistent.list_projects(container)
+            return list_projects(container, args.format, args.id, args.state)
         prepare_container(container)
         if verb in ("stop", "rm"):
             return persistent.manage(container, args.action, args.id)

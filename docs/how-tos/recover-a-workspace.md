@@ -12,19 +12,20 @@ Run these commands on your Mac. From a [source checkout](install.md#run-from-a-c
 sbx ls
 ```
 
-Match the [Workspace and disk ID](manage-disks.md#identify-the-disk). Read `STATE` and diagnostics, then check `PROCESSES` on **every row for that ID**. Counts are per Image and mode, not VM totals. A `?` (`unknown` in redirected output) means the count is uncertain, not that every launcher is gone.
+Match the [Workspace and disk ID](manage-disks.md#identify-the-disk). Read `STATE` and diagnostics, then check the VM total under `PROCESSES`. A `?` means the count is uncertain, not that every launcher is gone. Run `sbx ls ID` for counts by Image and mode.
 
 | What you see | Next step |
 | --- | --- |
-| `stopped`, all counts `0` | No recovery needed. [Reopen the retained slot](manage-disks.md#reopen-a-retained-disk). |
-| `running`, all counts known | Let live commands finish normally. If all counts are `0` and any remaining jobs can end, [stop the idle VM](manage-disks.md#stop-an-idle-vm). |
+| `stopped`, count `0` | No recovery needed. [Reopen the retained slot](manage-disks.md#reopen-a-retained-disk). |
+| `running`, count known | Let live commands finish normally. If the count is `0` and any remaining jobs can end, [stop the idle VM](manage-disks.md#stop-an-idle-vm). |
 | `running` with an uncertain count | Check other terminals. Continue only after all launchers have exited and you accept stopping unseen jobs. |
-| `unknown` or `missing` | Read the diagnostic. An unexpectedly stopped or absent VM may be recoverable. If the disk is missing or ownership can’t be verified, stop here. |
+| `stale` | The recorded VM is stopped or absent. Once all launchers have exited, check whether you can clear the run with `sbx stop -f ID`. |
+| `unknown` or `missing` | Read the diagnostic. If the disk is missing or ownership can’t be verified, stop here. |
 | `unresolved-create`, `unresolved-start`, `unresolved-admit`, `unresolved-stop`, `unresolved-delete` | A VM operation is incomplete. After the launcher exits, recovery can check the recorded run. `delete` means VM retirement, not disk removal. |
 | `unresolved-bootstrap`, `unresolved-ensure`, `unresolved-prepare`, `unresolved-release`, `unresolved-clean`, `unresolved-retire`, `unresolved-shutdown` | A guest request may still take effect. `sbx` needs the original operation’s verified reply. An apparently empty VM or a timeout isn’t enough. |
 | `unresolved-provision` or `unresolved-remove` | Recovery can’t resolve disk creation or removal. See [disk management](manage-disks.md#decide-what-to-do). |
 
-If a launcher holds a lock, even `sbx ls` or recovery can wait or fail. **Don’t delete lock files.** If the check stays blocked or the disk, ownership or request outcome can’t be verified, preserve `~/.sbx/state` in place and seek operator assistance.
+If a launcher holds a lock, `sbx ls` can fail or skip a Workspace and exit nonzero. Recovery can wait or fail. **Don’t delete lock files.** If the check stays blocked or the disk, ownership or request outcome can’t be verified, preserve `~/.sbx/state` in place and seek operator assistance.
 
 If the launch error concerns trust, shares, or network policy and no operation is pending, [check when settings take effect](../reference/setting-lifetimes.md). Recovery doesn’t change those settings.
 
@@ -44,6 +45,6 @@ Check the Workspace, Images, trust modes, and Process count. A recorded count do
 
 ## 3. Verify the result
 
-Run `sbx ls` again. Expect **every row** for the original ID to show `STATE` `stopped` and `PROCESSES` `0` before you [reopen a retained slot](manage-disks.md#reopen-a-retained-disk). Recovery doesn’t infer approval for unverified mounts.
+Run `sbx ls` again. Expect the row for the original ID to show `STATE` `stopped` and `PROCESSES` `0` before you [reopen a retained slot](manage-disks.md#reopen-a-retained-disk). Recovery doesn’t infer approval for unverified mounts.
 
 If some launchers are still live, exit their commands normally. If uncertainty persists, keep the disk and state intact. Don’t edit records, repeat the original request by hand, or force removal.

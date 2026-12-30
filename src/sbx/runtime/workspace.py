@@ -244,11 +244,16 @@ class Workspace:
             raise SystemExit("sbx: cannot confirm creation of a stopped workspace VM")
 
     def inspect(self) -> str | None:
+        instance = self.inspect_details()
+        return instance["status"]["state"] if instance else None
+
+    def inspect_details(self) -> dict | None:
         reply = self._native("verify")
         try:
             home = canonical_path(Path.home().resolve(strict=True))
             path = home / ".sbx/state" / f"{self.disk.sandbox}.ext4"
-            state = self.instance.inspect(self.container, for_launch=True, data_disk=path)
+            instance = self.instance.inspect_details(self.container, for_launch=True, data_disk=path)
+            state = instance["status"]["state"] if instance else None
         except (OSError, subprocess.TimeoutExpired, SystemExit) as error:
             if isinstance(error, SystemExit) and isinstance(error.code, int):
                 raise
@@ -256,7 +261,7 @@ class Workspace:
         if reply != {"state": state or "absent"}:
             raise SystemExit("sbx: cannot confirm the workspace VM and disk attachment")
         self.disk.verify_file()
-        return state
+        return instance
 
     def _transfer_image(self, operation: str, stage: str, identity: dict) -> None:
         with ExitStack() as handles:

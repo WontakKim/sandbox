@@ -3,7 +3,6 @@ from contextlib import ExitStack, contextmanager, suppress
 from dataclasses import asdict
 from difflib import unified_diff
 import fcntl
-from functools import cache
 import hashlib
 import json
 import os
@@ -15,10 +14,10 @@ import time
 from uuid import uuid4
 
 from ..diagnostics import DiagnosticError, format_diagnostic, is_terminal as is_terminal_stream, write_diagnostic
-from ..host_cas import HostCAs, get_host_cas, has_current_host_cas
-from ..image.generations import has_image_update, verify_generation
+from ..host_cas import HostCAs, has_current_host_cas
+from ..image.generations import verify_generation
 from ..image.selection import missing_build, resolve_generation
-from ..image.trust import has_variant_update, variant_key, verify_variant
+from ..image.trust import variant_key, verify_variant
 from ..progress import Lifecycle
 from ..runtime import ownership
 from ..runtime.container import BindMount, Instance, active_peers, container_executable
@@ -28,10 +27,7 @@ from ..runtime.process import prepare_command, read_terminal, restore_terminal
 from ..runtime.workspace import (
     NotSubmitted, Uncertain, Workspace, _parent, _token, _valid_identity, _valid_stamp, provision, require_detached,
 )
-from ..settings import (
-    BUILTIN_IMAGES, NetworkRequest, is_network_snapshot, load_defaults, load_project_defaults, merge_launch_defaults,
-    validate_user_name,
-)
+from ..settings import BUILTIN_IMAGES, NetworkRequest, is_network_snapshot, validate_user_name
 from ..state import check_private_file, get_entry_info, get_private_root, read_state, state_lock, write_state
 from ..terminal import print_table
 from .admission import admit_mounts
@@ -304,7 +300,7 @@ def resolve_id(state: int, value: str) -> str:
 
 PROJECT_COLORS = {
     "stopped": "dim", "running": "green", "unknown": "yellow", "missing": "red",
-    "update": "yellow", "stale-trust": "red",
+    "stale": "yellow", "update": "yellow", "stale-trust": "red",
 }
 
 
@@ -632,116 +628,6 @@ def stale_trust(instance: dict) -> SystemExit:
         f"{problem}; review host CAs and recreate the sandbox",
         terminal=f"{problem}: host CAs changed or cannot be verified. Check macOS trust settings and trust_host_cas.",
     )
-
-
-def list_projects(container: Path) -> int:
-    @cache
-    def current_trust(workspace: Path, device: int, inode: int) -> str | None:
-        try:
-            identity = workspace.lstat()
-            if (identity.st_dev, identity.st_ino) != (device, inode):
-                return "unverified"
-            defaults = merge_launch_defaults(load_defaults(), load_project_defaults(workspace, identity))
-            roots = get_host_cas(defaults, use_config=True)
-        except (OSError, ValueError):
-            return "unverified"
-        return roots.fingerprint if roots is not None else None
-
-    is_terminal = sys.stdout.isatty()
-    rows = []
-    colors = PROJECT_COLORS.copy()
-    with state_lock("startup") as state:
-        keys = sorted(path[:-5] for path in os.listdir(state) if path.startswith("project-") and path.endswith(".json"))
-        reservations = group_reserved_ids(state) if is_terminal else {}
-    result = 0
-    for key in keys:
-        with state_lock(key) as state:
-            try:
-                record = read_project(state, key)
-            except (SystemExit, OSError) as error:
-                if isinstance(error, SystemExit) and isinstance(error.code, int):
-                    raise
-                write_diagnostic(str(error))
-                result = 1
-                continue
-            if record is None:
-                continue
-            instance = record["instance"]
-            project = instance["project"]
-            intent = record["intent"]
-            pending = intent["operation"] if intent else None
-            if not pending and any("clean" in owner for owner in record["processes"].values()):
-                pending = "clean"
-            status = "unresolved-" + pending if pending else "unknown"
-            count = "?" if is_terminal else "unknown"
-            try:
-                if not pending:
-                    if get_entry_info(instance["id"] + ".ext4", dir_fd=state) is None:
-                        status = "missing" if is_terminal else "unknown"
-                        raise SystemExit(f"sbx: missing sandbox disk {instance['id']}")
-                    with lock_disk(state, record):
-                        status = inspect(container, record)
-                        if status == "running" and record["phase"] in ("ready", "draining"):
-                            Run(container, state, key, record).inventory()
-                    if status is None or (status == "stopped" and record["run_id"]):
-                        status = "missing" if is_terminal else "unknown"
-                        raise SystemExit(f"sbx: unexpected VM state; check sbx stop --force {instance['id']}")
-                    if not record["run_id"] or has_live_owners(state, record):
-                        count = 0
-            except (SystemExit, OSError) as error:
-                if isinstance(error, SystemExit) and isinstance(error.code, int):
-                    raise
-                write_diagnostic(str(error))
-                result = 1
-            for slot, data in record["slots"].items() or [(None, None)]:
-                image, trust, notices = "-", "-", []
-                if data:
-                    image, trust = data["image"], trust_mode(data)
-                    if data["use_config"] and data["trust"] != current_trust(
-                        Path(project["workspace"]), instance["device"], instance["inode"],
-                    ):
-                        notices.append("stale-trust")
-                    base = data.get("base", data["generation"])
-                    try:
-                        if has_image_update(state, image, base) or ("base" in data and has_variant_update(
-                            state, image, base, data["trust"], data["generation"],
-                        )):
-                            notices.append("update")
-                    except (SystemExit, OSError) as error:
-                        if isinstance(error, SystemExit) and isinstance(error.code, int):
-                            raise
-                        write_diagnostic(str(error))
-                        result = 1
-                total = count
-                if count == 0:
-                    total = sum(record["tasks"][owner["container"]]["slot"] == slot
-                                for owner in record["processes"].values())
-                if not is_terminal:
-                    print(instance["id"], image, trust, project["access"], status, total,
-                          json.dumps(project["workspace"]), *notices)
-                    continue
-                if pending:
-                    colors[status] = "yellow"
-                name = instance["id"]
-                if (match := FULL_ID.fullmatch(name)) and reservations.get(match["short"]) == [name]:
-                    name = match["short"]
-                rows.append((name, image, trust, status, str(total),
-                             display_workspace(project["workspace"]), " ".join(notices) or "-"))
-    if is_terminal:
-        headers = ("ID", "IMAGE", "TRUST", "STATE", "PROCESSES", "WORKSPACE")
-        id_width = max((len(row[0]) for row in rows), default=12)
-        state_width = max((len(row[3]) for row in rows), default=7)
-        # ID, STATE and PROCESSES take five padding cells. Rich shrinks the other wide
-        # columns evenly, so each needs room for the last column's longest word and its left pad.
-        minimum_width = id_width + state_width + len("PROCESSES") + 5
-        if any(row[-1] != "-" for row in rows):
-            headers += ("NOTES",)
-            minimum_width += 4 * (len("stale-trust") + 1)
-        else:
-            minimum_width += 3 * (len("WORKSPACE") + 1)
-            rows = [row[:-1] for row in rows]
-        print_table(headers, rows, right_align=("PROCESSES",), stack_below=minimum_width, status_colors=colors)
-    return result
 
 
 def project_identity(workspace: Path) -> tuple[str, dict]:
@@ -1528,12 +1414,17 @@ def require_live(state: int, record: dict) -> None:
         raise SystemExit(f"sbx: active or uncertain Processes; check sbx stop --force {record['instance']['id']}")
 
 
-def manage(container: Path, action: str, requested: str) -> int:
-    with state_lock("startup") as state:
-        name = resolve_id(state, requested)
-        index = read_state(state, name)
+def project_index(state: int, requested: str) -> tuple[str, dict]:
+    name = resolve_id(state, requested)
+    index = read_state(state, name)
     if not index or not re.fullmatch(r"project-[0-9a-f]{64}", str(index.get("key"))):
         raise SystemExit(f"sbx: unknown persistent ID {name}")
+    return name, index
+
+
+def manage(container: Path, action: str, requested: str) -> int:
+    with state_lock("startup") as state:
+        name, index = project_index(state, requested)
     key = index["key"]
 
     @contextmanager

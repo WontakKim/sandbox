@@ -26,9 +26,9 @@ A new Workspace also pins a managed Ubuntu generation to boot the VM, even if yo
 
 ## Why the inventories differ
 
-Because `sbx images` and `sbx ls` inspect different layers of state, their statuses do not always match:
+Because `sbx images` and `sbx ls ID` inspect different layers of state, their statuses do not always match:
 
 - **[`sbx images`](../how-tos/build-an-image.md#check-the-image-inventory) reports ordinary tags.** Seeing `built` means only that the `sbx/<name>:latest` tag exists. It does not prove ownership, list host CA variants, or guarantee that a retained generation is still present and launchable.
-- **[`sbx ls`](../how-tos/manage-disks.md#identify-the-disk) reports slots on retained disks.** An `update` notice means a different ordinary build or host CA variant is now recorded for that Image. The notice alone doesn’t block launch or change the slot’s generation or [access settings](../reference/setting-lifetimes.md#retained-disk).
+- **[`sbx ls ID`](../how-tos/manage-disks.md#identify-the-disk) reports slots on retained disks.** An `update` notice means a different ordinary build or host CA variant is now recorded for that Image. The notice alone doesn’t block launch or change the slot’s generation or [access settings](../reference/setting-lifetimes.md#retained-disk).
 
 If verification fails, `sbx` stops instead of silently substituting the latest image. Read the verification error to see which image or generation failed, since `sbx images` alone cannot tell you whether a retained generation is missing. Never delete generation tags or state records to clear a verification error.

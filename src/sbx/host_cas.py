@@ -21,9 +21,12 @@ def capture_host_cas() -> HostCAs:
     if not builder:
         raise ValueError("install sbx-builder on PATH to read host CAs")
     env = {key: os.environ[key] for key in ("HOME", "CFFIXED_USER_HOME", "TMPDIR") if key in os.environ}
-    result = subprocess.run(
-        [Path(builder).absolute(), "host-cas"], env=env, stdin=subprocess.DEVNULL, capture_output=True,
-    )
+    try:
+        result = subprocess.run(
+            [Path(builder).absolute(), "host-cas"], env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=30,
+        )
+    except subprocess.TimeoutExpired:
+        raise ValueError("sbx-builder timed out reading macOS trust settings") from None
     if result.returncode:
         raise ValueError("sbx-builder could not read macOS trust settings")
     end = b"-----END CERTIFICATE-----\n"

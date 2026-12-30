@@ -109,12 +109,15 @@ class DiagnosticTests(unittest.TestCase):
     def test_piped_argument_errors_keep_original_bytes_even_with_forced_color(self):
         option = "--bad\x1b[2J"
         error = self.cli("ls", option, status=2, is_stderr_tty=False, FORCE_COLOR="1")
-        self.assertEqual(error, b"usage: sbx ls [-h]\nsbx ls: error: unrecognized arguments: " + option.encode() + b"\n")
+        self.assertTrue(error.startswith(b"usage: sbx ls [-h]"))
+        self.assertNotIn(b"\x1b", error.split(b"sbx ls: error:")[0])
+        self.assertTrue(error.endswith(b"\nsbx ls: error: unrecognized arguments: " + option.encode() + b"\n"))
 
     def test_terminal_argument_errors_escape_controls_and_keep_command_usage(self):
         option = "--bad\x1b[2J[red]text[/red]\n\u202e"
         plain = self.cli("ls", option, status=2, NO_COLOR="", FORCE_COLOR="1")
-        self.assertTrue(plain.startswith(b"usage: sbx ls [-h]\nERROR: "), plain)
+        self.assertTrue(plain.startswith(b"usage: sbx ls [-h]"), plain)
+        self.assertIn(b"[ID]\nERROR: ", plain)
         self.assertIn(rb"--bad\x1b[2J[red]text[/red]\n\u202e", plain)
         self.assertNotIn(b"\x1b", plain)
         colored = self.cli("ls", option, status=2)
