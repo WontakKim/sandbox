@@ -84,7 +84,8 @@ with (Path.home() / "runtime-entries").open("a") as entries:
         name = "sbx-p-" + "b" * 32
         instance = {"id": name, "token": "c" * 32, "generation": self.runner.generation, "project": project,
                     "device": info.st_dev, "inode": info.st_ino}
-        slot = {"image": "ubuntu", "generation": self.runner.generation, "use_config": True, "trust": None}
+        slot = {"image": "ubuntu", "generation": self.runner.generation, "use_config": True,
+                "trust": None, "mode": "shared"}
         record = {"instance": instance, "slots": {"d" * 32: slot}, "tasks": {}, "processes": {},
                   "run_id": None}
         entries = self.runner.home / "runtime-entries"
@@ -159,7 +160,8 @@ with (Path.home() / "runtime-entries").open("a") as entries:
             slot["parent"] = persistent._parent(self.runner.generation["identity"])
             record["tasks"][task] = {"slot": "d" * 32, "parent": slot["parent"], "pid": 10, "start": "11", "shares": {}}
             proof = {"token": "a" * 64, "device": 1, "inode": 2, "terminal": ""}
-            record["processes"][process] = {"container": task, "proof": proof, "created": 1}
+            record["processes"][process] = {"container": task, "proof": proof, "created": 1, "command": "bash"}
+            command = ["/bin/bash", "-c", "true"]
             guest = self.runner.home / ("guest-" + name)
             guest.write_text(json.dumps({"tasks": {task: {"processes": []}}, "processes": {}, "slots": {}}))
             workspace = Workspace(self.runner.container, persistent.get_disk(record), vm)
@@ -168,7 +170,7 @@ with (Path.home() / "runtime-entries").open("a") as entries:
                     op = persistent.begin(state, key, record, action, container=task, process=process)
                     body = {"action": action, "generation": vm.name[6:], "container": task, "process": process}
                     if action == "prepare":
-                        body.update(args=["true"], env={})
+                        body.update(args=command, env={})
                     before = entries.read_text()
                     for bad in [*mismatches, {"operation": "f" * 32}, {"request": body | {"process": "3" * 32}}]:
                         rejected = invoke("workspace-" + action, {**create, "operation": op, "request": body, **bad})
@@ -176,7 +178,7 @@ with (Path.home() / "runtime-entries").open("a") as entries:
                         self.assertNotIn("Traceback", rejected.stderr)
                         self.assertEqual(entries.read_text(), before)
                     if action == "prepare":
-                        self.assertEqual(workspace.prepare(op, task, process, ["true"], {}), {"state": "prepared"})
+                        self.assertEqual(workspace.prepare(op, task, process, command, {}), {"state": "prepared"})
                     else:
                         def ready():
                             self.assertTrue((self.runner.home / (op + ".json")).exists())

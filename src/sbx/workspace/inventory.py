@@ -149,8 +149,8 @@ def inspect_environments(state: int, record: dict, row: dict) -> int:
         if row["processes"] is not None:
             count = sum(record["tasks"][owner["container"]]["slot"] == slot for owner in record["processes"].values())
         row["environments"].append({"id": slot, "image": display_image(image), "source": image_source(image),
-                                    "mode": "shared",
-                                    "trust": trust_mode(data), "notes": notes, "processes": count})
+                                    "mode": data["mode"], "trust": trust_mode(data), "notes": notes,
+                                    "processes": count})
     return result
 
 
@@ -166,7 +166,7 @@ def inspect_processes(
         if image is None or label == image:
             processes[process] = {
                 "id": name, "image": label, "trust": trust_mode(slot), "state": "unknown",
-                "environment_id": environment, "command": Path(slot["generation"]["identity"]["command"][0]).name,
+                "environment_id": environment, "command": owner["command"],
                 "uptime_seconds": max(0, int(time.time()) - owner["created"]),
                 "process_id": process, "tty": "?" if owner["proof"]["terminal"] else None,
                 "workspace": record["instance"]["project"]["workspace"],

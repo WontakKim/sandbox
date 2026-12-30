@@ -42,6 +42,7 @@ from .targets import verify_image_targets
 from .verification import verify_guest_mounts, verify_launch_images
 
 
+IMAGE_SHELL = "/bin/bash"
 FULL_ID = re.compile(r"sbx-p-(?P<short>[0-9a-f]{12})[0-9a-f]{20}")
 
 
@@ -202,7 +203,7 @@ def read_project(state: int, key: str) -> dict | None:
             disk = get_disk(record)
             if type(disk.device) is not int or type(disk.inode) is not int:
                 raise ValueError
-        logical = set()
+        shared = set()
         for slot, data in record["slots"].items():
             pair = (data["image"], data["use_config"])
             if pair[0] == workspace_image_name(Path(project["workspace"]), instance["device"], instance["inode"]):
@@ -210,8 +211,9 @@ def read_project(state: int, key: str) -> dict | None:
                     raise ValueError
             elif pair[0] not in BUILTIN_IMAGES:
                 validate_user_name(pair[0])
-            if (not _token(slot) or pair in logical or not isinstance(pair[0], str) or type(pair[1]) is not bool
-                    or data.keys() - {"image", "use_config", "generation", "trust", "base", "parent"}
+            if (not _token(slot) or not isinstance(pair[0], str) or type(pair[1]) is not bool
+                    or data["mode"] not in ("shared", "isolated")
+                    or data.keys() - {"image", "use_config", "generation", "trust", "base", "parent", "mode"}
                     or not is_generation(data["generation"]) or not _valid_identity(data["generation"]["identity"])
                     or ("parent" in data and data["parent"] != _parent(data["generation"]["identity"]))
                     or (data["trust"] is not None and not re.fullmatch(r"[0-9a-f]{64}", data["trust"]))
@@ -225,7 +227,10 @@ def read_project(state: int, key: str) -> dict | None:
                 variant = variant_key(data["image"], base, data["trust"])
                 if not re.fullmatch(rf"sbx/sbx-trust:{variant}-[0-9a-f]{{32}}", data["generation"]["stage"]):
                     raise ValueError
-            logical.add(pair)
+            if data["mode"] == "shared":
+                if pair in shared:
+                    raise ValueError
+                shared.add(pair)
         active = set()
         for task, data in record["tasks"].items():
             slot = data["slot"]
@@ -234,10 +239,18 @@ def read_project(state: int, key: str) -> dict | None:
                     or data["parent"] != record["slots"][slot]["parent"] or not isinstance(data["shares"], dict)):
                 raise ValueError
             active.add(slot)
+        occupied = set()
         for process, owner in record["processes"].items():
             proof = owner["proof"]
-            if (not _token(process) or owner["container"] not in record["tasks"]
-                    or owner.keys() - {"container", "proof", "stamp", "clean", "exit", "created"}
+            slot = record["tasks"][owner["container"]]["slot"]
+            data = record["slots"][slot]
+            if slot in occupied and data["mode"] == "isolated":
+                raise ValueError
+            occupied.add(slot)
+            command = data["generation"]["identity"]["command"]
+            if (not _token(process)
+                    or owner["command"] not in (os.path.basename(command[0]), os.path.basename(IMAGE_SHELL))
+                    or owner.keys() - {"container", "proof", "stamp", "clean", "exit", "created", "command"}
                     or type(owner["created"]) is not int or owner["created"] < 0
                     or ("stamp" in owner and not _valid_stamp(owner["stamp"]))
                     or ("clean" in owner and not _token(owner["clean"]))
@@ -648,9 +661,9 @@ def project_identity(workspace: Path) -> tuple[str, dict]:
     return "project-" + fingerprint(project), project
 
 
-def find_slot(record: dict, image: str, use_config: bool) -> str | None:
-    return next((slot for slot, data in record["slots"].items()
-                 if data["image"] == image and data["use_config"] == use_config), None)
+def find_slots(record: dict, image: str, use_config: bool) -> dict[str, dict]:
+    return {slot: data for slot, data in record["slots"].items()
+            if data["image"] == image and data["use_config"] == use_config}
 
 
 def active_instance(image: str, workspace: Path, use_config: bool) -> dict | None:
@@ -660,7 +673,7 @@ def active_instance(image: str, workspace: Path, use_config: bool) -> dict | Non
             return None
         with state_lock(key) as state:
             record = read_project(state, key)
-            if record and record["run_id"] and find_slot(record, image, use_config):
+            if record and record["run_id"] and find_slots(record, image, use_config):
                 return record["instance"]
     except OSError as error:
         raise SystemExit(f"sbx: cannot check the active Workspace: {error}") from None
@@ -761,7 +774,8 @@ class Run:
             raise SystemExit(f"sbx: unresolved operation on {self.scope.vm_id}")
         if action == "prepare":
             self.processes[fields["process"]] = {
-                "container": fields["container"], "proof": proof, "created": int(time.time()),
+                "container": fields["container"], "command": fields.pop("command"),
+                "proof": proof, "created": int(time.time()),
             }
             self.record["phase"] = "ready"
         op = self.begin(action, **fields)
@@ -1085,7 +1099,8 @@ def runtime_records(directory: int) -> dict[str, dict]:
 def launch(
     container: Path, image: str, host_cas: HostCAs | None, identity: os.stat_result,
     checked_workspace: Callable[[], Path], request: NetworkRequest, policy: bytes | None, grants: tuple[ShareGrant, ...],
-    *, definition: Definition | None, guest_args: tuple[str, ...], defaults: dict, use_config: bool,
+    *, definition: Definition | None, guest_args: tuple[str, ...], is_shell: bool, is_isolated: bool,
+    defaults: dict, use_config: bool,
     checked_shares: Callable[[dict, bool, tuple[str, ...]], Shares],
 ) -> int:
     runtime_version = get_version()
@@ -1166,17 +1181,16 @@ def launch(
         images = locks.enter_context(state_lock("images"))
         with state_lock(key) as state:
             current = read_project(state, key)
-            slot = find_slot(current, image, use_config) if current else None
+            matches = find_slots(current, image, use_config) if current else {}
         if (current and not current["run_id"]) or (access and (record is None) != (current is None)):
             raise SystemExit("sbx: Workspace changed during confirmation; retry")
-        if slot and current["slots"][slot]["trust"] != trust:
+        if any(data["trust"] != trust for data in matches.values()):
             raise stale_trust(current["instance"])
         selection = resolve_generation(container, images, image, host_cas, definition)
         if selection is None:
             raise SystemExit(f"sbx: {missing_build(image, use_config)}")
         base, generation = selection
-        if slot:
-            active = current["slots"][slot]
+        for active in matches.values():
             if active["generation"] != generation or active.get("base", generation) != base:
                 raise SystemExit("sbx: a new image generation is ready but has not been applied; "
                                  "close the existing Workspace processes and retry")
@@ -1218,12 +1232,16 @@ def launch(
             Run(container, state, key, record).recover_peers()
             if not record["processes"]:
                 raise SystemExit(f"sbx: incomplete cleanup; check sbx stop {instance['id']}")
-            slot = find_slot(record, image, use_config)
         name = instance["id"]
+        matches = find_slots(record, image, use_config)
+        slot = None
+        if not is_isolated:
+            slot = next((key for key, data in matches.items() if data["mode"] == "shared"), None)
         new_slot = slot is None
 
         def new_environment() -> dict:
-            data = {"image": image, "use_config": use_config, "generation": generation, "trust": trust}
+            data = {"image": image, "use_config": use_config, "generation": generation, "trust": trust,
+                    "mode": "isolated" if is_isolated else "shared"}
             if host_cas and host_cas.certificates:
                 data["base"] = base
             return data
@@ -1233,9 +1251,10 @@ def launch(
             data = new_environment()
         else:
             data = record["slots"][slot]
+        command = [IMAGE_SHELL] if is_shell else generation["identity"]["command"]
         try:
-            args, environment = prepare_command([*generation["identity"]["command"], *guest_args],
-                                                environment=defaults.get("env"), git_user=defaults["git_user"])
+            args, environment = prepare_command([*command, *guest_args], environment=defaults.get("env"),
+                                                git_user=defaults["git_user"])
         except ValueError as error:
             raise SystemExit(f"sbx: cannot prepare Process: {error}") from None
         is_running = record["run_id"] is not None
@@ -1502,11 +1521,11 @@ def launch(
                 raise
         try:
             run.inventory()
+            access_record = share_record(selected)
+            if any(item["shares"] != access_record for item in run.tasks.values() if item["slot"] in matches):
+                raise SystemExit(f"sbx: changed Environment access on {name}")
             task = next((task for task, item in run.tasks.items() if item["slot"] == slot), None)
-            if task is not None:
-                if run.tasks[task]["shares"] != share_record(selected):
-                    raise SystemExit(f"sbx: changed Environment access on {name}")
-            else:
+            if task is None:
                 task = uuid4().hex
                 if new_slot:
                     record["slots"][slot] = data
@@ -1514,7 +1533,7 @@ def launch(
                 run.mutate("ensure", lambda op: run.vm.ensure(
                     op, task, slot, generation, mounts=selected.mounts, ssh=selected.forward_agent,
                     create=True, previous={},
-                ), container=task, slot=slot, shares=share_record(selected))
+                ), container=task, slot=slot, shares=access_record)
             check_running()
             run.inventory()
             reports = resources.enter_context(ExitStack())
@@ -1531,7 +1550,7 @@ def launch(
             ))
             try:
                 run.mutate("prepare", lambda op: run.vm.prepare(op, task, process, args, environment),
-                           container=task, process=process, proof=proof)
+                           container=task, process=process, proof=proof, command=os.path.basename(command[0]))
             except (OSError, SystemExit):
                 current = read_project(state, key)
                 if (current and current["run_id"] == run.scope.generation and process not in current["processes"]

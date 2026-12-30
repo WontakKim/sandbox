@@ -425,6 +425,112 @@ class WorkspaceTests(unittest.TestCase):
         for action in ("workspace-provision", "workspace-create", "start", "network", "shutdown", "stop", "delete"):
             self.assertEqual(len(self.calls(action)), 1)
 
+    def test_isolated_launches_never_join_or_become_the_shared_environment(self):
+        self.share_file(".codex/AGENTS.md")
+        first = self.process("codex", "-i", "-w", self.workspace, WAIT="guest", NAME="first")
+        first_marker = self.wait_for(first, "first")
+        shared = self.process("codex", "-w", self.workspace, WAIT="guest", NAME="shared")
+        shared_marker = self.wait_for(shared, "shared")
+        second = self.process("shell", "--isolated", "codex", "-w", self.workspace, WAIT="guest", NAME="second")
+        second_marker = self.wait_for(second, "second")
+        self.assertEqual(self.cli("shell", "codex", "-w", self.workspace), 0)
+        a, b, c = [request for _, request in self.calls("ensure")]
+        for key in ("container", "slot"):
+            self.assertEqual(len({a[key], b[key], c[key]}), 3)
+        for request in (a, b, c):
+            self.assertTrue(request["create"])
+            self.assertEqual(request["identity"], a["identity"])
+            self.assertEqual([m["destination"] for m in request["mounts"]], ["/home/sandbox/.codex/AGENTS.md"])
+        self.assertEqual([r["container"] for _, r in self.calls("prepare")],
+                         [a["container"], b["container"], c["container"], b["container"]])
+        self.assertEqual(self.cli("ls", self.sandbox(), "--format", "json"), 0)
+        details = json.loads(self.output.getvalue())
+        self.assertEqual((details["environment_count"], details["processes"]), (3, 3))
+        self.assertCountEqual([(r["id"], r["mode"], r["processes"]) for r in details["environments"]],
+                              [(a["slot"], "isolated", 1), (b["slot"], "shared", 1), (c["slot"], "isolated", 1)])
+        self.assertEqual(self.cli("ps", "--format", "json"), 0)
+        self.assertCountEqual([(r["environment_id"], r["command"]) for r in json.loads(self.output.getvalue())],
+                              [(a["slot"], "codex"), (b["slot"], "codex"), (c["slot"], "bash")])
+        self.assertFalse(self.calls("retire"))
+        for child, marker in ((first, first_marker), (shared, shared_marker), (second, second_marker)):
+            self.assertFalse(self.calls("shutdown", "stop"))
+            marker.unlink()
+            self.finish(child, 0)
+        self.assertEqual([r["container"] for _, r in self.calls("retire")], [r["container"] for r in (a, b, c)])
+        self.assertEqual(len(self.calls("network")), 1)
+        self.assert_boots(1)
+
+    def test_isolated_environment_keeps_trust_and_generation_fences_for_both_modes(self):
+        roots = self.enable_roots()
+        peer = self.process("-i", "-w", self.workspace, WAIT="guest")
+        marker = self.wait_for(peer, "guest")
+        before = self.calls("build")
+        roots.write_bytes(OTHER_CA)
+        for flags in ((), ("shell", "-i")):
+            with self.assertRaisesRegex(SystemExit, "stale trust"):
+                self.cli(*flags, "-w", self.workspace)
+        self.assertEqual(self.calls("build"), before)
+        roots.write_bytes(CA)
+        self.assertEqual(self.cli("build", "ubuntu"), 0)
+        for flags in ((), ("shell", "-i")):
+            with self.assertRaisesRegex(SystemExit, "generation"):
+                self.cli(*flags, "-w", self.workspace)
+        self.assertEqual(len(self.calls("prepare")), 1)
+        self.assertFalse(self.calls("retire", "shutdown", "stop"))
+        marker.unlink()
+        self.finish(peer, 0)
+
+    def test_isolated_shell_cannot_bypass_active_access_review(self):
+        self.hold_guest()
+        self.share_file(".codex/AGENTS.md")
+        for flags, reason in ((("codex",), "stale shares"), (("--no-config",), "config"),
+                              (("-r", 8000), "network")):
+            with self.subTest(flags=flags), self.assertRaisesRegex(SystemExit, reason):
+                self.cli("shell", "-i", *flags, "-w", self.workspace)
+        self.assertEqual(len(self.calls("prepare")), 1)
+        self.assertFalse(self.calls("retire", "shutdown", "stop"))
+
+    def test_isolated_launch_cannot_ignore_changed_environment_access(self):
+        self.share_file(".ssh/known_hosts")
+        self.hold_guest()
+        key, _ = persistent.project_identity(self.workspace)
+        with persistent.state_lock(key) as state:
+            record = persistent.read_project(state, key)
+            task, = record["tasks"].values()
+            self.assertTrue(task["shares"])
+            task["shares"] = {}
+            persistent.save_project(state, key, record)
+        for flags in ((), ("-i",)):
+            with self.subTest(flags=flags), self.assertRaisesRegex(SystemExit, "changed Environment access"):
+                self.cli(*flags, "-w", self.workspace)
+        self.assertEqual(len(self.calls("ensure")), 1)
+        self.assertFalse(self.calls("clean", "retire", "stop"))
+
+    def test_shell_process_record_cannot_report_arguments_or_an_unrelated_command(self):
+        peer = self.process("shell", "codex", "-w", self.workspace, WAIT="guest")
+        self.wait_for(peer, "guest")
+        key, _ = persistent.project_identity(self.workspace)
+        with persistent.state_lock(key) as state:
+            record = persistent.read_project(state, key)
+            owner, = record["processes"].values()
+            for command in ("bash -c private-argument", "unrelated", "/bin/bash"):
+                owner["command"] = command
+                persistent.save_project(state, key, record)
+                with self.subTest(command=command), self.assertRaisesRegex(SystemExit, "invalid"):
+                    persistent.read_project(state, key)
+
+    def test_isolated_environment_cannot_record_multiple_processes(self):
+        self.hold_guest()
+        self.hold_guest("peer")
+        key, _ = persistent.project_identity(self.workspace)
+        with persistent.state_lock(key) as state:
+            record = persistent.read_project(state, key)
+            slot, = record["slots"].values()
+            slot["mode"] = "isolated"
+            persistent.save_project(state, key, record)
+            with self.assertRaisesRegex(SystemExit, "invalid"):
+                persistent.read_project(state, key)
+
     def test_changing_active_config_mode_requires_a_reviewed_restart(self):
         self.hold_guest()
         for args in (("--no-config",), ("--no-config", "codex")):
@@ -1196,7 +1302,7 @@ class WorkspaceTests(unittest.TestCase):
         with persistent.state_lock(file.stem) as state:
             original = persistent.read_project(state, file.stem)
             slot, = original["slots"]
-            for change in ({"image": "another"}, {"use_config": False}, {"trust": "0" * 64},
+            for change in ({"image": "another"}, {"use_config": False}, {"mode": "unknown"}, {"trust": "0" * 64},
                            {"base": original["slots"][slot]["generation"]}):
                 record = json.loads(json.dumps(original))
                 record["slots"][slot].update(change)
@@ -1912,6 +2018,38 @@ class WorkspaceTests(unittest.TestCase):
         with patch("subprocess.run", side_effect=AssertionError("no matching Image")):
             self.assertEqual(self.cli("ps", "--image", "code", "--format", "json"), 0)
             self.assertEqual(json.loads(self.output.getvalue()), [])
+
+    def test_shell_and_agent_keep_their_own_commands_through_launcher_loss(self):
+        self.share_file(".codex/AGENTS.md")
+        self.share_settings("env: [MODE=wrapped]")
+        shell = self.process("shell", "codex", "-w", self.workspace, "--", "-c", "private-argument", WAIT="guest")
+        self.wait_for(shell, "guest")
+        agent = self.process("codex", "-w", self.workspace, WAIT="guest", NAME="agent")
+        marker = self.wait_for(agent, "agent")
+        environment, = [request for _, request in self.calls("ensure")]
+        self.assertEqual(environment["identity"]["command"], ["codex"])
+        self.assertEqual([m["destination"] for m in environment["mounts"]], ["/home/sandbox/.codex/AGENTS.md"])
+        bash_id, agent_id = [request["process"] for _, request in self.calls("release")]
+        for state in ("running", "lost"):
+            if state == "lost":
+                shell.kill()
+                self.finish(shell, -9)
+            self.assertEqual(self.cli("ps", "--image", "codex", "--format", "json"), 0)
+            self.assertNotIn("private-argument", self.output.getvalue())
+            rows = json.loads(self.output.getvalue())
+            self.assertEqual({row["environment_id"] for row in rows}, {environment["slot"]})
+            self.assertCountEqual([(r["process_id"], r["command"], r["state"]) for r in rows],
+                                  [(bash_id, "bash", state), (agent_id, "codex", "running")])
+        records = list(self.state.rglob("*.json"))
+        self.assertTrue(records)
+        for record in records:
+            self.assertNotIn("private-argument", record.read_text())
+        self.assertEqual(self.cli("shell", "codex", "-w", self.workspace), 0)
+        self.assertEqual(len(self.calls("ensure")), 1)
+        self.assertFalse(self.calls("retire", "stop"))
+        marker.unlink()
+        self.finish(agent, 0)
+        self.assertEqual(len(self.calls("retire")), 1)
 
     def test_ps_warns_for_selected_runs_without_assuming_guest_status(self):
         self.assertEqual(self.cli("--version"), 0)
@@ -6774,6 +6912,29 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(self.container.guest_commands[-1][1], ["/bin/bash"])
         self.assertEqual(self.cli("--no-config", "codex", "-w", self.workspace), 0)
         self.assertEqual(self.container.guest_commands[-1][1], ["codex"])
+
+    def test_shell_selects_the_same_image_and_rejects_invalid_workspace_recipes(self):
+        def check(image, *options):
+            self.assertEqual(self.cli("shell", "-w", self.workspace, *options, "--", "-c", "id"), 0)
+            workload = self.calls("workspace-images")[-1][1]["workload"]
+            self.assertTrue(workload["stage"].startswith(f"sbx/{image}:"), workload)
+            self.assertEqual(self.calls("ensure")[-1][1]["identity"], workload["identity"])
+            self.assertEqual(self.container.guest_commands[-1][1], ["/bin/bash", "-c", "id"])
+
+        self.share_settings("default_image: claude")
+        check("claude")
+        recipe = self.write_project_config("default_image: codex").with_name("Containerfile")
+        check("codex")
+        recipe.write_text("FROM ubuntu:24.04\n")
+        info = self.workspace.stat()
+        check(persistent.workspace_image_name(self.workspace, info.st_dev, info.st_ino))
+        recipe.write_text("FROM $INVALID")
+        with self.assertRaises(SystemExit):
+            self.cli("shell", "-w", self.workspace)
+        self.assertIn(".sbx/Containerfile", self.errors.getvalue())
+        check("claude", "claude")
+        check("ubuntu", "--no-config")
+        check("codex", "--no-config", "codex")
 
     def test_project_image_selects_the_environment_and_yields_to_cli(self):
         self.share_settings("default_image: codex\nnetwork: {default: deny, reverse: [8000]}")

@@ -188,17 +188,23 @@ def _run() -> int:
         except (OSError, ValueError) as error:
             parser.error(f"cannot load host CAs: {error}")
     else:
+        is_shell = verb == "shell"
         parser = ArgumentParser(
-            prog="sbx", usage="%(prog)s [OPTIONS] [IMAGE] [-- ARGS...]", allow_abbrev=False,
+            prog="sbx shell" if is_shell else "sbx", allow_abbrev=False,
+            usage="%(prog)s [OPTIONS] [IMAGE] [-- ARGS...]",
             formatter_class=argparse.RawDescriptionHelpFormatter,
             description=(
                 "By default, sbx runs a foreground Process in the current directory (.).\n"
                 "Use -w DIRECTORY to select another workspace. Options can come before\n"
                 "or after the image name, but must precede --.\n\n"
-                "sbx appends each argument after -- to the image command for this\n"
-                "Process only. Don't pass secrets: guest process listings can show arguments.\n\n"
-                "Processes using the same Image in a Workspace share an Environment.\n"
-                "When its last Process exits, sbx discards changes inside that Environment.\n"
+                "sbx shell runs Bash instead of the image command as the same non-root\n"
+                "user. Arguments after -- go to Bash with sbx shell and to the image\n"
+                "command otherwise. Don't pass secrets: guest process listings can show arguments.\n\n"
+                "By default, compatible Processes using the same Image in a Workspace\n"
+                "share an Environment. Use -i for a private writable filesystem and home\n"
+                "that later launches never reuse. Workspace files, localhost and approved\n"
+                "mounts stay shared. When the last Process in an Environment exits, sbx\n"
+                "discards changes inside that Environment.\n"
                 "When the last Environment ends, the Workspace stops. Changes to mounted\n"
                 "Mac files remain. Switching config modes requires a confirmed restart.\n"
                 "Launches also check other Workspaces. If a run uses a different sbx version,\n"
@@ -239,6 +245,7 @@ def _run() -> int:
             ),
             epilog=(
                 "Commands:\n"
+                "  sbx shell [IMAGE]      Run Bash in the selected Environment.\n"
                 "  sbx images             List image sources and build status.\n"
                 "  sbx build [IMAGE]      Build .sbx/Containerfile or a named builtin or global image.\n"
                 "  sbx ls                 Show Workspaces and resources with short IDs\n"
@@ -252,12 +259,16 @@ def _run() -> int:
                 "  sbx                    Run the default image in the current directory.\n"
                 "  sbx claude -w project  Run Claude in the project directory.\n"
                 "  sbx claude -- --help   Pass --help to Claude instead of sbx.\n"
+                "  sbx shell claude -i -- -c 'git status'\n"
+                "                         Run a command in a fresh Claude Environment.\n"
                 "  sbx codex-java         Run your own image after sbx build codex-java.\n\n"
                 "First-use builds need DNS and HTTP for Ubuntu, HTTPS for agent downloads."
             ),
         )
         parser.add_argument("-v", "--version", action="store_true", help="show the sbx version and exit")
         add_selection_options(parser)
+        parser.add_argument("-i", "--isolated", action="store_true",
+                            help="start a fresh Environment while sharing the workspace and localhost")
         parser.add_argument(
             "-f", "--forward", action="append", type=parse_port, metavar="PORT", default=[],
             help="serve a guest TCP port (1024–65535) on Mac 127.0.0.1; "
@@ -276,7 +287,7 @@ def _run() -> int:
             "image", nargs="?", metavar="IMAGE",
             help=f"{', '.join(BUILTIN_IMAGES)} or a previously built global image",
         )
-        args = sys.argv[1:]
+        args = sys.argv[2:] if is_shell else sys.argv[1:]
         separator = args.index("--") if "--" in args else len(args)
         guest_args = tuple(args[separator + 1:])
         options, extra = parser.parse_known_args(args[:separator])
@@ -296,7 +307,7 @@ def _run() -> int:
                 parser.error(f"{error}; {workspace_hint}")
         return launch(
             options.workspace, options.image, options.forward, options.reverse, guest_args=guest_args,
-            use_config=options.use_config, on_error=parser.error,
+            is_shell=is_shell, is_isolated=options.isolated, use_config=options.use_config, on_error=parser.error,
         )
 
     get_private_root()

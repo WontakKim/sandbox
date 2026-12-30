@@ -41,7 +41,8 @@ def prepare_container(container: Path) -> None:
 
 def launch(
     directory: str, image: str | None, forward: list[int], reverse: list[int],
-    *, guest_args: tuple[str, ...], use_config: bool, on_error: Callable[[str], Never],
+    *, guest_args: tuple[str, ...], is_shell: bool, is_isolated: bool, use_config: bool,
+    on_error: Callable[[str], Never],
 ) -> int:
     workspace, identity = resolve_workspace(directory, on_error)
 
@@ -139,7 +140,7 @@ def launch(
         return persistent.launch(
             container, image, host_cas, identity, checked_workspace, request, policy, grants,
             guest_args=guest_args, defaults=defaults, use_config=use_config, checked_shares=checked_shares,
-            definition=definition,
+            definition=definition, is_shell=is_shell, is_isolated=is_isolated,
         )
     except OSError as error:
         raise SystemExit(f"sbx: cannot launch container: {error}") from None

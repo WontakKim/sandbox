@@ -138,6 +138,12 @@ class LaunchTests(LaunchCase):
         self.assertEqual([alias for _, alias in self.tags], ["sbx/dev:latest", "sbx/ubuntu:latest"])
         self.assert_workloads(self.tags[0][0])
         self.assertEqual(self.commands, [["/bin/bash", "--noprofile", "-i"]])
+        arguments = ["-c", "printf '%s' \"$1\"", "probe", "two words", "--", "-i", "--help", ""]
+        self.assertEqual(self.launch("shell", "dev", "-w", self.workspace, "--", *arguments), 37)
+        self.assertEqual(self.commands[-1], ["/bin/bash", *arguments])
+        self.assertEqual(self.launch("dev", "-w", self.workspace), 37)
+        self.assertEqual(self.commands[-1], ["/bin/bash", "--noprofile", "-i"])
+        self.assert_workloads(*[self.tags[0][0]] * 3)
 
     def test_user_generation_lost_during_setup_is_not_rebuilt(self):
         self.write_recipe("dev")

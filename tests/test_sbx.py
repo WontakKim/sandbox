@@ -396,7 +396,7 @@ class SandboxTests(unittest.TestCase):
                 with self.subTest(args=args):
                     self.assertNotEqual(self.launch(*args).returncode, 0)
                     self.assertEqual(self.calls(), [])
-        result = self.launch("shell")
+        result = self.launch("--no-config", "shell")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("reserved", result.stderr)
         self.assertEqual(self.calls(), [])
@@ -439,8 +439,14 @@ class SandboxTests(unittest.TestCase):
         self.assertNotIn("IMAGE DIRECTORY", result.stdout)
         self.assertIn(".sbx/Containerfile", options)
         self.assertIn("automatically", options)
-        for command in ("images", "build [IMAGE]", "ls", "stop [ID]", "stop ID --force"):
+        for command in ("shell [IMAGE]", "images", "build [IMAGE]", "ls", "stop [ID]", "stop ID --force"):
             self.assertIn(f"sbx {command}", commands)
+        shell = self.launch("shell", "--help")
+        self.assertEqual(shell.returncode, 0, shell.stderr)
+        self.assertIn("sbx shell [OPTIONS] [IMAGE] [-- ARGS...]", shell.stdout)
+        for text in (options, shell.stdout):
+            for term in ("-i", "--isolated", "Bash", "localhost", "home", "--no-config"):
+                self.assertIn(term, text.replace(",", " ").split())
 
     def test_rejects_extra_positionals_before_accessing_container(self):
         self.install_container()

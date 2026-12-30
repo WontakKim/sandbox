@@ -621,6 +621,29 @@ read -r && exit 37'''
         first.exit()
         self.verify(0)
 
+    def test_image_shell_shares_workspace_and_localhost_but_isolates_guest_writes(self):
+        first = Terminal(self).shell()
+        original = self.verify(1)
+        first.command(f"printf %s {self.token} > ~/saved && cp ~/saved source && cp ~/saved /tmp/saved")
+        port = free_port()
+        self.listen(first, port)
+        peer = Terminal(self, "shell", "ubuntu").shell()
+        self.assertEqual(self.verify(2), original)
+        peer.command(f'[[ $(< ~/saved) == {self.token} && $(< /tmp/saved) == {self.token} ]]')
+        isolated = Terminal(self, "shell", "ubuntu", "-i").shell()
+        isolated.command(f'[[ $(< source) == {self.token} && ! -e ~/saved && ! -e /tmp/saved ]]')
+        isolated.command(f"perl -MIO::Socket::INET -e {shlex.quote(READY)} {port} {self.token}-{port}")
+        isolated.command("touch ~/private /tmp/private && printf %s updated > source")
+        peer.command('[[ $(< source) == updated && ! -e ~/private && ! -e /tmp/private ]]')
+        details = self.inventory_json("ls", self.disk)
+        self.assertCountEqual([(item["mode"], item["processes"]) for item in details["environments"]],
+                              [("shared", 2), ("isolated", 1)])
+        isolated.exit()
+        self.assertEqual(self.verify(2), original)
+        peer.exit()
+        first.exit()
+        self.verify(0)
+
     def test_config_mode_restart_and_final_exit_discard_writable_homes(self):
         first = Terminal(self).shell()
         runs = {self.verify(1)}
