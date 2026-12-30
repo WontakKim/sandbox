@@ -12,8 +12,10 @@ import stat
 import struct
 import sys
 from tempfile import mkdtemp
+import time
 from uuid import uuid4
 
+from .diagnostics import write_diagnostic
 from .host_cas import HostCAs
 from .image import selection
 from .image.definitions import workspace_image_name
@@ -23,7 +25,7 @@ from .runtime.container import Instance
 from .runtime.disk import DISK_FILE, DISK_ID, Disk, ProvisionRejected, SEED_ID, _directory, _locked_root
 from .runtime.workspace import Workspace, _valid_generation, provision, require_detached
 from .settings import BUILTIN_AGENTS, image_source, validate_user_name
-from .state import get_entry_info, read_state, state_lock
+from .state import get_entry_info, read_state, state_lock, write_state
 from .workspace.verification import verify_launch_images
 
 
@@ -225,6 +227,24 @@ def _verify(directory: int, bundle: Bundle) -> dict:
         return expected
 
 
+def last_use(state: int, generation: str, disk: dict) -> int | None:
+    record = read_state(state, "images", "cache-use-" + generation)
+    if record is None:
+        return None
+    if (record.keys() != {"disk", "used_ns"} or _encode(record["disk"]) != _encode(disk)
+            or type(record["used_ns"]) is not int or record["used_ns"] <= 0):
+        raise ValueError("invalid cache usage record")
+    return record["used_ns"]
+
+
+def _record_use(state: int, bundle: Bundle, disk: dict) -> None:
+    try:
+        last_use(state, bundle.generation, disk)
+        write_state(state, "images", "cache-use-" + bundle.generation, {"disk": disk, "used_ns": time.time_ns()})
+    except (OSError, ValueError, RecursionError, SystemExit):
+        write_diagnostic("sbx: warning: could not record the last use of the prepared cache", is_warning=True)
+
+
 def _clone(state: int, bundle: Bundle, sandbox: str) -> Disk:
     is_runtime = DISK_ID.fullmatch(sandbox) is not None
     with ExitStack() as locks:
@@ -245,6 +265,7 @@ def _clone(state: int, bundle: Bundle, sandbox: str) -> Disk:
             if clone.identity == source["disk"] or _manifest(bundle, fd) != expected | {"disk": clone.identity}:
                 raise SystemExit("sbx: cannot verify the prepared disk clone")
             clone.verify_file()
+        _record_use(state, bundle, expected["disk"])
         return clone
 
 
@@ -327,7 +348,7 @@ def _prepare(container: Path, state: int, bundle: Bundle, parent: Bundle | None)
     with cache_directory(state, "prepared", *bundle.scope.split("/"), create=True) as scope:
         if get_entry_info(bundle.generation, dir_fd=scope) is not None:
             with _directory(bundle.generation, scope) as directory:
-                _verify(directory, bundle)
+                _record_use(state, bundle, _verify(directory, bundle)["disk"])
             return
         sandbox = "sbx-s-" + uuid4().hex
         with cache_directory(state, "staging", create=True) as staging:
@@ -340,6 +361,7 @@ def _prepare(container: Path, state: int, bundle: Bundle, parent: Bundle | None)
                     disk._check_entry(directory, fd)
                     _populate(container, disk, fd, staging, directory, bundle, parent)
                     _publish(state, disk, directory, scope, bundle)
+                    _record_use(state, bundle, disk.identity)
 
 
 def prepare_bundle(

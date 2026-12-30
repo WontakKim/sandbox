@@ -1,5 +1,8 @@
+from contextlib import ExitStack
 from dataclasses import replace
 import fcntl
+import hashlib
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -9,13 +12,14 @@ import unittest
 from unittest.mock import patch
 
 from sbx.cache import _seed, clone_bundle, prepare_bundle, select_bundles
+from sbx.cli import main
 from sbx.host_cas import HostCAs
 from sbx.image.definitions import workspace_image_name
 from sbx.image.generations import record_current
 from sbx.image.trust import variant_key
 from sbx.runtime.disk import Disk, runtime_disk_ids
 from sbx.runtime.workspace import Workspace, provision
-from sbx.state import state_lock, write_state
+from sbx.state import read_state, state_lock, write_state
 from test_disk import CONTAINER, GENERATION, INSTANCE, SANDBOX
 
 
@@ -26,7 +30,8 @@ class CacheCase(unittest.TestCase):
     def setUp(self):
         self.home = Path(self.enterContext(TemporaryDirectory())).resolve()
         self.enterContext(patch.dict(os.environ, HOME=str(self.home)))
-        self.state = self.enterContext(state_lock("images"))
+        self.locks = self.enterContext(ExitStack())
+        self.state = self.locks.enter_context(state_lock("images"))
         self.cache = self.home / ".sbx/cache"
         self.path = self.cache / "staging" / SEED / "disk.ext4"
 
@@ -207,6 +212,648 @@ class CacheCase(unittest.TestCase):
         self.assertEqual(self.sources, [None])
         self.assertFalse((self.home / ".sbx/runtime").exists())
         self.assertFalse(list((self.cache / "staging").iterdir()))
+
+    def command(self, *args):
+        self.locks.close()
+        self.output, self.error = StringIO(), StringIO()
+        with patch("sys.argv", ["sbx", *args]), patch("sys.stdout", self.output), patch("sys.stderr", self.error), \
+                patch("sbx.cli.get_container", side_effect=AssertionError("unexpected launch")):
+            self.assertEqual(main(), 0)
+        return self.output.getvalue()
+
+    def test_cache_ls_has_its_own_help_and_does_not_prepare_on_an_empty_host(self):
+        with self.assertRaises(SystemExit) as result:
+            self.command("--help")
+        self.assertEqual(result.exception.code, 0)
+        self.assertIn("sbx cache ls", self.output.getvalue())
+        self.assertIn("sbx cache prune", self.output.getvalue())
+        with self.assertRaises(SystemExit) as result:
+            self.command("cache", "ls", "--help")
+        self.assertEqual(result.exception.code, 0)
+        self.assertIn("shared", self.output.getvalue())
+        with self.assertRaises(SystemExit) as result:
+            self.command("cache", "prune", "--help")
+        self.assertEqual(result.exception.code, 0)
+        self.assertIn("--all", self.output.getvalue())
+        self.assertNotRegex(self.output.getvalue(), r"(?i)\b(?:VMs?|snapshots?|disks?)\b")
+        headers = ["SOURCE", "NAME", "ALLOCATED", "EXCLUSIVE", "LAST", "USED"]
+        self.assertEqual(self.command("cache", "ls").split(), headers)
+        self.assertFalse(self.cache.exists())
+        for args in ((), ("ls", "--all"), ("prune", "--al"), ("ls", "extra"), ("prune", "--force")):
+            with self.subTest(args=args), self.assertRaises(SystemExit) as result:
+                self.command("cache", *args)
+            self.assertEqual(result.exception.code, 2)
+
+    def prepared(self, name="ubuntu", workspace=None):
+        pin = GENERATION
+        if name != "ubuntu":
+            pin = GENERATION | {"stage": f"sbx/{name}:" + "a" * 32}
+            record_current(self.state, name, pin, "a" * 64)
+        result = prepare_bundle(CONTAINER, self.state, name, pin, pin, None, workspace=workspace)
+        return self.cache / "prepared" / result.scope / result.generation
+
+    def test_cache_commands_do_not_create_state_on_an_empty_host(self):
+        self.locks.close()
+        for command in ("ls", "prune"):
+            with self.subTest(command=command), TemporaryDirectory() as home, patch.dict(os.environ, HOME=home):
+                self.command("cache", command)
+                self.assertFalse((Path(home) / ".sbx").exists())
+        self.assertFalse((self.home / ".sbx/state/locks/prepared.lock").exists())
+        self.command("cache", "ls")
+        self.assertFalse((self.home / ".sbx/state/locks/prepared.lock").exists())
+
+    def test_cache_commands_do_not_follow_an_aliased_private_root_or_recreate_missing_state(self):
+        self.storage_boundary()
+        directory = self.prepared()
+        self.locks.close()
+        private = self.home / ".sbx"
+        saved = private.rename(self.home / "saved")
+        private.symlink_to(saved)
+        for command in ("ls", "prune"):
+            with self.assertRaisesRegex(SystemExit, "sbx: .*cache"):
+                self.command("cache", command)
+        private.unlink()
+        saved.rename(private)
+        state = private / "state"
+        state.rename(self.home / "detached-state")
+        for command in ("ls", "prune"):
+            with self.assertRaisesRegex(SystemExit, "lock"):
+                self.command("cache", command)
+            self.assertFalse(state.exists())
+        self.assertTrue((directory / "disk.ext4").is_file())
+
+    def test_cache_commands_never_recreate_missing_locks_on_existing_cache(self):
+        self.storage_boundary()
+        directory = self.prepared()
+        self.locks.close()
+        self.prune_boundary()
+        info = (directory / "disk.ext4").stat()
+        for name in ("images", "prepared", f"disk-{info.st_dev}-{info.st_ino}"):
+            path = self.home / ".sbx/state/locks" / (name + ".lock")
+            saved = path.rename(self.home / "saved")
+            try:
+                if name in ("images", "prepared"):
+                    with self.assertRaisesRegex(SystemExit, "lock"):
+                        self.command("cache", "ls")
+                with self.assertRaisesRegex(SystemExit, "lock"):
+                    self.prune("--all")
+                self.assertFalse(path.exists())
+                self.assertTrue(directory.is_dir())
+            finally:
+                saved.rename(path)
+        self.assertFalse(self.requests)
+
+    def test_cache_ls_reports_each_verified_disk_without_summing_shared_extents(self):
+        self.storage_boundary()
+        project = self.home / "project\nname"
+        project.mkdir()
+        info = project.stat()
+        with patch("time.time_ns", return_value=10**18):
+            builtin = self.prepared()
+            self.prepared("ruby")
+            self.prepared(workspace_image_name(project, info.st_dev, info.st_ino), project)
+        with patch("time.time_ns", return_value=10**18 + 120 * 10**9), \
+                patch("sbx.cache_management.exclusive_bytes", side_effect=[1024, 0, None]), \
+                patch("sbx.runtime.disk._invoke", side_effect=AssertionError("unexpected service call")):
+            lines = self.command("cache", "ls").splitlines()
+        self.assertEqual(len(lines), 4)
+        allocated = (builtin / "disk.ext4").stat().st_blocks // 2
+        self.assertEqual(lines[1].split(), ["builtin", "-", f"{allocated}KiB", "1KiB", "2m", "ago"])
+        self.assertEqual(lines[2].split(), ["global", "ruby", f"{allocated}KiB", "0B", "2m", "ago"])
+        self.assertEqual(lines[3].split(), ["workspace", r"~/project\nname", f"{allocated}KiB", "?", "2m", "ago"])
+        self.assertNotIn("\nname", self.output.getvalue())
+
+    def rewrite_bundle(self, directory, bundle):
+        manifest = directory / "manifest.json"
+        record = json.loads(manifest.read_bytes())
+        record["bundle"] = bundle
+
+        def encode(value):
+            return json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
+
+        manifest.unlink()
+        manifest.write_bytes(encode(record))
+        manifest.chmod(0o400)
+        return directory.rename(directory.parent / hashlib.sha256(encode(bundle)).hexdigest())
+
+    def test_cache_ls_rejects_a_self_consistent_hash_with_unbound_metadata(self):
+        self.storage_boundary()
+        directory = self.prepared("ruby")
+        original = json.loads((directory / "manifest.json").read_bytes())["bundle"]
+        for change in ({"scope": "global/other"}, {"format": True}, {"unknown": 1}, {"trust": "a" * 64},
+                       {"parent": "b" * 64}, {"images": {"ubuntu": GENERATION, "ruby": GENERATION}},
+                       {"workspace": {"path": "/"}}, {"bases": {"foreign": GENERATION}}, {"images": []},
+                       {"images": {"ruby": original["images"]["ruby"]}}):
+            with self.subTest(change=change):
+                directory = self.rewrite_bundle(directory, original | change)
+                with self.assertRaisesRegex(SystemExit, "sbx: .*cache"):
+                    self.command("cache", "ls")
+                self.assertTrue((directory / "disk.ext4").is_file())
+        directory = self.rewrite_bundle(directory, {k: v for k, v in original.items() if k != "abi"})
+        with self.assertRaisesRegex(SystemExit, "sbx: .*cache"):
+            self.command("cache", "ls")
+        directory = self.rewrite_bundle(directory, original)
+        directory.rename(directory.parent / ("f" * 64))
+        with self.assertRaisesRegex(SystemExit, "sbx: .*cache"):
+            self.command("cache", "ls")
+
+    def test_cache_ls_rejects_workspace_path_substitution_and_unsafe_cache_paths(self):
+        self.storage_boundary()
+        info = self.home.stat()
+        name = workspace_image_name(self.home, info.st_dev, info.st_ino)
+        directory = self.prepared(name, self.home)
+        for entry in (self.cache, directory.parent, directory, directory / "disk.ext4", directory / "manifest.json"):
+            with self.subTest(entry=entry):
+                target = entry.rename(self.home / "other")
+                entry.symlink_to(target)
+                try:
+                    with self.assertRaisesRegex(SystemExit, "sbx: .*cache"):
+                        self.command("cache", "ls")
+                finally:
+                    entry.unlink()
+                    target.rename(entry)
+        bundle = json.loads((directory / "manifest.json").read_bytes())["bundle"]
+        bundle["workspace"]["path"] = "/elsewhere"
+        self.rewrite_bundle(directory, bundle)
+        with self.assertRaisesRegex(SystemExit, "sbx: .*cache"):
+            self.command("cache", "ls")
+
+    def test_cache_ls_never_infers_use_from_file_timestamps_or_foreign_metadata(self):
+        self.storage_boundary()
+        directory = self.prepared()
+        write_state(self.state, "images", "cache-use-" + directory.name,
+                    {"disk": {"device": 1, "inode": 2}, "used_ns": 1})
+        self.assertEqual(self.command("cache", "ls").split()[-1], "?")
+
+    def test_sealed_cache_release_requires_exact_native_absence(self):
+        from sbx.runtime.disk import require_cache_detached
+        disk = {"device": 8, "inode": 15}
+        for name in (SEED, "builtin/" + "f" * 64):
+            with patch("sbx.runtime.disk._invoke", return_value={"state": "absent"}) as invoke:
+                require_cache_detached(name, disk)
+                invoke.assert_called_once_with("cache-detached", name, disk=disk)
+                for reply in ({}, {"state": "absent", "extra": None}, {"state": "running"}, {"state": "stopped"}):
+                    invoke.return_value = reply
+                    with self.subTest(reply=reply), self.assertRaises(SystemExit):
+                        require_cache_detached(name, disk)
+
+    def prune(self, *args, answer="yes\n", terminal=True):
+        with patch("sbx.cli.is_terminal_stream", return_value=terminal), patch("sys.stdin") as stream:
+            if callable(answer):
+                stream.readline.side_effect = answer
+            else:
+                stream.readline.return_value = answer
+            self.command("cache", "prune", *args)
+            return self.error.getvalue()
+
+    def prune_boundary(self):
+        self.requests = []
+
+        def check(action, name, *, disk):
+            self.assertEqual(action, "cache-detached")
+            path = self.cache / ("staging" if name.startswith("sbx-s-") else "prepared") / name / "disk.ext4"
+            info = path.lstat()
+            self.assertEqual(disk, {"device": info.st_dev, "inode": info.st_ino})
+            self.assertEqual(info.st_mode & 0o777, 0o400)
+            for lock in ("images", "prepared", f"disk-{info.st_dev}-{info.st_ino}"):
+                with self.assertRaises(SystemExit), state_lock(lock, wait=False):
+                    self.fail("missing prune lock: " + lock)
+            self.requests.append(name)
+            return self.detach
+
+        self.enterContext(patch("sbx.runtime.disk._invoke", check))
+
+    def test_cache_prune_default_keeps_current_and_all_keeps_the_runtime_and_images(self):
+        self.storage_boundary()
+        directory = self.prepared()
+        bundle, = select_bundles(CONTAINER, self.state, "ubuntu", GENERATION, GENERATION, None)
+        clone = clone_bundle(self.state, bundle, SANDBOX)
+        data = clone.path.read_bytes()
+        unrelated = self.home / ".sbx/state" / ("cache-use-" + directory.name + ".json")
+        unrelated.write_text("foreign data")
+        self.prune_boundary()
+        self.assertIn("No", self.prune(terminal=False))
+        self.assertTrue(directory.is_dir())
+        self.assertFalse(self.requests)
+
+        def approve():
+            with state_lock("images", wait=False), state_lock("prepared", wait=False):
+                self.assertIn("1 prepared cache", self.error.getvalue())
+                self.assertIn("Images and workspace files will be kept", self.error.getvalue())
+                self.assertIn("next launch may take longer", self.error.getvalue())
+                self.assertIn("[y/N]", self.error.getvalue())
+            return "Y\n"
+
+        self.prune("--all", answer=approve)
+        self.assertFalse(directory.exists())
+        self.assertGreaterEqual(self.requests.count("builtin/" + directory.name), 2)
+        self.assertEqual(clone.path.read_bytes(), data)
+        self.assertEqual(unrelated.read_text(), "foreign data")
+        with state_lock("images") as state:
+            self.assertEqual(read_state(state, "images", "image-ubuntu")["current"], GENERATION)
+            self.assertIsNone(read_state(state, "images", "cache-use-" + directory.name))
+
+    def test_cache_prune_requires_displayed_terminal_consent_and_an_exact_target_set(self):
+        self.storage_boundary()
+        directory = self.prepared()
+        self.prune_boundary()
+        for answer in ("", "\n", "n\n", "yes", "anything\n"):
+            with self.subTest(answer=answer), self.assertRaisesRegex(SystemExit, "cancel"):
+                self.prune("--all", answer=answer)
+            self.assertTrue(directory.is_dir())
+        with self.assertRaisesRegex(SystemExit, "terminal"):
+            self.prune("--all", terminal=False)
+        broken = StringIO()
+        with patch.object(broken, "write", return_value=0), patch("test_cache.StringIO", return_value=broken), \
+                self.assertRaisesRegex(SystemExit, "display"):
+            self.prune("--all")
+        self.assertTrue(directory.is_dir())
+
+        def change_use():
+            with state_lock("images") as state, state_lock("prepared"):
+                key = "cache-use-" + directory.name
+                use = read_state(state, "images", key)
+                write_state(state, "images", key, use | {"used_ns": use["used_ns"] + 1})
+            return "yes\n"
+
+        def replace_manifest():
+            manifest = directory / "manifest.json"
+            old = manifest.rename(self.home / "manifest")
+            manifest.write_bytes(old.read_bytes())
+            manifest.chmod(0o400)
+            return "y\n"
+
+        for change in (change_use, replace_manifest):
+            with self.subTest(change=change), self.assertRaisesRegex(SystemExit, "changed"):
+                self.prune("--all", answer=change)
+            self.assertTrue((directory / "disk.ext4").exists())
+
+    def test_cache_prune_aborts_on_lock_contention_or_uncertain_detachment(self):
+        self.storage_boundary()
+        directory = self.prepared()
+        self.locks.close()
+        self.prune_boundary()
+        info = (directory / "disk.ext4").stat()
+        for key in ("images", "prepared", f"disk-{info.st_dev}-{info.st_ino}"):
+            with self.subTest(key=key), state_lock(key), self.assertRaisesRegex(SystemExit, "lock"):
+                self.prune("--all")
+        self.assertFalse(self.requests)
+
+        def reattach():
+            self.detach = {"state": "running"}
+            return "yes\n"
+
+        with self.assertRaisesRegex(SystemExit, "release"):
+            self.prune("--all", answer=reattach)
+        self.assertTrue((directory / "disk.ext4").is_file())
+        with self.assertRaisesRegex(SystemExit, "release"):
+            self.prune("--all")
+        self.assertNotIn("[y/N]", self.error.getvalue())
+        self.assertTrue((directory / "disk.ext4").is_file())
+
+    def test_prune_default_obsolete_pins_and_sources_leave_host_data_and_current_cache(self):
+        self.storage_boundary()
+        current = self.prepared()
+        global_disk = self.prepared("ruby")
+        project = self.home / "project"
+        project.mkdir()
+        info = project.stat()
+        name = workspace_image_name(project, info.st_dev, info.st_ino)
+        workspace_disk = self.prepared(name, project)
+        global_definition = self.home / ".sbx/images/ruby/Containerfile"
+        local_definition = project / ".sbx/Containerfile"
+        for file in (global_definition, local_definition):
+            file.parent.mkdir(parents=True)
+            file.write_text("FROM ubuntu")
+        self.prune_boundary()
+        self.assertIn("No", self.prune(terminal=False))
+        old = project.rename(self.home / "old")
+        project.mkdir()
+        user_data = project / "data"
+        user_data.write_text("saved work")
+        global_definition.unlink()
+        self.assertIn("2 prepared caches", self.prune())
+        self.assertFalse(global_disk.exists() or workspace_disk.exists())
+        self.assertEqual(user_data.read_text(), "saved work")
+        self.assertTrue((old / ".sbx/Containerfile").is_file())
+        self.assertTrue(global_definition.parent.is_dir())
+        self.assertTrue(current.is_dir())
+        with state_lock("images") as state:
+            agent = GENERATION | {"stage": "sbx/pi:" + "a" * 32}
+            record_current(state, "pi", agent, "4" * 64)
+        self.prune()
+        self.assertFalse(current.exists())
+
+    def test_prune_revalidates_supersession_before_removing_any_target(self):
+        self.storage_boundary()
+        current = self.prepared()
+        child = self.prepared("ruby")
+        definition = self.home / ".sbx/images/ruby/Containerfile"
+        definition.parent.mkdir(parents=True)
+        definition.write_text("FROM ubuntu")
+        newer = GENERATION | {"stage": "sbx/ubuntu:" + "b" * 32}
+        record_current(self.state, "ubuntu", newer, "b" * 64)
+        self.prune_boundary()
+
+        def restore():
+            with state_lock("images") as state:
+                record_current(state, "ubuntu", GENERATION, "a" * 64)
+            return "yes\n"
+
+        with self.assertRaisesRegex(SystemExit, "changed"):
+            self.prune(answer=restore)
+        self.assertTrue(current.exists() and child.exists())
+        with state_lock("images") as state:
+            record_current(state, "ubuntu", newer, "b" * 64)
+        self.assertIn("2 prepared caches", self.prune())
+        self.assertFalse(current.exists() or child.exists())
+        self.assertEqual(definition.read_text(), "FROM ubuntu")
+
+    def test_prune_only_uses_verified_variant_updates_for_the_same_trust_policy(self):
+        self.storage_boundary()
+        ordinary = self.prepared()
+        roots = HostCAs((b"test root",))
+        key = variant_key("ubuntu", GENERATION, roots.fingerprint)
+        identity = GENERATION["identity"]
+        trusted = {"stage": f"sbx/sbx-trust:{key}-" + "3" * 32,
+                   "identity": identity | {"layers": [*identity["layers"], "sha256:" + "e" * 64]}}
+        write_state(self.state, "images", "trust-" + key, trusted)
+        with patch.object(Workspace, "prepare_image", return_value={"state": "prepared"}):
+            bundle = prepare_bundle(CONTAINER, self.state, "ubuntu", GENERATION, trusted, roots)
+        variant = ordinary.parent / bundle.generation
+        self.prune_boundary()
+        self.assertIn("No", self.prune(terminal=False))
+        with state_lock("images") as state:
+            foreign = trusted | {"stage": "sbx/sbx-trust:" + "d" * 64 + "-" + "f" * 32}
+            write_state(state, "images", "trust-" + key, foreign)
+        with self.assertRaisesRegex(SystemExit, "trust"):
+            self.prune()
+        self.assertTrue(variant.exists())
+        with state_lock("images") as state:
+            write_state(state, "images", "trust-" + key, trusted | {"stage": f"sbx/sbx-trust:{key}-" + "4" * 32})
+        self.prune()
+        self.assertFalse(variant.exists())
+        self.assertTrue(ordinary.exists())
+
+    def test_prune_does_not_accept_trusted_parent_without_a_matching_derived_variant(self):
+        self.storage_boundary()
+        directory = self.prepared("ruby")
+        child = json.loads((directory / "manifest.json").read_bytes())["bundle"]
+        manifest = self.cache / "prepared/builtin" / child["parent"] / "manifest.json"
+        parent = json.loads(manifest.read_bytes())["bundle"]
+        fingerprint = HostCAs((b"test root",)).fingerprint
+        key = variant_key("ubuntu", GENERATION, fingerprint)
+        identity = GENERATION["identity"]
+        trusted = {"stage": f"sbx/sbx-trust:{key}-" + "3" * 32,
+                   "identity": identity | {"layers": [*identity["layers"], "sha256:" + "e" * 64]}}
+        for data in (parent, child):
+            data["images"]["ubuntu"] = trusted
+            data["bases"]["ubuntu"] = GENERATION
+            data["trust"] = fingerprint
+        encoded = json.dumps(parent, sort_keys=True, separators=(",", ":")).encode()
+        child["parent"] = hashlib.sha256(encoded).hexdigest()
+        bad = self.rewrite_bundle(directory, child)
+        self.prune_boundary()
+        with self.assertRaisesRegex(SystemExit, "trust"):
+            self.prune("--all")
+        self.assertTrue(bad.exists())
+
+    def test_prune_pending_publication_is_not_a_replacement(self):
+        self.storage_boundary()
+        current = self.prepared()
+        candidate = GENERATION | {"stage": "sbx/ubuntu:" + "a" * 32}
+        write_state(self.state, "images", "image-ubuntu", {
+            "previous": GENERATION, "candidate": candidate, "inputs": "f" * 64, "id": "b" * 32,
+        })
+        self.prune_boundary()
+        self.assertIn("No", self.prune(terminal=False))
+        self.assertTrue(current.exists())
+        self.assertFalse(self.requests)
+
+    def test_prune_incompatible_guest_abi_in_the_known_envelope(self):
+        self.storage_boundary()
+        current = self.prepared()
+        data = json.loads((current / "manifest.json").read_bytes())["bundle"]
+        older = self.rewrite_bundle(current, data | {"abi": "sbx-guest-containerd-v0"})
+        self.prune_boundary()
+        self.prune()
+        self.assertFalse(older.exists())
+
+    def test_prune_preserves_unknown_future_cache_even_with_all(self):
+        self.storage_boundary()
+        current = self.prepared()
+        data = json.loads((current / "manifest.json").read_bytes())["bundle"]
+        future = self.rewrite_bundle(current, data | {"format": data["format"] + 1})
+        self.prune_boundary()
+        with self.assertRaisesRegex(SystemExit, "cache"):
+            self.prune("--all")
+        self.assertTrue(future.is_dir())
+        self.assertFalse(self.requests)
+
+    def test_prune_all_never_deletes_corrupt_unsealed_aliased_or_unexpected_files(self):
+        self.storage_boundary()
+        directory = self.prepared()
+        disk = directory / "disk.ext4"
+        original = disk.read_bytes()
+        self.prune_boundary()
+        unknown = directory / "other"
+        unknown.write_text("keep")
+        with self.assertRaises(SystemExit):
+            self.prune("--all")
+        self.assertEqual(unknown.read_text(), "keep")
+        unknown.unlink()
+        alias = self.home / "alias"
+        os.link(disk, alias)
+        with self.assertRaises(SystemExit):
+            self.prune("--all")
+        self.assertEqual(alias.read_bytes(), original)
+        alias.unlink()
+        disk.chmod(0o600)
+        with self.assertRaises(SystemExit):
+            self.prune("--all")
+        disk.write_bytes(b"!" + original[1:])
+        disk.chmod(0o400)
+        with self.assertRaises(SystemExit):
+            self.prune("--all")
+        self.assertEqual(disk.read_bytes(), b"!" + original[1:])
+        self.assertFalse(self.requests)
+
+    def test_prune_rejects_late_usage_state_replacement_before_any_unlink(self):
+        self.storage_boundary()
+        directory = self.prepared()
+        key = "cache-use-" + directory.name
+        confirmed = False
+
+        def approve():
+            nonlocal confirmed
+            confirmed = True
+            return "yes\n"
+
+        def detach(*args, **kwargs):
+            if confirmed:
+                with state_lock("unrelated") as state:
+                    write_state(state, "images", key, {"foreign": True})
+            return {"state": "absent"}
+
+        with patch("sbx.runtime.disk._invoke", detach), self.assertRaisesRegex(SystemExit, "cache"):
+            self.prune("--all", answer=approve)
+        with state_lock("images") as state:
+            self.assertEqual(read_state(state, "images", key), {"foreign": True})
+        self.assertTrue((directory / "disk.ext4").is_file())
+
+    def test_prune_all_keeps_a_busy_disk_even_if_a_stale_inventory_reports_absence(self):
+        self.storage_boundary()
+        directory = self.prepared()
+        self.prune_boundary()
+        with (directory / "disk.ext4").open("rb") as disk:
+            fcntl.flock(disk, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with self.assertRaisesRegex(SystemExit, "cache"):
+                self.prune("--all")
+        self.assertTrue(directory.exists())
+        self.assertNotIn("[y/N]", self.error.getvalue())
+
+    def test_prune_only_recovers_known_detached_failed_preparations(self):
+        self.storage_boundary()
+        self.detach = {"state": "running"}
+        with self.assertRaises(SystemExit):
+            self.prepared()
+        staging = self.cache / "staging"
+        failed, = staging.iterdir()
+        unknown = staging / SEED
+        unknown.mkdir(mode=0o700)
+        foreign = unknown / "disk.ext4"
+        foreign.write_bytes(b"keep")
+        foreign.chmod(0o600)
+        with self.assertRaisesRegex(SystemExit, "release"):
+            self.prune()
+        self.assertTrue((failed / "seed.json").exists())
+        self.detach = {"state": "absent"}
+        self.assertIn("1 failed preparation", self.prune())
+        self.assertFalse(failed.exists())
+        self.assertEqual(foreign.read_bytes(), b"keep")
+        self.assertIn("No", self.prune("--all", terminal=False))
+        self.assertEqual(foreign.read_bytes(), b"keep")
+
+    def test_prune_rechecks_staging_pin_and_lock_not_just_an_id_or_private_permissions(self):
+        self.storage_boundary()
+        self.detach = {"state": "running"}
+        with self.assertRaises(SystemExit):
+            self.prepared()
+        self.detach = {"state": "absent"}
+        failed, = (self.cache / "staging").iterdir()
+        disk = failed / "disk.ext4"
+        info = disk.stat()
+        with state_lock(f"disk-{info.st_dev}-{info.st_ino}"), self.assertRaisesRegex(SystemExit, "lock"):
+            self.prune("--all")
+        marker = failed / "seed.json"
+        data = marker.read_bytes()
+        for entry in (marker, disk):
+            saved = entry.rename(self.home / entry.name)
+            entry.symlink_to(saved)
+            try:
+                with self.assertRaisesRegex(SystemExit, "cache"):
+                    self.prune("--all")
+            finally:
+                entry.unlink()
+                saved.rename(entry)
+        marker.unlink()
+        marker.write_bytes(data.replace(failed.name.encode(), SEED.encode()))
+        marker.chmod(0o400)
+        with self.assertRaisesRegex(SystemExit, "cache"):
+            self.prune()
+        self.assertTrue(disk.exists())
+        marker.unlink()
+        marker.write_bytes(data)
+        marker.chmod(0o400)
+
+        def swap():
+            disk.rename(self.home / "saved")
+            disk.touch(mode=0o600)
+            return "yes\n"
+
+        with self.assertRaisesRegex(SystemExit, "cache"):
+            self.prune(answer=swap)
+        self.assertTrue(marker.is_file() and disk.is_file())
+        self.assertEqual((self.home / "saved").stat().st_ino, info.st_ino)
+
+    def test_prune_interrupted_seal_verifies_the_manifest_and_any_remaining_owner_record(self):
+        self.storage_boundary()
+        with patch("sbx.cache._publish", side_effect=OSError("interrupted")), self.assertRaises(OSError):
+            self.prepared()
+        failed, = (self.cache / "staging").iterdir()
+        self.prune_boundary()
+        self.assertIn("1 failed preparation", self.prune())
+        self.assertFalse(failed.exists())
+        self.assertGreaterEqual(self.requests.count(failed.name), 2)
+
+    def test_prune_failed_stage_with_both_marker_and_manifest_needs_both_pins(self):
+        self.storage_boundary()
+        with patch("sbx.cache.os.fchmod", side_effect=OSError("interrupted")), self.assertRaises(OSError):
+            self.prepared()
+        failed, = (self.cache / "staging").iterdir()
+        manifest = failed / "manifest.json"
+        original = manifest.read_bytes()
+        manifest.unlink()
+        manifest.write_bytes(original[:-1] + b"!")
+        manifest.chmod(0o400)
+        with self.assertRaisesRegex(SystemExit, "cache"):
+            self.prune()
+        self.assertTrue((failed / "seed.json").is_file())
+        manifest.unlink()
+        manifest.write_bytes(original)
+        manifest.chmod(0o400)
+        self.assertIn("1 failed preparation", self.prune())
+        self.assertFalse(failed.exists())
+
+    def test_only_successful_preparation_reuse_and_clone_record_last_use_under_lock(self):
+        self.storage_boundary()
+        args = CONTAINER, self.state, "ubuntu", GENERATION, GENERATION, None
+
+        def now():
+            with self.assertRaises(SystemExit), state_lock("prepared", wait=False):
+                self.fail("last use must be recorded before releasing the cache lock")
+            return timestamp
+
+        with patch("time.time_ns", now):
+            timestamp = 10**18
+            bundle = prepare_bundle(*args)
+            directory = self.cache / "prepared/builtin" / bundle.generation
+            entries = {path: path.stat().st_ctime_ns for path in directory.iterdir()}
+            key = "cache-use-" + bundle.generation
+            self.assertEqual(read_state(self.state, "images", key)["used_ns"], timestamp)
+            timestamp += 1
+            prepare_bundle(*args)
+            self.assertEqual(read_state(self.state, "images", key)["used_ns"], timestamp)
+            timestamp += 1
+            clone_bundle(self.state, bundle, SANDBOX)
+            self.assertEqual(read_state(self.state, "images", key)["used_ns"], timestamp)
+            timestamp += 1
+            with patch("sbx.cache.provision", side_effect=SystemExit("failed")), self.assertRaises(SystemExit):
+                clone_bundle(self.state, bundle, SANDBOX)
+            self.assertEqual(read_state(self.state, "images", key)["used_ns"], timestamp - 1)
+            self.assertEqual({path: path.stat().st_ctime_ns for path in directory.iterdir()}, entries)
+
+    def test_untrusted_last_use_state_is_not_replaced_or_required_for_preparation(self):
+        self.storage_boundary()
+        args = CONTAINER, self.state, "ubuntu", GENERATION, GENERATION, None
+        bundle, = select_bundles(*args)
+        key = "cache-use-" + bundle.generation
+        write_state(self.state, "images", key, {"foreign": True})
+        with patch("sys.stderr") as error:
+            self.assertEqual(prepare_bundle(*args), bundle)
+            self.assertTrue(error.write.called)
+        self.assertEqual(read_state(self.state, "images", key), {"foreign": True})
+
+    def test_last_use_write_failure_does_not_invalidate_a_verified_disk(self):
+        self.storage_boundary()
+        args = CONTAINER, self.state, "ubuntu", GENERATION, GENERATION, None
+        bundle = prepare_bundle(*args)
+        key = "cache-use-" + bundle.generation
+        before = read_state(self.state, "images", key)
+        with patch("sbx.state.os.replace", side_effect=OSError("out of space")), patch("sys.stderr") as error:
+            self.assertEqual(prepare_bundle(*args), bundle)
+            self.assertTrue(error.write.called)
+        self.assertEqual(read_state(self.state, "images", key), before)
 
     def test_derived_bundle_clones_builtin_disk_and_imports_only_new_identities(self):
         self.storage_boundary()

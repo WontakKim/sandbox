@@ -197,6 +197,49 @@ private let sandbox = "sbx-p-" + String(repeating: "1", count: 32)
     #expect(try Data(contentsOf: URL(filePath: seed.path)) == marker)
 }
 
+@Test func cacheDetachmentChecksTheSealedInodeAndInventoryWithoutChangingTheDisk() throws {
+    let manager = FileManager.default
+    let home = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? manager.removeItem(at: home) }
+    let root = home.appendingPathComponent(".sbx")
+    let containers = home.appendingPathComponent("containers")
+    let seed = "sbx-s-" + String(sandbox.suffix(32))
+    let bundle = "builtin/" + String(repeating: "a", count: 64)
+    let published = root.appendingPathComponent("cache/prepared/\(bundle)")
+    for directory in [containers, root.appendingPathComponent("state"), published] {
+        try manager.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+    }
+    let staging = try Disk(home: home.path, sandbox: seed)
+    let identity = try staging.provisionWorkspace()
+    let foreign = try Disk(home: home.path, sandbox: sandbox).provisionWorkspace()
+    #expect(throws: RuntimeError.request) { try Disk(home: home.path, sandbox: sandbox, sealed: true) }
+    #expect(throws: RuntimeError.request) { try Disk(home: home.path, sandbox: bundle) }
+    let missing = try Disk(home: home.path, sandbox: "global/ruby/" + String(repeating: "b", count: 64), sealed: true)
+    #expect(throws: RuntimeError.self) { try missing.provisionWorkspace() }
+    #expect(!manager.fileExists(atPath: root.appendingPathComponent("cache/prepared/global").path))
+    for name in [seed, bundle] {
+        let disk = try Disk(home: home.path, sandbox: name, sealed: true)
+        if name == bundle {
+            try manager.moveItem(atPath: staging.path, toPath: published.appendingPathComponent("disk.ext4").path)
+        } else {
+            #expect(throws: RuntimeError.disk) { try disk.verify(identity) }
+            try manager.setAttributes([.posixPermissions: 0o400], ofItemAtPath: staging.path)
+            #expect(throws: RuntimeError.disk) { try staging.verify(identity) }
+        }
+        #expect(throws: RuntimeError.disk) { try disk.verify(foreign) }
+        let unknown = containers.appendingPathComponent("unknown")
+        try manager.createDirectory(at: unknown, withIntermediateDirectories: false)
+        #expect(throws: RuntimeError.inventory) {
+            try disk.attachment(identity, owner: nil, inventory: [], containers: containers)
+        }
+        try manager.removeItem(at: unknown)
+        #expect(try disk.attachment(identity, owner: nil, inventory: [], containers: containers) == "absent")
+        var info = stat()
+        try #require(lstat(disk.path, &info) == 0)
+        #expect(info.st_mode == S_IFREG | 0o400 && DiskIdentity(info) == identity)
+    }
+}
+
 @Test func diskRequiresOwnedPrivateState() throws {
     let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     let state = home.appendingPathComponent(".sbx/state")

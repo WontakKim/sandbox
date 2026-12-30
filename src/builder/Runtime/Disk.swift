@@ -17,7 +17,9 @@ struct PreparedSource: Decodable {
     let bundle: String
     let disk: DiskIdentity
 
-    var isValid: Bool {
+    var isValid: Bool { Self.isBundle(bundle) }
+
+    static func isBundle(_ bundle: String) -> Bool {
         bundle.wholeMatch(of: #/(builtin|global/[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?|workspace/workspace-[0-9a-f]{48})/[0-9a-f]{64}/#) != nil
     }
 }
@@ -27,10 +29,16 @@ struct Disk {
     private let rootDirectory: FileHandle
     private let state: FileHandle
     private let components: [String]
+    private let sealed: Bool
     let path: String
 
-    init(home: String, sandbox: String) throws {
-        guard sandbox.wholeMatch(of: /sbx-[ps]-[0-9a-f]{32}/) != nil, home.hasPrefix("/"),
+    static func isCache(_ name: String) -> Bool {
+        PreparedSource.isBundle(name) || name.wholeMatch(of: /sbx-s-[0-9a-f]{32}/) != nil
+    }
+
+    init(home: String, sandbox: String, sealed: Bool = false) throws {
+        let valid = sealed ? Self.isCache(sandbox) : sandbox.wholeMatch(of: /sbx-[ps]-[0-9a-f]{32}/) != nil
+        guard valid, home.hasPrefix("/"),
               !home.split(separator: "/").contains("..") else { throw RuntimeError.request }
         guard let resolved = realpath(home, nil) else { throw RuntimeError.disk }
         defer { free(resolved) }
@@ -41,7 +49,14 @@ struct Disk {
         let fd = openat(base, "state", O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
         guard fd >= 0 else { throw RuntimeError.disk }
         state = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
-        components = sandbox.hasPrefix("sbx-s-") ? ["cache", "staging", sandbox] : ["runtime", sandbox]
+        self.sealed = sealed
+        if sandbox.hasPrefix("sbx-s-") {
+            components = ["cache", "staging", sandbox]
+        } else if sealed {
+            components = ["cache", "prepared"] + sandbox.split(separator: "/").map(String.init)
+        } else {
+            components = ["runtime", sandbox]
+        }
         path = root.appendingPathComponent(components.joined(separator: "/") + "/disk.ext4").path
         try verifyState()
     }
@@ -51,6 +66,7 @@ struct Disk {
         root = target.root
         rootDirectory = target.rootDirectory
         state = target.state
+        sealed = true
         components = ["cache", "prepared"] + source.bundle.split(separator: "/").map(String.init)
         path = root.appendingPathComponent(components.joined(separator: "/") + "/disk.ext4").path
     }
@@ -68,6 +84,7 @@ struct Disk {
     }
 
     private func openDiskDirectory(create: Bool) throws -> Int32 {
+        if create && sealed { throw RuntimeError.request }
         try verifyState()
 
         func child(_ parent: Int32, _ name: String) throws -> Int32 {
@@ -167,7 +184,7 @@ struct Disk {
         let directory = try openDiskDirectory(create: false)
         defer { close(directory) }
         var info = stat()
-        let mode: mode_t = components.starts(with: ["cache", "prepared"]) ? 0o400 : 0o600
+        let mode: mode_t = sealed ? 0o400 : 0o600
         guard fstatat(directory, "disk.ext4", &info, AT_SYMLINK_NOFOLLOW) == 0,
               info.st_mode == S_IFREG | mode, info.st_uid == geteuid(), info.st_nlink == 1,
               DiskIdentity(info) == expected, lstat(path, &info) == 0, DiskIdentity(info) == expected else {

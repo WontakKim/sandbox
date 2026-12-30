@@ -33,7 +33,8 @@ struct Runtime {
             let framed = operation == "workspace-prepare" || operation == "workspace-release"
             let input = FileHandle.standardInput
             let request = try Request(operation: operation, data: input.readLimited(4 << 20, framed: framed))
-            let disk = try Disk(home: ProcessInfo.processInfo.environment["HOME"] ?? "", sandbox: request.sandbox)
+            let disk = try Disk(home: ProcessInfo.processInfo.environment["HOME"] ?? "", sandbox: request.sandbox,
+                                sealed: operation == "cache-detached")
             failure = .service
             let service = try await ClientHealthCheck.ping(timeout: .seconds(8))
             guard service.apiServerVersion == "1.8.0", service.appRoot.isFileURL else { throw RuntimeError.service }
@@ -165,6 +166,13 @@ struct Request {
         let keys = Set(object.keys)
         let fields = try decoder.decode(Fields.self, from: data)
         sandbox = fields.sandbox
+        if operation == "cache-detached" {
+            guard keys == ["sandbox", "disk"], let disk = fields.disk, Disk.isCache(sandbox) else {
+                throw RuntimeError.request
+            }
+            action = .verify(disk, nil, [])
+            return
+        }
         if operation != "workspace-detached" && fields.generation?.isWorkspaceAnchor != true {
             throw RuntimeError.request
         }

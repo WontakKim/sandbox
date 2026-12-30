@@ -245,6 +245,11 @@ def _invoke(action: str, sandbox: str, **fields) -> dict:
         raise SystemExit(f"sbx: invalid sbx-runtime {action} response") from None
 
 
+def require_cache_detached(name: str, disk: dict) -> None:
+    if _invoke("cache-detached", name, disk=disk) != {"state": "absent"}:
+        raise SystemExit("sbx: cannot confirm release of the sealed cache disk")
+
+
 def _provision(sandbox: str, generation: dict, source: dict | None) -> Disk:
     _validate_sandbox(sandbox)
     fields = {"source": source} if source is not None else {}

@@ -44,6 +44,18 @@ private let startup = ImageConfig(user: "sandbox", env: ["HOME=/home/sandbox", "
         #expect(throws: RuntimeError.request) { try decode("workspace-provision", clone) }
     }
     try decode("workspace-detached", disk)
+    for name in ["builtin/\(key)", "global/ruby/\(key)", "\(workspace)/\(key)", "sbx-s-" + String(key.prefix(32))] {
+        var cache = disk
+        cache["sandbox"] = name
+        try decode("cache-detached", cache)
+        cache["generation"] = generationFields
+        #expect(throws: RuntimeError.request) { try decode("cache-detached", cache) }
+    }
+    for name in [sandbox, "../\(key)", "global/../\(key)", "builtin/short", "sbx-s-"] {
+        var foreign = disk
+        foreign["sandbox"] = name
+        #expect(throws: RuntimeError.request) { try decode("cache-detached", foreign) }
+    }
     #expect(throws: RuntimeError.request) { try decode("workspace-provision", fields) }
     #expect(throws: RuntimeError.request) { try decode("workspace-detached", fields) }
     var custom = generationFields

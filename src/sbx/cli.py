@@ -6,7 +6,7 @@ import shutil
 import sys
 from typing import Never, TextIO
 
-from . import cache
+from . import cache, cache_management
 from .diagnostics import format_diagnostic, is_terminal as is_terminal_stream, write_stderr
 from .host_cas import get_host_cas
 from .image.definitions import load_workspace_definition, workspace_image_name
@@ -85,6 +85,21 @@ def list_images(output_format: str = "table") -> int:
     return status
 
 
+def confirm_cache_prune(prepared: int, failed: int) -> None:
+    if not is_terminal_stream(sys.stdin) or not is_terminal_stream(sys.stderr):
+        raise SystemExit("sbx: cache removal requires input and stderr on a terminal")
+    counts = []
+    if prepared:
+        counts.append(f"{prepared} prepared cache" + ("s" if prepared > 1 else ""))
+    if failed:
+        counts.append(f"{failed} failed preparation" + ("s" if failed > 1 else ""))
+    prompt = (f"This will remove {' and '.join(counts)}.\n\n"
+              "Images and workspace files will be kept. Running Workspaces will not stop.\n"
+              "The next launch may take longer.\n\nRemove these caches? [y/N] ")
+    if persistent.read_confirmation(prompt).lower() not in ("y\n", "yes\n"):
+        raise SystemExit("sbx: cancelled")
+
+
 def main() -> int:
     try:
         return _run()
@@ -99,6 +114,24 @@ def main() -> int:
 
 def _run() -> int:
     verb = sys.argv[1] if len(sys.argv) > 1 else None
+    if verb == "cache":
+        parser = ArgumentParser(prog="sbx cache", allow_abbrev=False, description="Manage prepared caches.")
+        commands = parser.add_subparsers(dest="action", required=True)
+        commands.add_parser("ls", allow_abbrev=False, help="list prepared caches", description=(
+            "List prepared caches. Allocated space includes shared blocks. Exclusive space counts only "
+            "unshared blocks. A question mark means the value is unknown."
+        ))
+        prune = commands.add_parser("prune", allow_abbrev=False, help="remove unused caches", description=(
+            "Confirm removal of obsolete caches and failed preparations in a terminal. "
+            "Apple Container must be running to verify that the caches are not in use."
+        ))
+        prune.add_argument("--all", action="store_true", help="include current prepared caches")
+        args = parser.parse_args(sys.argv[2:])
+        if args.action == "ls":
+            return cache_management.list_caches()
+        if not cache_management.prune_caches(args.all, confirm_cache_prune):
+            write_stderr("No caches to remove.\n")
+        return 0
     if verb == "images":
         parser = ArgumentParser(prog="sbx images", allow_abbrev=False, description=(
             "List builtin, global and current workspace images. Ready means the local :latest tag and "
@@ -247,6 +280,8 @@ def _run() -> int:
                 "Commands:\n"
                 "  sbx shell [IMAGE]      Run Bash in the selected Environment.\n"
                 "  sbx images             List image sources and build status.\n"
+                "  sbx cache ls           List prepared caches and storage usage.\n"
+                "  sbx cache prune        Confirm removal of unused caches.\n"
                 "  sbx build [IMAGE]      Build .sbx/Containerfile or a named builtin or global image.\n"
                 "  sbx ls                 Show Workspaces and resources with short IDs\n"
                 "                         when unique. Use sbx ls ID for Environments and ports.\n"
