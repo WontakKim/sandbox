@@ -16,6 +16,7 @@ from ..runtime import ownership
 from ..settings import load_defaults, load_project_defaults, merge_launch_defaults
 from ..state import get_entry_info, state_lock
 from ..terminal import escape_controls, print_table
+from ..version import get_version
 from .persistent import (
     PROJECT_COLORS, Run, display_workspace, group_reserved_ids, has_live_owners, inspect, lock_disk, project_index,
     read_project, resolve_id, trust_mode,
@@ -66,6 +67,7 @@ def inspect_project(
         pending = "clean"
     row = {
         "id": name, **instance["project"], "state": "unresolved-" + pending if pending else "unknown",
+        "runtime_version": record.get("runtime_version", "?" if record["run_id"] else None),
         "cpus": None, "memory_bytes": None, "disk_bytes": None, "processes": None, "uptime_seconds": None,
     }
     if pending:
@@ -168,7 +170,9 @@ def inspect_processes(
 
 def get_projects(
     container: Path, requested: str | None, *, list_owners: bool = False, image: str | None = None,
+    state_filter: str | None = None,
 ) -> tuple[list[tuple[str, dict]], int]:
+    installed = get_version()
     try:
         with state_lock("startup", wait=False) as state:
             if requested:
@@ -200,13 +204,23 @@ def get_projects(
                 if list_owners:
                     details, status = inspect_processes(container, state, key, record, display_id, image)
                     result |= status
+                    if not details:
+                        continue
                     rows.extend((display_id, row) for row in details)
-                    continue
-                row, status = inspect_project(container, state, key, record, display_id)
-                result |= status
-                if requested:
-                    result |= inspect_slots(state, record, row)
-                rows.append((display_id, row))
+                else:
+                    row, status = inspect_project(container, state, key, record, display_id)
+                    result |= status
+                    if requested:
+                        result |= inspect_slots(state, record, row)
+                    if state_filter and row["state"] != state_filter:
+                        continue
+                    rows.append((display_id, row))
+            if record["run_id"] and record.get("runtime_version") != installed:
+                observed = record.get("runtime_version", "unknown")
+                write_diagnostic(
+                    f"sbx: warning: Workspace {display_id} runtime version: {observed}; installed sbx: {installed}",
+                    is_warning=True,
+                )
         except (SystemExit, OSError) as error:
             report_error(error)
             result = 1
@@ -214,14 +228,15 @@ def get_projects(
 
 
 def list_projects(container: Path, output_format: str, requested: str | None, state_filter: str | None) -> int:
-    projects, result = get_projects(container, requested)
-    if state_filter:
-        projects = [(name, row) for name, row in projects if row["state"] == state_filter]
+    projects, result = get_projects(container, requested, state_filter=state_filter)
     if output_format == "quiet":
         for name, _ in projects:
             print(name)
     elif output_format == "json":
         rows = [row for _, row in projects]
+        for row in rows:
+            if row["runtime_version"] == "?":
+                row["runtime_version"] = None
         if requested:
             print(json.dumps(rows[0] if rows else None))
         else:
@@ -281,7 +296,7 @@ def format_uptime(seconds: int | None) -> str:
 
 
 def print_projects(projects: list[tuple[str, dict]], *, details: bool) -> None:
-    headers = ("ID", "STATE", "CPUS", "MEMORY", "DISK", "PROCESSES", "UPTIME", "WORKSPACE")
+    headers = ("ID", "STATE", "VERSION", "CPUS", "MEMORY", "DISK", "PROCESSES", "UPTIME", "WORKSPACE")
     rows = []
     colors = PROJECT_COLORS.copy()
     for name, project in projects:
@@ -289,7 +304,7 @@ def print_projects(projects: list[tuple[str, dict]], *, details: bool) -> None:
         if status.startswith("unresolved-"):
             colors[status] = "yellow"
         inactive = status in ("stopped", "stale")
-        rows.append((name, status,
+        rows.append((name, status, project["runtime_version"] or "-",
                      "-" if inactive else str(project["cpus"] or "?"),
                      "-" if inactive else format_bytes(project["memory_bytes"]), format_bytes(project["disk_bytes"]),
                      str(project["processes"]) if project["processes"] is not None else "?",
@@ -307,8 +322,8 @@ def print_projects(projects: list[tuple[str, dict]], *, details: bool) -> None:
         return
     # Allow two cells between columns and one spare cell beside WORKSPACE
     # so Rich can fold wide characters without splitting the other headers.
-    if width < sum(widths[:-1]) + 14 + 9:
-        headers = ("ID", "STATE", "PROCESSES", "WORKSPACE")
-        rows = [(row[0], row[1], row[5], row[-1]) for row in rows]
+    if width < sum(widths[:-1]) + 16 + 9:
+        headers = ("ID", "STATE", "VERSION", "PROCESSES", "WORKSPACE")
+        rows = [(row[0], row[1], row[2], row[6], row[-1]) for row in rows]
     print_table(headers, rows, width=width, right_align=("CPUS", "MEMORY", "DISK", "PROCESSES", "UPTIME"),
-                stack_below=widths[0] + widths[1] + widths[5] + 6 + 9, status_colors=colors)
+                stack_below=sum(widths[:3]) + widths[6] + 8 + 9, status_colors=colors)

@@ -30,6 +30,7 @@ from ..runtime.workspace import (
 from ..settings import BUILTIN_IMAGES, NetworkRequest, is_network_snapshot, validate_user_name
 from ..state import check_private_file, get_entry_info, get_private_root, read_state, state_lock, write_state
 from ..terminal import print_table
+from ..version import get_version, is_version
 from .admission import admit_mounts
 from .publish import report_conflicts, start_monitor
 from .shares import ShareGrant, Shares
@@ -105,7 +106,7 @@ def fingerprint(value: dict) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
 
 
-RUN_FIELDS = ("network", "shares", "share_approvals", "use_config", "phase", "tools")
+RUN_FIELDS = ("runtime_version", "network", "shares", "share_approvals", "use_config", "phase", "tools")
 GUEST_MUTATIONS = ("bootstrap", "ensure", "prepare", "release", "retire", "shutdown")
 
 
@@ -178,6 +179,8 @@ def read_project(state: int, key: str) -> dict | None:
                 raise ValueError
         else:
             fields.update(RUN_FIELDS)
+            if "runtime_version" in record and not is_version(record["runtime_version"]):
+                raise ValueError
             if (not re.fullmatch(r"sbx-r-[0-9a-f]{32}", run) or type(record["use_config"]) is not bool
                     or not isinstance(record["tools"], list) or not all(isinstance(tool, str) for tool in record["tools"])
                     or record["phase"] not in ("starting", "ready", "draining", "stopping")
@@ -1030,6 +1033,7 @@ def launch(
     *, guest_args: tuple[str, ...], defaults: dict, use_config: bool,
     checked_shares: Callable[[dict, bool, tuple[str, ...]], Shares],
 ) -> int:
+    runtime_version = get_version()
     workspace = checked_workspace()
     runtime = runtime_executable()
     network = network_executable()
@@ -1301,7 +1305,8 @@ def launch(
                 progress.operation(sandbox, "Starting", "Started")
                 inspect(container, record)
             run_id = "sbx-r-" + uuid4().hex
-            candidate = {**record, "run_id": run_id, "shares": share_record(shares), "network": snapshot,
+            candidate = {**record, "run_id": run_id, "runtime_version": runtime_version,
+                         "shares": share_record(shares), "network": snapshot,
                          "share_approvals": {}, "use_config": use_config,
                          "phase": "starting", "tools": list(dict.fromkeys((*others, tool)))}
             run = Run(container, state, key, candidate)

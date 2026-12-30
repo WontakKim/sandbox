@@ -202,6 +202,50 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(self.cli("-w", self.workspace), 0)
         self.assertEqual(releases, [self.calls("prepare")[0][1]["process"]])
 
+    def test_installed_version_metadata_must_be_readable(self):
+        root = self.home / "libexec"
+        root.mkdir()
+        with patch("sbx.version.__file__", str(root / "sbx/version.py")):
+            for data in (None, "[", "[project]", "project = 42"):
+                if data is not None:
+                    (root / "pyproject.toml").write_text(data)
+                with self.subTest(data=data), self.assertRaisesRegex(SystemExit, "version"):
+                    self.cli("--version")
+        with (
+            patch("sbx.version.__file__", str(self.home / "site-packages/sbx/version.py")),
+            patch("importlib.metadata.version", return_value="3.12.0"),
+        ):
+            self.assertEqual(self.cli("--version"), 0)
+            self.assertEqual(self.output.getvalue(), "sbx 3.12.0\n")
+
+    def test_invalid_installed_version_cannot_create_unreadable_run_state(self):
+        root = self.home / "libexec"
+        root.mkdir()
+        project = root / "pyproject.toml"
+        with patch("sbx.version.__file__", str(root / "sbx/version.py")):
+            project.write_text('[project]\nversion = "invalid"\n')
+            with self.assertRaisesRegex(SystemExit, "version"):
+                self.cli("-w", self.workspace)
+            self.assertFalse(list(self.home.glob(".sbx/state/project-*.json")))
+            project.write_text('[project]\nversion = "10.20.30"\n')
+            self.assertEqual(self.cli("--version"), 0)
+            self.assertEqual(self.output.getvalue(), "sbx 10.20.30\n")
+            self.assertEqual(self.cli("-w", self.workspace), 0)
+
+    def test_runtime_version_belongs_to_one_workspace_run(self):
+        self.assertEqual(self.cli("--version"), 0)
+        version = self.output.getvalue().split()[1]
+        first, release = self.hold_guest()
+        project, = self.home.glob(".sbx/state/project-*.json")
+        record = json.loads(project.read_text())
+        self.assertEqual(record["runtime_version"], version)
+        self.assertEqual(self.cli("codex", "-w", self.workspace), 0)
+        joined = json.loads(project.read_text())
+        self.assertEqual((joined["run_id"], joined["runtime_version"]), (record["run_id"], version))
+        release.unlink()
+        self.finish(first, 0)
+        self.assertNotIn("runtime_version", json.loads(project.read_text()))
+
     def test_two_images_reuse_only_their_own_container_on_one_workspace_vm(self):
         first, release = self.hold_guest()
         self.assertEqual(self.cli("ubuntu", "-w", self.workspace), 0)
@@ -552,6 +596,28 @@ class WorkspaceTests(unittest.TestCase):
         self.assertFalse(self.calls("release", "retire", "stop"))
         with self.assertRaisesRegex(SystemExit, "unresolved prepare"):
             self.cli("-w", self.workspace)
+
+    def test_runtime_version_requires_a_run_and_a_release_number(self):
+        first, release = self.hold_guest()
+        project, = self.home.glob(".sbx/state/project-*.json")
+        with persistent.state_lock(project.stem) as state:
+            original = persistent.read_project(state, project.stem)
+            record = original.copy()
+            del record["runtime_version"]
+            persistent.save_project(state, project.stem, record)
+            self.assertNotIn("runtime_version", persistent.read_project(state, project.stem))
+            for value in (None, 1, "", "1.2", "01.2.3", "1.2.3\n"):
+                persistent.save_project(state, project.stem, dict(record, runtime_version=value))
+                with self.subTest(value=value), self.assertRaisesRegex(SystemExit, "invalid"):
+                    persistent.read_project(state, project.stem)
+            persistent.save_project(state, project.stem, original)
+        release.unlink()
+        self.finish(first, 0)
+        with persistent.state_lock(project.stem) as state:
+            stopped = persistent.read_project(state, project.stem)
+            persistent.save_project(state, project.stem, dict(stopped, runtime_version="10.20.30"))
+            with self.assertRaisesRegex(SystemExit, "invalid"):
+                persistent.read_project(state, project.stem)
 
     def test_unknown_record_shape_and_stamp_cannot_be_reused_or_removed(self):
         self.hold_guest()
@@ -1500,6 +1566,34 @@ class WorkspaceTests(unittest.TestCase):
             self.assertEqual(self.cli("ps", "--image", "code", "--format", "json"), 0)
             self.assertEqual(json.loads(self.output.getvalue()), [])
 
+    def test_ps_warns_for_selected_runs_without_assuming_guest_status(self):
+        self.assertEqual(self.cli("--version"), 0)
+        installed = self.output.getvalue().split()[1]
+        self.hold_guest()
+        short = self.sandbox()[6:18]
+        process = self.calls("release")[0][1]["process"]
+        different = "10.20.30" if installed != "10.20.30" else "11.0.0"
+        for version in (different, None):
+            project = self.set_run_version(version)
+            before = project.read_bytes()
+            self.assertEqual(self.cli("ps", "--image", "codex"), 0)
+            self.assertEqual(self.errors.getvalue(), "")
+            self.assertEqual(self.cli("ps", "--image", "ubuntu", "-q"), 0)
+            self.assertEqual(self.output.getvalue().splitlines(), [process[:12]])
+            for value in (short, installed, version or "unknown"):
+                self.assertIn(value, self.errors.getvalue())
+            self.assertEqual(self.cli("ps", short), 0)
+            header, row = self.output.getvalue().splitlines()
+            self.assertNotIn("VERSION", header.split())
+            self.assertIn("running", row.split())
+            with patch.object(self.container, "mutate", lambda action, data: {} if action == "inventory" else data):
+                self.assertEqual(self.cli("ps", short, "--format", "json"), 1)
+            row, = json.loads(self.output.getvalue())
+            self.assertEqual(row["state"], "unknown")
+            self.assertIn(installed, self.errors.getvalue())
+            self.assertEqual(project.read_bytes(), before)
+        self.assertFalse(self.calls("clean", "retire", "stop", "delete"))
+
     def test_ps_reports_lost_launcher_even_after_vm_stops(self):
         self.lose_owner(self.workspace)
         process = self.calls("release")[0][1]["process"]
@@ -1695,6 +1789,58 @@ class WorkspaceTests(unittest.TestCase):
         for value in (name, process, peer, "unknown", "lost"):
             self.assertIn(value, table.split())
 
+    def set_run_version(self, version):
+        project, = self.home.glob(".sbx/state/project-*.json")
+        with persistent.state_lock(project.stem) as state:
+            record = persistent.read_project(state, project.stem)
+            if version is None:
+                del record["runtime_version"]
+            else:
+                record["runtime_version"] = version
+            persistent.save_project(state, project.stem, record)
+        return project
+
+    def test_ls_json_reports_only_the_recorded_runtime_version(self):
+        self.hold_guest()
+        for version in ("10.20.30", None):
+            project = self.set_run_version(version)
+            before = project.read_bytes()
+            for target in ([], [self.sandbox()]):
+                with self.subTest(version=version, target=target):
+                    self.assertEqual(self.cli("ls", *target, "--format", "json"), 0)
+                    data = json.loads(self.output.getvalue())
+                    row = data if target else data[0]
+                    self.assertEqual((row["state"], row["runtime_version"]), ("running", version))
+                    self.assertEqual(project.read_bytes(), before)
+
+    def test_ls_warns_only_for_selected_unverified_or_different_runs(self):
+        self.assertEqual(self.cli("--version"), 0)
+        installed = self.output.getvalue().split()[1]
+        self.hold_guest()
+        short = self.sandbox()[6:18]
+        self.assertEqual(self.cli("ls", "-q"), 0)
+        self.assertEqual(self.errors.getvalue(), "")
+        different = "10.20.30" if installed != "10.20.30" else "11.0.0"
+        for version in (different, None):
+            self.set_run_version(version)
+            self.assertEqual(self.cli("ls", "--stopped", "-q"), 0)
+            self.assertEqual(self.errors.getvalue(), "")
+            with patch.dict(os.environ, FORCE_COLOR="1"):
+                self.assertEqual(self.cli("ls", "--running", "-q"), 0)
+            self.assertEqual(self.output.getvalue().splitlines(), [short])
+            warning = self.errors.getvalue()
+            self.assertNotIn("\x1b", warning)
+            for value in (short, installed, version or "unknown", "warning"):
+                self.assertIn(value, warning.lower())
+            self.assertEqual(self.cli("ls", short, "--format", "json"), 0)
+            self.assertEqual(json.loads(self.output.getvalue())["state"], "running")
+            self.assertIn(short, self.errors.getvalue())
+            self.terminal_inventory(32, target=short)
+            warning = Text.from_ansi(self.errors.getvalue())
+            self.assert_color(warning, "WARNING:", "yellow")
+            for value in (short, installed, version or "unknown"):
+                self.assertIn(value, warning.plain)
+
     def test_ls_stopped_workspace_summary(self):
         for flags in ([], ["--no-config"]):
             self.assertEqual(self.cli(*flags, "-w", self.workspace), 0)
@@ -1702,7 +1848,7 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(json.loads(self.output.getvalue()), [{
             "id": self.sandbox(), "workspace": str(self.workspace), "access": "rw", "state": "stopped",
             "cpus": None, "memory_bytes": None, "disk_bytes": self.root().stat().st_blocks * 512,
-            "processes": 0, "uptime_seconds": None,
+            "processes": 0, "uptime_seconds": None, "runtime_version": None,
         }])
 
     def test_ls_target_checks_only_selected_workspace(self):
@@ -2809,6 +2955,22 @@ class WorkspaceTests(unittest.TestCase):
                     self.assertIn(phrase, help_text)
         self.run_container.assert_not_called()
 
+    def test_ls_table_shows_runtime_version_after_state_at_each_width(self):
+        self.hold_guest()
+        for version in ("10.20.30", None):
+            self.set_run_version(version)
+            expected = version or "?"
+            for width in (120, 60, 32):
+                for target in (None, self.sandbox()):
+                    with self.subTest(width=width, target=target, version=version):
+                        lines = self.terminal_inventory(width, target=target).plain.splitlines()
+                        if "STATE" in lines[0].split():
+                            self.assertEqual(lines[0].split()[1:3], ["STATE", "VERSION"])
+                            self.assertEqual(lines[1].split()[1:3], ["running", expected])
+                        else:
+                            self.assertEqual(lines[1].split(), ["STATE", "running"])
+                            self.assertEqual(lines[2].split(), ["VERSION", expected])
+
     def test_ls_table_preserves_literal_paths_and_copyable_ids(self):
         workspace = self.workspace.rename(self.home / "한 글 [red]x\x1b[2J\n\t\u202e-end")
         for flags in ([], ["--no-config"]):
@@ -2819,12 +2981,12 @@ class WorkspaceTests(unittest.TestCase):
         redirected = self.output.getvalue().splitlines()
         table = self.terminal_inventory()
         header, row = table.plain.splitlines()
-        self.assertEqual(header.split(), "ID STATE CPUS MEMORY DISK PROCESSES UPTIME WORKSPACE".split())
+        self.assertEqual(header.split(), "ID STATE VERSION CPUS MEMORY DISK PROCESSES UPTIME WORKSPACE".split())
         self.assertTrue(table.get_style_at_offset(Console(), header.index("ID")).bold)
-        fields = row.rstrip().split(maxsplit=7)
-        self.assertEqual(fields[:4], [name[6:18], "stopped", "-", "-"])
-        self.assertNotIn(fields[4], ("-", "?"))
-        self.assertEqual(fields[5:], ["0", "-", r"~/한 글 [red]x\x1b[2J\n\t\u202e-end"])
+        fields = row.rstrip().split(maxsplit=8)
+        self.assertEqual(fields[:5], [name[6:18], "stopped", "-", "-", "-"])
+        self.assertNotIn(fields[5], ("-", "?"))
+        self.assertEqual(fields[6:], ["0", "-", r"~/한 글 [red]x\x1b[2J\n\t\u202e-end"])
         self.assertEqual([line.split() for line in redirected], [header.split(), row.split()])
         self.assertTrue(table.get_style_at_offset(Console(), table.plain.index("stopped")).dim)
         self.assertTrue(row.isprintable())
@@ -2832,8 +2994,8 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(self.output.getvalue().splitlines(), [header, row])
         for width in (40, 42, 64, 68):
             self.assertIn("PROCESSES", self.terminal_inventory(width).plain.split())
-        compact = self.terminal_inventory(48).plain.splitlines()
-        self.assertEqual(compact[0].split(), ["ID", "STATE", "PROCESSES", "WORKSPACE"])
+        compact = self.terminal_inventory(60).plain.splitlines()
+        self.assertEqual(compact[0].split(), ["ID", "STATE", "VERSION", "PROCESSES", "WORKSPACE"])
         self.assertIn(name[6:18], compact[1].split())
 
     def test_empty_inventory_and_invalid_requests_do_not_prepare_container(self):
@@ -5571,8 +5733,9 @@ class WorkspaceTests(unittest.TestCase):
         self.assert_inventory_row(self.sandbox(), "running", None)
         table = self.terminal_inventory()
         fields = table.plain.splitlines()[1].split()
-        self.assertEqual(fields[1:4], ["running", "?", "?"])
-        self.assertEqual(fields[5:7], ["?", "?"])
+        self.assertEqual(fields[1], "running")
+        self.assertEqual(fields[3:5], ["?", "?"])
+        self.assertEqual(fields[6:8], ["?", "?"])
         self.assert_color(table, "running", "green")
         with self.assertRaisesRegex(SystemExit, "sbx stop --force"):
             self.cli("ubuntu", "-w", self.workspace)

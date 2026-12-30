@@ -13,9 +13,13 @@ sbx ls
 Find your `WORKSPACE`. Each persistent Workspace has one row. `PROCESSES` counts foreground Processes across the VM, not background jobs. For example:
 
 ```text
-ID            STATE    CPUS MEMORY   DISK PROCESSES UPTIME WORKSPACE
-0123456789ab  running     4   8GiB 1.5GiB         3    12m ~/Projects/example
+ID            STATE    VERSION  CPUS MEMORY   DISK PROCESSES UPTIME WORKSPACE
+0123456789ab  running  0.8.0       4   8GiB 1.5GiB         3    12m ~/Projects/example
 ```
+
+`VERSION` shows the `sbx` version that started the recorded run, not the Image version. Joining the VM doesn’t change it. `-` means there’s no recorded run. `?` means the run’s version is unknown.
+
+Compare `VERSION` with `sbx --version` on your Mac. For a different or unknown version, `sbx ls` and `sbx ps` warn on stderr for each affected Workspace in the results, even with `-q` or JSON output. The warning alone doesn’t change `STATE` or the exit status.
 
 `CPUS` and `MEMORY` show the running VM’s allocation, not current usage. `DISK` shows space allocated on the Mac for the persistent disk file, not its virtual capacity or free space inside the guest. `UPTIME` measures time since the VM started. `-` means not applicable and `?` means unknown. Narrow terminals hide resource columns before switching to stacked labels.
 
@@ -72,7 +76,7 @@ Exit a command in its own terminal to end it normally. `sbx stop` takes a Worksp
 
 `--format table` is the default even when redirected. `NO_COLOR=1` disables color styling without turning off terminal tables or live progress. For structured data, use `--format json` instead of `--quiet`:
 
-- `sbx ls --format json` prints an array of Workspace summaries. Each includes `id` (full disk ID), `workspace` (absolute path), `access` (`rw`), `state`, `cpus`, `memory_bytes`, `disk_bytes`, `processes` and `uptime_seconds`. Unavailable measurements and counts are `null`.
+- `sbx ls --format json` prints an array of Workspace summaries. Each includes `id` (full disk ID), `workspace` (absolute path), `access` (`rw`), `state`, `runtime_version`, `cpus`, `memory_bytes`, `disk_bytes`, `processes` and `uptime_seconds`. `runtime_version` is a string or `null` if there’s no recorded run or its version is unknown. Unavailable measurements and counts are `null`.
 - `sbx ls ID --format json` prints a single summary with a `slots` array. Each slot has `image`, `trust`, `processes` and `notes` (an array of `update` or `stale-trust` notices). If a filter excludes the selected Workspace, the result is `null`.
 - `sbx ps --format json` and `sbx ps ID --format json` both print an array. Each row contains `id` (full disk ID), `image`, `trust`, `state`, `process_id` (full Process ID), `tty` (`null` for no terminal, `?` if unknown) and `workspace` (absolute path).
 

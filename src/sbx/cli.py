@@ -1,7 +1,6 @@
 import argparse
 from gettext import gettext
 import os
-from pathlib import Path
 import shutil
 import sys
 from typing import Never, TextIO
@@ -16,6 +15,7 @@ from .workspace.launch import get_container, get_defaults, launch, prepare_conta
 from .settings import BUILTIN_IMAGES, validate_user_name
 from .state import get_private_root, state_lock
 from .terminal import print_table
+from .version import get_version
 
 
 class ArgumentParser(argparse.ArgumentParser):
@@ -35,20 +35,6 @@ class ArgumentParser(argparse.ArgumentParser):
             detail = gettext("%(prog)s: error: %(message)s\n") % {"prog": self.prog, "message": message}
         write_stderr(self.format_usage() + detail)
         self.exit(2)
-
-
-def get_version() -> str:
-    package_root = Path(__file__).resolve().parents[1]
-    if package_root.name in ("src", "libexec"):
-        import tomllib
-
-        project_root = package_root.parent if package_root.name == "src" else package_root
-        with (project_root / "pyproject.toml").open("rb") as project:
-            return tomllib.load(project)["project"]["version"]
-
-    from importlib.metadata import version
-
-    return version("sbx")
 
 
 def parse_id_for_terminal(value: str) -> str:
