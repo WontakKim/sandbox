@@ -43,9 +43,9 @@ LOOPBACK = "127.0.0.1"
 CHECK_READ_ONLY = """perl -e 'open(my $file, ">>", shift) and die "writable"; die "not EROFS: $!" unless $!{EROFS}'"""
 
 
-def run(*command, cwd=None, check=True):
+def run(*command, cwd=None, check=True, timeout=30):
     return subprocess.run(command, cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True,
-                          text=True, timeout=30, check=check)
+                          text=True, timeout=timeout, check=check)
 
 
 def read_ubuntu_record():
@@ -376,15 +376,36 @@ esac
             self.assertFalse(list(self.state.glob("*.lease")))
         return run_id
 
+    def inventory_json(self, *query):
+        # A Reaper poll can briefly exclude inventory. Never mask a second diagnostic.
+        key, _ = persistent.project_identity(self.workspace)
+        disk = f"disk-{self.identity.st_dev}-{self.identity.st_ino}"
+        busy = BlockingIOError(errno.EWOULDBLOCK, os.strerror(errno.EWOULDBLOCK))
+        contention = {f"sbx: cannot lock ~/.sbx/state/{lock}.lock: {busy}\n" for lock in ("startup", key, disk)}
+        remaining = 30
+        deadline = time.monotonic() + remaining
+        while True:
+            try:
+                result = run(*CLI, *query, "--format", "json", cwd=self.workspace, timeout=remaining)
+            except subprocess.CalledProcessError as error:
+                if error.returncode != 1 or error.stderr not in contention or deadline - time.monotonic() <= 0.05:
+                    raise
+                time.sleep(0.05)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise
+            else:
+                return json.loads(result.stdout)
+
     def verify_rows(self, status, count):
         # Every persistent scenario starts configured, even when it later adds a bare Snapshot.
         self.assertIn("off", self.modes)
-        summary, = json.loads(run(*CLI, "ls", "--format", "json", cwd=self.workspace).stdout)
+        summary, = self.inventory_json("ls")
         self.assertEqual(summary["id"], self.disk)
         self.assertEqual(summary["workspace"], str(self.workspace))
         self.assertEqual(summary["access"], "rw")
         self.assertEqual((summary["state"], summary["processes"]), (status, count))
-        details = json.loads(run(*CLI, "ls", self.disk, "--format", "json", cwd=self.workspace).stdout)
+        details = self.inventory_json("ls", self.disk)
         slots = details.pop("slots")
         for field in ("id", "workspace", "access", "state", "processes"):
             self.assertEqual(details[field], summary[field])
@@ -1127,7 +1148,7 @@ cp SKILL.md workspace/probe
         self.assertGreater(refused.returncode, 0)
         self.assertIn("active Processes", refused.stderr)
         self.assertIn(f"sbx ps {self.disk}", refused.stderr)
-        processes = json.loads(run(*CLI, "ps", self.disk, "--format", "json", cwd=self.workspace).stdout)
+        processes = self.inventory_json("ps", self.disk)
         self.assertEqual(len(processes), 2)
         self.assertEqual(len({row["process_id"] for row in processes}), 2)
         for row in processes:

@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import select
 import socket
+import stat
 import subprocess
 import sys
 import tarfile
@@ -17,7 +18,7 @@ import termios
 import threading
 import time
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 from rich.cells import cell_len
 from rich.color import Color
@@ -57,6 +58,77 @@ class LiveRunnerTests(unittest.TestCase):
                     with runner.prevent_vm_changes():
                         self.assertNotEqual(run(tool, action, check=False).returncode, 0)
                 self.assertEqual(run(tool, action).stdout.strip(), action)
+
+
+class InventoryRunnerTests(unittest.TestCase):
+    def setUp(self):
+        from integration_network import NetworkIntegrationTests
+
+        self.runner = NetworkIntegrationTests()
+        self.runner.workspace = Path("/workspace")
+        self.runner.disk = "sbx-p-" + "a" * 32
+        self.runner.identity = Mock(st_dev=12, st_ino=34)
+        self.runner.modes = {"off"}
+        self.runner.active_mode = "off"
+        self.summary = {"id": self.runner.disk, "workspace": "/workspace", "access": "rw",
+                        "state": "running", "processes": 1}
+        self.command = self.enterContext(patch("subprocess.run"))
+        self.clock = self.enterContext(patch("integration_network.time"))
+        self.clock.monotonic.return_value = 0
+
+    def contention(self, lock):
+        code = errno.EWOULDBLOCK
+        return f"sbx: cannot lock ~/.sbx/state/{lock}.lock: [Errno {code}] {os.strerror(code)}\n"
+
+    def test_inventory_retries_each_query_independently(self):
+        from integration_network import CLI
+
+        key, _ = persistent.project_identity(self.runner.workspace)
+        slots = [{"image": "ubuntu", "trust": "off", "processes": 1, "notes": []}]
+        processes = [{"process_id": "first"}]
+        self.command.side_effect = [
+            subprocess.CalledProcessError(1, "ls", "[]", self.contention("startup")),
+            subprocess.CompletedProcess("ls", 0, json.dumps([self.summary])),
+            subprocess.CalledProcessError(1, "ls", "null", self.contention(key)),
+            subprocess.CompletedProcess("ls", 0, json.dumps(dict(self.summary, slots=slots))),
+            subprocess.CalledProcessError(1, "ps", '[{"state":"unknown"}]', self.contention("disk-12-34")),
+            subprocess.CompletedProcess("ps", 0, json.dumps(processes)),
+        ]
+        self.runner.verify_rows("running", 1)
+        self.assertEqual(self.runner.inventory_json("ps", self.runner.disk), processes)
+        queries = [("ls",), ("ls", self.runner.disk), ("ps", self.runner.disk)]
+        self.assertEqual([call.args[0] for call in self.command.call_args_list],
+                         [(*CLI, *query, "--format", "json") for query in queries for _ in range(2)])
+
+    def test_inventory_rejects_non_contention_failures_and_wrong_output(self):
+        busy = self.contention("startup")
+        for code, diagnostic in ((2, busy), (1, busy + "sbx: failed\n"), (1, "sbx: failed\n" + busy),
+                                 (1, self.contention("images")), (1, self.contention("disk-12-35")),
+                                 (1, busy.replace(str(errno.EWOULDBLOCK), str(errno.EACCES))), (1, "")):
+            with self.subTest(code=code, diagnostic=diagnostic):
+                failure = subprocess.CalledProcessError(code, "ls", "[]", diagnostic)
+                self.command.side_effect = [failure]
+                with self.assertRaises(subprocess.CalledProcessError) as caught:
+                    self.runner.verify_rows("running", 1)
+                self.assertEqual((caught.exception.returncode, caught.exception.stderr), (code, diagnostic))
+        for stdout, error in (("invalid", json.JSONDecodeError), (json.dumps([self.summary]), AssertionError)):
+            with self.subTest(stdout=stdout):
+                self.command.side_effect = [subprocess.CompletedProcess("ls", 0, stdout, busy)]
+                with self.assertRaises(error):
+                    self.runner.verify_rows("stopped", 0)
+
+    def test_inventory_stops_retrying_at_deadline(self):
+        def blocked(*args, **kwargs):
+            self.assertLess(self.clock.monotonic(), 30)
+            self.assertLessEqual(kwargs["timeout"], 30 - self.clock.monotonic())
+            self.clock.monotonic.return_value += 10
+            raise subprocess.CalledProcessError(1, "ls", "[]", self.contention("startup"))
+
+        self.command.side_effect = blocked
+        with self.assertRaises(subprocess.CalledProcessError):
+            self.runner.verify_rows("running", 1)
+        self.assertGreater(self.command.call_count, 1)
+        self.assertLessEqual(self.clock.monotonic(), 30)
 
 
 class WorkspaceTests(unittest.TestCase):
@@ -1432,25 +1504,41 @@ class WorkspaceTests(unittest.TestCase):
         second = self.process("-w", self.workspace, WAIT="guest", NAME="other")
         self.wait_for(second, "other")
 
-        def states():
-            return sorted(row["state"] for row in json.loads(self.output.getvalue()))
+        affected, peer = [request["process"] for _, request in self.calls("release")]
+        self.assertNotEqual(affected, peer)
+
+        def assert_states(peer_state):
+            rows = json.loads(self.output.getvalue())
+            self.assertCountEqual([(row["process_id"], row["state"]) for row in rows],
+                                  [(affected, "unknown"), (peer, peer_state)])
 
         for reply in ({"state": "exited", "exit": 0}, {}):
-            replies = [reply]
-            self.container.mutate = lambda action, data: replies.pop() if action == "status" and replies else data
-            result = self.cli("ps", "--format", "json")
-            if not reply:
-                self.assertEqual(result, 1)
-            self.assertEqual(states(), ["running", "unknown"])
-        self.container.mutate = lambda action, data: {} if action == "inventory" else data
+            def uncertain_status(action, data):
+                if action == "status" and self.calls("status")[-1][1]["process"] == affected:
+                    return reply
+                return data
+
+            with self.subTest(reply=reply), patch.object(self.container, "mutate", uncertain_status):
+                result = self.cli("ps", "--format", "json")
+                if not reply:
+                    self.assertEqual(result, 1)
+                assert_states("running")
+        with patch.object(self.container, "mutate", lambda action, data: {} if action == "inventory" else data):
+            self.assertEqual(self.cli("ps", "--format", "json"), 1)
+            assert_states("unknown")
+        (self.home / f".sbx/state/owner-{affected}.lease").unlink()
         self.assertEqual(self.cli("ps", "--format", "json"), 1)
-        self.assertEqual(states(), ["unknown", "unknown"])
-        self.container.mutate = lambda action, data: data
-        process = self.calls("release")[0][1]["process"]
-        (self.home / f".sbx/state/owner-{process}.lease").unlink()
-        self.assertEqual(self.cli("ps", "--format", "json"), 1)
-        self.assertEqual(states(), ["running", "unknown"])
+        assert_states("running")
         self.assertNotIn(".lease", self.errors.getvalue() + self.output.getvalue())
+
+    def guard_device_open(self, original):
+        def guard(*args, **kwargs):
+            path = args[0] if args else kwargs.get("file", kwargs.get("path"))
+            if not isinstance(path, int) and os.fsdecode(path).startswith("/dev/"):
+                self.fail("opened a device during inventory")
+            return original(*args, **kwargs)
+
+        return guard
 
     def test_ps_terminal_lookup_matches_both_device_layouts_without_opening_nodes(self):
         master, slave = os.openpty()
@@ -1458,19 +1546,36 @@ class WorkspaceTests(unittest.TestCase):
         self.addCleanup(os.close, slave)
         info = os.fstat(slave)
         identity = f"{info.st_dev}:{info.st_ino}:{info.st_rdev}"
+        unmatched = f"{info.st_dev}:{info.st_ino + 1}:{info.st_rdev}"
         for directory, name in (("/dev", "ttys042"), ("/dev/pts", "42")):
-            device = Mock()
+            path = os.path.join(directory, name)
+            device = MagicMock(path=path)
+            device.__fspath__.return_value = path
             device.name = name
-            device.stat.return_value = info
 
-            def scan(path):
-                return nullcontext([device] if str(path) == directory else [])
+            def scan(root):
+                return nullcontext([device] if str(root) == directory else [])
 
+            def metadata(node, *, follow_symlinks=True):
+                if os.fspath(node) != path:
+                    raise FileNotFoundError(node)
+                return info if follow_symlinks or not is_link else link
+
+            link = Mock(st_mode=stat.S_IFLNK, st_dev=info.st_dev, st_ino=info.st_ino + 2, st_rdev=0)
+            device.stat.side_effect = lambda **options: metadata(path, **options)
             with (self.subTest(directory=directory), patch("os.scandir", scan),
-                  patch("os.open", side_effect=AssertionError("opened a device")),
-                  patch("builtins.open", side_effect=AssertionError("opened a device"))):
+                  patch("os.listdir", lambda root: [name] if str(root) == directory else []),
+                  patch("os.stat", metadata), patch("os.lstat", lambda node: metadata(node, follow_symlinks=False)),
+                  patch("os.open", self.guard_device_open(os.open)),
+                  patch("builtins.open", self.guard_device_open(open)),
+                  patch("io.open", self.guard_device_open(io.open))):
+                is_link = False
+                device.is_symlink.return_value = False
                 self.assertEqual(ownership.terminal_name(identity), name)
-                device.stat.assert_called_with(follow_symlinks=False)
+                self.assertEqual(ownership.terminal_name(unmatched), "?")
+                is_link = True
+                device.is_symlink.return_value = True
+                self.assertEqual(ownership.terminal_name(identity), "?")
 
     def test_ps_matches_host_terminal_identity_without_opening_devices(self):
         master, slave = os.openpty()
@@ -1478,14 +1583,8 @@ class WorkspaceTests(unittest.TestCase):
         terminal = self.enterContext(os.fdopen(slave, "rb", buffering=0))
         child = self.process("-w", self.workspace, stdin=slave, WAIT="guest")
         self.wait_for(child, "guest")
-        original_open = os.open
-
-        def guard(path, *args, **kwargs):
-            if str(path).startswith("/dev/"):
-                self.fail("opened a device during inventory")
-            return original_open(path, *args, **kwargs)
-
-        with patch("os.open", guard):
+        with (patch("os.open", self.guard_device_open(os.open)), patch("builtins.open", self.guard_device_open(open)),
+              patch("io.open", self.guard_device_open(io.open))):
             self.assertEqual(self.cli("ps", "--format", "json"), 0)
         row, = json.loads(self.output.getvalue())
         self.assertEqual(row["tty"], Path(os.ttyname(slave)).name)
@@ -1522,6 +1621,16 @@ class WorkspaceTests(unittest.TestCase):
         row, = json.loads(self.output.getvalue())
         self.assertEqual((row["state"], row["tty"]), ("unknown", "?"))
 
+    def prevent_blocking_inventory_locks(self):
+        flock = fcntl.flock
+
+        def bounded_lock(fd, operation):
+            if operation & (fcntl.LOCK_EX | fcntl.LOCK_SH) and not operation & fcntl.LOCK_NB:
+                self.fail("blocking lock during inventory")
+            return flock(fd, operation)
+
+        return patch("fcntl.flock", bounded_lock)
+
     def test_ps_busy_workspace_does_not_hide_a_peer_or_block_targeted_inspection(self):
         self.hold_guest()
         other = self.home / "other"
@@ -1529,7 +1638,7 @@ class WorkspaceTests(unittest.TestCase):
         self.wait_for(self.process("-w", other, WAIT="guest", NAME="peer"), "peer")
         key, _ = persistent.project_identity(other)
         target = self.sandbox()
-        with persistent.state_lock(key):
+        with persistent.state_lock(key), self.prevent_blocking_inventory_locks():
             self.assertEqual(self.cli("ps", target, "--format", "json"), 0)
             self.assertEqual(self.cli("ps", "--format", "json"), 1)
             self.assertIn(key, self.errors.getvalue())
@@ -1661,15 +1770,8 @@ class WorkspaceTests(unittest.TestCase):
         for workspace in (self.workspace, other):
             self.assertEqual(self.cli("-w", workspace), 0)
         key, _ = persistent.project_identity(self.workspace)
-        flock = fcntl.flock
-
-        def bounded_lock(fd, operation):
-            if operation == fcntl.LOCK_EX:
-                self.fail("blocking lock during inventory")
-            return flock(fd, operation)
-
         for lock in (key, "startup"):
-            with persistent.state_lock(lock), patch("fcntl.flock", bounded_lock):
+            with persistent.state_lock(lock), self.prevent_blocking_inventory_locks():
                 self.assertEqual(self.cli("ls", "--format", "json"), 1)
                 self.assertIn(lock, self.errors.getvalue())
                 ids = [row["id"] for row in json.loads(self.output.getvalue())]
