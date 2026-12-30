@@ -480,12 +480,12 @@ def _capture_transcripts(
     home = Path.home()
     cwd = str(workspace)
     source = Path(mount.source)
-    _get_source(get_private_root() / "state", "transcripts", identity)
+    _get_source(get_private_root() / "state/workspaces", "transcripts", identity)
     # Punctuation and path separators collapse to the same key, even before APFS case folding.
     name = "transcripts" + source.name.casefold()
     binding = {"workspace": cwd}
     with state_lock(name) as state:
-        existing = read_state(state, name)
+        existing = read_state(state, "workspaces", name)
         if existing is not None and existing != binding:
             raise ValueError("claude.sessions project directory already belongs to another workspace")
         if (_get_source(source, mount.kind, identity) is None) != should_create:
@@ -505,7 +505,7 @@ def _capture_transcripts(
             except (OSError, ValueError, RecursionError):
                 raise ValueError("claude.sessions: unsafe project history or conflicting cwd metadata") from None
         if existing is None:
-            write_state(state, name, binding)
+            write_state(state, "workspaces", name, binding)
     return info
 
 

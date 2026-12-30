@@ -62,12 +62,25 @@ def _has_disk(runtime: int, sandbox: str) -> bool:
         return False
 
 
+def _runtime_disk_ids(root: int) -> set[str]:
+    if get_entry_info("runtime", dir_fd=root) is None:
+        return set()
+    with _directory("runtime", root) as runtime:
+        return {name for name in os.listdir(runtime) if DISK_ID.fullmatch(name) and _has_disk(runtime, name)}
+
+
 def runtime_disk_ids(state: int) -> set[str]:
     with _locked_root(state) as root:
-        if get_entry_info("runtime", dir_fd=root) is None:
-            return set()
-        with _directory("runtime", root) as runtime:
-            return {name for name in os.listdir(runtime) if DISK_ID.fullmatch(name) and _has_disk(runtime, name)}
+        return _runtime_disk_ids(root)
+
+
+def untracked_runtime_disk_ids() -> set[str]:
+    """Report orphan disks when no state exists. This scan cannot establish ownership."""
+    try:
+        with _directory(get_private_root()) as root:
+            return _runtime_disk_ids(root)
+    except FileNotFoundError:
+        return set()
 
 
 def disk_exists(state: int, sandbox: str) -> bool:

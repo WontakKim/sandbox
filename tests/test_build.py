@@ -328,7 +328,7 @@ class BuildTests(BuildCase):
 
     def test_invalid_builder_record_cannot_select_a_different_container(self):
         self.assertEqual(self.build("ubuntu"), 0)
-        path = self.state / "builder.json"
+        path = self.state / "images" / "builder.json"
         owner = json.loads(path.read_bytes())
         self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
         for change in ({"id": "buildkit"}, {"token": ""}, {"created": "invalid"}):
@@ -508,12 +508,15 @@ class BuildTests(BuildCase):
         self.assertEqual(self.build("base"), 0)
         self.assertEqual([target for _, target in self.tags], [parent, parent])
 
+    def state_snapshot(self):
+        return {path: None if path.is_dir() else path.read_bytes() for path in self.state.rglob("*")}
+
     def inventory(self):
         self.calls.clear()
-        before = {path: path.read_bytes() for path in self.state.iterdir()}
+        before = self.state_snapshot()
         with patch("sys.argv", ["sbx", "images"]), redirect_stdout(io.StringIO()) as output:
             self.assertEqual(sbx.main(), 0)
-        self.assertEqual({path: path.read_bytes() for path in self.state.iterdir()}, before)
+        self.assertEqual(self.state_snapshot(), before)
         with self.subTest(query="read-only"):
             self.assertEqual(self.calls, [["image", "list", "--format", "json"]])
         return [line.split(maxsplit=2) for line in output.getvalue().splitlines()]
@@ -521,11 +524,11 @@ class BuildTests(BuildCase):
     def test_images_json_checks_current_workspace_and_global_build_inputs_without_mutation(self):
         def statuses():
             self.calls.clear()
-            before = {path: path.read_bytes() for path in self.state.iterdir()}
+            before = self.state_snapshot()
             with patch("sys.argv", ["sbx", "images", "--format", "json"]), redirect_stdout(io.StringIO()) as output:
                 self.assertEqual(sbx.main(), 0)
             self.assertEqual(self.calls, [["image", "list", "--format", "json"]])
-            self.assertEqual({path: path.read_bytes() for path in self.state.iterdir()}, before)
+            self.assertEqual(self.state_snapshot(), before)
             return {row["image"]: (row["source"], row["status"]) for row in json.loads(output.getvalue())}
 
         project = self.home / "project"
@@ -587,7 +590,7 @@ class BuildTests(BuildCase):
         self.assertEqual(self.build("ubuntu"), 0)
         self.assertEqual(self.build("dev"), 0)
         (self.home / ".sbx/config.yaml").write_text("[invalid")
-        (self.state / "images.lock").unlink()
+        (self.state / "locks" / "images.lock").unlink()
         del self.images[UBUNTU]
         self.assertEqual(self.inventory(), [
             ["IMAGE", "SOURCE", "STATUS"],
@@ -632,8 +635,8 @@ class BuildTests(BuildCase):
 
     def test_network_fixture_accepts_only_a_completed_matching_ubuntu_build_without_mutation(self):
         self.assertEqual(self.build("ubuntu"), 0)
-        path = self.state / "image-ubuntu.json"
-        (self.state / "images.lock").unlink()
+        path = self.state / "images" / "image-ubuntu.json"
+        (self.state / "locks" / "images.lock").unlink()
         original = json.loads(path.read_bytes())
         self.calls.clear()
         for change in ("missing inputs", "pending", "changed definition", "unchanged"):
@@ -650,18 +653,18 @@ class BuildTests(BuildCase):
                     (directory / "Containerfile").write_bytes(data + b"\n# changed\n")
                     context.enter_context(patch("sbx.image.definitions.PACKAGED", self.home))
                 path.write_text(json.dumps(record))
-                before = {entry: entry.read_bytes() for entry in self.state.iterdir()}
+                before = self.state_snapshot()
                 if change == "unchanged":
                     self.assertEqual(read_ubuntu_record(), original)
                 else:
                     with self.assertRaisesRegex(RuntimeError, "ubuntu"):
                         read_ubuntu_record()
-                self.assertEqual({entry: entry.read_bytes() for entry in self.state.iterdir()}, before)
+                self.assertEqual(self.state_snapshot(), before)
         self.assertEqual(self.calls, [])
 
     def test_invalid_build_identity_cannot_authorize_a_refresh_or_claim_readiness(self):
         self.assertEqual(self.build("ubuntu"), 0)
-        path = self.state / "image-ubuntu.json"
+        path = self.state / "images" / "image-ubuntu.json"
         record = json.loads(path.read_text())
         record["inputs"] = int("1" * 64)
         path.write_text(json.dumps(record))
@@ -674,7 +677,7 @@ class BuildTests(BuildCase):
 
     def test_inventory_does_not_report_an_unsafe_or_invalid_record_as_a_build(self):
         self.assertEqual(self.build("ubuntu"), 0)
-        record, = self.state.glob("image-*.json")
+        record, = self.state.glob("images/image-*.json")
         directory = self.write_recipe("zulu").parent
         self.assertEqual(self.build("zulu"), 0)
         directory.rename(self.home / "retired")
@@ -794,12 +797,13 @@ class BuildTests(BuildCase):
     def test_one_image_lock_excludes_competitors_after_startup(self):
         self.state.parent.mkdir(mode=0o700)
         self.state.mkdir(mode=0o700)
-        lock = self.state / "images.lock"
+        lock = self.state / "locks" / "images.lock"
+        lock.parent.mkdir(mode=0o700)
         lock.touch(mode=0o600)
 
         def check_locks(command, **options):
             if command[1] not in ("system", "host-cas"):
-                with (self.state / "startup.lock").open() as startup:
+                with (self.state / "locks" / "startup.lock").open() as startup:
                     fcntl.flock(startup, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 with lock.open() as competitor, self.assertRaises(BlockingIOError):
                     fcntl.flock(competitor, fcntl.LOCK_SH | fcntl.LOCK_NB)
@@ -810,7 +814,7 @@ class BuildTests(BuildCase):
         self.assertEqual(self.tags, [(self.builds[0][0], UBUNTU)])
 
     def test_tag_requires_private_durable_intent_before_mutation(self):
-        record = self.state / "image-ubuntu.json"
+        record = self.state / "images" / "image-ubuntu.json"
         fsync, replace = os.fsync, os.replace
         synced = set()
         replaced = durable = previous = None
@@ -823,11 +827,11 @@ class BuildTests(BuildCase):
             nonlocal durable
             fsync(fd)
             info = os.fstat(fd)
-            if os.path.samestat(info, self.state.stat()):
+            if record.parent.exists() and os.path.samestat(info, record.parent.stat()):
                 durable = replaced
             elif stat.S_ISREG(info.st_mode):
                 # The writer may be write-only. Read the same inode through its directory entry.
-                for path in self.state.iterdir():
+                for path in record.parent.iterdir():
                     if os.path.samestat(info, path.stat()):
                         synced.add(snapshot(path))
 
@@ -890,7 +894,7 @@ class BuildTests(BuildCase):
 
     def test_unsafe_ownership_record_cannot_authorize_replacement(self):
         self.assertEqual(self.build("ubuntu"), 0)
-        record, = self.state.glob("image-*.json")
+        record, = self.state.glob("images/image-*.json")
         record.chmod(0o644)
         with self.assertRaisesRegex(SystemExit, "0600"):
             self.build("ubuntu")
@@ -902,7 +906,7 @@ class BuildTests(BuildCase):
 
     def test_directory_instead_of_ownership_record_does_not_leak_handles(self):
         self.assertEqual(self.build("ubuntu"), 0)
-        record, = self.state.glob("image-*.json")
+        record, = self.state.glob("images/image-*.json")
         record.unlink()
         record.mkdir()
         before = set(os.listdir("/dev/fd"))
@@ -984,7 +988,7 @@ class BuildTests(BuildCase):
         self.on_tag = lambda source, target: 1
         with self.assertRaises(SystemExit):
             self.build("ubuntu")
-        path, = self.state.glob("image-*.json")
+        path, = self.state.glob("images/image-*.json")
         pending = json.loads(path.read_bytes())
         self.tag(UBUNTU, pending["candidate"]["stage"])
         pending["candidate"]["identity"] = pending["previous"]["identity"]
@@ -1075,7 +1079,7 @@ class BuildTests(BuildCase):
         with self.assertRaises(SystemExit):
             self.build("ubuntu")
         self.tag(*self.tags[-1])
-        path, = self.state.glob("image-*.json")
+        path, = self.state.glob("images/image-*.json")
         pending = json.loads(path.read_bytes())
         pending["previous"] = {}
         path.write_text(json.dumps(pending))

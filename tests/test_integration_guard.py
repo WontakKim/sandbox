@@ -219,7 +219,8 @@ fi
 
         publish(1)
         self.prepare()
-        directory = self.runner.state / "export"
+        (self.runner.state / "operations").mkdir(mode=0o700, exist_ok=True)
+        directory = self.runner.state / "operations/export"
         directory.mkdir(mode=0o700)
         output = directory / "image.tar"
 

@@ -33,10 +33,10 @@ def build_stage(
             "install sbx-builder and sbx-network on PATH before building",
             terminal=f"{missing} not found on PATH. Check the sbx helper installation.",
         )
-    owner = read_state(state, "builder")
+    owner = read_state(state, "images", "builder")
     if owner is None:
         owner = {"id": f"sbx-b-{uuid4().hex}", "token": uuid4().hex, "created": int(time.time())}
-        write_state(state, "builder", owner)
+        write_state(state, "images", "builder", owner)
     elif not (
         set(owner) == {"id", "token", "created"}
         and isinstance(owner["id"], str) and re.fullmatch(r"sbx-b-[a-f0-9]{32}", owner["id"])
@@ -64,7 +64,7 @@ def build_image(
     *, download_host_cas: HostCAs | None = None, automatic: bool = False,
 ) -> dict:
     latest = f"sbx/{name}:latest"
-    show_check = not automatic or read_state(state, f"image-{name}") is None
+    show_check = not automatic or read_state(state, "images", f"image-{name}") is None
     if show_check:
         progress.step(f"[internal] check {name}")
     previous = current_image(container, state, name)

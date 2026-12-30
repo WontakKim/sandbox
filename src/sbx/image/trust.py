@@ -24,7 +24,7 @@ def variant_key(name: str, base: dict, fingerprint: str) -> str:
 
 def has_variant_update(state: int, name: str, base: dict, fingerprint: str, generation: dict) -> bool:
     key = variant_key(name, base, fingerprint)
-    published = read_state(state, f"trust-{key}")
+    published = read_state(state, "images", f"trust-{key}")
     return published is not None and published != generation
 
 
@@ -54,7 +54,7 @@ def _variant_identity(container: Path, name: str, base: dict, stage: str) -> dic
 def current_variant(container: Path, state: int, name: str, base: dict, host_cas: HostCAs) -> dict | None:
     """Look up an exact variant under the image lock, given a verified ordinary generation."""
     key = variant_key(name, base, host_cas.fingerprint)
-    generation = read_state(state, f"trust-{key}")
+    generation = read_state(state, "images", f"trust-{key}")
     if generation is None:
         return None
     stage = generation.get("stage")
@@ -108,5 +108,5 @@ def build_variant(container: Path, state: int, name: str, base: dict, host_cas: 
     generation = {"stage": stage, "identity": identity}
     progress.step(f"[trust] publish host CAs for {name}")
     # No mutable runtime alias: the atomic record alone publishes the retained stage.
-    write_state(state, f"trust-{key}", generation)
+    write_state(state, "images", f"trust-{key}", generation)
     return generation

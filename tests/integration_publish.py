@@ -28,7 +28,7 @@ class PublishIntegrationTests(WorkspaceTestCase):
         script = '[[ -t 0 && -t 1 && $PWD == /workspace ]] && test "$(id -u)" -ne 0 && exit 37'
         Terminal(self, "ubuntu", "--", "-c", script).finish(37, timeout=180)
         self.verify(0)
-        self.assertFalse(list(self.state.glob("exit-*.json")))
+        self.assertFalse(list(self.state.glob("operations/exit-*.json")))
 
 
 class ListenerIntegrationTests(WorkspaceTestCase):

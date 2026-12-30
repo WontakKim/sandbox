@@ -52,7 +52,7 @@ class TrustCase(BuildCase):
             return trust.build_variant(container, state, name, base, capture_host_cas(), progress)
 
     def check_context(self, context):
-        with (self.state / "images.lock").open() as contender, self.assertRaises(BlockingIOError):
+        with (self.state / "locks" / "images.lock").open() as contender, self.assertRaises(BlockingIOError):
             fcntl.flock(contender, fcntl.LOCK_SH | fcntl.LOCK_NB)
         files = {}
         for file in context.iterdir():
@@ -175,7 +175,7 @@ class TrustTests(TrustCase):
         for field, value in [("PLATFORM", "linux/amd64"), ("RECIPE_VERSION", "future")]:
             with patch.object(trust, field, value):
                 self.assertIsNone(self.lookup(roots))
-        for record in self.state.glob("*.json"):
+        for record in self.state.rglob("*.json"):
             self.assertEqual(stat.S_IMODE(record.stat().st_mode), 0o600)
             self.assertNotIn(b"CERTIFICATE", record.read_bytes())
         for changed in (OTHER_CA, OTHER_CA + CA):
@@ -204,7 +204,7 @@ class TrustTests(TrustCase):
     def test_one_trust_mapping_cannot_authorize_another(self):
         self.build("ubuntu")
         original, _ = self.builds[-1]
-        record, = [file for file in self.state.glob("*.json") if original in file.read_text()]
+        record, = [file for file in self.state.rglob("*.json") if original in file.read_text()]
         roots = capture_host_cas()
         self.host_cas = OTHER_CA
         self.refresh_variant()

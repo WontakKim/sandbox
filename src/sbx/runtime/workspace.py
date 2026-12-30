@@ -1,5 +1,5 @@
 from collections.abc import Callable
-from contextlib import ExitStack, suppress
+from contextlib import ExitStack
 from dataclasses import dataclass
 import hashlib
 import json
@@ -10,12 +10,11 @@ import select
 import stat
 import subprocess
 import time
-from tempfile import mkdtemp
 
 from ..image.definitions import FILE_NAME
 from ..image.generations import image_identity
 from ..settings import is_image_path
-from ..state import check_private_file, get_private_root
+from ..state import check_private_file, operation_export
 from .container import BindMount, Instance, require_unique_keys
 from .process import check_status
 from .disk import Disk, SEED_ID, _launch, _owner, _provision, is_generation, runtime_executable
@@ -327,22 +326,9 @@ class Workspace:
         return instance
 
     def _transfer_image(self, operation: str, stage: str, identity: dict) -> None:
-        with ExitStack() as handles:
-            directory = mkdtemp(dir=get_private_root() / "state")
-            folder = os.open(directory, os.O_DIRECTORY | os.O_NOFOLLOW)
-            handles.callback(os.close, folder)
-            path = Path(directory) / "image.tar"
-
-            def remove_export():
-                with suppress(FileNotFoundError):
-                    os.unlink(path.name, dir_fd=folder)
-                if not os.path.samestat(os.fstat(folder), os.lstat(directory)):
-                    raise OSError
-                os.rmdir(directory)
-
-            handles.callback(remove_export)
+        with operation_export("image.tar") as (path, folder), ExitStack() as handles:
             self._run("image", "save", "--platform", "linux/arm64", "--output", path, stage, timeout=300,
-                      env={"TMPDIR": directory}, umask=0o077, stdin=subprocess.DEVNULL)
+                      env={"TMPDIR": str(path.parent)}, umask=0o077, stdin=subprocess.DEVNULL)
             raw = self._run("image", "inspect", stage, stdin=subprocess.DEVNULL)
             try:
                 row, = json.loads(raw, object_pairs_hook=require_unique_keys)

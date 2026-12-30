@@ -582,7 +582,7 @@ class SelectionTests(LaunchCase, TrustCase):
     def test_lost_variant_binding_during_create_blocks_attach_and_cleans_up(self):
         def lose_binding(instance):
             stage = self.builds[-1][0]
-            record, = [path for path in self.state.glob("trust-*.json") if stage in path.read_text()]
+            record, = [path for path in self.state.glob("images/trust-*.json") if stage in path.read_text()]
             record.unlink()
 
         self.on_create = lose_binding

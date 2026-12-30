@@ -52,7 +52,7 @@ def admit_mounts(
         for grant in shares.mac_grants:
             route = routes[grant.mount.destination]
             route.extend(hop for hop in map(list, grant.hops) if hop not in route)
-        previous = read_state(state, "share-routes") or {}
+        previous = read_state(state, "workspaces", "share-routes") or {}
         active = {}
         try:
             for peer in peers:
@@ -74,5 +74,5 @@ def admit_mounts(
         if action == "start":
             active[instance.token] = routes
             if active != previous:
-                write_state(state, "share-routes", active)
+                write_state(state, "workspaces", "share-routes", active)
         yield

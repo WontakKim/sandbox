@@ -77,7 +77,7 @@ class InventoryRunnerTests(unittest.TestCase):
 
     def contention(self, lock):
         code = errno.EWOULDBLOCK
-        return f"sbx: cannot lock ~/.sbx/state/{lock}.lock: [Errno {code}] {os.strerror(code)}\n"
+        return f"sbx: cannot lock ~/.sbx/state/locks/{lock}.lock: [Errno {code}] {os.strerror(code)}\n"
 
     def test_inventory_retries_each_query_independently(self):
         from integration_network import CLI
@@ -153,8 +153,8 @@ class WorkspaceTests(unittest.TestCase):
         with patch("shutil.which", side_effect=lambda name: None if name == "sbx-runtime" else f"/fake/{name}"):
             with self.assertRaisesRegex(SystemExit, "sbx-runtime"):
                 self.cli("-w", self.workspace)
-        self.assertFalse(list(self.home.glob(".sbx/state/project-*.json")))
-        self.assertFalse(list(self.home.glob(".sbx/state/sbx-p-*")))
+        self.assertFalse(list(self.home.glob(".sbx/state/workspaces/project-*.json")))
+        self.assertFalse(list(self.home.glob(".sbx/state/workspaces/sbx-p-*")))
         self.assertEqual(self.cli("-w", self.workspace), 0)
 
     def sandbox(self, index=0):
@@ -162,6 +162,18 @@ class WorkspaceTests(unittest.TestCase):
 
     def root(self, index=0):
         return self.home / ".sbx/runtime" / self.sandbox(index) / "disk.ext4"
+
+    def test_workspace_state_cannot_be_redirected_after_locking(self):
+        key, _ = persistent.project_identity(self.workspace)
+        with persistent.state_lock(key) as state:
+            target = self.home / "outside"
+            target.mkdir(mode=0o700)
+            (self.state / "workspaces").symlink_to(target)
+            with self.assertRaises(OSError):
+                persistent.read_project(state, key)
+            with self.assertRaises(OSError):
+                persistent.save_project(state, key, {})
+            self.assertEqual(list(target.iterdir()), [])
 
     def test_workspace_exit_is_guest_status_after_gated_cleanup(self):
         self.container.status = 37
@@ -175,11 +187,13 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(self.container.guest_commands[0][1], ["/bin/bash", suffix])
         self.assertNotIn(suffix, (self.home / "calls").read_text())
         self.assertNotIn(suffix, str([call.args[0] for call in self.run_container.call_args_list]))
-        self.assertFalse(any(suffix in file.read_text() for file in self.home.glob(".sbx/state/*.json")))
+        self.assertFalse(any(suffix in file.read_text() for file in self.home.glob(".sbx/state/**/*.json")))
         self.assert_no_leases()
         self.assertFalse(self.root().parent.exists())
-        self.assertFalse(list(self.home.glob(".sbx/state/project-*.json")))
+        self.assertFalse(list(self.home.glob(".sbx/state/workspaces/project-*.json")))
         self.assertEqual(self.calls("delete", "workspace-detached")[-1][0], "workspace-detached")
+        self.assertTrue((self.state / "workspaces/share-routes.json").is_file())
+        self.assertFalse(list(self.state.glob("*.json")))
 
     def test_launch_checks_pinned_images_before_provision_and_with_the_running_guest(self):
         self.assertEqual(self.cli("-w", self.workspace), 0)
@@ -206,7 +220,7 @@ class WorkspaceTests(unittest.TestCase):
             result = json.loads(receipt.read_bytes())
             if result["state"] not in ("prepared", "running") or "container" in result:
                 return
-            record, = self.home.glob(".sbx/state/project-*.json")
+            record, = self.home.glob(".sbx/state/workspaces/project-*.json")
             current = json.loads(record.read_bytes())
             self.assertIsNone(current["intent"])
             process, = current["processes"].values()
@@ -221,6 +235,30 @@ class WorkspaceTests(unittest.TestCase):
         self.assertTrue(inventory.isdisjoint(request["operation"] for _, request in self.calls("workspace-ack")))
         self.assertEqual(saved, ["prepared", "running"])
 
+    def test_gateway_lease_directory_is_synced_before_bootstrap_and_vm_deletion(self):
+        operations = self.state / "operations"
+        synced = set()
+        fsync = os.fsync
+
+        def sync(fd):
+            fsync(fd)
+            if operations.exists() and os.path.samefile(operations, fd):
+                synced.clear()
+                synced.update(operations.glob("*.lease"))
+
+        def observe(args):
+            if args[0] == "bootstrap":
+                run = self.calls("start")[0][1]
+                self.assertIn(operations / f"network-{run}.lease", synced)
+            elif args[0] == "delete":
+                self.assertEqual(synced, set())
+
+        self.container.before = observe
+        with patch("os.fsync", side_effect=sync):
+            self.assertEqual(self.cli("-w", self.workspace), 0)
+        self.assertTrue(self.calls("bootstrap"))
+        self.assertEqual(synced, set())
+
     def test_gate_only_releases_under_matching_live_durable_proof(self):
         releases = []
 
@@ -228,11 +266,11 @@ class WorkspaceTests(unittest.TestCase):
             if args[0] != "release":
                 return
             process = args[1]["process"]
-            project, = self.home.glob(".sbx/state/project-*.json")
+            project, = self.home.glob(".sbx/state/workspaces/project-*.json")
             record = json.loads(project.read_text())
             scope = ownership.Scope(self.sandbox(), self.calls("start")[0][1])
             proof = record["processes"][process]["proof"]
-            state = os.open(project.parent, os.O_DIRECTORY)
+            state = os.open(self.state, os.O_DIRECTORY)
             try:
                 self.assertIs(ownership.check_lease(state, scope, process, proof), ownership.Ownership.LIVE)
             finally:
@@ -270,7 +308,7 @@ class WorkspaceTests(unittest.TestCase):
             project.write_text('[project]\nversion = "invalid"\n')
             with self.assertRaisesRegex(SystemExit, "version"):
                 self.cli("-w", self.workspace)
-            self.assertFalse(list(self.home.glob(".sbx/state/project-*.json")))
+            self.assertFalse(list(self.home.glob(".sbx/state/workspaces/project-*.json")))
             project.write_text('[project]\nversion = "10.20.30"\n')
             self.assertEqual(self.cli("--version"), 0)
             self.assertEqual(self.output.getvalue(), "sbx 10.20.30\n")
@@ -280,7 +318,7 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(self.cli("--version"), 0)
         version = self.output.getvalue().split()[1]
         first, release = self.hold_guest()
-        project, = self.home.glob(".sbx/state/project-*.json")
+        project, = self.home.glob(".sbx/state/workspaces/project-*.json")
         record = json.loads(project.read_text())
         self.assertEqual(record["runtime_version"], version)
         self.assertEqual(self.cli("codex", "-w", self.workspace), 0)
@@ -374,7 +412,7 @@ class WorkspaceTests(unittest.TestCase):
                          [a["container"], a["container"], b["container"]])
         self.assertEqual(self.calls("retire"), [["retire", {"container": b["container"]}]])
         self.assertFalse(self.calls("shutdown", "stop"))
-        project, = self.home.glob(".sbx/state/project-*.json")
+        project, = self.home.glob(".sbx/state/workspaces/project-*.json")
         self.assertEqual(set(json.loads(project.read_text())["slots"]), {a["slot"]})
         self.assertEqual(self.cli("codex", "-w", self.workspace), 0)
         _, fresh = self.calls("ensure")[-1]
@@ -429,7 +467,7 @@ class WorkspaceTests(unittest.TestCase):
     def test_reaper_preserves_records_and_exits_only_after_verified_vm_loss(self):
         child, _ = self.hold_guest()
         scope = ownership.Scope(self.sandbox(), self.calls("start")[0][1])
-        project, = self.home.glob(".sbx/state/project-*.json")
+        project, = self.home.glob(".sbx/state/workspaces/project-*.json")
         before = project.read_bytes()
         with patch.object(persistent.Workspace, "inspect", side_effect=SystemExit("inspection unavailable")):
             self.assertTrue(self.reconcile(scope))
@@ -449,7 +487,7 @@ class WorkspaceTests(unittest.TestCase):
                 self.assertFalse(self.reconcile(scope))
                 self.assertEqual(project.read_bytes(), before)
                 self.assertFalse(self.calls("clean", "retire", "stop", "delete"))
-                self.assertTrue(list(project.parent.glob("owner-*.lease")))
+                self.assertTrue(list(self.state.glob("operations/owner-*.lease")))
 
     def test_ambiguous_release_never_replays_or_retires_until_its_exact_reply(self):
         saved = []
@@ -517,7 +555,7 @@ class WorkspaceTests(unittest.TestCase):
         marker.unlink()
         self.finish(first, 143)
         self.assertEqual(len(self.calls("clean")), 1)
-        self.assertFalse(list(self.home.glob(".sbx/state/exit-*.json")))
+        self.assertFalse(list(self.home.glob(".sbx/state/operations/exit-*.json")))
 
     def test_reaper_recovery_retires_only_the_verified_idle_image(self):
         first, marker = self.hold_guest()
@@ -632,7 +670,7 @@ class WorkspaceTests(unittest.TestCase):
         first, marker = self.hold_guest()
         scope = ownership.Scope(self.sandbox(), self.calls("start")[0][1])
         process = self.calls("release")[0][1]["process"]
-        lease = self.home / ".sbx/state" / f"owner-{process}.lease"
+        lease = self.home / ".sbx/state" / "operations" / f"owner-{process}.lease"
         saved = lease.rename(self.home / "proof")
         lease.touch(mode=0o600)
         self.assertTrue(self.reconcile(scope))
@@ -680,7 +718,7 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(len(self.calls("release")), 1)
         self.assertEqual(len(self.calls("clean")), 2)
         self.assert_boots(2)
-        self.assertFalse(list(self.home.glob(".sbx/state/exit-*.json")))
+        self.assertFalse(list(self.home.glob(".sbx/state/operations/exit-*.json")))
 
     def test_delayed_clean_is_not_replayed_or_replaced_by_an_inventory_absence(self):
         saved = []
@@ -704,7 +742,7 @@ class WorkspaceTests(unittest.TestCase):
         self.assertFalse(self.calls("retire", "stop", "delete"))
         path, contents = saved[0]
         path.write_bytes(contents)
-        project, = self.home.glob(".sbx/state/project-*.json")
+        project, = self.home.glob(".sbx/state/workspaces/project-*.json")
         before = project.read_bytes()
         for target in ("--all", name):
             with self.assertRaises(SystemExit):
@@ -732,7 +770,7 @@ class WorkspaceTests(unittest.TestCase):
 
     def test_runtime_version_requires_a_run_and_a_release_number(self):
         first, release = self.hold_guest()
-        project, = self.home.glob(".sbx/state/project-*.json")
+        project, = self.home.glob(".sbx/state/workspaces/project-*.json")
         with persistent.state_lock(project.stem) as state:
             original = persistent.read_project(state, project.stem)
             record = original.copy()
@@ -755,7 +793,7 @@ class WorkspaceTests(unittest.TestCase):
 
     def test_unknown_record_shape_and_stamp_cannot_be_reused_or_removed(self):
         self.hold_guest()
-        file, = self.home.glob(".sbx/state/project-*.json")
+        file, = self.home.glob(".sbx/state/workspaces/project-*.json")
         with persistent.state_lock(file.stem) as state:
             original = persistent.read_project(state, file.stem)
             process, = original["processes"]
@@ -843,7 +881,7 @@ class WorkspaceTests(unittest.TestCase):
         def inspect(source, destination, **options):
             replace(source, destination, **options)
             if str(destination).startswith("project-"):
-                record = json.loads((self.home / ".sbx/state" / destination).read_text())
+                record = json.loads((self.home / ".sbx/state/workspaces" / destination).read_text())
                 if record["processes"] and not published:
                     published.append(record)
 
@@ -926,7 +964,7 @@ class WorkspaceTests(unittest.TestCase):
 
     def test_bad_operation_target_cannot_direct_recovery_at_a_live_peer(self):
         self.hold_guest()
-        file, = self.home.glob(".sbx/state/project-*.json")
+        file, = self.home.glob(".sbx/state/workspaces/project-*.json")
         with persistent.state_lock(file.stem) as state:
             original = persistent.read_project(state, file.stem)
             process, = original["processes"]
@@ -947,7 +985,7 @@ class WorkspaceTests(unittest.TestCase):
         self.finish(first, -9)
         scope = ownership.Scope(self.sandbox(), self.calls("start")[0][1])
         process = self.calls("release")[0][1]["process"]
-        lease = self.home / ".sbx/state" / f"owner-{process}.lease"
+        lease = self.home / ".sbx/state" / "operations" / f"owner-{process}.lease"
         original = self.home / "original-proof"
 
         def replace(event):
@@ -1038,7 +1076,7 @@ class WorkspaceTests(unittest.TestCase):
     def test_rejected_first_environment_enters_verified_drain_without_a_slot(self):
         def check_drain(event):
             if event[0] == "shutdown":
-                project, = self.state.glob("project-*.json")
+                project, = self.state.glob("workspaces/project-*.json")
                 record = json.loads(project.read_text())
                 self.assertEqual(record["phase"], "draining")
                 self.assertFalse(record["slots"] or record["tasks"] or record["processes"])
@@ -1055,7 +1093,7 @@ class WorkspaceTests(unittest.TestCase):
         child, marker = self.hold_guest()
         with patch.object(self.container, "guest_error", "ensure"), self.assertRaisesRegex(SystemExit, "target"):
             self.cli("codex", "-w", self.workspace)
-        record, = self.home.glob(".sbx/state/project-*.json")
+        record, = self.home.glob(".sbx/state/workspaces/project-*.json")
         self.assertEqual(set(json.loads(record.read_text())["slots"]), {self.calls("ensure")[0][1]["slot"]})
         self.assertEqual(self.cli("codex", "-w", self.workspace), 0)
         first, rejected, fresh = [request["slot"] for _, request in self.calls("ensure")]
@@ -1141,7 +1179,7 @@ class WorkspaceTests(unittest.TestCase):
         process = self.calls("release")[0][1]["process"]
         (self.home / process).write_text("37")
         self.assertFalse(self.reconcile(scope))
-        path = self.home / ".sbx/state" / f"exit-{process}.json"
+        path = self.home / ".sbx/state/operations" / f"exit-{process}.json"
         receipt = json.loads(path.read_text())
         self.assertEqual(receipt["exit"], 37)
         path.write_text(json.dumps(receipt | {"exit": 0}))
@@ -1154,7 +1192,7 @@ class WorkspaceTests(unittest.TestCase):
     def test_slot_must_bind_its_image_and_config_mode_to_its_own_generation(self):
         self.enable_roots()
         self.create_idle_vm()
-        file, = self.home.glob(".sbx/state/project-*.json")
+        file, = self.home.glob(".sbx/state/workspaces/project-*.json")
         with persistent.state_lock(file.stem) as state:
             original = persistent.read_project(state, file.stem)
             slot, = original["slots"]
@@ -1252,7 +1290,7 @@ class WorkspaceTests(unittest.TestCase):
 
     def test_orphaned_disk_is_not_superseded_after_losing_the_project_record(self):
         self.create_idle_vm()
-        project, = self.home.glob(".sbx/state/project-*.json")
+        project, = self.home.glob(".sbx/state/workspaces/project-*.json")
         project.unlink()
         with self.assertRaises(SystemExit):
             self.cli("-w", self.workspace)
@@ -1262,9 +1300,9 @@ class WorkspaceTests(unittest.TestCase):
     def test_unindexed_runtime_disk_blocks_reservation_and_batch_operations(self):
         self.create_idle_vm()
         name = self.sandbox()
-        project, = self.state.glob("project-*.json")
+        project, = self.state.glob("workspaces/project-*.json")
         project.unlink()
-        (self.state / f"{name}.json").unlink()
+        (self.state / "workspaces" / f"{name}.json").unlink()
         with persistent.state_lock("startup") as state:
             with self.subTest(action="reserve"), self.assertRaisesRegex(SystemExit, "ownership"):
                 persistent.reject_orphan(state, project.stem)
@@ -1280,7 +1318,7 @@ class WorkspaceTests(unittest.TestCase):
     def disk_lock(self):
         root = self.root()
         info = root.stat()
-        return self.state / f"disk-{info.st_dev}-{info.st_ino}.lock"
+        return self.state / "locks" / f"disk-{info.st_dev}-{info.st_ino}.lock"
 
     def test_disk_lock_excludes_competitors_without_locking_out_the_vm(self):
         phases = []
@@ -1418,7 +1456,7 @@ class WorkspaceTests(unittest.TestCase):
         with patch("subprocess.run", side_effect=fail), self.assertRaises(SystemExit):
             self.cli("-w", self.workspace)
         self.assertTrue((saved / "runtime" / self.sandbox() / "disk.ext4").is_file())
-        project, = saved.glob("state/project-*.json")
+        project, = saved.glob("state/workspaces/project-*.json")
         self.assertEqual(json.loads(project.read_text())["intent"]["operation"], "provision")
 
     def test_retry_only_after_synchronous_provision_rejection_without_a_disk(self):
@@ -1489,6 +1527,17 @@ class WorkspaceTests(unittest.TestCase):
         release.unlink()
         self.finish(child, 0)
         self.assertIsNone(runner.target())
+        child, release = self.hold_guest("replacement")
+        retired = self.state / "workspaces" / f"{runner.disk}.json"
+        saved = json.loads(retired.read_text())
+        retired.write_text(json.dumps(saved | {"removed": False}))
+        with self.assertRaises(AssertionError):
+            runner.target()
+        retired.write_text(json.dumps(saved))
+        self.assertEqual(runner.target(), ("running", 1, self.calls("start")[-1][1]))
+        self.assertEqual(runner.disk, self.sandbox(-1))
+        release.unlink()
+        self.finish(child, 0)
 
     def test_interrupted_reclamation_only_finishes_with_verified_stop(self):
         for after in (False, True):
@@ -1555,12 +1604,12 @@ class WorkspaceTests(unittest.TestCase):
         name = self.leave_detached_workspace()
         short = name[6:18]
         disk = self.root()
-        project, = self.state.glob("project-*.json")
+        project, = self.state.glob("workspaces/project-*.json")
         collision = name[:-1] + ("1" if name.endswith("0") else "0")
 
         def compete(args):
             if args[0] == "list" and json.loads(project.read_text())["intent"]:
-                (self.state / f"{collision}.json").touch(mode=0o600, exist_ok=False)
+                (self.state / "workspaces" / f"{collision}.json").touch(mode=0o600, exist_ok=False)
 
         self.container.before = compete
         answer = io.StringIO(short + "\n")
@@ -1571,7 +1620,7 @@ class WorkspaceTests(unittest.TestCase):
 
     def test_runtime_disk_removal_cannot_overwrite_a_changed_record(self):
         name = self.leave_detached_workspace()
-        project, = self.state.glob("project-*.json")
+        project, = self.state.glob("workspaces/project-*.json")
         with persistent.state_lock(project.stem) as state:
             record = persistent.read_project(state, project.stem)
             with persistent.lock_disk(state, record) as fd:
@@ -1584,7 +1633,7 @@ class WorkspaceTests(unittest.TestCase):
 
     def test_runtime_disk_removal_rechecks_locked_state_after_detachment(self):
         name = self.leave_detached_workspace()
-        project, = self.state.glob("project-*.json")
+        project, = self.state.glob("workspaces/project-*.json")
 
         def replace_state(args):
             if args[0] == "list" and json.loads(project.read_text())["intent"]:
@@ -1601,7 +1650,7 @@ class WorkspaceTests(unittest.TestCase):
     def test_removal_rechecks_directory_entry_after_final_detachment_proof(self):
         name = self.leave_detached_workspace()
         disk = self.root()
-        project, = self.state.glob("project-*.json")
+        project, = self.state.glob("workspaces/project-*.json")
 
         def substitute(args):
             if args[0] == "list" and json.loads(project.read_text())["intent"]:
@@ -1661,7 +1710,7 @@ class WorkspaceTests(unittest.TestCase):
         ])
 
     def assert_stale_cleanup(self, state):
-        project, = self.home.glob(".sbx/state/project-*.json")
+        project, = self.home.glob(".sbx/state/workspaces/project-*.json")
         before = project.read_bytes()
         name = self.sandbox()
         with self.assertRaisesRegex(SystemExit, f"sbx stop --force {name}"):
@@ -1680,7 +1729,7 @@ class WorkspaceTests(unittest.TestCase):
 
     def test_missing_project_and_disk_do_not_release_a_reserved_sandbox(self):
         self.create_idle_vm()
-        project, = self.home.glob(".sbx/state/project-*.json")
+        project, = self.home.glob(".sbx/state/workspaces/project-*.json")
         self.root().rename(self.home / "moved")
         project.unlink()
         with self.assertRaisesRegex(SystemExit, "ownership"):
@@ -1689,7 +1738,7 @@ class WorkspaceTests(unittest.TestCase):
 
     def test_verified_run_must_keep_its_ownership_index_through_final_stop_inspection(self):
         name = self.create_idle_vm()
-        index = self.home / ".sbx/state" / (name + ".json")
+        index = self.home / ".sbx/state/workspaces" / (name + ".json")
         inspections = 0
 
         def replace_index(args):
@@ -1717,7 +1766,7 @@ class WorkspaceTests(unittest.TestCase):
 
     def test_application_cannot_remove_an_unknown_disk_layout(self):
         self.create_idle_vm()
-        project, = self.home.glob(".sbx/state/project-*.json")
+        project, = self.home.glob(".sbx/state/workspaces/project-*.json")
         with persistent.state_lock(project.stem) as state:
             original = persistent.read_project(state, project.stem)
         for invalid in ({"format": "unknown"}, {"disk": {**original["disk"], "path": "foreign"}},
@@ -1761,7 +1810,7 @@ class WorkspaceTests(unittest.TestCase):
         child.kill()
         self.finish(child, -9)
         name = self.sandbox()
-        project, = self.home.glob(".sbx/state/project-*.json")
+        project, = self.home.glob(".sbx/state/workspaces/project-*.json")
         nonce, = json.loads(project.read_text())["processes"]
         unlink = os.unlink
 
@@ -1776,7 +1825,7 @@ class WorkspaceTests(unittest.TestCase):
             patch("os.unlink", side_effect=interrupt), patch("sys.stdin", answer), self.assertRaises(KeyboardInterrupt),
         ):
             self.cli("stop", "--force", name, is_terminal=True)
-        self.assertFalse((project.parent / f"owner-{nonce}.lease").exists())
+        self.assertFalse((self.state / "operations" / f"owner-{nonce}.lease").exists())
         self.assertEqual(len(self.calls("clean")), 1)
         self.confirm("stop", "--force", name)
         self.assert_no_leases()
@@ -1786,7 +1835,7 @@ class WorkspaceTests(unittest.TestCase):
 
     def test_unverifiable_run_approvals_and_intent_never_authorize_access(self):
         self.hold_guest()
-        project, = self.home.glob(".sbx/state/project-*.json")
+        project, = self.home.glob(".sbx/state/workspaces/project-*.json")
         with persistent.state_lock(project.stem) as state:
             original = persistent.read_project(state, project.stem)
         for damaged in ({"share_approvals": []}, {"intent": {"operation": None, "id": "0" * 32}}):
@@ -1931,7 +1980,7 @@ class WorkspaceTests(unittest.TestCase):
         with patch.object(self.container, "mutate", lambda action, data: {} if action == "inventory" else data):
             self.assertEqual(self.cli("ps", "--format", "json"), 1)
             assert_states("unknown")
-        (self.home / f".sbx/state/owner-{affected}.lease").unlink()
+        (self.home / f".sbx/state/operations/owner-{affected}.lease").unlink()
         self.assertEqual(self.cli("ps", "--format", "json"), 1)
         assert_states("running")
         self.assertNotIn(".lease", self.errors.getvalue() + self.output.getvalue())
@@ -2071,7 +2120,7 @@ class WorkspaceTests(unittest.TestCase):
     def test_ps_narrow_collision_keeps_full_ids_and_unknown_rows(self):
         self.lose_owner(self.workspace)
         name = self.sandbox()
-        project, = self.home.glob(".sbx/state/project-*.json")
+        project, = self.home.glob(".sbx/state/workspaces/project-*.json")
         with persistent.state_lock(project.stem) as state:
             record = persistent.read_project(state, project.stem)
             process, = record["processes"]
@@ -2091,7 +2140,7 @@ class WorkspaceTests(unittest.TestCase):
             self.assertIn(value, table.split())
 
     def set_run_version(self, version):
-        project, = self.home.glob(".sbx/state/project-*.json")
+        project, = self.home.glob(".sbx/state/workspaces/project-*.json")
         with persistent.state_lock(project.stem) as state:
             record = persistent.read_project(state, project.stem)
             if version is None:
@@ -2155,7 +2204,7 @@ class WorkspaceTests(unittest.TestCase):
     def test_version_gate_requires_stopped_monitors_and_gateway_to_retire(self):
         self.leave_detached_workspace()
         generation = self.calls("start")[0][1]
-        endpoint = self.state / f"{generation}.sock"
+        endpoint = self.state / "operations" / f"{generation}.sock"
         endpoint.touch()
         other = self.home / "other"
         other.mkdir()
@@ -2218,7 +2267,7 @@ class WorkspaceTests(unittest.TestCase):
 
     def test_version_gate_blocks_bad_records_with_safe_guidance(self):
         self.create_idle_vm()
-        project, = self.home.glob(".sbx/state/project-*.json")
+        project, = self.home.glob(".sbx/state/workspaces/project-*.json")
         other = self.home / "other"
         other.mkdir()
         for path in (project, project.parent / (self.sandbox() + ".json")):
@@ -2390,7 +2439,7 @@ class WorkspaceTests(unittest.TestCase):
             row = json.loads(self.output.getvalue())
             self.assertEqual(row["id"], name)
             self.assert_inventory_row(name, "running", 1)
-        index = self.state / f"{self.sandbox()}.json"
+        index = self.state / "workspaces" / f"{self.sandbox()}.json"
         index.write_text(json.dumps({**json.loads(index.read_text()), "token": "secret"}))
         self.assertEqual(self.cli("ls", name, "--format", "json"), 1)
         self.assertNotIn("secret", self.errors.getvalue() + self.output.getvalue())
@@ -2455,6 +2504,86 @@ class WorkspaceTests(unittest.TestCase):
             with self.assertRaises(SystemExit) as error:
                 self.cli("ls", *args)
             self.assertEqual(error.exception.code, 2)
+
+    def test_empty_workspace_inventory_reports_orphan_runtime_without_creating_state(self):
+        name = "sbx-p-" + "a" * 32
+        private = self.state.parent
+        directory = private / "runtime" / name
+        for path in (private, directory.parent, directory):
+            path.mkdir(mode=0o700)
+        disk = directory / "disk.ext4"
+        disk.write_bytes(b"preserve")
+        disk.chmod(0o600)
+        for folder in (None, self.state, self.state / "workspaces", self.state / "locks"):
+            if folder is not None:
+                folder.mkdir(mode=0o700)
+                if folder.name == "locks":
+                    (folder / "startup.lock").touch(mode=0o600)
+            before = set(private.rglob("*"))
+            for action in ("ls", "ps"):
+                with self.subTest(folder=folder, action=action):
+                    self.assertEqual(self.cli(action, "--format", "json"), 1)
+                    self.assertIn(f"cannot verify ownership of {name}", self.errors.getvalue())
+                    self.assertEqual(json.loads(self.output.getvalue()), [])
+                    self.assertEqual(set(private.rglob("*")), before)
+                    self.assertEqual(disk.read_bytes(), b"preserve")
+
+    def test_empty_inventory_still_observes_startup_contention(self):
+        with persistent.state_lock("startup"):
+            self.assertEqual(self.cli("ls"), 1)
+            self.assertIn("cannot lock ~/.sbx/state/locks/startup.lock", self.errors.getvalue())
+
+    def test_missing_workspace_inventory_uses_workspace_id_diagnostic(self):
+        name = "sbx-p-" + "a" * 32
+        self.assertEqual(self.cli("ls", name), 1)
+        self.assertIn(f"unknown Workspace ID {name}", self.errors.getvalue())
+        self.assertFalse(self.state.exists())
+
+    def test_empty_state_directories_do_not_require_inventory_locks(self):
+        self.state.mkdir(mode=0o700, parents=True)
+        for family in ("images", "workspaces", "operations", "locks"):
+            (self.state / family).mkdir(mode=0o700)
+        for action in ("ls", "ps"):
+            with self.subTest(action=action):
+                self.assertEqual(self.cli(action, "--format", "json"), 0)
+                self.assertEqual(json.loads(self.output.getvalue()), [])
+                self.assertEqual(list((self.state / "locks").iterdir()), [])
+
+    def test_completed_launch_syncs_locks_required_by_read_only_inventory(self):
+        locks = self.state / "locks"
+        synced = set()
+        fsync = os.fsync
+
+        def sync(fd):
+            fsync(fd)
+            if locks.exists() and os.path.samefile(locks, fd):
+                synced.update(locks.iterdir())
+
+        with patch("os.fsync", side_effect=sync):
+            self.assertEqual(self.cli("-w", self.workspace), 0)
+        for pattern in ("startup.lock", "project-*.lock", "disk-*.lock"):
+            lock, = locks.glob(pattern)
+            self.assertIn(lock, synced)
+
+    def test_inventory_must_revalidate_reservations_without_recreating_a_lost_startup_lock(self):
+        self.create_idle_vm()
+        startup = self.state / "locks/startup.lock"
+
+        def remove_lock(args):
+            if args[0] == "inspect" and startup.exists():
+                startup.unlink()
+
+        self.container.before = remove_lock
+        self.assertEqual(self.cli("ls"), 1)
+        self.assertFalse(startup.exists())
+        self.assertIn("cannot lock", self.errors.getvalue())
+
+    def test_inventory_cannot_recreate_missing_workspace_locks(self):
+        self.create_idle_vm()
+        project, = self.state.glob("locks/project-*.lock")
+        project.unlink()
+        self.assertEqual(self.cli("ls"), 1)
+        self.assertFalse(project.exists())
 
     def test_ls_busy_locks_do_not_block_other_workspaces(self):
         other = self.home / "other"
@@ -2798,7 +2927,7 @@ class WorkspaceTests(unittest.TestCase):
         first = self.process("-w", self.workspace, "-r", "8080", "--", first_argument, WAIT="guest")
         marker = self.wait_for(first, "guest")
         try:
-            project, = state.glob("project-*.json")
+            project, = state.glob("workspaces/project-*.json")
             before = json.loads(project.read_text())
             name = before["run_id"]
             arguments = [next_argument, "--no-config", "-r", "9090", "-w", "other", "--", "-f"]
@@ -2870,8 +2999,8 @@ class WorkspaceTests(unittest.TestCase):
         name = self.create_idle_vm()
         self.disk().unlink()
         state = self.home / ".sbx/state"
-        index = state / f"{name}.json"
-        source = state / (json.loads(index.read_text())["key"] + ".json")
+        index = state / "workspaces" / f"{name}.json"
+        source = state / "workspaces" / (json.loads(index.read_text())["key"] + ".json")
         saved = json.loads(source.read_text())
         slot, = saved["slots"].values()
         current = saved["instance"] | slot
@@ -2891,8 +3020,8 @@ class WorkspaceTests(unittest.TestCase):
             old_stage = generation["stage"]
             stage = f"sbx/sbx-trust:{variant}-{old_stage.rsplit('-', 1)[1]}"
             generation["stage"] = stage
-            mapping, = state.glob("trust-*.json")
-            mapping.rename(state / f"trust-{variant}.json").write_text(json.dumps(generation))
+            mapping, = state.glob("images/trust-*.json")
+            mapping.rename(state / "images" / f"trust-{variant}.json").write_text(json.dumps(generation))
             tag = self.home / ("tag-" + old_stage.replace("/", "-"))
             image_row = json.loads(tag.read_text())
             image_row["configuration"]["name"] = "docker.io/" + stage
@@ -2900,7 +3029,8 @@ class WorkspaceTests(unittest.TestCase):
         key = "project-" + digest(project)
         record = {"instance": instance, "intent": None, "sessions": []}
         record["checksum"] = digest({key: record})
-        target = source.rename(state / f"{key}.json")
+        (state / "locks" / f"{source.stem}.lock").rename(state / "locks" / f"{key}.lock")
+        target = source.rename(state / "workspaces" / f"{key}.json")
         target.write_text(json.dumps(record))
         index.write_text(json.dumps({"key": key, "token": instance["token"]}))
         return name, {file: file.read_bytes() for file in (target, index, disk)}
@@ -2967,7 +3097,7 @@ class WorkspaceTests(unittest.TestCase):
         first, other, resumed = [r["slot"] for r in workloads]
         self.assertNotEqual(first, other)
         self.assertEqual(len({first, other, resumed}), 3)
-        for record in (self.home / ".sbx/state").glob("*.json"):
+        for record in self.state.rglob("*.json"):
             self.assertNotIn(b"CERTIFICATE", record.read_bytes())
 
     def test_trusted_disk_verifies_its_own_stage_not_a_newer_build(self):
@@ -3058,7 +3188,7 @@ class WorkspaceTests(unittest.TestCase):
         config.write_text("trust_host_cas: false")
         self.assert_stale_trust(name)
         self.assertEqual(self.calls("build", "workspace-create", "create", "start", "exec", "stop", "delete"), before)
-        self.assertEqual(list((self.home / ".sbx/state").glob("*.lease")), [])
+        self.assertEqual(list((self.home / ".sbx/state").glob("operations/*.lease")), [])
 
     def test_inventory_uses_each_recorded_workspace_trust_without_importing_process_values(self):
         self.share_settings("trust_host_cas: false")
@@ -3121,8 +3251,8 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(self.cli("build", "codex", "--no-config"), 0)
 
         state = self.home / ".sbx/state"
-        variant, = state.glob("trust-*.json")
-        for path in (state / "image-ubuntu.json", variant):
+        variant, = state.glob("images/trust-*.json")
+        for path in (state / "images" / "image-ubuntu.json", variant):
             original = path.read_bytes()
             path.write_text("private-marker")
             with self.subTest(record=path.name):
@@ -3246,7 +3376,7 @@ class WorkspaceTests(unittest.TestCase):
         self.assertIn(name, str(failure.exception))
         self.assertFalse(self.calls("exec"))
         self.assert_retired(1)
-        self.assertEqual(list((self.home / ".sbx/state").glob("*.lease")), [])
+        self.assertEqual(list((self.home / ".sbx/state").glob("operations/*.lease")), [])
         self.assertFalse(self.root().exists())
         self.assertEqual(self.cli("-w", self.workspace), 0)
         self.assert_boots(2)
@@ -3255,7 +3385,7 @@ class WorkspaceTests(unittest.TestCase):
         self.build_studio(["/bin/bash"])
         peer = self.process("studio", "-w", self.workspace, WAIT="guest")
         marker = self.wait_for(peer, "guest")
-        (self.home / ".sbx/state/image-studio.json").unlink()
+        (self.home / ".sbx/state/images/image-studio.json").unlink()
         self.run_container.reset_mock()
         with self.assertRaises(SystemExit) as rejected:
             self.cli("studio", "-w", self.workspace)
@@ -3286,7 +3416,7 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(self.cli("build", "studio"), 0)
         self.assertEqual(self.cli(*args), 0)
         recipe.unlink()
-        (self.home / ".sbx/state/image-studio.json").unlink()
+        (self.home / ".sbx/state/images/image-studio.json").unlink()
         with self.assertRaises(SystemExit):
             self.cli(*args)
         self.assertEqual(len(self.calls("build", "workspace-provision")), 5)
@@ -3299,7 +3429,7 @@ class WorkspaceTests(unittest.TestCase):
         def contend(args):
             if args[0] not in ("build", "workspace-create", "stop"):
                 return
-            lock, = (self.home / ".sbx/state").glob("project-*.lock")
+            lock, = (self.home / ".sbx/state").glob("locks/project-*.lock")
             with lock.open() as competitor:
                 if args[0] == "build":
                     fcntl.flock(competitor, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -3314,7 +3444,7 @@ class WorkspaceTests(unittest.TestCase):
 
     def test_competing_creator_rechecks_trusted_disk_before_preparing_another_variant(self):
         self.enable_roots()
-        images = self.home / ".sbx/state/images.lock"
+        images = self.home / ".sbx/state/locks/images.lock"
         flock = fcntl.flock
         won = False
 
@@ -3354,7 +3484,7 @@ class WorkspaceTests(unittest.TestCase):
         marker.unlink()
         self.finish(first, 0)
         self.assert_retired(1)
-        self.assertEqual(list((self.home / ".sbx/state").glob("*.lease")), [])
+        self.assertEqual(list((self.home / ".sbx/state").glob("operations/*.lease")), [])
         for target in ("sbx-" + "a" * 32, "sbx-p-" + "b" * 32):
             with self.assertRaises(SystemExit):
                 self.cli("stop", target)
@@ -3367,7 +3497,7 @@ class WorkspaceTests(unittest.TestCase):
 
         def lose_binding(args):
             if args[0] == "workspace-create":
-                record, = (self.home / ".sbx/state").glob("trust-*.json")
+                record, = (self.home / ".sbx/state").glob("images/trust-*.json")
                 record.unlink()
 
         self.container.before = lose_binding
@@ -3480,6 +3610,7 @@ class WorkspaceTests(unittest.TestCase):
 
     def test_empty_inventory_and_invalid_requests_do_not_prepare_container(self):
         self.assertEqual(self.cli("ls"), 0)
+        self.assertFalse(self.state.exists())
         self.assertEqual(self.output.getvalue().splitlines(), [])
         name = "sbx-p-" + "a" * 32
         for args in (("ls", "."), ("ls", "--stopped"), ("rm", "012345abcdef"), ("stop", "prefix"), ("rm", "../id"),
@@ -3535,7 +3666,7 @@ class WorkspaceTests(unittest.TestCase):
         return recipe
 
     def assert_no_leases(self):
-        self.assertEqual(list((self.home / ".sbx/state").glob("*.lease")), [])
+        self.assertEqual(list((self.home / ".sbx/state").glob("operations/*.lease")), [])
 
     def share_file(self, relative):
         path = self.home / relative
@@ -3857,11 +3988,11 @@ class WorkspaceTests(unittest.TestCase):
             self.container.mountinfo = proof
             host.write_text(config.replace("~/index", "~/links/mac"))
             state = self.home / ".sbx/state"
-            original = {path: path.read_bytes() for path in state.glob("*.json")}
+            original = {path: path.read_bytes() for path in state.rglob("*.json")}
             before = self.calls("workspace-create", "create", "start", "exec", "stop", "delete")
             with self.assertRaisesRegex(SystemExit, "overlap"):
                 self.cli("-w", self.workspace)
-            self.assertEqual({path: path.read_bytes() for path in state.glob("*.json")}, original)
+            self.assertEqual({path: path.read_bytes() for path in state.rglob("*.json")}, original)
             self.assertEqual(self.calls("workspace-create", "create", "start", "exec", "stop", "delete"), before)
             host.write_text(config.replace("~/index", "~/safe"))
             self.assertEqual(self.cli("-w", self.workspace), 0)
@@ -3934,7 +4065,7 @@ class WorkspaceTests(unittest.TestCase):
 
     def test_source_review_is_private_scoped_to_the_original_directory_and_verified_on_read(self):
         self.replace_shared_file()
-        baseline, = self.home.glob(".sbx/state/sources-*.json")
+        baseline, = self.home.glob(".sbx/state/workspaces/sources-*.json")
         saved = baseline.read_bytes()
         for sensitive in (b"index", b"approval", b"sandbox", b"/mnt/"):
             self.assertNotIn(sensitive, saved)
@@ -3951,7 +4082,7 @@ class WorkspaceTests(unittest.TestCase):
 
     def test_share_replacement_mac_requires_visible_explicit_approval_even_on_reversal(self):
         source = self.replace_shared_file()
-        project, = (self.home / ".sbx/state").glob("sources-*.json")
+        project, = (self.home / ".sbx/state").glob("workspaces/sources-*.json")
         original = project.read_bytes()
         before = self.calls("workspace-create", "create", "start", "exec", "stop", "delete")
         with self.assertRaisesRegex(SystemExit, "terminal"):
@@ -3980,7 +4111,7 @@ class WorkspaceTests(unittest.TestCase):
             answer = Mock(side_effect=approve)
             self.assertEqual(self.launch_with_answers([answer], is_first_start=True), 0)
             answer.assert_called_once()
-            self.assertFalse(list(self.home.glob(".sbx/state/project-*.json")))
+            self.assertFalse(list(self.home.glob(".sbx/state/workspaces/project-*.json")))
             self.assertEqual(self.cli("-w", self.workspace), 0)
             if next_file:
                 if next_file == "second":
@@ -4147,15 +4278,15 @@ class WorkspaceTests(unittest.TestCase):
 
     def test_share_replacement_checks_record_after_input_export_and_live_proof(self):
         self.replace_shared_file()
-        project, = (self.home / ".sbx/state").glob("sources-*.json")
+        project, = (self.home / ".sbx/state").glob("workspaces/sources-*.json")
 
         def compete():
-            state = os.open(project.parent, os.O_DIRECTORY)
+            state = os.open(self.state, os.O_DIRECTORY)
             try:
                 sources = persistent.read_sources(state, project.stem)
                 label = persistent.fingerprint({"source": "/mnt/index"})
                 sources[label] = change_last_hex_digit(sources[label])
-                persistent.write_state(state, project.stem, {
+                persistent.write_state(state, "workspaces", project.stem, {
                     "sources": sources, "checksum": persistent.fingerprint({project.stem: sources}),
                 })
             finally:
@@ -4170,7 +4301,7 @@ class WorkspaceTests(unittest.TestCase):
             self.container.before = drift
             with self.subTest(phase=phase), self.assertRaisesRegex(SystemExit, "changed"):
                 self.launch_with_answers([compete if phase == "prompt" else "yes\n"])
-            self.assertFalse(list(self.home.glob(".sbx/state/project-*.json")))
+            self.assertFalse(list(self.home.glob(".sbx/state/workspaces/project-*.json")))
             with self.assertRaisesRegex(SystemExit, "terminal"):
                 self.cli("-w", self.workspace)
         self.assertEqual(len(self.calls("start")), 2)
@@ -4184,7 +4315,7 @@ class WorkspaceTests(unittest.TestCase):
         self.container.before = race_start
         with self.assertRaisesRegex(SystemExit, "changed"):
             self.launch_with_answers(["y\n"])
-        self.assertFalse(list(self.home.glob(".sbx/state/project-*.json")))
+        self.assertFalse(list(self.home.glob(".sbx/state/workspaces/project-*.json")))
         self.assert_boots(3)
         self.assertEqual(len(self.container.guest_commands), 1)
 
@@ -4200,7 +4331,7 @@ class WorkspaceTests(unittest.TestCase):
         self.container.before = interrupt
         with self.assertRaises(KeyboardInterrupt):
             self.launch_with_answers(["y\n"])
-        project, = (self.home / ".sbx/state").glob("project-*.json")
+        project, = (self.home / ".sbx/state").glob("workspaces/project-*.json")
         self.assertFalse(json.loads(project.read_bytes()).get("share_approvals"))
         with self.assertRaisesRegex(SystemExit, "unresolved admit"):
             self.launch_with_answers([])
@@ -4280,7 +4411,7 @@ class WorkspaceTests(unittest.TestCase):
         self.share_settings("share: [{source: ~/data, target: /datasets, writable: true}]")
         self.hold_guest("first")
         self.hold_guest("second")
-        project, = (self.home / ".sbx/state").glob("project-*.json")
+        project, = (self.home / ".sbx/state").glob("workspaces/project-*.json")
         original = project.read_bytes()
         source.rmdir()
         self.write_project_config("share: []\nnetwork: {reverse: [9000]}")
@@ -4329,7 +4460,7 @@ class WorkspaceTests(unittest.TestCase):
         def join(*args):
             self.container.on_guest = None
             self.assertEqual(self.cli("-w", self.workspace), 0)
-            project, = (self.home / ".sbx/state").glob("project-*.json")
+            project, = (self.home / ".sbx/state").glob("workspaces/project-*.json")
             original = project.read_bytes()
             before = self.calls("workspace-create", "create", "start", "exec", "stop", "delete")
             alias.unlink()
@@ -4367,7 +4498,7 @@ class WorkspaceTests(unittest.TestCase):
 
         def join(*args):
             self.container.on_guest = None
-            project, = (self.home / ".sbx/state").glob("project-*.json")
+            project, = (self.home / ".sbx/state").glob("workspaces/project-*.json")
             original = project.read_bytes()
             before = self.calls("workspace-create", "create", "start", "exec", "stop", "delete")
             record = json.loads(original)
@@ -4630,7 +4761,7 @@ class WorkspaceTests(unittest.TestCase):
             self.cli("-w", self.workspace)
         self.assertNotIn("private-marker", str(refused.exception))
         self.assertFalse(self.calls("workspace-create", "create", "start", "exec", "delete"))
-        self.assertFalse(list((self.home / ".sbx/state").glob("project-*.json")))
+        self.assertFalse(list((self.home / ".sbx/state").glob("workspaces/project-*.json")))
         self.assert_no_leases()
 
     def test_share_image_refuses_link_in_lower_layer_before_mount_preparation(self):
@@ -4959,7 +5090,7 @@ class WorkspaceTests(unittest.TestCase):
                 self.cli("studio", "-w", self.workspace)
         self.assertFalse(self.calls("workspace-create", "create", "start", "exec", "delete"))
         state = self.home / ".sbx/state"
-        self.assertFalse(list(state.glob("sbx-p-*.json")) + list(state.glob("project-*.json")))
+        self.assertFalse(list(state.glob("workspaces/sbx-p-*.json")) + list(state.glob("workspaces/project-*.json")))
         self.assert_no_leases()
 
     def test_share_runtime_environment_paths_checked_on_create_join_and_restart(self):
@@ -5211,7 +5342,7 @@ class WorkspaceTests(unittest.TestCase):
                 self.assertEqual([call for call in actions if call[0] in ("start", "exec", "stop", "delete")], expected)
                 self.assert_no_leases()
                 self.assertFalse(self.root(-1).exists())
-                self.assertFalse(list(self.home.glob(".sbx/state/project-*.json")))
+                self.assertFalse(list(self.home.glob(".sbx/state/workspaces/project-*.json")))
 
     def test_share_refused_join_keeps_the_active_peer_and_its_lease(self):
         known = self.share_file(".ssh/known_hosts")
@@ -5223,7 +5354,7 @@ class WorkspaceTests(unittest.TestCase):
             with self.assertRaisesRegex(SystemExit, name):
                 self.cli("-w", self.workspace)
             config.unlink()
-            record, = (self.home / ".sbx/state").glob("project-*.json")
+            record, = (self.home / ".sbx/state").glob("workspaces/project-*.json")
 
             def revoke_during_join(args):
                 if (args[0] == "workspace-verify" and "workload" in args[1]
@@ -5618,7 +5749,7 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(output.split("\0"), ["probe", "process", *arguments, "Guest Author\n"])
 
     def assert_process_values_private(self, *values):
-        files = [self.home / "calls", *self.home.glob("vm-*"), *self.home.glob(".sbx/state/*.json")]
+        files = [self.home / "calls", *self.home.glob("vm-*"), *self.home.glob(".sbx/state/**/*.json")]
         observations = self.output.getvalue() + self.errors.getvalue() + "".join(path.read_text() for path in files)
         for value in values:
             self.assertNotIn(value, observations)
@@ -5716,9 +5847,9 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(len(self.calls("build", "workspace-provision")), 4)
 
     def test_user_image_missing_during_setup_must_not_trigger_implicit_build(self):
-        path = self.home / ".sbx/state/image-studio.json"
-        path.parent.parent.mkdir(mode=0o700)
-        path.parent.mkdir(mode=0o700)
+        path = self.state / "images/image-studio.json"
+        for directory in (self.state.parent, self.state, path.parent):
+            directory.mkdir(mode=0o700)
         path.write_text("{}")
         path.chmod(0o600)
 
@@ -5747,7 +5878,7 @@ class WorkspaceTests(unittest.TestCase):
 
         def contend(args):
             if args[0] == "workspace-create" or args[:2] == ["exec", "-it"]:
-                with (self.home / ".sbx/state/images.lock").open() as competitor:
+                with (self.home / ".sbx/state/locks/images.lock").open() as competitor:
                     if args[0] == "workspace-create":
                         with self.assertRaises(BlockingIOError):
                             fcntl.flock(competitor, fcntl.LOCK_SH | fcntl.LOCK_NB)
@@ -5998,7 +6129,7 @@ class WorkspaceTests(unittest.TestCase):
         stage.unlink()
         with self.assertRaises(SystemExit):
             self.cli("ubuntu", "-w", self.workspace)
-        self.assertEqual(list((self.home / ".sbx/state").glob("*.lease")), [])
+        self.assertEqual(list((self.home / ".sbx/state").glob("operations/*.lease")), [])
         stage.write_bytes(original)
         second = self.home / "second"
         second.mkdir()
@@ -6097,7 +6228,7 @@ class WorkspaceTests(unittest.TestCase):
     def test_inconsistent_id_index_rejects_both_entry_and_management(self):
         self.create_idle_vm()
         name = self.sandbox()
-        index = self.home / ".sbx/state" / (name + ".json")
+        index = self.home / ".sbx/state/workspaces" / (name + ".json")
         row = json.loads(index.read_text())
         row["token"] = "different"
         index.write_text(json.dumps(row))
@@ -6111,7 +6242,7 @@ class WorkspaceTests(unittest.TestCase):
     def test_missing_or_corrupt_record_never_creates_a_second_disk(self):
         self.create_idle_vm()
         state = self.home / ".sbx/state"
-        record, = state.glob("project-*.json")
+        record, = state.glob("workspaces/project-*.json")
         original = json.loads(record.read_text())
         for value in ({}, {**original, "intent": {}}, {**original, "sessions": None}, None):
             if value is None:
@@ -6154,7 +6285,7 @@ class WorkspaceTests(unittest.TestCase):
 
     def test_lost_transport_reports_corrupt_state_without_claiming_guest_exit(self):
         def corrupt_record():
-            project, = (self.home / ".sbx/state").glob("project-*.json")
+            project, = (self.home / ".sbx/state").glob("workspaces/project-*.json")
             project.write_text("{}")
 
         self.container.after_guest = corrupt_record
@@ -6433,7 +6564,7 @@ class WorkspaceTests(unittest.TestCase):
             nonlocal joining
             reserve(*args)
             with patch("subprocess.Popen", spawn):
-                joining = self.process("-w", self.workspace, OBSERVE_PROJECT_LOCK=str(self.state / "admission.lock"))
+                joining = self.process("-w", self.workspace, OBSERVE_PROJECT_LOCK=str(self.state / "locks/admission.lock"))
             self.wait_for(joining, "contended")
 
         def finish_join():
@@ -6455,12 +6586,12 @@ class WorkspaceTests(unittest.TestCase):
         with patch.object(self, "workspace", other):
             self.assertEqual(self.cli("-w", other), 0)
         with persistent.state_lock("shares") as state:
-            routes = persistent.read_state(state, "share-routes")
+            routes = persistent.read_state(state, "workspaces", "share-routes")
             self.assertEqual(set(routes), {first})
         marker.unlink()
         self.finish(child, 0)
         with persistent.state_lock("shares") as state:
-            self.assertFalse(persistent.read_state(state, "share-routes"))
+            self.assertFalse(persistent.read_state(state, "workspaces", "share-routes"))
 
     def test_racing_first_visits_share_vm_and_only_last_exit_stops(self):
         first = self.process("ubuntu", "-w", self.workspace, WAIT="exec", NAME="first", STATUS="37")
@@ -6490,7 +6621,7 @@ class WorkspaceTests(unittest.TestCase):
         self.finish(child, 143)
         self.assertFalse(self.calls("exec"))
         self.assert_retired(1)
-        self.assertEqual(list((self.home / ".sbx/state").glob("*.lease")), [])
+        self.assertEqual(list((self.home / ".sbx/state").glob("operations/*.lease")), [])
 
     def test_workspace_replacement_while_awaiting_gateway_prevents_exec(self):
         hold = self.home / "hold-network"
@@ -6533,7 +6664,7 @@ class WorkspaceTests(unittest.TestCase):
                 self.assertFalse(self.calls("exec"))
                 self.assert_retired(len(self.calls("start")))
                 self.assertEqual(len(self.calls("start")), len(self.calls("stop")))
-                self.assertEqual(list((self.home / ".sbx/state").glob("*.lease")), [])
+                self.assertEqual(list((self.home / ".sbx/state").glob("operations/*.lease")), [])
         self.assertEqual(self.cli("-w", self.workspace), 0)
         self.assertEqual(len(self.calls("workspace-provision")), 8)
 
@@ -6743,7 +6874,7 @@ class WorkspaceTests(unittest.TestCase):
             "network: {rules: []}"
         )
         def inspect_network(*args):
-            record, = (self.home / ".sbx/state").glob("project-*.json")
+            record, = (self.home / ".sbx/state").glob("workspaces/project-*.json")
             network = json.loads(record.read_text())["network"]
             self.assertEqual(network["project"], {"rules": []})
             self.assertIsNone(network["source"])
@@ -6751,7 +6882,7 @@ class WorkspaceTests(unittest.TestCase):
 
         self.container.on_guest = inspect_network
         self.assertEqual(self.cli("-w", self.workspace), 0)
-        self.assertFalse(list(self.home.glob(".sbx/state/project-*.json")))
+        self.assertFalse(list(self.home.glob(".sbx/state/workspaces/project-*.json")))
         self.assert_process_values_private("private-marker", "a@example.invalid")
 
     def test_project_config_validates_each_file_before_overrides(self):
@@ -7006,10 +7137,10 @@ class WorkspaceTests(unittest.TestCase):
         replies = iter(answers)
         state = self.home / ".sbx/state"
         if not is_first_start:
-            lock, = state.glob("project-*.lock")
+            lock, = state.glob("locks/project-*.lock")
 
         def read_answer():
-            for path in state.glob("*.lock") if is_first_start else [lock]:
+            for path in state.glob("locks/*.lock") if is_first_start else [lock]:
                 with path.open() as competitor:
                     fcntl.flock(competitor, fcntl.LOCK_EX | fcntl.LOCK_NB)
             answer = next(replies)
@@ -7249,7 +7380,7 @@ class WorkspaceTests(unittest.TestCase):
             "default": "allow", "rules": [{"deny": "10.1.2.3"}], "reverse": [8080],
         })
         project.write_text("network: {default: deny, rules: [{allow: 10.1.2.4}], reverse: [8000, 9000]}")
-        record, = (self.home / ".sbx/state").glob("project-*.json")
+        record, = (self.home / ".sbx/state").glob("workspaces/project-*.json")
         original = record.read_bytes()
         self.assertEqual(self.launch_with_answers(["2\n"]), 0)
         self.assertIn("host.sbx:8080", self.errors.getvalue())
@@ -7328,7 +7459,7 @@ class WorkspaceTests(unittest.TestCase):
         peer = self.process("-w", self.workspace, "-r", "8080", WAIT="guest")
         self.wait_for(peer, "guest")
         config.write_text("network: {default: deny, rules: [{allow: 10.1.2.4}]}")
-        project, = (self.home / ".sbx/state").glob("project-*.json")
+        project, = (self.home / ".sbx/state").glob("workspaces/project-*.json")
         original = project.read_bytes()
         with self.assertRaisesRegex(SystemExit, "cancelled"):
             self.launch_with_answers(["\n"], "-f", 3000)
@@ -7384,7 +7515,7 @@ class WorkspaceTests(unittest.TestCase):
     def test_network_change_confirmation_is_separate_visible_and_defaults_to_no(self):
         self.hold_guest()
         name = self.sandbox()
-        project, = (self.home / ".sbx/state").glob("project-*.json")
+        project, = (self.home / ".sbx/state").glob("workspaces/project-*.json")
         original = project.read_bytes()
 
         def check_warning(prompt):
@@ -7430,7 +7561,7 @@ class WorkspaceTests(unittest.TestCase):
         peer = self.process("-w", self.workspace, "-f", str(port), "-r", "8080", WAIT="guest")
         self.wait_for(peer, "guest")
         self.wait_for_publication(port, True)
-        project, = (self.home / ".sbx/state").glob("project-*.json")
+        project, = (self.home / ".sbx/state").glob("workspaces/project-*.json")
         original = project.read_bytes()
         self.write_network_policy("{default: deny, reverse: [9090]}")
         self.container.status = 37
@@ -7451,7 +7582,7 @@ class WorkspaceTests(unittest.TestCase):
         self.share_settings("share: [~/notes]")
         peer = self.process("-w", self.workspace, "-r", "8080", WAIT="guest")
         self.wait_for(peer, "guest")
-        project, = (self.home / ".sbx/state").glob("project-*.json")
+        project, = (self.home / ".sbx/state").glob("workspaces/project-*.json")
         original = project.read_bytes()
         known = self.share_file(".ssh/known_hosts")
         self.share_file("extra")
@@ -7509,7 +7640,7 @@ class WorkspaceTests(unittest.TestCase):
         self.wait_for_publication(port, True)
         name = self.calls("start")[0][1]
         state = self.home / ".sbx/state"
-        lock, = state.glob("project-*.lock")
+        lock, = state.glob("locks/project-*.lock")
         self.write_network_policy("{default: deny, rules: [{allow: 10.1.2.4}], reverse: [9000]}")
 
         def check_transition(args):
@@ -7518,7 +7649,7 @@ class WorkspaceTests(unittest.TestCase):
                     fcntl.flock(competitor, fcntl.LOCK_EX | fcntl.LOCK_NB)
             if args[0] == "start":
                 for service in ("network", "forward"):
-                    self.assertFalse((state / f"{service}-{name}.lease").exists())
+                    self.assertFalse((state / "operations" / f"{service}-{name}.lease").exists())
                 self.wait_for_publication(port, False)
 
         self.container.before = check_transition
@@ -7554,7 +7685,7 @@ class WorkspaceTests(unittest.TestCase):
 
     def test_network_change_race_new_run_on_same_disk_invalidates_restart(self):
         self.hold_guest()
-        project, = (self.home / ".sbx/state").glob("project-*.json")
+        project, = (self.home / ".sbx/state").glob("workspaces/project-*.json")
 
         def replace_run():
             record = json.loads(project.read_text())
@@ -7594,7 +7725,7 @@ class WorkspaceTests(unittest.TestCase):
 
     def test_network_change_unsafe_incomplete_run_does_not_offer_fallback(self):
         self.hold_guest()
-        project, = (self.home / ".sbx/state").glob("project-*.json")
+        project, = (self.home / ".sbx/state").glob("workspaces/project-*.json")
         original = project.read_text()
         for field in ("run_id", "network", "source", "effective", "forward", "reverse", "project"):
             record = json.loads(original)
@@ -7704,7 +7835,7 @@ class WorkspaceTests(unittest.TestCase):
     def test_network_change_race_rechecks_ownership_after_external_checks(self):
         self.hold_guest()
         name = self.sandbox()
-        index = self.home / ".sbx/state" / f"{name}.json"
+        index = self.home / ".sbx/state/workspaces" / f"{name}.json"
 
         def break_ownership(args):
             if args == ["host-cas"] and self.calls("status"):
@@ -7857,7 +7988,7 @@ class WorkspaceTests(unittest.TestCase):
     def test_network_snapshot_is_required_only_while_running(self):
         first = self.process("-w", self.workspace, WAIT="exec")
         marker = self.wait_for(first, "exec")
-        project, = (self.home / ".sbx/state").glob("project-*.json")
+        project, = (self.home / ".sbx/state").glob("workspaces/project-*.json")
         record = json.loads(project.read_text())
         del record["checksum"]
         del record["network"]
@@ -8019,7 +8150,7 @@ class WorkspaceTests(unittest.TestCase):
         name = self.calls("start")[0][1]
         self.write_network_policy("{default: deny}")
         for service in ("network", "forward"):
-            lease = self.home / ".sbx/state" / f"{service}-{name}.lease"
+            lease = self.home / ".sbx/state" / "operations" / f"{service}-{name}.lease"
             with self.subTest(service=service), lease.open("x") as worker:
                 lease.chmod(0o600)
                 fcntl.flock(worker, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -8253,7 +8384,7 @@ class WorkspaceTests(unittest.TestCase):
             self.assertCountEqual(self.calls(verb), [[verb, run] for run in runs])
         for disk in disks:
             self.assertFalse(disk.exists())
-        self.assertFalse(list(self.home.glob(".sbx/state/project-*.json")))
+        self.assertFalse(list(self.home.glob(".sbx/state/workspaces/project-*.json")))
         self.assertEqual(self.cli("stop", "-af"), 0)
 
     def test_stop_all_preflights_busy_peers_before_stopping_idle_runs(self):
@@ -8286,7 +8417,7 @@ class WorkspaceTests(unittest.TestCase):
 
         with patch("sbx.runtime.workspace._exchange", interrupt), self.assertRaises(KeyboardInterrupt):
             self.cli("-w", self.workspace)
-        project, = self.home.glob(".sbx/state/project-*.json")
+        project, = self.home.glob(".sbx/state/workspaces/project-*.json")
         before = project.read_bytes()
         reply = self.home / (json.loads(before)["intent"]["id"] + ".reply")
         contents = reply.read_bytes()
@@ -8317,7 +8448,7 @@ class WorkspaceTests(unittest.TestCase):
         other.mkdir()
         child = self.process("-w", other, WAIT="guest", NAME="live")
         self.wait_for(child, "live")
-        projects = {path: path.read_bytes() for path in self.home.glob(".sbx/state/project-*.json")}
+        projects = {path: path.read_bytes() for path in self.home.glob(".sbx/state/workspaces/project-*.json")}
         for stream in ("input_tty", "error_tty"):
             with self.assertRaisesRegex(SystemExit, "terminal"):
                 self.force_stop("--all", "y\n", **{stream: False})
@@ -8337,7 +8468,7 @@ class WorkspaceTests(unittest.TestCase):
                 record = json.loads(data)
                 self.assertIn(record["instance"]["id"], preview)
                 self.assertIn(record["runtime_version"], preview)
-            for path in self.home.glob(".sbx/state/*.lock"):
+            for path in self.home.glob(".sbx/state/locks/*.lock"):
                 if path.name.startswith(("project-", "disk-", "startup.")):
                     with path.open() as competitor:
                         fcntl.flock(competitor, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -8412,7 +8543,7 @@ class WorkspaceTests(unittest.TestCase):
             self.create_idle_vm()
 
         def workspace_runs():
-            records = [json.loads(path.read_text()) for path in self.home.glob(".sbx/state/project-*.json")]
+            records = [json.loads(path.read_text()) for path in self.home.glob(".sbx/state/workspaces/project-*.json")]
             return [(record["instance"]["id"], record["run_id"]) for record in records]
 
         names = {run: name for name, run in workspace_runs()}
@@ -8458,7 +8589,7 @@ class WorkspaceTests(unittest.TestCase):
 
     def test_stop_all_shows_unknown_version_and_rejects_lease_loss_during_consent(self):
         child, _ = self.hold_guest()
-        project, = self.home.glob(".sbx/state/project-*.json")
+        project, = self.home.glob(".sbx/state/workspaces/project-*.json")
         with persistent.state_lock(project.stem) as state:
             record = persistent.read_project(state, project.stem)
             del record["runtime_version"]
@@ -8483,7 +8614,7 @@ class WorkspaceTests(unittest.TestCase):
         with patch.object(self, "workspace", other):
             orphan = self.create_idle_vm()
         key, _ = persistent.project_identity(other)
-        (self.home / ".sbx/state" / f"{key}.json").unlink()
+        (self.home / ".sbx/state/workspaces" / f"{key}.json").unlink()
         self.assertEqual(self.cli("ls", "--format", "json"), 1)
         self.assertIn(orphan, self.errors.getvalue())
         self.assertIn("ownership", self.errors.getvalue())
@@ -8575,7 +8706,7 @@ class WorkspaceTests(unittest.TestCase):
     def test_stop_all_checks_stopped_monitor_before_touching_running_peer(self):
         self.leave_detached_workspace()
         generation = self.calls("start")[0][1]
-        endpoint = self.state / f"{generation}.sock"
+        endpoint = self.state / "operations" / f"{generation}.sock"
         other = self.home / "other-workspace"
         other.mkdir()
         with patch.object(self, "workspace", other):
@@ -8612,9 +8743,9 @@ class WorkspaceTests(unittest.TestCase):
         monitors = self.enterContext(ExitStack())
         monitors.enter_context(persistent.state_lock("watch-" + generation))
         self.enterContext(persistent.state_lock("watch-" + change_last_hex_digit(generation)))
-        project, = directory.glob("project-*.lock")
-        disk, = directory.glob("disk-*.lock")
-        endpoint = directory / f"{generation}.sock"
+        project, = directory.glob("locks/project-*.lock")
+        disk, = directory.glob("locks/disk-*.lock")
+        endpoint = directory / "operations" / f"{generation}.sock"
         elapsed = 0
 
         def retire(delay):
@@ -8642,13 +8773,13 @@ class WorkspaceTests(unittest.TestCase):
         self.assertGreaterEqual(elapsed, 4.9)
         self.assertIn("Stopped", self.errors.getvalue())
         for role in ("watch", "reap"):
-            self.assertTrue((directory / f"{role}-{generation}.lock").is_file())
+            self.assertTrue((directory / "locks" / f"{role}-{generation}.lock").is_file())
 
     def test_monitor_retirement_timeout_and_retry(self):
         name = self.create_idle_vm()
         generation = self.calls("start")[0][1]
-        project, = self.state.glob("project-*.json")
-        endpoint = project.parent / f"{generation}.sock"
+        project, = self.state.glob("workspaces/project-*.json")
+        endpoint = self.state / "operations" / f"{generation}.sock"
         endpoint.touch()
         elapsed = 0
 
@@ -8685,7 +8816,7 @@ class WorkspaceTests(unittest.TestCase):
         runner.disk = self.sandbox()
         runner.state = self.state
         generation = self.calls("start")[0][1]
-        endpoint = self.state / f"{generation}.sock"
+        endpoint = self.state / "operations" / f"{generation}.sock"
         endpoint.touch()
         with patch("integration_network.time", wraps=time) as clock:
             clock.sleep.side_effect = lambda delay: endpoint.unlink()
@@ -8709,12 +8840,12 @@ class WorkspaceTests(unittest.TestCase):
         with patch.object(ownership, "check_retired", substitute), self.assertRaisesRegex(SystemExit, "state"):
             self.cli("stop", name)
         self.assertTrue(self.root().exists())
-        self.assertTrue(list(directory.glob("project-*.json")))
+        self.assertTrue(list(directory.glob("workspaces/project-*.json")))
 
     def test_monitor_retirement_inventory_and_removal(self):
         name = self.leave_detached_workspace()
         generation = self.calls("start")[0][1]
-        project, = self.state.glob("project-*.json")
+        project, = self.state.glob("workspaces/project-*.json")
         before = project.read_bytes()
         with persistent.state_lock("reap-" + generation):
             self.assertEqual(self.cli("ls", "--format", "json"), 1)
@@ -8731,7 +8862,7 @@ class WorkspaceTests(unittest.TestCase):
     def test_monitor_retirement_removal_rechecks_after_prompt(self):
         name = self.create_idle_vm()
         generation = self.calls("start")[0][1]
-        endpoint = self.state / f"{generation}.sock"
+        endpoint = self.state / "operations" / f"{generation}.sock"
         terminal = io.StringIO()
         terminal.isatty = lambda: True
 
@@ -8793,7 +8924,7 @@ class WorkspaceTests(unittest.TestCase):
         self.wait_for(second, "second")
         name = self.sandbox()
         self.assert_each_uncertain_peer_blocks_stop(lambda: self.force_stop(name, "y\n"))
-        lock, = (self.home / ".sbx/state").glob("project-*.lock")
+        lock, = (self.home / ".sbx/state").glob("locks/project-*.lock")
 
         def contend(args):
             if args[0] == "stop":
@@ -8831,13 +8962,13 @@ class WorkspaceTests(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "unresolved stop"):
             self.cli("-w", self.workspace)
         state = self.home / ".sbx/state"
-        record, = state.glob("project-*.json")
-        self.assertTrue((state / f"exit-{nonce}.json").is_file())
+        record, = state.glob("workspaces/project-*.json")
+        self.assertTrue((state / "operations" / f"exit-{nonce}.json").is_file())
         self.assertNotIn(nonce, json.loads(record.read_text())["processes"])
 
     def test_force_stop_requires_gateway_release_before_confirming_success(self):
         name = self.create_idle_vm()
-        lease = self.home / ".sbx/state" / f"network-{self.calls('start')[-1][1]}.lease"
+        lease = self.home / ".sbx/state" / "operations" / f"network-{self.calls('start')[-1][1]}.lease"
         with lease.open("x") as gateway, patch("sbx.workspace.persistent.time") as clock:
             lease.chmod(0o600)
             fcntl.flock(gateway, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -8850,7 +8981,7 @@ class WorkspaceTests(unittest.TestCase):
 
     def test_force_stop_rechecks_same_workspace_after_another_run_during_confirmation(self):
         name = self.create_idle_vm()
-        lock, = (self.home / ".sbx/state").glob("project-*.lock")
+        lock, = (self.home / ".sbx/state").glob("locks/project-*.lock")
 
         def restart():
             with lock.open() as competitor:
@@ -8898,7 +9029,7 @@ class WorkspaceTests(unittest.TestCase):
     def test_force_stop_rechecks_ownership_index_after_waiting_for_exec_delivery(self):
         self.hold_guest()
         name = self.sandbox()
-        index = self.home / ".sbx/state" / f"{name}.json"
+        index = self.home / ".sbx/state/workspaces" / f"{name}.json"
 
         def replace_index(args):
             if args[0] == "status":
@@ -8954,7 +9085,7 @@ class WorkspaceTests(unittest.TestCase):
 
     def test_force_stop_late_finish_after_receipt_cannot_clean_up_the_next_run(self):
         self.hold_guest("old")
-        project, = (self.home / ".sbx/state").glob("project-*.json")
+        project, = (self.home / ".sbx/state").glob("workspaces/project-*.json")
         original = json.loads(project.read_text())
         name = original["instance"]["id"]
         self.assertEqual(self.force_stop(name, "y\n"), 0)
@@ -9005,7 +9136,7 @@ class WorkspaceTests(unittest.TestCase):
             self.create_idle_vm("codex")
         state = self.home / ".sbx/state"
         for filename in (f"{name}.json.bak", f"{name[:-1]}.json", f"{name[:-1]}g.json"):
-            (state / filename).touch()
+            (state / "workspaces" / filename).touch()
         before = self.calls("stop", "delete")
         self.assertEqual(self.cli("stop", name.removeprefix("sbx-p-")[:12]), 0)
         run = self.calls("start")[0][1]
@@ -9170,7 +9301,7 @@ class WorkspaceTests(unittest.TestCase):
         # Put the retired disk's reservation under a deliberately colliding ID.
         state = self.home / ".sbx/state"
         retired = name[:-1] + ("1" if name.endswith("0") else "0")
-        (state / f"{previous}.json").rename(state / f"{retired}.json")
+        (state / "workspaces" / f"{previous}.json").rename(state / "workspaces" / f"{retired}.json")
         self.assertEqual(self.cli("ls", "-q"), 0)
         self.assertEqual(self.output.getvalue().splitlines(), [name])
         self.assertEqual(self.cli("ls", short), 1)
@@ -9200,7 +9331,7 @@ class WorkspaceTests(unittest.TestCase):
 
         def compete(args):
             if args[0] == "inspect":
-                (state / f"sbx-p-{short}{'0' * 20}.json").touch(mode=0o600, exist_ok=False)
+                (state / "workspaces" / f"sbx-p-{short}{'0' * 20}.json").touch(mode=0o600, exist_ok=False)
 
         self.container.before = compete
         with self.assertRaisesRegex(SystemExit, "ambiguous"):
@@ -9211,13 +9342,13 @@ class WorkspaceTests(unittest.TestCase):
         name = self.create_idle_vm()
         short = name[6:18]
         state = self.home / ".sbx/state"
-        project, = state.glob("project-*.lock")
+        project, = state.glob("locks/project-*.lock")
 
         def add_collision():
-            with (state / "images.lock").open() as images, project.open() as disk:
+            with (state / "locks/images.lock").open() as images, project.open() as disk:
                 fcntl.flock(images, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 fcntl.flock(disk, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                (state / f"sbx-p-{short}{'0' * 20}.json").touch(mode=0o600, exist_ok=False)
+                (state / "workspaces" / f"sbx-p-{short}{'0' * 20}.json").touch(mode=0o600, exist_ok=False)
             return "yes\n"
 
         with self.assertRaisesRegex(SystemExit, "ambiguous"):
@@ -9289,8 +9420,8 @@ class WorkspaceTests(unittest.TestCase):
         running = self.wait_for(leaving, "exec")
         name = self.sandbox()
         state = self.home / ".sbx/state"
-        key = json.loads((state / f"{name}.json").read_text())["key"]
-        lock = state / f"{key}.lock"
+        key = json.loads((state / "workspaces" / f"{name}.json").read_text())["key"]
+        lock = state / "locks" / f"{key}.lock"
         with lock.open() as competitor:
             running.unlink()
             stopping = self.wait_for(leaving, "stop")
@@ -9357,14 +9488,14 @@ class WorkspaceTests(unittest.TestCase):
         self.container.before = lambda args: None
         self.assertEqual(self.cli("ubuntu", "-w", self.workspace), 0)
         self.assertEqual(len(self.calls("workspace-provision")), 2)
-        self.assertEqual(list((self.home / ".sbx/state").glob("*.lease")), [])
+        self.assertEqual(list((self.home / ".sbx/state").glob("operations/*.lease")), [])
 
     def test_exit_receipt_for_another_process_is_not_accepted(self):
         def substitute_receipt(args):
             if args[:2] == ["exec", "-it"]:
                 process = args[-1]
                 self.assertRegex(process, r"^[0-9a-f]{32}$")
-                receipt = self.home / ".sbx/state" / f"exit-{process}.json"
+                receipt = self.home / ".sbx/state/operations" / f"exit-{process}.json"
                 receipt.write_text(json.dumps({"binding": "b" * 64, "exit": 0}))
                 receipt.chmod(0o600)
 

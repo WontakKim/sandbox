@@ -27,8 +27,10 @@ def check_image(container, generation):
 
 def check_export(args, root, container, generation):
     directory = Path(os.environ["TMPDIR"])
-    state = root / "home/.sbx/state"
-    require(directory.parent == state and directory.resolve(strict=True) == directory)
+    operations = root / "home/.sbx/state/operations"
+    require(directory.parent == operations and directory.resolve(strict=True) == directory)
+    parent = operations.lstat()
+    require(parent.st_mode == stat.S_IFDIR | 0o700 and parent.st_uid == os.geteuid())
     info = directory.lstat()
     require(info.st_mode == stat.S_IFDIR | 0o700 and info.st_uid == os.geteuid())
     require(len(args) == 7 and args[2:5] == ["--platform", "linux/arm64", "--output"])

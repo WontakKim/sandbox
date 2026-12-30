@@ -146,7 +146,7 @@ class LaunchTests(LaunchCase):
         def lose_record(command, **options):
             if command[1] == "system":
                 self.images.clear()
-                for record in self.state.glob("*.json"):
+                for record in self.state.rglob("*.json"):
                     record.unlink()
             return self.container(command, **options)
 

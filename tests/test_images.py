@@ -1,5 +1,6 @@
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import UTC, datetime, timedelta, timezone
+import fcntl
 import io
 import json
 import os
@@ -56,6 +57,35 @@ class ImageTableTests(unittest.TestCase):
             self.assertEqual(calls.read_text().splitlines(), ["image", "list", "--format", "json"])
             calls.unlink()
         return output.getvalue()
+
+    def test_inventory_observes_build_lock_without_creating_image_state(self):
+        state = self.home / ".sbx/state"
+        state.mkdir(mode=0o700, parents=True)
+        locks = state / "locks"
+        locks.mkdir(mode=0o700)
+        lock = locks / "building-ubuntu.lock"
+        lock.touch(mode=0o600)
+        with lock.open() as builder:
+            fcntl.flock(builder, fcntl.LOCK_EX)
+            self.assertRegex(self.images(is_terminal=False), r"ubuntu +builtin +building")
+        self.assertEqual(list(state.iterdir()), [locks])
+        self.assertEqual(list(locks.iterdir()), [lock])
+
+    def test_inventory_rejects_redirected_or_exposed_image_state(self):
+        state = self.home / ".sbx/state"
+        state.mkdir(mode=0o700, parents=True)
+        images = state / "images"
+        target = self.home / "outside"
+        target.mkdir(mode=0o700)
+        images.symlink_to(target)
+        with redirect_stderr(io.StringIO()) as errors:
+            self.images(status=1)
+            self.assertIn("cannot list image records", errors.getvalue())
+            images.unlink()
+            images.mkdir()
+            images.chmod(0o750)
+            self.images(status=1)
+        self.assertEqual(list(target.iterdir()), [])
 
     def test_redirected_images_keep_plain_columns_even_with_forced_color(self):
         os.environ["FORCE_COLOR"] = "1"
@@ -175,7 +205,8 @@ class ImageTableTests(unittest.TestCase):
         (root / "images/[red]").mkdir(parents=True)
         state = root / "state"
         state.mkdir(mode=0o700)
-        record = state / "image-ubuntu.json"
+        (state / "images").mkdir(mode=0o700)
+        record = state / "images" / "image-ubuntu.json"
         record.write_text("{}")
         record.chmod(0o600)
         os.environ["NO_COLOR"] = "1"

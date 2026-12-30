@@ -14,9 +14,9 @@ from ..host_cas import get_host_cas
 from ..image.generations import has_image_update
 from ..image.trust import has_variant_update
 from ..runtime import ownership
-from ..runtime.disk import disk_exists
+from ..runtime.disk import disk_exists, untracked_runtime_disk_ids
 from ..settings import image_source, is_network_snapshot, load_defaults, load_project_defaults, merge_launch_defaults
-from ..state import state_lock
+from ..state import get_entry_info, list_state, open_state_root, state_directory, state_lock
 from ..terminal import escape_controls, print_table
 from ..version import get_version
 from .persistent import (
@@ -78,7 +78,7 @@ def inspect_project(
         if not disk_exists(state, name):
             row["state"] = "missing"
             raise SystemExit(f"sbx: missing sandbox disk {name}")
-        with lock_disk(state, record):
+        with lock_disk(state, record, create_lock=False):
             if not record["run_id"]:
                 inspect(container, record)
                 row["state"] = "recovery"
@@ -189,18 +189,36 @@ def inspect_processes(
     return list(processes.values()), result
 
 
+def _needs_inventory_lock() -> bool:
+    try:
+        with open_state_root() as state:
+            if get_entry_info("locks", dir_fd=state) is not None:
+                with state_directory(state, "locks") as locks:
+                    if get_entry_info("startup.lock", dir_fd=locks) is not None:
+                        return True
+            return bool(list_state(state, "workspaces"))
+    except FileNotFoundError:
+        return False
+
+
 def get_projects(
     container: Path, requested: str | None, *, list_owners: bool = False, image: str | None = None,
     state_filter: str | None = None,
 ) -> tuple[list[tuple[str, dict]], int]:
     installed = get_version()
     try:
-        with state_lock("startup", wait=False) as state:
+        if not _needs_inventory_lock():
+            if requested:
+                raise SystemExit(f"sbx: unknown Workspace ID {requested}")
+            for name in untracked_runtime_disk_ids():
+                raise SystemExit(f"sbx: cannot verify ownership of {name}; preserve ~/.sbx/state and check sbx ls")
+            return [], 0
+        with state_lock("startup", wait=False, create=False) as state:
             if requested:
                 target, index = project_index(state, requested)
                 keys = [index["key"]]
             else:
-                keys = sorted(path[:-5] for path in os.listdir(state)
+                keys = sorted(path[:-5] for path in list_state(state, "workspaces")
                               if path.startswith("project-") and path.endswith(".json"))
             reservations = group_reserved_ids(state)
     except (SystemExit, OSError) as error:
@@ -212,7 +230,7 @@ def get_projects(
     result = 0
     for key in keys:
         try:
-            with state_lock(key, wait=False) as state:
+            with state_lock(key, wait=False, create=False) as state:
                 record = read_project(state, key)
                 if requested and (not record or record["instance"]["id"] != target
                                   or record["instance"]["token"] != index.get("token")
@@ -249,7 +267,7 @@ def get_projects(
             result = 1
     if not requested and not result:
         try:
-            with state_lock("startup", wait=False) as state:
+            with state_lock("startup", wait=False, create=False) as state:
                 check_reservations(state, verified)
         except (SystemExit, OSError) as error:
             report_error(error)

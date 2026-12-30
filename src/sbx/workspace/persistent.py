@@ -30,7 +30,9 @@ from ..runtime.workspace import (
     NotSubmitted, Uncertain, Workspace, _parent, _token, _valid_identity, _valid_stamp, provision, require_detached,
 )
 from ..settings import BUILTIN_IMAGES, NetworkRequest, is_network_snapshot, is_workspace_image, validate_user_name
-from ..state import check_private_file, get_private_root, read_state, state_lock, write_state
+from ..state import (
+    check_private_file, has_state, list_state, read_state, remove_state, state_directory, state_lock, write_state,
+)
 from ..terminal import escape_controls, print_table
 from ..version import get_version, is_version
 from .admission import admit_mounts
@@ -44,7 +46,8 @@ FULL_ID = re.compile(r"sbx-p-(?P<short>[0-9a-f]{12})[0-9a-f]{20}")
 
 
 def is_live(state: int, nonce: str) -> bool:
-    fd = os.open(nonce + ".lease", os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=state)
+    with state_directory(state, "operations") as directory:
+        fd = os.open(nonce + ".lease", os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
     try:
         check_private_file(fd)
         try:
@@ -58,13 +61,15 @@ def is_live(state: int, nonce: str) -> bool:
 
 @contextmanager
 def open_lease(state: int, key: str) -> Iterator[int]:
-    fd = os.open(key + ".lease", os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=state)
-    try:
-        check_private_file(fd)
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        yield fd
-    finally:
-        os.close(fd)
+    with state_directory(state, "operations", create=True) as directory:
+        fd = os.open(key + ".lease", os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory)
+        try:
+            check_private_file(fd)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            os.fsync(directory)
+            yield fd
+        finally:
+            os.close(fd)
 
 
 def start_gateway(
@@ -101,7 +106,9 @@ def release_gateway(state: int, name: str) -> None:
                 if time.monotonic() >= deadline:
                     raise SystemExit(f"sbx: network still active after stopping {name}")
                 time.sleep(0.02)
-            os.unlink(key + ".lease", dir_fd=state)
+            with state_directory(state, "operations") as directory:
+                os.unlink(key + ".lease", dir_fd=directory)
+                os.fsync(directory)
 
 
 def fingerprint(value: dict) -> str:
@@ -147,7 +154,7 @@ def check_intent(record: dict) -> None:
 
 
 def read_project(state: int, key: str) -> dict | None:
-    record = read_state(state, key)
+    record = read_state(state, "workspaces", key)
     if record is None:
         return None
     if record.pop("checksum", None) != fingerprint({key: record}):
@@ -242,7 +249,7 @@ def read_project(state: int, key: str) -> dict | None:
         raise SystemExit(f"sbx: unsupported or invalid Workspace state for {key}; "
                          "preserve the Workspace state and check the CLI version") from None
     index = {"key": key, "token": instance["token"]}
-    saved = read_state(state, name)
+    saved = read_state(state, "workspaces", name)
     if saved != index and not (operation == "remove" and saved == {**index, "removed": True}
                                and not disk_exists(state, name)):
         raise SystemExit(f"sbx: inconsistent ownership index for {name}")
@@ -251,25 +258,26 @@ def read_project(state: int, key: str) -> dict | None:
 
 def reject_orphan(state: int, key: str) -> None:
     # A lost project record must not authorize a new disk for an existing reservation.
-    for path in os.listdir(state):
+    for path in list_state(state, "workspaces"):
         if path.endswith(".json") and FULL_ID.fullmatch(path[:-5]):
-            index = read_state(state, path[:-5])
+            index = read_state(state, "workspaces", path[:-5])
             if index and index.get("key") == key and index.get("removed") is not True:
                 raise SystemExit("sbx: cannot verify disk ownership; preserve ~/.sbx/state and check sbx ls")
     for name in runtime_disk_ids(state):
-        index = read_state(state, name)
+        index = read_state(state, "workspaces", name)
         if not index or index.get("removed"):
             raise SystemExit("sbx: cannot verify disk ownership; preserve ~/.sbx/state and check sbx ls")
 
 
 def save_project(state: int, key: str, record: dict) -> None:
-    write_state(state, key, {**record, "checksum": fingerprint({key: record})})
+    write_state(state, "workspaces", key, {**record, "checksum": fingerprint({key: record})})
 
 
 def reserve_id(state: int, key: str, instance: dict) -> None:
     # Never reuse a disk ID, even after deletion. The subsequent create intent
     # fsyncs this same directory before the ID can reach Apple Container.
-    fd = os.open(instance["id"] + ".json", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=state)
+    with state_directory(state, "workspaces", create=True) as directory:
+        fd = os.open(instance["id"] + ".json", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=directory)
     with os.fdopen(fd, "w") as file:
         check_private_file(fd)
         json.dump({"key": key, "token": instance["token"]}, file)
@@ -286,7 +294,7 @@ def parse_id(value: str) -> str:
 def group_reserved_ids(state: int) -> dict[str, list[str]]:
     # Deleted disks keep their reservations so an old short ID cannot select a new disk.
     by_prefix: dict[str, list[str]] = {}
-    for path in os.listdir(state):
+    for path in list_state(state, "workspaces"):
         if path.endswith(".json") and (match := FULL_ID.fullmatch(path[:-5])):
             by_prefix.setdefault(match["short"], []).append(match[0])
     return by_prefix
@@ -547,7 +555,7 @@ def source_identities(shares: Shares) -> dict[str, str]:
 
 def read_sources(state: int, key: str) -> dict:
     # Fingerprints detect replacement across runs. They never authorize access.
-    saved = read_state(state, key)
+    saved = read_state(state, "workspaces", key)
     if saved is None:
         return {}
     sources = saved.get("sources")
@@ -604,13 +612,13 @@ def get_disk(record: dict) -> Disk:
 
 
 @contextmanager
-def lock_disk(state: int, record: dict) -> Iterator[int]:
+def lock_disk(state: int, record: dict, *, create_lock: bool = True) -> Iterator[int]:
     if not record["run_id"] and "last_run" in record:
         check_stopped_gateway(state, record["last_run"])
     disk = get_disk(record)
     disk.verify_file()
     # Apple Container needs exclusive access to the block file during boot.
-    with state_lock(f"disk-{disk.device}-{disk.inode}", wait=False) as directory:
+    with state_lock(f"disk-{disk.device}-{disk.inode}", wait=False, create=create_lock) as directory:
         if not os.path.samestat(os.fstat(state), os.fstat(directory)):
             raise SystemExit("sbx: Workspace state directory changed")
         with disk.open_file() as fd:
@@ -648,7 +656,7 @@ def find_slot(record: dict, image: str, use_config: bool) -> str | None:
 def active_instance(image: str, workspace: Path, use_config: bool) -> dict | None:
     key, _ = project_identity(workspace)
     try:
-        if not (get_private_root() / "state" / f"{key}.json").is_file():
+        if not has_state("workspaces", key):
             return None
         with state_lock(key) as state:
             record = read_project(state, key)
@@ -878,7 +886,7 @@ class Run:
         if held is ownership.Ownership.UNKNOWN:
             raise Uncertain(f"sbx: unverifiable Process ownership for {self.scope.vm_id}")
         if held is ownership.Ownership.LIVE and "stamp" in owner:
-            write_state(self.state, "exit-" + process, {
+            write_state(self.state, "operations", "exit-" + process, {
                 "binding": fingerprint({self.binding(process, owner["proof"]): result["exit"]}), "exit": result["exit"],
             })
         del self.processes[process]
@@ -951,10 +959,10 @@ class Run:
             if not os.path.samestat(os.fstat(self.state), os.fstat(state)):
                 raise SystemExit("sbx: Workspace state directory changed during retirement")
             self.check()
-            routes = read_state(state, "share-routes")
+            routes = read_state(state, "workspaces", "share-routes")
             if routes and self.vm.instance.token in routes:
                 del routes[self.vm.instance.token]
-                write_state(state, "share-routes", routes)
+                write_state(state, "workspaces", "share-routes", routes)
         self.record.update(last_run=run, run_id=None, intent=None)
         for field in RUN_FIELDS:
             self.record.pop(field, None)
@@ -963,14 +971,14 @@ class Run:
 
 def result_for(state: int, process: str, binding: str) -> int | None:
     name = "exit-" + process
-    receipt = read_state(state, name)
+    receipt = read_state(state, "operations", name)
     if receipt is None:
         return None
     code = receipt.get("exit")
     if (type(code) is not int or not 0 <= code <= 255
             or receipt != {"binding": fingerprint({binding: code}), "exit": code}):
         raise SystemExit("sbx: uncertain guest exit receipt")
-    os.unlink(name + ".json", dir_fd=state)
+    remove_state(state, "operations", name)
     return code
 
 
@@ -1256,7 +1264,7 @@ def launch(
                                  trust=trust, vm=vm, mounts=selected_mounts)
             if new_slot and "base" in data:
                 variant = variant_key(image, data["base"], trust)
-                if read_state(state, f"trust-{variant}") != generation:
+                if read_state(state, "images", f"trust-{variant}") != generation:
                     raise SystemExit("sbx: trust generation changed during creation")
 
         def check_running() -> None:
@@ -1414,9 +1422,10 @@ def launch(
                 except ProvisionRejected:
                     check_record(state, key, record)
                     if not disk_exists(state, name):
-                        write_state(state, name, {"key": key, "token": instance["token"], "removed": True})
-                        os.unlink(key + ".json", dir_fd=state)
-                        os.fsync(state)
+                        write_state(state, "workspaces", name, {
+                            "key": key, "token": instance["token"], "removed": True,
+                        })
+                        remove_state(state, "workspaces", key)
                     raise
                 check_record(state, key, record)
                 record.update(disk=disk.identity, intent=None)
@@ -1511,7 +1520,8 @@ def launch(
             reports = resources.enter_context(ExitStack())
             if ports:
                 flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-                fd = os.open(f"forward-{record['run_id']}.lease", flags, dir_fd=state)
+                with state_directory(state, "operations") as directory:
+                    fd = os.open(f"forward-{record['run_id']}.lease", flags, dir_fd=directory)
                 reports.callback(os.close, fd)
                 check_private_file(fd)
                 reports.enter_context(report_conflicts(fd, ports))
@@ -1542,7 +1552,7 @@ def launch(
                 if sources:
                     reviewed.update(sources)
                     checksum = fingerprint({source_key: reviewed})
-                    write_state(state, source_key, {"sources": reviewed, "checksum": checksum})
+                    write_state(state, "workspaces", source_key, {"sources": reviewed, "checksum": checksum})
                 run.save()
 
             def finish_startup() -> None:
@@ -1586,7 +1596,7 @@ def require_live(state: int, record: dict) -> None:
 
 def project_index(state: int, requested: str) -> tuple[str, dict]:
     name = resolve_id(state, requested)
-    index = read_state(state, name)
+    index = read_state(state, "workspaces", name)
     if not index or not re.fullmatch(r"project-[0-9a-f]{64}", str(index.get("key"))):
         raise SystemExit(f"sbx: unknown Workspace ID {name}")
     return name, index
@@ -1600,7 +1610,7 @@ def reclaim(container: Path, directory: int, key: str, expected: dict, requested
         if not os.path.samestat(os.fstat(directory), os.fstat(state)):
             raise SystemExit("sbx: Workspace state directory changed during retirement")
         # A concurrent waiter can finish retirement while the workspace lock is released.
-        if read_state(state, name) == removed and read_state(state, key) is None:
+        if read_state(state, "workspaces", name) == removed and read_state(state, "workspaces", key) is None:
             return
         check_record(state, key, expected)
         if expected["run_id"] or expected["tasks"] or expected["processes"]:
@@ -1616,9 +1626,8 @@ def reclaim(container: Path, directory: int, key: str, expected: dict, requested
         else:
             fd = locks.enter_context(lock_disk(state, expected))
         remove_runtime_disk(container, state, key, expected, fd, requested=requested or name)
-        write_state(state, name, removed)
-        os.unlink(key + ".json", dir_fd=state)
-        os.fsync(state)
+        write_state(state, "workspaces", name, removed)
+        remove_state(state, "workspaces", key)
 
 
 def wait_for_retirement(container: Path, state: int, record: dict, locks: ExitStack,
@@ -1747,7 +1756,7 @@ class StopTarget:
 
 
 def stop_records(state: int, select: Callable[[dict], bool] | None) -> dict[str, dict]:
-    paths = os.listdir(state)
+    paths = list_state(state, "workspaces")
     keys = sorted(path[:-5] for path in paths if path.startswith("project-") and path.endswith(".json"))
     records = {key: read_project(state, key) for key in keys}
     if not all(records.values()):
@@ -1758,9 +1767,10 @@ def stop_records(state: int, select: Callable[[dict], bool] | None) -> dict[str,
 
 def check_reservations(state: int, verified: set[str]) -> None:
     disks = runtime_disk_ids(state)
-    reserved = {path[:-5] for path in os.listdir(state) if path.endswith(".json") and FULL_ID.fullmatch(path[:-5])}
+    reserved = {path[:-5] for path in list_state(state, "workspaces")
+                if path.endswith(".json") and FULL_ID.fullmatch(path[:-5])}
     for name in (reserved | disks) - verified:
-        if name not in disks and (read_state(state, name) or {}).get("removed") is True:
+        if name not in disks and (read_state(state, "workspaces", name) or {}).get("removed") is True:
             continue
         raise SystemExit(f"sbx: cannot verify ownership of {name}; preserve ~/.sbx/state and check sbx ls")
 
@@ -1976,7 +1986,7 @@ def finish_watcher(scope: ownership.Scope) -> None:
 
 def reconcile(scope: ownership.Scope, observe: ownership.Observe) -> bool:
     with state_lock(scope.vm_id) as state:
-        index = read_state(state, scope.vm_id)
+        index = read_state(state, "workspaces", scope.vm_id)
     if not index or index.get("removed"):
         return False
     key = index.get("key")

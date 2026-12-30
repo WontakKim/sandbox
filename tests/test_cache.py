@@ -89,7 +89,7 @@ class CacheCase(unittest.TestCase):
         with patch("sbx.cache.verify_launch_images") as verify:
             with self.assertRaises(SystemExit):
                 select_bundles(*args, trusted, roots)
-            write_state(self.state, "trust-" + key, trusted)
+            write_state(self.state, "images", "trust-" + key, trusted)
             ordinary, = select_bundles(*args, GENERATION, None)
             variant, = select_bundles(*args, trusted, roots)
             self.assertEqual(variant.anchor, GENERATION)

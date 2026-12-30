@@ -108,7 +108,7 @@ class LifecycleTests(unittest.TestCase):
         def observe(args):
             if args[0] == "release":
                 key, _ = project_identity(self.workspace)
-                lock = self.home / ".sbx/state" / f"{key}.lock"
+                lock = self.home / ".sbx/state" / "locks" / f"{key}.lock"
                 with lock.open() as file, self.assertRaises(BlockingIOError):
                     fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 releases.append(self.errors.getvalue())
@@ -291,7 +291,7 @@ class LifecycleTests(unittest.TestCase):
         self.assertNotIn("Monitoring", receipt)
         self.assertNotIn("private-marker", receipt)
         self.assertEqual(self.container.guest_commands, [])
-        self.assertEqual(list(self.home.glob(".sbx/state/*.lease")), [])
+        self.assertEqual(list(self.home.glob(".sbx/state/operations/*.lease")), [])
 
     def test_unavailable_worker_thread_does_not_strand_a_persistent_gateway(self):
         (self.home / "listening").write_text("")
@@ -315,7 +315,7 @@ class LifecycleTests(unittest.TestCase):
                         self.launch("-f", "3000")
                 self.assertNotIn("Monitoring", self.errors.getvalue())
                 self.assertEqual(self.container.guest_commands, [])
-                self.assertEqual(list(self.home.glob(".sbx/state/*.lease")), [])
+                self.assertEqual(list(self.home.glob(".sbx/state/operations/*.lease")), [])
 
     def test_join_reuses_live_sandbox_and_detaches_with_remaining_process_count(self):
         joined = []
@@ -345,9 +345,9 @@ class LifecycleTests(unittest.TestCase):
         self.container.receipt = None
         name, = (disk.parent.name for disk in self.home.glob(".sbx/runtime/*/disk.ext4"))
         state = self.home / ".sbx/state"
-        key = json.loads((state / f"{name}.json").read_text())["key"]
-        nonce, = json.loads((state / f"{key}.json").read_text())["processes"]
-        self.assertTrue((state / f"owner-{nonce}.lease").is_file())
+        key = json.loads((state / "workspaces" / f"{name}.json").read_text())["key"]
+        nonce, = json.loads((state / "workspaces" / f"{key}.json").read_text())["processes"]
+        self.assertTrue((state / "operations" / f"owner-{nonce}.lease").is_file())
 
     def manage(self, *args, answer=""):
         self.errors.seek(0)

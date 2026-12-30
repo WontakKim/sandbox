@@ -8,7 +8,7 @@ from uuid import uuid4
 from ..diagnostics import DiagnosticError
 from ..runtime.process import check_status
 from ..settings import BUILTIN_AGENTS, BUILTIN_IMAGES, is_image_path, is_workspace_image, validate_user_name
-from ..state import get_private_root, read_state, write_state
+from ..state import has_state, read_state, write_state
 from .definitions import FILE_NAME, Definition
 
 
@@ -121,16 +121,16 @@ def verify_generation(container: Path, name: str, generation: dict) -> dict:
 
 def has_user_image_record(name: str) -> bool:
     validate_user_name(name)
-    return (get_private_root() / "state" / f"image-{name}.json").is_file()
+    return has_state("images", f"image-{name}")
 
 
 def has_image_update(state: int, name: str, base: dict) -> bool:
-    record = read_state(state, "image-" + name) or {}
+    record = read_state(state, "images", "image-" + name) or {}
     return record.get("current", base) != base
 
 
 def read_image_record(state: int, name: str) -> dict | None:
-    record = read_state(state, f"image-{name}")
+    record = read_state(state, "images", f"image-{name}")
     if record is None:
         return None
     inputs = record.get("inputs")
@@ -154,11 +154,11 @@ def get_build_identity(state: int, name: str) -> str:
 
 def record_consumer(state: int, name: str, generation: dict, stage: str) -> None:
     inputs = get_build_identity(state, name)
-    write_state(state, f"image-{name}", {"current": generation, "consumer": stage, "inputs": inputs})
+    write_state(state, "images", f"image-{name}", {"current": generation, "consumer": stage, "inputs": inputs})
 
 
 def record_current(state: int, name: str, generation: dict, inputs: str) -> None:
-    write_state(state, f"image-{name}", {"current": generation, "inputs": inputs})
+    write_state(state, "images", f"image-{name}", {"current": generation, "inputs": inputs})
 
 
 def begin_publication(
@@ -166,7 +166,9 @@ def begin_publication(
 ) -> dict:
     candidate = {"stage": stage, "identity": identity}
     key = f"image-{name}"
-    write_state(state, key, {"previous": previous, "candidate": candidate, "id": uuid4().hex, "inputs": inputs})
+    write_state(state, "images", key, {
+        "previous": previous, "candidate": candidate, "id": uuid4().hex, "inputs": inputs,
+    })
     return candidate
 
 

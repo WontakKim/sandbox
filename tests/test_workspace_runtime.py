@@ -591,6 +591,7 @@ sys.exit({code})
                 self.assertEqual(command[3:6], ["--platform", "linux/arm64", "--output"])
                 path = Path(command[6])
                 self.assertTrue(path.is_absolute())
+                self.assertEqual(path.parent.parent, Path.home() / ".sbx/state/operations")
                 self.assertFalse(path.exists())
                 self.assertEqual(path.parent.stat().st_mode & 0o777, 0o700)
                 self.assertEqual(kwargs["env"]["TMPDIR"], str(path.parent))
@@ -619,6 +620,22 @@ sys.exit({code})
         self.assertEqual(self.requests, [{"generation": "2" * 32, "action": "ensure", "container": TASK, "slot": SLOT,
                                          "identity": IMAGE["identity"], "mounts": [{"destination": HISTORY.destination,
                                          "kind": "directory", "writable": True}], "ssh": True, "create": True, "previous": {}}])
+
+    def test_export_rejects_an_aliased_operation_directory_before_save(self):
+        operations = Path.home() / ".sbx/state/operations"
+        target = Path.home() / "outside"
+        target.mkdir(mode=0o700)
+        operations.symlink_to(target)
+        vm = self.guest(response(UNIT | {"state": "running"}))
+
+        def export(command, **kwargs):
+            self.assertNotEqual(command[1:3], ["image", "save"])
+            return self.rpc(command, **kwargs)
+
+        self.command.side_effect = export
+        with self.assertRaises(workspace.NotSubmitted):
+            vm.ensure(OP, TASK, SLOT, IMAGE, mounts=(), ssh=False, create=True, previous={})
+        self.assertEqual(list(target.iterdir()), [])
 
     def test_failed_unsafe_or_retagged_export_never_reaches_anchor(self):
         source = Path.home() / "source.tar"

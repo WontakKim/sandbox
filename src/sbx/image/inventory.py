@@ -12,7 +12,7 @@ from rich import filesize
 
 from ..diagnostics import write_diagnostic
 from ..settings import BUILTIN_IMAGES, image_source, is_workspace_image, open_private_directory, validate_user_name
-from ..state import check_private_file
+from ..state import check_private_file, get_entry_info
 from .definitions import (
     Definition, get_sandbox_root, get_user_images, load_workspace_definition, workspace_image_name,
 )
@@ -20,12 +20,13 @@ from .generations import image_identity, read_image_record
 from .selection import load_build_definition
 
 
-def _list_image_records(workspace_name: str | None) -> tuple[dict[str, dict | None], set[str]]:
-    records = {}
+def _building_images(state: int) -> set[str]:
     building = set()
-    with open_private_directory(get_sandbox_root() / "state") as directory:
+    if get_entry_info("locks", dir_fd=state) is None:
+        return building
+    with open_private_directory("locks", state) as directory:
         if stat.S_IMODE(os.fstat(directory).st_mode) != 0o700:
-            raise PermissionError("state directory must have mode 0700")
+            raise PermissionError("locks directory must have mode 0700")
         for filename in sorted(os.listdir(directory)):
             if match := re.fullmatch(r"building-([a-z0-9-]+)\.lock", filename):
                 fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
@@ -37,21 +38,36 @@ def _list_image_records(workspace_name: str | None) -> tuple[dict[str, dict | No
                         building.add(match[1])
                 finally:
                     os.close(fd)
-                continue
-            record_name = re.fullmatch(r"image-(.+)\.json", filename)
-            if not record_name:
-                continue
-            name = record_name[1]
-            try:
-                if is_workspace_image(name):
-                    if name != workspace_name:
-                        continue
-                elif name not in BUILTIN_IMAGES:
-                    validate_user_name(name)
-                records[name] = read_image_record(directory, name)
-            except (OSError, ValueError, RecursionError, SystemExit) as error:
-                write_diagnostic(f"sbx: cannot read image record {name!r}: {error}")
-                records[name] = None
+    return building
+
+
+def _list_image_records(workspace_name: str | None) -> tuple[dict[str, dict | None], set[str]]:
+    records = {}
+    with (open_private_directory(get_sandbox_root(), check_entries=False) as root,
+          open_private_directory("state", root) as state):
+        if stat.S_IMODE(os.fstat(state).st_mode) != 0o700:
+            raise PermissionError("state directory must have mode 0700")
+        building = _building_images(state)
+        if get_entry_info("images", dir_fd=state) is None:
+            return records, building
+        with open_private_directory("images", state) as directory:
+            if stat.S_IMODE(os.fstat(directory).st_mode) != 0o700:
+                raise PermissionError("images directory must have mode 0700")
+            for filename in sorted(os.listdir(directory)):
+                record_name = re.fullmatch(r"image-(.+)\.json", filename)
+                if not record_name:
+                    continue
+                name = record_name[1]
+                try:
+                    if is_workspace_image(name):
+                        if name != workspace_name:
+                            continue
+                    elif name not in BUILTIN_IMAGES:
+                        validate_user_name(name)
+                    records[name] = read_image_record(state, name)
+                except (OSError, ValueError, RecursionError, SystemExit) as error:
+                    write_diagnostic(f"sbx: cannot read image record {name!r}: {error}")
+                    records[name] = None
     return records, building
 
 

@@ -81,7 +81,7 @@ def select_bundles(
             raise SystemExit("sbx: invalid published image generation")
         variant = None
         if fingerprint:
-            variant = read_state(state, "trust-" + variant_key(image, pin, fingerprint))
+            variant = read_state(state, "images", "trust-" + variant_key(image, pin, fingerprint))
         if variant is not None:
             if not _valid_generation(variant):
                 raise SystemExit("sbx: invalid trust generation for cache preparation")

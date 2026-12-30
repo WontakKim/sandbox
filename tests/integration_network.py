@@ -55,7 +55,7 @@ def read_ubuntu_record():
           open_private_directory("state", root, check_entries=False) as state):
         if stat.S_IMODE(os.fstat(state).st_mode) != 0o700:
             raise PermissionError("expected private state with mode 0700")
-        record = read_state(state, "image-ubuntu")
+        record = read_state(state, "images", "image-ubuntu")
     # A stale definition would trigger an automatic rebuild during the live checks.
     if (not record or set(record) != {"current", "inputs"} or not isinstance(record["current"], dict)
             or record["inputs"] != load_builtin("ubuntu").build_identity("ubuntu", None)):
@@ -234,7 +234,7 @@ class WorkspaceTestCase(unittest.TestCase):
         self.assertEqual(properties["vminit"]["image"], INIT)
         run(self.container, "image", "inspect", INIT)
         with state_lock("images") as state:
-            write_state(state, "image-ubuntu", record)
+            write_state(state, "images", "image-ubuntu", record)
             self.generation = current_image(self.container, state, "ubuntu")
             self.assertIsNotNone(self.generation)
         self.before = {row["id"] for row in self.inventory()}
@@ -366,7 +366,7 @@ esac
                 self.assertEqual(status, "running" if run_id else "stopped")
             if self.disk is not None and name != self.disk:
                 self.assertFalse((self.home / ".sbx/runtime" / self.disk).exists())
-                self.assertTrue(persistent.read_state(state, self.disk)["removed"])
+                self.assertTrue(persistent.read_state(state, "workspaces", self.disk)["removed"])
             if name != self.disk:
                 self.disk = name
                 self.identity = info
@@ -378,9 +378,9 @@ esac
         if not count:
             self.assertIsNone(self.target())
             self.assertFalse(self.workspace_ids())
-            self.assertFalse(list(self.state.glob("*.lease")))
+            self.assertFalse(list(self.state.glob("operations/*.lease")))
             self.assertFalse(list(self.home.glob(".sbx/runtime/sbx-p-*")))
-            self.assertFalse(list(self.state.glob("*.sock")))
+            self.assertFalse(list(self.state.glob("operations/*.sock")))
             self.assertEqual(self.inventory_json("ls"), [])
             self.assertEqual(self.inventory_json("ps"), [])
             return None
@@ -396,7 +396,7 @@ esac
         if self.disk is not None:
             locks.append(f"disk-{self.identity.st_dev}-{self.identity.st_ino}")
         busy = BlockingIOError(errno.EWOULDBLOCK, os.strerror(errno.EWOULDBLOCK))
-        contention = {f"sbx: cannot lock ~/.sbx/state/{lock}.lock: {busy}\n" for lock in locks}
+        contention = {f"sbx: cannot lock ~/.sbx/state/locks/{lock}.lock: {busy}\n" for lock in locks}
         remaining = 30
         deadline = time.monotonic() + remaining
         while True:
@@ -442,8 +442,8 @@ esac
             self.assertIsNone(self.target(for_cleanup=True))
         self.assertFalse(self.workspace_ids())
         self.assertFalse(list(self.home.glob(".sbx/runtime/sbx-p-*")))
-        self.assertFalse(list(self.state.glob("project-*.json")))
-        self.assertFalse(list(self.state.glob("*.lease")))
+        self.assertFalse(list(self.state.glob("workspaces/project-*.json")))
+        self.assertFalse(list(self.state.glob("operations/*.lease")))
         self.keep = False
 
 
@@ -1085,7 +1085,7 @@ read -r && exit 37'''
                         persistent.require_live(state, record)
                         return True
                 elif (not any(ownership._running(state, f"{role}-{original}") for role in ("watch", "reap"))
-                      and not os.path.lexists(self.state / f"{original}.sock")):
+                      and not os.path.lexists(self.state / "operations" / f"{original}.sock")):
                     if record is None:
                         return True
                     if not record["run_id"]:
@@ -1111,7 +1111,7 @@ read -r && exit 37'''
         shell.command(f"printf %s {self.token} > ~/saved")
         lock = f"disk-{self.identity.st_dev}-{self.identity.st_ino}"
         with state_lock(lock, wait=False):
-            refused(f"cannot lock ~/.sbx/state/{lock}")
+            refused(f"cannot lock ~/.sbx/state/locks/{lock}")
         self.assertEqual(self.verify(1), original)
         shell.process.terminate()
         self.assertEqual(shell.process.wait(timeout=15), 143)

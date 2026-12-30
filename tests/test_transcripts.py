@@ -46,6 +46,8 @@ class TranscriptTests(unittest.TestCase):
         os.umask(0)
         first = self.capture()
         os.umask(0o077)
+        binding, = self.home.glob(".sbx/state/workspaces/transcripts*.json")
+        self.assertEqual(json.loads(binding.read_text())["workspace"], str(self.workspace))
         self.assertEqual(first.mounts[0].source, str(self.bucket))
         for path in (self.bucket, self.bucket.parent, self.home / ".claude"):
             self.assertEqual(path.stat().st_mode & 0o777, 0o700)

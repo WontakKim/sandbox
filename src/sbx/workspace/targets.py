@@ -6,11 +6,10 @@ import os
 from pathlib import Path, PurePosixPath
 import subprocess
 import tarfile
-from tempfile import TemporaryDirectory
 import zlib
 
 from ..runtime.container import Instance, require_unique_keys
-from ..state import get_private_root
+from ..state import operation_export
 
 
 _ARCHIVE_ERRORS = (OSError, ValueError, EOFError, KeyError, TypeError, RecursionError, tarfile.TarError, zlib.error)
@@ -19,16 +18,16 @@ _ARCHIVE_ERRORS = (OSError, ValueError, EOFError, KeyError, TypeError, Recursion
 @contextmanager
 def _archive(container: Path, reference: str) -> Iterator[tarfile.TarFile]:
     try:
-        with TemporaryDirectory(dir=get_private_root() / "state") as directory:
-            output = Path(directory) / "archive.tar"
+        with operation_export("archive.tar") as (output, folder):
             result = subprocess.run(
                 [container, "image", "save", "--platform", "linux/arm64", "--output", output, reference],
-                env={**os.environ, "TMPDIR": directory},
+                env={**os.environ, "TMPDIR": str(output.parent)},
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, umask=0o077,
             )
             if result.returncode:
                 raise ValueError
-            with tarfile.open(output, "r:") as archive:
+            fd = os.open(output.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
+            with os.fdopen(fd, "rb") as file, tarfile.open(fileobj=file, mode="r:") as archive:
                 yield archive
     except _ARCHIVE_ERRORS:
         raise SystemExit(f"sbx: cannot verify share targets for {reference}; check disk space and Apple Container") from None
