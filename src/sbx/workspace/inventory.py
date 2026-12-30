@@ -1,3 +1,4 @@
+from collections import Counter
 from datetime import datetime, timezone
 import json
 import os
@@ -11,6 +12,7 @@ from ..diagnostics import write_diagnostic
 from ..host_cas import get_host_cas
 from ..image.generations import has_image_update
 from ..image.trust import has_variant_update
+from ..runtime import ownership
 from ..settings import load_defaults, load_project_defaults, merge_launch_defaults
 from ..state import get_entry_info, state_lock
 from ..terminal import escape_controls, print_table
@@ -54,7 +56,9 @@ def vm_resources(vm: dict) -> tuple[int | None, int | None, int | None]:
     return allocation("cpus"), allocation("memoryInBytes"), int(elapsed) if elapsed >= 0 else None
 
 
-def inspect_project(container: Path, state: int, key: str, record: dict, display_id: str) -> tuple[dict, int]:
+def inspect_project(
+    container: Path, state: int, key: str, record: dict, display_id: str, processes: dict | None = None,
+) -> tuple[dict, int]:
     instance = record["instance"]
     name = instance["id"]
     pending = record["intent"] and record["intent"]["operation"]
@@ -85,6 +89,16 @@ def inspect_project(container: Path, state: int, key: str, record: dict, display
             row["cpus"], row["memory_bytes"], row["uptime_seconds"] = vm_resources(vm)
             if record["phase"] in ("ready", "draining"):
                 run.inventory()
+                if processes is not None:
+                    result = 0
+                    for process, details in processes.items():
+                        try:
+                            if run.status(process)["state"] == "running":
+                                details["state"] = "running"
+                        except (SystemExit, OSError) as error:
+                            report_error(error)
+                            result = 1
+                    return row, result
                 if has_live_owners(state, record):
                     row["processes"] = len(record["processes"])
     except (SystemExit, OSError) as error:
@@ -119,7 +133,40 @@ def inspect_slots(state: int, record: dict, row: dict) -> int:
     return result
 
 
-def get_projects(container: Path, requested: str | None) -> tuple[list[tuple[str, dict]], int]:
+def inspect_processes(
+    container: Path, state: int, key: str, record: dict, display_id: str, image: str | None,
+) -> tuple[list[dict], int]:
+    name = record["instance"]["id"]
+    processes = {}
+    for process, owner in record["processes"].items():
+        slot = record["slots"][record["tasks"][owner["container"]]["slot"]]
+        if image is None or slot["image"] == image:
+            processes[process] = {
+                "id": name, "image": slot["image"], "trust": trust_mode(slot), "state": "unknown",
+                "process_id": process, "tty": "?" if owner["proof"]["terminal"] else None,
+                "workspace": record["instance"]["project"]["workspace"],
+            }
+    if not processes:
+        return [], 0
+    _, result = inspect_project(container, state, key, record, display_id, processes)
+    scope = ownership.Scope(name, record["run_id"])
+    for process, row in processes.items():
+        proof = record["processes"][process]["proof"]
+        owner_state = ownership.check_lease(state, scope, process, proof)
+        if owner_state is ownership.Ownership.UNKNOWN:
+            row["state"] = "unknown"
+            write_diagnostic(f"sbx: cannot verify Process ownership for {display_id}")
+            result = 1
+            continue
+        row["tty"] = ownership.terminal_name(proof["terminal"])
+        if owner_state is ownership.Ownership.LOST:
+            row["state"] = "lost"
+    return list(processes.values()), result
+
+
+def get_projects(
+    container: Path, requested: str | None, *, list_owners: bool = False, image: str | None = None,
+) -> tuple[list[tuple[str, dict]], int]:
     try:
         with state_lock("startup", wait=False) as state:
             if requested:
@@ -148,6 +195,11 @@ def get_projects(container: Path, requested: str | None) -> tuple[list[tuple[str
                 name = record["instance"]["id"]
                 short = name[6:18]
                 display_id = short if reservations.get(short) == [name] else name
+                if list_owners:
+                    details, status = inspect_processes(container, state, key, record, display_id, image)
+                    result |= status
+                    rows.extend((display_id, row) for row in details)
+                    continue
                 row, status = inspect_project(container, state, key, record, display_id)
                 result |= status
                 if requested:
@@ -175,6 +227,36 @@ def list_projects(container: Path, output_format: str, requested: str | None, st
     elif projects:
         print_projects(projects, details=bool(requested))
     return result
+
+
+def list_processes(container: Path, output_format: str, requested: str | None, image: str | None) -> int:
+    processes, result = get_projects(container, requested, list_owners=True, image=image)
+    if output_format == "json":
+        print(json.dumps([row for _, row in processes]))
+        return result
+    prefixes = Counter(row["process_id"][:12] for _, row in processes)
+    headers = ("ID", "IMAGE", "TRUST", "STATE", "PROCESS ID", "TTY", "WORKSPACE")
+    rows = []
+    for name, row in processes:
+        process = row["process_id"]
+        if prefixes[process[:12]] == 1:
+            process = process[:12]
+        if output_format == "quiet":
+            print(process)
+        else:
+            rows.append((name, row["image"], row["trust"], row["state"], process, row["tty"] or "-",
+                         display_workspace(row["workspace"])))
+    if rows:
+        widths, width = table_widths(headers, rows)
+        print_table(headers, rows, width=width, stack_below=sum(widths[:-1]) + 12 + 9,
+                    status_colors={**PROJECT_COLORS, "lost": "yellow"})
+    return result
+
+
+def table_widths(headers: tuple[str, ...], rows: list[tuple]) -> tuple[list[int], int]:
+    widths = [max(cell_len(escape_controls(value)) for value in column) for column in zip(headers, *rows)]
+    width = shutil.get_terminal_size().columns if sys.stdout.isatty() else sum(widths) + len(headers) + 10
+    return widths, width
 
 
 def format_bytes(value: int | None) -> str:
@@ -211,8 +293,7 @@ def print_projects(projects: list[tuple[str, dict]], *, details: bool) -> None:
                      str(project["processes"]) if project["processes"] is not None else "?",
                      "-" if inactive else format_uptime(project["uptime_seconds"]),
                      display_workspace(project["workspace"])))
-    widths = [max(cell_len(escape_controls(value)) for value in column) for column in zip(headers, *rows)]
-    width = shutil.get_terminal_size().columns if sys.stdout.isatty() else sum(widths) + len(headers) + 10
+    widths, width = table_widths(headers, rows)
     if details:
         print_table(headers, rows, width=width, stack_below=width + 1, status_colors=colors)
         slots = [(slot["image"], slot["trust"], str(slot["processes"]) if slot["processes"] is not None else "?",

@@ -13,7 +13,7 @@ These steps assume the packaged `ubuntu` image starts Bash in `/workspace` and t
 Open three Mac terminal tabs:
 
 - **Tab A** and **Tab B** for your two guest shells.
-- **Tab C** at the Mac prompt for every `sbx ls` check, so you can inspect the VM without closing either shell.
+- **Tab C** at the Mac prompt for `sbx ls` and `sbx ps` checks, so you can inspect the VM without closing either shell.
 
 ## 1. Open the first shell
 
@@ -59,7 +59,7 @@ If `PROCESSES` shows `?`, [check whether recovery is safe](../how-tos/recover-a-
 
    Expect `/workspace`, not `/tmp`. The two shells share the same guest home and filesystem but have separate working directories.
 
-3. **C · Mac** — Run `sbx ls` again. The same row should now show `running` and `2`, not two separate disks.
+3. **C · Mac** — Run `sbx ls` again. The same row should now show `running` and `2`, not two separate disks. Run [`sbx ps ID`](../how-tos/manage-disks.md#find-the-terminals-using-a-workspace). Expect two `running` rows with the same Workspace ID but different Process IDs and Mac terminals.
 
 ## 3. Exit one shell at a time
 

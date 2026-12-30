@@ -1,4 +1,4 @@
-from contextlib import chdir, redirect_stderr, redirect_stdout
+from contextlib import chdir, nullcontext, redirect_stderr, redirect_stdout
 import errno
 import fcntl
 from hashlib import sha256
@@ -1383,6 +1383,196 @@ class WorkspaceTests(unittest.TestCase):
         ):
             return sbx.main()
 
+    def test_ps_empty_and_invalid_requests_do_not_prepare_container(self):
+        self.assertEqual(self.cli("ps"), 0)
+        self.assertEqual(self.output.getvalue(), "")
+        self.assertEqual(self.cli("ps", "--format", "json"), 0)
+        self.assertEqual(json.loads(self.output.getvalue()), [])
+        for args in [(".",), ("--running",), ("-q", "--format", "json"), ("--im", "ubuntu")]:
+            with self.subTest(args=args), self.assertRaises(SystemExit) as error:
+                self.cli("ps", *args)
+            self.assertEqual(error.exception.code, 2)
+        self.run_container.assert_not_called()
+
+    def test_ps_lists_verified_processes_and_filters_without_inspecting_unrelated_workspaces(self):
+        self.hold_guest()
+        second = self.process("codex", "-w", self.workspace, "--", "private-argument", WAIT="guest", NAME="other")
+        self.wait_for(second, "other")
+        name = self.sandbox()
+        ubuntu, codex = [request["process"] for _, request in self.calls("release")]
+        common = {"id": name, "trust": "host", "state": "running", "tty": None, "workspace": str(self.workspace)}
+        rows = [{**common, "image": "ubuntu", "process_id": ubuntu}, {**common, "image": "codex", "process_id": codex}]
+        self.assertEqual(self.cli("ps", "--format", "json"), 0)
+        self.assertCountEqual(json.loads(self.output.getvalue()), rows)
+        other = self.home / "another"
+        other.mkdir()
+        self.assertEqual(self.cli("-w", other), 0)
+        self.root(1).unlink()
+        for target in (name, name[6:18]):
+            self.assertEqual(self.cli("ps", target, "--image", "codex", "--format", "json"), 0)
+            self.assertEqual(json.loads(self.output.getvalue()), rows[1:])
+        with patch("subprocess.run", side_effect=AssertionError("no matching Image")):
+            self.assertEqual(self.cli("ps", "--image", "code", "--format", "json"), 0)
+            self.assertEqual(json.loads(self.output.getvalue()), [])
+
+    def test_ps_reports_lost_launcher_even_after_vm_stops(self):
+        self.lose_owner(self.workspace)
+        process = self.calls("release")[0][1]["process"]
+        for state, expected in (("running", 0), ("stopped", 1)):
+            vm = json.loads(self.disk().read_text())
+            vm["status"]["state"] = state
+            self.disk().write_text(json.dumps(vm))
+            self.assertEqual(self.cli("ps", "--format", "json"), expected)
+            row, = json.loads(self.output.getvalue())
+            self.assertEqual((row["process_id"], row["state"]), (process, "lost"))
+        self.assertFalse(self.calls("clean", "retire", "stop", "delete"))
+
+    def test_ps_retains_uncertain_process_without_hiding_verified_peer(self):
+        self.hold_guest()
+        second = self.process("-w", self.workspace, WAIT="guest", NAME="other")
+        self.wait_for(second, "other")
+
+        def states():
+            return sorted(row["state"] for row in json.loads(self.output.getvalue()))
+
+        for reply in ({"state": "exited", "exit": 0}, {}):
+            replies = [reply]
+            self.container.mutate = lambda action, data: replies.pop() if action == "status" and replies else data
+            result = self.cli("ps", "--format", "json")
+            if not reply:
+                self.assertEqual(result, 1)
+            self.assertEqual(states(), ["running", "unknown"])
+        self.container.mutate = lambda action, data: {} if action == "inventory" else data
+        self.assertEqual(self.cli("ps", "--format", "json"), 1)
+        self.assertEqual(states(), ["unknown", "unknown"])
+        self.container.mutate = lambda action, data: data
+        process = self.calls("release")[0][1]["process"]
+        (self.home / f".sbx/state/owner-{process}.lease").unlink()
+        self.assertEqual(self.cli("ps", "--format", "json"), 1)
+        self.assertEqual(states(), ["running", "unknown"])
+        self.assertNotIn(".lease", self.errors.getvalue() + self.output.getvalue())
+
+    def test_ps_terminal_lookup_matches_both_device_layouts_without_opening_nodes(self):
+        master, slave = os.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        info = os.fstat(slave)
+        identity = f"{info.st_dev}:{info.st_ino}:{info.st_rdev}"
+        for directory, name in (("/dev", "ttys042"), ("/dev/pts", "42")):
+            device = Mock()
+            device.name = name
+            device.stat.return_value = info
+
+            def scan(path):
+                return nullcontext([device] if str(path) == directory else [])
+
+            with (self.subTest(directory=directory), patch("os.scandir", scan),
+                  patch("os.open", side_effect=AssertionError("opened a device")),
+                  patch("builtins.open", side_effect=AssertionError("opened a device"))):
+                self.assertEqual(ownership.terminal_name(identity), name)
+                device.stat.assert_called_with(follow_symlinks=False)
+
+    def test_ps_matches_host_terminal_identity_without_opening_devices(self):
+        master, slave = os.openpty()
+        controller = self.enterContext(os.fdopen(master, "rb", buffering=0))
+        terminal = self.enterContext(os.fdopen(slave, "rb", buffering=0))
+        child = self.process("-w", self.workspace, stdin=slave, WAIT="guest")
+        self.wait_for(child, "guest")
+        original_open = os.open
+
+        def guard(path, *args, **kwargs):
+            if str(path).startswith("/dev/"):
+                self.fail("opened a device during inventory")
+            return original_open(path, *args, **kwargs)
+
+        with patch("os.open", guard):
+            self.assertEqual(self.cli("ps", "--format", "json"), 0)
+        row, = json.loads(self.output.getvalue())
+        self.assertEqual(row["tty"], Path(os.ttyname(slave)).name)
+        child.kill()
+        self.finish(child, -9)
+        controller.close()
+        terminal.close()
+        # Some hosts retain the device node after the last descriptor closes.
+        scandir = os.scandir
+
+        def unavailable_devices(path):
+            if str(path) in ("/dev", "/dev/pts"):
+                raise FileNotFoundError
+            return scandir(path)
+
+        with patch("os.scandir", unavailable_devices):
+            self.assertEqual(self.cli("ps", "--format", "json"), 0)
+        row, = json.loads(self.output.getvalue())
+        self.assertEqual(row["tty"], "?")
+
+    def test_ps_does_not_attribute_a_terminal_to_an_unverified_owner(self):
+        self.hold_guest()
+        master, slave = os.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, slave)
+        info = os.fstat(slave)
+        key, _ = persistent.project_identity(self.workspace)
+        with persistent.state_lock(key) as state:
+            record = persistent.read_project(state, key)
+            owner, = record["processes"].values()
+            owner["proof"]["terminal"] = f"{info.st_dev}:{info.st_ino}:{info.st_rdev}"
+            persistent.save_project(state, key, record)
+        self.assertEqual(self.cli("ps", "--format", "json"), 1)
+        row, = json.loads(self.output.getvalue())
+        self.assertEqual((row["state"], row["tty"]), ("unknown", "?"))
+
+    def test_ps_busy_workspace_does_not_hide_a_peer_or_block_targeted_inspection(self):
+        self.hold_guest()
+        other = self.home / "other"
+        other.mkdir()
+        self.wait_for(self.process("-w", other, WAIT="guest", NAME="peer"), "peer")
+        key, _ = persistent.project_identity(other)
+        target = self.sandbox()
+        with persistent.state_lock(key):
+            self.assertEqual(self.cli("ps", target, "--format", "json"), 0)
+            self.assertEqual(self.cli("ps", "--format", "json"), 1)
+            self.assertIn(key, self.errors.getvalue())
+            row, = json.loads(self.output.getvalue())
+            self.assertEqual((row["id"], row["state"]), (target, "running"))
+
+    def test_ps_table_and_quiet_preserve_identifiers_and_escape_paths(self):
+        self.workspace = self.workspace.rename(self.home / "work[red]\x1b[2J\n")
+        self.hold_guest()
+        name = self.sandbox()
+        process = self.calls("release")[0][1]["process"]
+        for args in [(), (name[6:18],)]:
+            self.assertEqual(self.cli("ps", *args, "--format", "table"), 0)
+            header, row = self.output.getvalue().splitlines()
+            self.assertEqual(header.split(), "ID IMAGE TRUST STATE PROCESS ID TTY WORKSPACE".split())
+            self.assertEqual(row.split(), [name[6:18], "ubuntu", "host", "running", process[:12], "-",
+                                           r"~/work[red]\x1b[2J\n"])
+        for flag in ("-q", "--quiet"):
+            self.assertEqual(self.cli("ps", flag), 0)
+            self.assertEqual(self.output.getvalue().splitlines(), [process[:12]])
+
+    def test_ps_narrow_collision_keeps_full_ids_and_unknown_rows(self):
+        self.lose_owner(self.workspace)
+        name = self.sandbox()
+        project, = self.home.glob(".sbx/state/project-*.json")
+        with persistent.state_lock(project.stem) as state:
+            record = persistent.read_project(state, project.stem)
+            process, = record["processes"]
+            peer = change_last_hex_digit(process)
+            record["processes"][peer] = record["processes"][process]
+            persistent.save_project(state, project.stem, record)
+        (project.parent / (change_last_hex_digit(name) + ".json")).touch(mode=0o600)
+        self.assertEqual(self.cli("ps", name[6:18]), 1)
+        self.assertIn("ambiguous", self.errors.getvalue())
+        self.assertEqual(self.cli("ps", "-q"), 1)
+        self.assertCountEqual(self.output.getvalue().splitlines(), [process, peer], self.errors.getvalue())
+        with patch.dict(os.environ, COLUMNS="32", TERM="xterm", NO_COLOR="", FORCE_COLOR="1"):
+            self.assertEqual(self.cli("ps", name, is_terminal=True), 1)
+        table = self.output.getvalue()
+        self.assertNotIn("\x1b", table)
+        for value in (name, process, peer, "unknown", "lost"):
+            self.assertIn(value, table.split())
+
     def test_ls_stopped_workspace_summary(self):
         for flags in ([], ["--no-config"]):
             self.assertEqual(self.cli(*flags, "-w", self.workspace), 0)
@@ -1896,7 +2086,7 @@ class WorkspaceTests(unittest.TestCase):
         self.run_container.reset_mock()
         with chdir(self.workspace):
             for args in ((), ("--no-config",), ("build", "ubuntu", "--no-config"),
-                         ("images",), ("ls",), ("stop", name), ("rm", name)):
+                         ("images",), ("ls",), ("ps",), ("stop", name), ("rm", name)):
                 with self.subTest(args=args):
                     with self.assertRaises(SystemExit) as failure:
                         self.cli(*args)
@@ -1945,7 +2135,7 @@ class WorkspaceTests(unittest.TestCase):
         name = self.sandbox()
         self.assertEqual(self.cli("stop", "--", name), 0)
         self.run_container.reset_mock()
-        for args in [("ls",), ("stop", name), ("rm", name), ("images",), ("build", "ubuntu")]:
+        for args in [("ls",), ("ps",), ("stop", name), ("rm", name), ("images",), ("build", "ubuntu")]:
             with self.subTest(args=args):
                 with self.assertRaises(SystemExit) as failure:
                     self.cli(*args, "--", "extra")
@@ -2454,7 +2644,8 @@ class WorkspaceTests(unittest.TestCase):
         for phrase in (
             "persistent", "default", "ubuntu", "credentials", "writable",
             "known_hosts", "skills", "read-only", "--no-config", "SSH agent",
-            "--ephemeral", "disposable", "same image", "managed Ubuntu", "sbx ls", "short IDs", "sbx stop ID --force",
+            "--ephemeral", "disposable", "same image", "managed Ubuntu", "sbx ls", "short IDs", "sbx ps [ID]",
+            "sbx stop ID --force",
             "-f", "launcher loss", "sbx rm",
             "--forward PORT", "--reverse PORT", "host.sbx", "127.0.0.1", "any local client can connect",
             "until the VM stops", "inherit", "replace", "network changes", "restart", "continue", "cancel",
@@ -2481,7 +2672,7 @@ class WorkspaceTests(unittest.TestCase):
             self.assertIn(access, help_text)
 
     def test_management_help_explains_short_ids_and_retired_collisions(self):
-        for verb in ("ls", "stop", "rm"):
+        for verb in ("ls", "ps", "stop", "rm"):
             with self.subTest(verb=verb):
                 with self.assertRaises(SystemExit) as exit_status:
                     self.cli(verb, "--help")
@@ -2489,6 +2680,9 @@ class WorkspaceTests(unittest.TestCase):
                 help_text = " ".join(self.output.getvalue().split())
                 if verb == "ls":
                     for phrase in ("--running", "--stopped", "--quiet", "--format", "slots", "allocated", "unknown"):
+                        self.assertIn(phrase, help_text)
+                if verb == "ps":
+                    for phrase in ("--image IMAGE", "--quiet", "--format", "Process IDs", "TTY", "lost", "unknown"):
                         self.assertIn(phrase, help_text)
                 if verb == "stop":
                     for phrase in ("-f", "--force", "descendants", "recover", "guest disk"):
@@ -4858,7 +5052,7 @@ class WorkspaceTests(unittest.TestCase):
         self.container.status = 37
         with chdir(self.home), patch.dict(os.environ, CONTAINER_DEFAULT_PLATFORM="linux/amd64"):
             Path("--ephemeral").symlink_to(self.workspace)
-            for directory in ("ls", "shell", "images", "profiles", "build", "stop", "rm", "-project", "--ephemeral"):
+            for directory in ("ls", "ps", "shell", "images", "profiles", "build", "stop", "rm", "-project", "--ephemeral"):
                 Path(directory).mkdir(exist_ok=True)
                 for args in [("-w", f"./{directory}"), (f"--workspace={directory}",)]:
                     with self.subTest(args=args):
@@ -7202,13 +7396,15 @@ class WorkspaceTests(unittest.TestCase):
     def test_stop_active_suggests_force_for_live_or_lost_launchers(self):
         first, _ = self.hold_guest()
         name = self.sandbox()
-        with self.assertRaisesRegex(SystemExit, f"sbx stop {name} --force"):
+        with self.assertRaisesRegex(SystemExit, f"sbx stop {name} --force") as error:
             self.cli("stop", name)
+        self.assertIn(f"sbx ps {name}", str(error.exception))
         first.kill()
         self.finish(first, -9)
         with self.assertRaisesRegex(SystemExit, "uncertain") as error:
             self.cli("stop", name)
         self.assertIn(f"sbx stop --force {name}", str(error.exception))
+        self.assertIn(f"sbx ps {name}", str(error.exception))
         self.assertFalse(self.calls("stop", "delete"))
 
     def test_force_stop_on_stopped_disk_is_a_no_op_in_either_flag_position(self):

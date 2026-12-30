@@ -53,8 +53,33 @@ def _proof(fd: int, token: bytes, terminal: bytes) -> dict:
 
 
 def _terminal_id(fd: int) -> bytes:
-    info = os.fstat(fd)
+    return _terminal_identity(os.fstat(fd))
+
+
+def _terminal_identity(info: os.stat_result) -> bytes:
     return f"{info.st_dev}:{info.st_ino}:{info.st_rdev}".encode()
+
+
+def terminal_name(identity: str) -> str | None:
+    if not identity:
+        return None
+    for directory in ("/dev", "/dev/pts"):
+        try:
+            with os.scandir(directory) as devices:
+                for device in devices:
+                    if directory == "/dev" and not device.name.startswith("tty"):
+                        continue
+                    if directory == "/dev/pts" and not device.name.isdecimal():
+                        continue
+                    try:
+                        info = device.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    if stat.S_ISCHR(info.st_mode) and _terminal_identity(info).decode() == identity:
+                        return device.name
+        except OSError:
+            continue
+    return "?"
 
 
 @contextmanager

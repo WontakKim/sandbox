@@ -41,7 +41,7 @@ def print_table(
             for header, cell in zip(headers, cells):
                 label = escape_controls(header).ljust(max(map(len, headers)) + 1)
                 # Leave wrapping to the terminal for IDs longer than the screen so they stay copyable.
-                console.print(Text.assemble((label, "bold"), cell), soft_wrap=header == "ID")
+                console.print(Text.assemble((label, "bold"), cell), soft_wrap=header in ("ID", "PROCESS ID"))
         else:
             table.add_row(*cells)
     if not is_stacked:

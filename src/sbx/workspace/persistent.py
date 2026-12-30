@@ -1411,7 +1411,9 @@ def has_live_owners(state: int, record: dict) -> bool:
 
 def require_live(state: int, record: dict) -> None:
     if not has_live_owners(state, record):
-        raise SystemExit(f"sbx: active or uncertain Processes; check sbx stop --force {record['instance']['id']}")
+        name = record["instance"]["id"]
+        raise SystemExit(f"sbx: active or uncertain Processes; check sbx ps {name} before considering "
+                         f"sbx stop --force {name}")
 
 
 def project_index(state: int, requested: str) -> tuple[str, dict]:
@@ -1467,7 +1469,8 @@ def manage(container: Path, action: str, requested: str) -> int:
                     raise SystemExit(f"sbx: active or uncertain Processes on {name}")
                 require_live(state, record)
                 if action == "stop":
-                    raise SystemExit(f"sbx: active Processes on {name}; exit them normally or use sbx stop {name} --force")
+                    raise SystemExit(f"sbx: active Processes on {name}; check sbx ps {name}, then exit them normally "
+                                     f"or use sbx stop {name} --force to end all work in the VM")
             if action == "rm" and record["run_id"]:
                 raise SystemExit(f"sbx: stop {name} before removing it")
             if requested != name and resolve_id(state, requested) != name:

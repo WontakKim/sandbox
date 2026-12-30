@@ -1126,6 +1126,12 @@ cp SKILL.md workspace/probe
         refused = run(*CLI, "stop", self.disk, cwd=self.workspace, check=False)
         self.assertGreater(refused.returncode, 0)
         self.assertIn("active Processes", refused.stderr)
+        self.assertIn(f"sbx ps {self.disk}", refused.stderr)
+        processes = json.loads(run(*CLI, "ps", self.disk, "--format", "json", cwd=self.workspace).stdout)
+        self.assertEqual(len(processes), 2)
+        self.assertEqual(len({row["process_id"] for row in processes}), 2)
+        for row in processes:
+            self.assertEqual((row["id"], row["state"]), (self.disk, "running"))
         self.assertIn(f"sbx stop {self.disk} --force", refused.stderr)
         self.force_stop(2).reject(self.disk[:-1])
         self.assertEqual(self.verify(2), original)

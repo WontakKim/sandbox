@@ -44,14 +44,39 @@ The `bare` slot has no active Process. An ordinary stop would refuse because the
 | `off` | Configured, with `trust_host_cas: false`. |
 | `bare` | Created with `--no-config`. |
 
+### Find the terminals using a Workspace
+
+On your Mac, run `sbx ps` for all persistent Workspaces or use the `ID` from `sbx ls` to check just one:
+
+```sh
+sbx ps ID
+sbx ps ID --image ubuntu
+```
+
+Each row represents one recorded foreground Process, not its background jobs. `--image IMAGE` matches the exact Image name. Omit the filter before stopping a VM: a stop affects every Image.
+
+```text
+ID            IMAGE   TRUST  STATE    PROCESS ID    TTY      WORKSPACE
+0123456789ab  ubuntu  host   running  21b47215a30e  ttys003  ~/Projects/example
+0123456789ab  ubuntu  host   running  a049034935bc  ttys005  ~/Projects/example
+0123456789ab  codex   host   running  9d219478c225  ttys006  ~/Projects/example
+```
+
+- `ID` selects the Workspace. `PROCESS ID` identifies the `sbx` launch, not a Mac PID. Tables and `-q` (`--quiet`) use the first 12 hexadecimal digits when unique in the listing and the full Process ID otherwise. Quiet output prints only Process IDs, one per line.
+- `TTY` is the Mac terminal name, such as `ttys003` for `/dev/ttys003`. `-` means no terminal and `?` means the name is unknown. Terminal names can be reused.
+- `running` means the guest reported a running Process and `sbx` verified a live launcher. `lost` means the launcher is gone, **not** that guest work has ended. `unknown` means `sbx` can’t confirm activity. [Check recovery](recover-a-workspace.md) before interrupting work.
+
+Exit a command in its own terminal to end it normally. `sbx stop` takes a Workspace ID, not a Process ID.
+
 ### Read inventory in scripts
 
 `--format table` is the default even when redirected. `NO_COLOR=1` disables color styling without turning off terminal tables or live progress. For structured data, use `--format json` instead of `--quiet`:
 
 - `sbx ls --format json` prints an array of Workspace summaries. Each includes `id` (full disk ID), `workspace` (absolute path), `access` (`rw`), `state`, `cpus`, `memory_bytes`, `disk_bytes`, `processes` and `uptime_seconds`. Unavailable measurements and counts are `null`.
 - `sbx ls ID --format json` prints a single summary with a `slots` array. Each slot has `image`, `trust`, `processes` and `notes` (an array of `update` or `stale-trust` notices). If a filter excludes the selected Workspace, the result is `null`.
+- `sbx ps --format json` and `sbx ps ID --format json` both print an array. Each row contains `id` (full disk ID), `image`, `trust`, `state`, `process_id` (full Process ID), `tty` (`null` for no terminal, `?` if unknown) and `workspace` (absolute path).
 
-Check the exit status before using results. A failed check can leave partial output. Diagnostics go to stderr.
+Check the exit status before using results. A failed check can leave partial output. A busy Workspace can be missing even when other rows appear. Diagnostics go to stderr.
 
 ## Decide what to do
 

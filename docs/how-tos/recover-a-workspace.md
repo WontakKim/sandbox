@@ -14,6 +14,8 @@ sbx ls
 
 Match the [Workspace and disk ID](manage-disks.md#identify-the-disk). Read `STATE` and diagnostics, then check the VM total under `PROCESSES`. A `?` means the count is uncertain, not that every launcher is gone. Run `sbx ls ID` for counts by Image and mode.
 
+Run [`sbx ps ID`](manage-disks.md#find-the-terminals-using-a-workspace) to identify recorded Processes and Mac terminals. `lost` confirms launcher loss, not guest exit. If you see `unknown` or the command fails, don’t assume the VM is idle or that the list is complete.
+
 | What you see | Next step |
 | --- | --- |
 | `stopped`, count `0` | No recovery needed. [Reopen the retained slot](manage-disks.md#reopen-a-retained-disk). |
