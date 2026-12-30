@@ -118,8 +118,7 @@ def _run() -> int:
             prog=f"sbx {verb}", allow_abbrev=False,
             epilog=(
                 "Use the ID from sbx ls. A short ID is the first 12 lowercase hexadecimal digits after sbx-p-. "
-                "If another disk shares those digits, even a removed disk, use the full ID. "
-                "Confirmation always requires the full ID."
+                "If another disk shares those digits, even a removed disk, use the full ID."
             ),
         )
         if verb == "ls":
@@ -130,11 +129,16 @@ def _run() -> int:
             )
         parser.set_defaults(action=verb)
         if verb == "stop":
-            mode = parser.add_mutually_exclusive_group()
-            mode.add_argument("--recover", action="store_const", dest="action", const="recover",
-                              help="confirm recovery after Process owner loss; unresolved operations may block recovery")
-            mode.add_argument("--force", action="store_const", dest="action", const="force",
-                              help="confirm stopping all active Processes and their descendants; keep the guest disk")
+            parser.description = "Stop an idle Workspace VM and keep its guest disk."
+            parser.add_argument(
+                "-f", "--force", action="store_const", dest="action", const="force",
+                help="confirm ending all Processes and their descendants or recover an interrupted run; "
+                     "unsaved work may be lost",
+            )
+        elif verb == "rm":
+            parser.description = (
+                "Type the exact ID you supplied to permanently delete a stopped disk and all its Snapshots."
+            )
         if verb != "ls":
             parse_id = parse_id_for_terminal if is_terminal_stream(sys.stderr) else persistent.parse_id
             parser.add_argument("id", type=parse_id, metavar="ID")
@@ -214,7 +218,7 @@ def _run() -> int:
                 "                         when unique; redirected output always uses full IDs.\n"
                 "  sbx stop ID            Stop an idle VM and keep its disk.\n"
                 "  sbx stop ID --force    Confirm ending all active Processes and their descendants.\n"
-                "  sbx stop --recover ID  Recover after launcher loss; may kill unseen jobs.\n"
+                "                         Also use -f or --force to recover after launcher loss.\n"
                 "  sbx rm ID              Delete a stopped disk and all its Snapshots.\n\n"
                 "Examples:\n"
                 "  sbx -e                 Open a disposable VM in the current directory.\n"

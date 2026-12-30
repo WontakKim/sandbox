@@ -27,7 +27,7 @@ This VM has three Processes. The `bare` row still says `running` because the VM 
 | `off` | Configured, with `trust_host_cas: false`. |
 | `bare` | Created with `--no-config`. |
 
-Substitute the displayed `ID` for `ID` below. A terminal shows the first 12 lowercase hexadecimal digits after `sbx-p-` when unique. If another disk shares those digits, even a removed disk, `sbx` displays and requires the full ID. **Confirmations for `stop --force`, `stop --recover`, and `rm` always require the full ID.** Apple Container uses a different `sbx-r-…` VM ID on each boot. Manage persistent runs and disks only through `sbx`.
+Substitute the displayed `ID` for `ID` below. A terminal shows the first 12 lowercase hexadecimal digits after `sbx-p-` when unique. If another disk shares those digits, even a removed disk, `sbx` displays and requires the full ID. Apple Container uses a different `sbx-r-…` VM ID on each boot. Manage persistent runs and disks only through `sbx`.
 
 For scripts, redirect or pipe `sbx ls`. Each line prints the full ID, image, trust mode, workspace access (`rw`), state, Process count (or `unknown`), JSON-quoted workspace path, and any notices. In redirected output, `missing` appears as `unknown`. `sbx` checks stdout and stderr separately. `NO_COLOR=1` disables color styling without turning off terminal tables or live progress.
 
@@ -39,7 +39,7 @@ Check diagnostics and `STATE` before counting Processes. `sbx stop` and `sbx rm`
 | --- | --- |
 | `unknown` or `missing` under `STATE` | Check the diagnostic. For an unexpected VM stop, [check recovery](recover-a-workspace.md). Never substitute a disk or guess a VM ID. |
 | `unresolved-provision` | Disk creation is uncertain. Preserve `~/.sbx/state` and seek operator assistance. |
-| `unresolved-remove` | Disk removal was interrupted. Only if you still intend to delete **all slots**, repeat `sbx rm ID` and confirm the same full ID. |
+| `unresolved-remove` | Disk removal was interrupted. Only if you still intend to delete **all slots**, repeat `sbx rm ID` and confirm the ID shown in the prompt. |
 | Other `unresolved-…` states | A VM or guest operation is unconfirmed. [Check whether recovery is possible](recover-a-workspace.md#1-identify-the-disk). |
 | `?` under `PROCESSES` (`unknown` in redirected output) | Don’t assume the VM is idle. [Check Process ownership and recovery](recover-a-workspace.md). |
 | `running` with known counts and at least one Process | Exit the commands normally, or [stop the active VM](#stop-an-active-vm) to end all of them. |
@@ -52,14 +52,14 @@ If `sbx ls` reports unsupported or invalid state, it can skip a record and exit 
 
 **Stopping the VM ends any remaining jobs inside it.** A normal stop requires no active or uncertain Processes across all Images. If a Process blocks `sbx stop`, exit live commands normally or follow the [recovery procedure](recover-a-workspace.md).
 
-1. On your Mac, run `sbx stop ID`.
+1. On your Mac, run `sbx stop ID`. If the disk is already stopped, the command does nothing.
 2. Run `sbx ls`. Expect every row for that ID to show `stopped` and `0` unless someone already reopened it.
 
 ## Stop an active VM
 
 **A forced stop ends every Process and its descendants across all Containers. You can lose unsaved work.** `sbx` keeps the disk. Changes already written to your Mac remain in place.
 
-Use `--force` only for a verified `running` VM with known counts. If ownership is uncertain, [check recovery](recover-a-workspace.md) instead. You can’t combine `--force` with `--recover`.
+Use `-f` or `--force` before or after the ID. If the run was interrupted or the Process count is uncertain, [check recovery](recover-a-workspace.md) first.
 
 1. **On your Mac**, run the following command with both stdin and stderr attached to a terminal:
 
@@ -67,7 +67,7 @@ Use `--force` only for a verified `running` VM with known counts. If ownership i
    sbx stop ID --force
    ```
 
-2. Check the Workspace, all Images and trust modes, and the **total** active Process count. Type the **full ID** shown in the preview only if you intend to stop the whole VM.
+2. Check the Workspace, all Images and trust modes, and the **total** active Process count. Answer `y` to stop the whole VM or press Enter to cancel.
 3. Run `sbx ls` again. Expect `stopped` and `0` for all rows unless another launcher has already restarted the VM.
 
 If the VM or Process list changes during confirmation, check `sbx ls` before retrying. If `sbx` can’t verify every Process, let live commands finish normally. Don’t delete state files to bypass the check.
@@ -109,7 +109,7 @@ An editor may replace a file rather than edit it in place. The same review appli
 Removal requires a verified, detached disk without active or uncertain Processes. Use a Mac terminal for stdin and stderr so you can inspect the preview.
 
 1. Run `sbx rm ID`.
-2. Check the Workspace, all Images and trust modes, and the state in the preview. Type the **full ID** only if you intend to delete this disk and all its Snapshots.
+2. Check the Workspace, all Images and trust modes, and the state in the preview. To delete this disk and all its Snapshots, type the **exact ID shown in the prompt**. A unique short ID requires that short ID; a full ID requires the full ID.
 3. Run `sbx ls`. Check that it succeeds and no rows for the removed ID remain.
 
 ## Replace a disk safely

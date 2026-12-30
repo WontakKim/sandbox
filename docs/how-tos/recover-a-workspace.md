@@ -2,7 +2,7 @@
 
 If a terminal or launcher disappears, first check whether `sbx` has already cleaned up its foreground Process. A verified loss can end that Process and its descendants while other Processes keep running. A quiet terminal or broken connection alone [doesn’t prove that the owner is gone](../explanations/workspace-lifecycle.md#why-an-exit-can-be-uncertain).
 
-**`sbx stop --recover` stops the entire Workspace VM and may kill unseen jobs in any Container.** It keeps all Snapshots but doesn’t restore a terminal or resume a command. Don’t use `--force` to bypass unknown ownership. Never use `sbx rm` for recovery: it deletes every Snapshot on the disk.
+**On a running VM, `sbx stop --force ID` ends all Processes and their descendants and may kill unseen jobs in any Container.** Save everyone’s work first. The command keeps the guest disk and its Snapshots but can’t restore unsaved work, a terminal, or a command. Never use `sbx rm` for recovery: it deletes every Snapshot on the disk.
 
 ## 1. Identify the disk
 
@@ -30,20 +30,20 @@ If the launch error concerns trust, shares, or network policy and no operation i
 
 ## 2. Confirm the stop
 
-A recovery attempt may start Apple Container services or install a missing kernel. It requires a recorded VM run. `sbx` must verify the disk, its attachment, and the VM or its absence. Every remaining Process must have a verifiably lost launcher lease. **A live lease or unknown ownership blocks recovery.** Before cleaning up recorded Processes on a running VM, `sbx` also checks the guest inventory and Process status.
+A recovery attempt may start Apple Container services or install a missing kernel. It requires a recorded VM run. `sbx` must verify the disk, its attachment, and the VM or its absence. If every launcher is live, the same command can [stop the active VM](manage-disks.md#stop-an-active-vm). To recover lost launchers, `sbx` must verify that every remaining Process has lost its launcher lease. **Unknown ownership or a mix of live and lost launchers blocks the stop.** Before cleaning up recorded Processes on a running VM, `sbx` also checks the guest inventory and Process status.
 
 For an interrupted VM create, start, stop, or delete request, the observed state must confirm the requested effect. For example, `unresolved-create` requires the recorded VM to exist and be stopped. An absent VM can’t rule out a pending create, even after you restore a missing [init image](install.md#check-the-vm-init-image) or share.
 
 If you accept ending all remaining work, run the command in a Mac terminal with stdin and stderr attached. Substitute the disk `ID` from `sbx ls`:
 
 ```sh
-sbx stop --recover ID
+sbx stop --force ID
 ```
 
-Check the Workspace and all Images and trust modes in the preview. Type the **full ID** only if the target is correct. A short ID can select the disk but can’t confirm recovery. `sbx` rechecks the target after confirmation and can still refuse to stop it.
+Check the Workspace, Images, trust modes, and Process count. A recorded count doesn’t prove those Processes are still running. If the VM is already stopped or absent, the prompt asks to clear stale run state instead of stopping jobs. Answer `y` to confirm the displayed action or press Enter to cancel. `sbx` rechecks the target and ownership before proceeding.
 
 ## 3. Verify the result
 
 Run `sbx ls` again. Expect **every row** for the original ID to show `STATE` `stopped` and `PROCESSES` `0` before you [reopen a retained slot](manage-disks.md#reopen-a-retained-disk). Recovery doesn’t infer approval for unverified mounts.
 
-If a live launcher blocks recovery, exit its command normally. If uncertainty persists, keep the disk and state intact. Don’t edit records, repeat the original request by hand, or force removal.
+If some launchers are still live, exit their commands normally. If uncertainty persists, keep the disk and state intact. Don’t edit records, repeat the original request by hand, or force removal.

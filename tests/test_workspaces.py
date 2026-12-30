@@ -187,6 +187,31 @@ class WorkspaceTests(unittest.TestCase):
         return persistent.reconcile(scope, observe or (lambda state, process, proof:
                                    ownership.check_lease(state, scope, process, proof)))
 
+    def test_reaper_preserves_records_and_exits_only_after_verified_vm_loss(self):
+        child, _ = self.hold_guest()
+        scope = ownership.Scope(self.sandbox(), self.calls("start")[0][1])
+        project, = self.home.glob(".sbx/state/project-*.json")
+        before = project.read_bytes()
+        with patch.object(persistent.Workspace, "inspect", side_effect=SystemExit("inspection unavailable")):
+            self.assertTrue(self.reconcile(scope))
+        self.assertEqual(project.read_bytes(), before)
+        self.container.receipt = b"bad status"
+        self.assertTrue(self.reconcile(scope))
+        self.assertTrue(self.calls("status"))
+        self.assertIsNone(child.poll())
+        self.disconnect_gateway(scope.generation)
+        row = json.loads(self.disk().read_text())
+        row["status"]["state"] = "stopped"
+        self.disk().write_text(json.dumps(row))
+        for state in ("stopped", "absent"):
+            with self.subTest(state=state):
+                if state == "absent":
+                    self.disk().unlink()
+                self.assertFalse(self.reconcile(scope))
+                self.assertEqual(project.read_bytes(), before)
+                self.assertFalse(self.calls("clean", "retire", "stop", "delete"))
+                self.assertTrue(list(project.parent.glob("owner-*.lease")))
+
     def test_ambiguous_release_never_replays_or_retires_until_its_exact_reply(self):
         saved = []
 
@@ -310,7 +335,7 @@ class WorkspaceTests(unittest.TestCase):
 
         with patch("subprocess.run", side_effect=delayed), self.assertRaises(KeyboardInterrupt):
             self.cli("-w", self.workspace)
-        for argv in (("-w", self.workspace), ("stop", "--recover", self.sandbox())):
+        for argv in (("-w", self.workspace), ("stop", "--force", self.sandbox())):
             with self.assertRaisesRegex(SystemExit, "unresolved ensure"):
                 self.cli(*argv)
         self.assertFalse(self.calls("ensure", "prepare", "shutdown", "stop"))
@@ -360,7 +385,7 @@ class WorkspaceTests(unittest.TestCase):
         lease.touch(mode=0o600)
         self.assertTrue(self.reconcile(scope))
         self.assertFalse(self.calls("clean", "stop", "retire"))
-        for argv in (("-w", self.workspace), ("stop", scope.vm_id, "--force"), ("stop", scope.vm_id, "--recover")):
+        for argv in (("-w", self.workspace), ("stop", scope.vm_id, "--force"), ("stop", "-f", scope.vm_id)):
             with self.assertRaisesRegex(SystemExit, "uncertain"):
                 self.cli(*argv)
         self.assertEqual(len(self.calls("release")), 1)
@@ -416,13 +441,13 @@ class WorkspaceTests(unittest.TestCase):
         with patch("subprocess.run", side_effect=lose_reply), self.assertRaises(KeyboardInterrupt):
             self.cli("-w", self.workspace)
         name = self.sandbox()
-        for argv in (("-w", self.workspace), ("stop", "--recover", name)):
+        for argv in (("-w", self.workspace), ("stop", "--force", name)):
             with self.assertRaisesRegex(SystemExit, "unresolved clean"):
                 self.cli(*argv)
         self.assertFalse(self.calls("retire", "stop", "delete"))
         path, contents = saved[0]
         path.write_bytes(contents)
-        self.confirm("stop", "--recover", name)
+        self.confirm("stop", "--force", name)
         self.assertEqual(len(self.calls("clean")), 1)
         self.assert_boots(1)
         self.assert_no_leases()
@@ -1004,13 +1029,13 @@ class WorkspaceTests(unittest.TestCase):
                     self.cli("-w", workspace)
                 name = self.sandbox(-1)
                 root = self.root(-1).stat()
-                for args in (("stop", "--recover", name), ("rm", name), ("-w", workspace)):
+                for args in (("stop", "--force", name), ("rm", name), ("-w", workspace)):
                     with self.assertRaisesRegex(SystemExit, "unresolved"):
                         self.cli(*args)
                 (command, options), = pending
                 self.assertEqual(self.container(command, **options).returncode, 0)
-                self.confirm("stop", "--recover", name, answer="", rejection="cancelled")
-                self.confirm("stop", "--recover", name)
+                self.confirm("stop", "--force", name, answer="", rejection="cancelled")
+                self.confirm("stop", "--force", name)
                 self.assert_no_leases()
                 self.assertEqual(self.cli("ls"), 0)
                 self.assert_inventory_row(name, "stopped", 0, workspace=workspace)
@@ -1118,6 +1143,25 @@ class WorkspaceTests(unittest.TestCase):
                 self.assertEqual(self.cli("ls"), 0)
                 self.assertFalse(self.output.getvalue())
 
+    def test_removal_rechecks_short_id_after_final_detachment_proof(self):
+        self.assertEqual(self.cli("-w", self.workspace), 0)
+        name = self.sandbox()
+        short = name[6:18]
+        disk = self.root()
+        project, = disk.parent.glob("project-*.json")
+        collision = name[:-1] + ("1" if name.endswith("0") else "0")
+
+        def compete(args):
+            if args[0] == "list" and json.loads(project.read_text())["intent"]:
+                (disk.parent / f"{collision}.json").touch(mode=0o600, exist_ok=False)
+
+        self.container.before = compete
+        answer = io.StringIO(short + "\n")
+        answer.isatty = lambda: True
+        with patch("sys.stdin", answer), self.assertRaisesRegex(SystemExit, "ambiguous"):
+            self.cli("rm", short)
+        self.assertTrue(disk.exists())
+
     def test_removal_rechecks_directory_entry_after_final_detachment_proof(self):
         self.assertEqual(self.cli("-w", self.workspace), 0)
         name = self.sandbox()
@@ -1149,10 +1193,49 @@ class WorkspaceTests(unittest.TestCase):
         with self.assertRaises(SystemExit):
             self.cli("-w", self.workspace)
         self.assertFalse(self.calls("stop", "delete"))
-        self.confirm("stop", "--recover", self.sandbox())
+        self.assert_stale_cleanup("absent")
         self.assertEqual(self.cli("ls"), 0)
         self.assert_inventory_row(self.sandbox(), "stopped", 0)
         self.assertTrue(self.root().exists())
+
+    def test_stopped_vm_cleanup_preserves_disk_and_clears_only_after_consent(self):
+        self.lose_owner(self.workspace)
+        self.disconnect_gateway(self.calls("start")[0][1])
+        row = json.loads(self.disk().read_text())
+        row["status"]["state"] = "stopped"
+        self.disk().write_text(json.dumps(row))
+        # A powered-off guest retains its slots but has no in-memory tasks or processes.
+        guest = self.home / ("guest-" + self.sandbox())
+        guest.write_text(json.dumps({**json.loads(guest.read_text()), "tasks": {}, "processes": {}}))
+        self.assert_stale_cleanup("stopped")
+        self.assertFalse(self.calls("stop"))
+        self.assertEqual(len(self.calls("delete")), 1)
+        self.assertTrue(self.root().exists())
+        self.assertEqual(self.cli("-w", self.workspace), 0)
+        first, second = self.calls("start")
+        self.assertNotEqual(first, second)
+        self.assertEqual(self.sandbox_boots(), [self.sandbox()] * 2)
+        self.assertEqual(self.calls("stop", "delete"), [
+            ["delete", first[1]], ["stop", second[1]], ["delete", second[1]],
+        ])
+
+    def assert_stale_cleanup(self, state):
+        project, = self.home.glob(".sbx/state/project-*.json")
+        before = project.read_bytes()
+        name = self.sandbox()
+        with self.assertRaisesRegex(SystemExit, f"sbx stop --force {name}"):
+            self.cli("stop", name)
+        with self.assertRaisesRegex(SystemExit, "cancelled"):
+            self.force_stop(name, "\n")
+        preview = Text.from_ansi(self.errors.getvalue()).plain
+        for detail in (name, self.workspace.name, state, "Recorded Processes: 1", "keep the guest disk",
+                       "Clear stale", "[y/N]"):
+            self.assertIn(detail, preview)
+        self.assertNotRegex(preview, "kill|will end|Stop the entire")
+        self.assertEqual(project.read_bytes(), before)
+        self.assertFalse(self.calls("clean", "stop", "delete"))
+        self.assertEqual(self.force_stop(name, "yes\n"), 0)
+        self.assert_no_leases()
 
     def test_missing_project_and_disk_do_not_release_a_reserved_sandbox(self):
         self.assertEqual(self.cli("-w", self.workspace), 0)
@@ -1246,15 +1329,15 @@ class WorkspaceTests(unittest.TestCase):
             if path == f"owner-{nonce}.lease":
                 raise KeyboardInterrupt
 
-        answer = io.StringIO(name + "\n")
+        answer = io.StringIO("y\n")
         answer.isatty = lambda: True
         with (
             patch("os.unlink", side_effect=interrupt), patch("sys.stdin", answer), self.assertRaises(KeyboardInterrupt),
         ):
-            self.cli("stop", "--recover", name)
+            self.cli("stop", "--force", name, is_terminal=True)
         self.assertFalse((project.parent / f"owner-{nonce}.lease").exists())
         self.assertEqual(len(self.calls("clean")), 1)
-        self.confirm("stop", "--recover", name)
+        self.confirm("stop", "--force", name)
         self.assert_no_leases()
         self.assertEqual(self.cli("ls"), 0)
         self.assert_inventory_row(name, "stopped", 0)
@@ -2212,7 +2295,7 @@ class WorkspaceTests(unittest.TestCase):
             "persistent", "default", "ubuntu", "credentials", "writable",
             "known_hosts", "skills", "read-only", "--no-config", "SSH agent",
             "--ephemeral", "disposable", "same image", "managed Ubuntu", "sbx ls", "short IDs", "sbx stop ID --force",
-            "--recover", "sbx rm",
+            "-f", "launcher loss", "sbx rm",
             "--forward PORT", "--reverse PORT", "host.sbx", "127.0.0.1", "any local client can connect",
             "until the VM stops", "inherit", "replace", "network changes", "restart", "continue", "cancel",
             "end all Processes", "unsaved", "repeat", "[y/N]",
@@ -2244,6 +2327,12 @@ class WorkspaceTests(unittest.TestCase):
                     self.cli(verb, "--help")
                 self.assertEqual(exit_status.exception.code, 0)
                 help_text = " ".join(self.output.getvalue().split())
+                if verb == "stop":
+                    for phrase in ("-f", "--force", "descendants", "recover", "guest disk"):
+                        self.assertIn(phrase, help_text)
+                if verb == "rm":
+                    for phrase in ("stopped", "permanently", "exact ID"):
+                        self.assertIn(phrase, help_text)
                 for phrase in ("12 lowercase hexadecimal", "sbx-p-", "removed", "full ID"):
                     self.assertIn(phrase, help_text)
         self.run_container.assert_not_called()
@@ -2273,8 +2362,8 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(self.output.getvalue().splitlines(), [])
         name = "sbx-p-" + "a" * 32
         for args in (("ls", "."), ("stop",), ("stop", "prefix"), ("rm", "../id"),
-                     ("rm", "--recover", name), ("stop", "--rec", name), ("ubuntu", ".", "."),
-                     ("stop", "--recover", name, "--force"), ("rm", "--force", name), ("stop", name, "--for")):
+                     ("rm", "-f", name), ("stop", "--fo", name), ("ubuntu", ".", "."),
+                     ("stop", "--unknown", name, "--force"), ("rm", "--force", name), ("stop", name, "--for")):
             with self.subTest(args=args), self.assertRaises(SystemExit) as error:
                 self.cli(*args)
             self.assertEqual(error.exception.code, 2)
@@ -2957,7 +3046,7 @@ class WorkspaceTests(unittest.TestCase):
             with self.subTest(phase=phase), self.assertRaisesRegex(SystemExit, "changed"):
                 self.launch_with_answers([compete if phase == "prompt" else "yes\n"])
             if phase == "mount type":
-                self.confirm("stop", "--recover", self.sandbox())
+                self.confirm("stop", "--force", self.sandbox())
             with self.assertRaisesRegex(SystemExit, "terminal"):
                 self.cli("-w", self.workspace)
         self.assertEqual(len(self.calls("start")), 2)
@@ -3537,10 +3626,10 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(self.cli("ls"), 0)
         self.assert_inventory_row(self.sandbox(), "unresolved-create", "unknown")
         with self.assertRaisesRegex(SystemExit, "verify the workspace VM"):
-            self.cli("stop", "--recover", self.sandbox())
+            self.cli("stop", "--force", self.sandbox())
         self.container.before = lambda args: None
         self.disk().write_text(original[0])
-        self.confirm("stop", "--recover", self.sandbox())
+        self.confirm("stop", "--force", self.sandbox())
         self.assertEqual(self.cli("ls"), 0)
         self.assert_inventory_row(self.sandbox(), "stopped", 0)
 
@@ -3956,7 +4045,7 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(self.cli("ls"), 0)
         self.assert_inventory_row(name, "unresolved-create", "unknown")
         self.share_file(".ssh/known_hosts")
-        for args in (("stop", "--recover", name), ("rm", name), ("-w", self.workspace)):
+        for args in (("stop", "--force", name), ("rm", name), ("-w", self.workspace)):
             with self.subTest(args=args), self.assertRaisesRegex(SystemExit, "unresolved create"):
                 self.cli(*args)
         run, = attempted_runs
@@ -4354,7 +4443,7 @@ class WorkspaceTests(unittest.TestCase):
                         row = json.loads(disk.read_text())
                         row["configuration"]["mounts"][0]["options"] = ["ro"]
                         disk.write_text(json.dumps(row))
-                        self.confirm("stop", "--recover", self.sandbox(-1))
+                        self.confirm("stop", "--force", self.sandbox(-1))
                         self.assert_no_leases()
 
     def test_missing_process_import_never_falls_back_to_the_image(self):
@@ -4778,10 +4867,10 @@ class WorkspaceTests(unittest.TestCase):
         first.kill()
         self.finish(first, -9)
         with self.assertRaisesRegex(SystemExit, "verify the workspace VM"):
-            self.cli("stop", "--recover", name)
+            self.cli("stop", "--force", name)
         self.assertFalse(self.calls("stop", "delete"))
         self.disk().write_text(original)
-        self.confirm("stop", "--recover", name)
+        self.confirm("stop", "--force", name)
         self.assertEqual(self.cli("ls"), 0)
         self.assert_inventory_row(name, "stopped", 0)
         self.assertEqual(self.cli("-w", self.workspace), 0)
@@ -4805,10 +4894,10 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(self.cli("ls"), 1)
         self.assert_inventory_row(name, "unknown", "unknown")
         with self.assertRaisesRegex(SystemExit, "verify the workspace VM"):
-            self.cli("stop", "--recover", name)
+            self.cli("stop", "--force", name)
         self.assertFalse(self.calls("stop", "delete"))
         self.disk().write_text(original)
-        self.assertEqual(self.force_stop(name, name + "\n"), 0)
+        self.assertEqual(self.force_stop(name, "y\n"), 0)
         self.confirm("rm", name)
         self.assertFalse(self.root(-1).exists())
 
@@ -4979,7 +5068,7 @@ class WorkspaceTests(unittest.TestCase):
         self.container.transport = -9
         with self.assertRaisesRegex(SystemExit, "corrupt"):
             self.cli("-w", self.workspace)
-        self.assertNotIn("--recover", self.errors.getvalue())
+        self.assertNotIn("--force", self.errors.getvalue())
         self.assertFalse(self.calls("stop", "delete"))
 
     def test_lost_transport_restores_pty_and_retains_unverified_guest(self):
@@ -5002,7 +5091,7 @@ class WorkspaceTests(unittest.TestCase):
         table = self.terminal_inventory()
         self.assertEqual(table.plain.splitlines()[1].split()[3:5], ["running", "?"])
         self.assert_color(table, "running", "green")
-        with self.assertRaisesRegex(SystemExit, "recover"):
+        with self.assertRaisesRegex(SystemExit, "sbx stop --force"):
             self.cli("ubuntu", "-w", self.workspace)
         self.assertEqual(self.calls("stop", "delete"), [])
 
@@ -5193,7 +5282,7 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(self.cli("ls"), 0)
         self.assert_inventory_row(name, "running", "unknown")
         self.wait_for_publication(port, True)
-        self.confirm("stop", "--recover", name)
+        self.confirm("stop", "--force", name)
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", port))
 
@@ -5207,7 +5296,7 @@ class WorkspaceTests(unittest.TestCase):
         with socket.create_connection(("127.0.0.1", port), timeout=2) as client, client.makefile("rb") as response:
             greeting = b"\xff" + str(port).encode()
             self.assertEqual(response.read(len(greeting)), greeting)
-            self.assertEqual(self.force_stop(name, name + "\n"), 0)
+            self.assertEqual(self.force_stop(name, "y\n"), 0)
             with socket.socket() as probe:
                 probe.bind(("127.0.0.1", port))
             try:
@@ -6936,7 +7025,7 @@ class WorkspaceTests(unittest.TestCase):
         child = self.process("-w", self.workspace, WAIT="guest", NAME=marker, **env)
         return child, self.wait_for(child, marker)
 
-    def test_stop_active_suggests_force_only_for_known_live_processes(self):
+    def test_stop_active_suggests_force_for_live_or_lost_launchers(self):
         first, _ = self.hold_guest()
         name = self.sandbox()
         with self.assertRaisesRegex(SystemExit, f"sbx stop {name} --force"):
@@ -6945,7 +7034,7 @@ class WorkspaceTests(unittest.TestCase):
         self.finish(first, -9)
         with self.assertRaisesRegex(SystemExit, "uncertain") as error:
             self.cli("stop", name)
-        self.assertNotIn("--force", str(error.exception))
+        self.assertIn(f"sbx stop --force {name}", str(error.exception))
         self.assertFalse(self.calls("stop", "delete"))
 
     def test_force_stop_on_stopped_disk_is_a_no_op_in_either_flag_position(self):
@@ -6953,6 +7042,8 @@ class WorkspaceTests(unittest.TestCase):
         name = self.sandbox()
         self.assertEqual(self.cli("stop", "--force", name), 0)
         self.assertEqual(self.cli("stop", name[6:18], "--force"), 0)
+        self.assertEqual(self.cli("stop", "-f", name), 0)
+        self.assertEqual(self.cli("stop", name[6:18], "-f"), 0)
         self.assert_retired(1)
 
     def force_stop(self, target, answer, *, input_tty=True, error_tty=True):
@@ -6962,13 +7053,13 @@ class WorkspaceTests(unittest.TestCase):
         with patch("sys.stdin", terminal):
             return self.cli("stop", target, "--force", is_terminal=error_tty)
 
-    def test_force_stop_confirmation_requires_visible_warning_and_exact_full_id(self):
+    def test_force_stop_confirmation_requires_visible_warning_and_defaults_to_no(self):
         name = self.create_idle_vm()
         short = name[6:18]
         for stream in ("input_tty", "error_tty"):
             with self.subTest(stream=stream), self.assertRaisesRegex(SystemExit, "terminal"):
-                self.force_stop(name, name + "\n", **{stream: False})
-        for answer in ("", "yes\n", short + "\n", name + " \n", name):
+                self.force_stop(name, "y\n", **{stream: False})
+        for answer in ("", "\n", "no\n", "yes", name + "\n", short + "\n", name + " \n", name):
             with self.subTest(answer=answer), self.assertRaisesRegex(SystemExit, "cancelled"):
                 self.force_stop(short, answer)
         self.assertFalse(self.calls("stop", "delete"))
@@ -6976,9 +7067,9 @@ class WorkspaceTests(unittest.TestCase):
         def confirm():
             preview = Text.from_ansi(self.errors.getvalue()).plain
             for detail in (name, "ubuntu", self.workspace.name, "active processes: 0", "end all processes",
-                           "background", "lose unsaved", "keep the guest disk"):
+                           "background", "descendants", "lose unsaved", "keep the guest disk", "[y/N]"):
                 self.assertIn(detail.lower(), preview.lower())
-            return name + "\n"
+            return "yes\n"
 
         answer = Mock(side_effect=confirm)
         self.assertEqual(self.force_stop(short, answer), 0)
@@ -6990,7 +7081,7 @@ class WorkspaceTests(unittest.TestCase):
         second = self.process("-w", self.workspace, WAIT="exec", NAME="second")
         self.wait_for(second, "second")
         name = self.sandbox()
-        self.assert_each_uncertain_peer_blocks_stop(lambda: self.force_stop(name, name + "\n"))
+        self.assert_each_uncertain_peer_blocks_stop(lambda: self.force_stop(name, "y\n"))
         lock, = (self.home / ".sbx/state").glob("project-*.lock")
 
         def contend(args):
@@ -6999,7 +7090,7 @@ class WorkspaceTests(unittest.TestCase):
                     fcntl.flock(competitor, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
         self.container.before = contend
-        self.assertEqual(self.force_stop(name, name + "\n"), 0)
+        self.assertEqual(self.force_stop(name, "y\n"), 0)
         self.assert_retired(1)
         self.assert_no_leases()
         self.assertEqual(self.cli("ls"), 0)
@@ -7014,7 +7105,7 @@ class WorkspaceTests(unittest.TestCase):
         self.disk().write_text(json.dumps(row))
         name = self.sandbox()
         with self.assertRaisesRegex(SystemExit, "Processes"):
-            self.force_stop(name, name + "\n")
+            self.force_stop(name, "y\n")
         self.assertFalse(self.calls("stop", "delete"))
 
     def test_force_stop_failure_keeps_unresolved_intent_and_verified_exit(self):
@@ -7023,7 +7114,7 @@ class WorkspaceTests(unittest.TestCase):
         nonce = self.assert_single_guest()[-1]
         self.container.failed_stop_state = "stopped"
         with self.assertRaises(SystemExit) as error:
-            self.force_stop(name, name + "\n")
+            self.force_stop(name, "y\n")
         self.assertEqual(error.exception.code, 9)
         self.assertEqual(self.cli("ls"), 0)
         self.assert_inventory_row(name, "unresolved-stop", "unknown")
@@ -7042,7 +7133,7 @@ class WorkspaceTests(unittest.TestCase):
             fcntl.flock(gateway, fcntl.LOCK_EX | fcntl.LOCK_NB)
             clock.monotonic.side_effect = (0, float("inf"))
             with self.assertRaisesRegex(SystemExit, "network"):
-                self.force_stop(name, name + "\n")
+                self.force_stop(name, "y\n")
             self.assertTrue(lease.exists())
         self.assertEqual(self.cli("ls"), 0)
         self.assert_inventory_row(name, "unresolved-stop", "unknown")
@@ -7056,7 +7147,7 @@ class WorkspaceTests(unittest.TestCase):
                 fcntl.flock(competitor, fcntl.LOCK_EX | fcntl.LOCK_NB)
             self.assertEqual(self.cli("stop", name), 0)
             self.assertEqual(self.create_idle_vm(), name)
-            return name + "\n"
+            return "yes\n"
 
         with self.assertRaisesRegex(SystemExit, "changed"):
             self.force_stop(name, restart)
@@ -7074,7 +7165,7 @@ class WorkspaceTests(unittest.TestCase):
 
         self.container.before = lose_launcher
         with self.assertRaisesRegex(SystemExit, "uncertain"):
-            self.force_stop(name, name + "\n")
+            self.force_stop(name, "y\n")
         self.assertFalse(self.calls("stop", "delete"))
         self.assertEqual(self.cli("ls"), 0)
         self.assert_inventory_row(name, "running", "unknown")
@@ -7091,7 +7182,7 @@ class WorkspaceTests(unittest.TestCase):
 
         self.container.before = replace
         with self.assertRaisesRegex(SystemExit, "verify"):
-            self.force_stop(name, name + "\n")
+            self.force_stop(name, "y\n")
         self.assertFalse(self.calls("stop", "delete"))
 
     def test_force_stop_rechecks_ownership_index_after_waiting_for_exec_delivery(self):
@@ -7105,7 +7196,7 @@ class WorkspaceTests(unittest.TestCase):
 
         self.container.before = replace_index
         with self.assertRaisesRegex(SystemExit, "ownership"):
-            self.force_stop(name, name + "\n")
+            self.force_stop(name, "y\n")
         self.assertFalse(self.calls("stop", "delete"))
 
     def test_force_stop_rejects_replaced_peer_even_with_same_count(self):
@@ -7118,7 +7209,7 @@ class WorkspaceTests(unittest.TestCase):
             self.finish(first, 0)
             with patch("subprocess.Popen", spawn):
                 self.hold_guest("replacement")
-            return name + "\n"
+            return "yes\n"
 
         with self.assertRaisesRegex(SystemExit, "changed"):
             self.force_stop(name, replace_peer)
@@ -7135,7 +7226,7 @@ class WorkspaceTests(unittest.TestCase):
     def assert_retired_guest(self, *, transport, status):
         first, release = self.hold_guest("first", TRANSPORT=transport)
         name = self.sandbox()
-        self.assertEqual(self.force_stop(name, name + "\n"), 0)
+        self.assertEqual(self.force_stop(name, "y\n"), 0)
         replacement, end = self.hold_guest("replacement")
         before = self.calls("stop", "delete", "exec")
         release.unlink()
@@ -7154,7 +7245,7 @@ class WorkspaceTests(unittest.TestCase):
         project, = (self.home / ".sbx/state").glob("project-*.json")
         original = json.loads(project.read_text())
         name = original["instance"]["id"]
-        self.assertEqual(self.force_stop(name, name + "\n"), 0)
+        self.assertEqual(self.force_stop(name, "y\n"), 0)
         self.hold_guest("new")
         before = self.calls("exec", "stop", "delete")
         self.assertFalse(self.reconcile(ownership.Scope(name, original["run_id"])))
@@ -7176,7 +7267,7 @@ class WorkspaceTests(unittest.TestCase):
 
     def test_management_id_syntax_is_exact_before_runtime_setup(self):
         short = "012345abcdef"
-        for args in (("stop",), ("stop", "--recover"), ("stop", "--force"), ("rm",)):
+        for args in (("stop",), ("stop", "-f"), ("stop", "--force"), ("rm",)):
             for value in (short[:-1], short + "0", short.upper(), short[:-1] + "g", "０" + short[1:],
                           "sbx-p-" + short, "a" * 32, "sbx-p-" + "A" * 32, "sbx-p-" + "a" * 31):
                 with self.subTest(args=args, value=value), self.assertRaises(SystemExit) as error:
@@ -7185,7 +7276,7 @@ class WorkspaceTests(unittest.TestCase):
         self.run_container.assert_not_called()
 
     def test_unknown_management_ids_never_target_a_vm(self):
-        for args in (("stop",), ("stop", "--recover"), ("stop", "--force"), ("rm",)):
+        for args in (("stop",), ("stop", "-f"), ("stop", "--force"), ("rm",)):
             for value in ("a" * 12, "sbx-p-" + "a" * 32):
                 with self.subTest(args=args, value=value), self.assertRaisesRegex(SystemExit, "unknown"):
                     self.cli(*args, value)
@@ -7204,14 +7295,18 @@ class WorkspaceTests(unittest.TestCase):
         run = self.calls("start")[0][1]
         self.assertEqual(self.calls("stop", "delete"), [*before, ["stop", run], ["delete", run]])
 
-    def confirm(self, *args, answer=None, rejection=None, full_id=None, **env):
+    def confirm(self, *args, answer=None, rejection=None, **env):
         master, terminal = os.openpty()
         try:
-            child = self.process(*args, stdin=terminal, **env)
-            name = full_id or args[-1]
-            response = name if answer is None else answer
+            is_force_stop = args[0] == "stop"
+            child = self.process(*args, stdin=terminal, stderr=terminal if is_force_stop else subprocess.PIPE, **env)
+            name = args[-1]
+            response = ("y" if is_force_stop else name) if answer is None else answer
             os.write(master, (response + "\n").encode())
             _, stderr = child.communicate(timeout=5)
+            if is_force_stop:
+                self.assertTrue(select.select([master], [], [], 1)[0])
+                stderr = os.read(master, 16384).decode()
             self.assertEqual(child.returncode, 1 if rejection else 0, stderr)
             self.assertIn(name, stderr)
             if rejection:
@@ -7227,7 +7322,7 @@ class WorkspaceTests(unittest.TestCase):
         self.lose_owner(workspace)
         name = self.sandbox()
         for args, state, consequences in (
-            (("stop", "--recover"), "running", ("kill", "unseen jobs")),
+            (("stop", "--force"), "running", ("kill", "unseen jobs")),
             (("rm",), "stopped", ("guest disk", "not", "workspace")),
         ):
             with self.subTest(args=args):
@@ -7247,9 +7342,10 @@ class WorkspaceTests(unittest.TestCase):
                 header, row = preview.splitlines()[-2:]
                 self.assertEqual(header.split(), ["ID", "IMAGE", "TRUST", "STATE", "WORKSPACE"])
                 self.assertEqual(row.rstrip().split(maxsplit=4), [
-                    name, "ubuntu", "host", state, r"~/한 글 [red]x\n\x1b[2J-end",
+                    name if state == "running" else name[6:18], "ubuntu", "host", state, r"~/한 글 [red]x\n\x1b[2J-end",
                 ])
-                message, prompt, result = rest.partition(f"Type {name} to confirm: ")
+                question = "[y/N] " if state == "running" else f"Type {name[6:18]} to confirm: "
+                message, prompt, result = rest.partition(question)
                 self.assertTrue(prompt, rest)
                 for word in consequences:
                     self.assertIn(word, message)
@@ -7321,23 +7417,46 @@ class WorkspaceTests(unittest.TestCase):
                 self.assertEqual(answer.tell(), 0)
                 self.assertTrue(self.root().exists())
 
-    def test_short_id_recovery_and_removal_require_full_confirmation(self):
+    def test_short_id_recovery_requires_visible_consent_before_removal(self):
         self.lose_owner(self.workspace)
         name = self.sandbox()
-        short = name.removeprefix("sbx-p-")[:12]
-        for args, warning in (
-            (("stop", "--recover"), "Stopping may kill unobserved jobs."),
-            (("rm",), "Permanently discard the guest disk. This removes all Snapshots in both config modes."),
-        ):
-            before = self.calls("exec", "stop", "delete")
-            stderr = self.confirm(*args, short, full_id=name, answer=short, rejection="cancelled")
-            self.assertEqual(stderr, f"{warning} Type {name} to confirm: sbx: cancelled\n")
-            self.assertEqual(self.calls("exec", "stop", "delete"), before)
-            self.confirm(*args, short, full_id=name)
+        short = name[6:18]
+        before = self.calls("exec", "stop", "delete")
+        with self.assertRaisesRegex(SystemExit, "terminal"):
+            self.force_stop(short, "y\n", error_tty=False)
+        for answer in ("\n", short + "\n"):
+            with self.assertRaisesRegex(SystemExit, "cancelled"):
+                self.force_stop(short, answer)
+        self.assertEqual(self.calls("exec", "stop", "delete"), before)
+
+        def accept():
+            preview = Text.from_ansi(self.errors.getvalue()).plain
+            for detail in (name, self.workspace.name, "Recorded Processes: 1", "unseen jobs", "descendants",
+                           "unsaved work", "keep the guest disk", "[y/N]"):
+                self.assertIn(detail, preview)
+            return "y\n"
+
+        self.assertEqual(self.force_stop(short, accept), 0)
+        stderr = self.confirm("rm", short, answer=name, rejection="cancelled")
+        warning = "Permanently discard the guest disk. This removes all Snapshots in both config modes."
+        self.assertEqual(stderr, f"{warning} Type {short} to confirm: sbx: cancelled\n")
+        self.confirm("rm", short)
         self.assertEqual(self.calls("status")[-1][1], self.calls("release")[0][1])
         self.assert_retired(1)
         with self.assertRaisesRegex(SystemExit, "stale"):
             self.cli("stop", short)
+
+    def test_force_stop_cannot_switch_from_live_to_lost_during_confirmation(self):
+        child, _ = self.hold_guest()
+
+        def lose_launcher():
+            child.kill()
+            self.finish(child, -9)
+            return "y\n"
+
+        with self.assertRaisesRegex(SystemExit, "changed|uncertain"):
+            self.force_stop(self.sandbox(), lose_launcher)
+        self.assertFalse(self.calls("clean", "stop", "delete"))
 
     def test_short_id_cannot_alias_a_replacement_disk(self):
         self.assertEqual(self.cli("-w", self.workspace), 0)
@@ -7358,7 +7477,7 @@ class WorkspaceTests(unittest.TestCase):
                 for label in ("ID", "IMAGE", "TRUST", "STATE", "PROCESSES", "WORKSPACE", "stopped"):
                     self.assertIn(label, table)
         before = self.calls("inspect", "stop", "delete")
-        for args in (("stop",), ("stop", "--recover"), ("stop", "--force"), ("rm",)):
+        for args in (("stop",), ("stop", "-f"), ("stop", "--force"), ("rm",)):
             with self.subTest(args=args), self.assertRaisesRegex(SystemExit, "ambiguous"):
                 self.cli(*args, short)
         with self.assertRaisesRegex(SystemExit, "stale"):
@@ -7381,6 +7500,17 @@ class WorkspaceTests(unittest.TestCase):
             self.cli("stop", short)
         self.assertFalse(self.calls("stop", "delete"))
 
+    def test_rm_requires_exact_requested_short_id(self):
+        self.assertEqual(self.cli("-w", self.workspace), 0)
+        name = self.sandbox()
+        short = name[6:18]
+        for answer in (name, short + " ", short[:-1], "yes"):
+            stderr = self.confirm("rm", short, answer=answer, rejection="cancelled")
+            self.assertIn(f"Type {short} to confirm:", stderr)
+            self.assertTrue(self.root().exists())
+        self.confirm("rm", short)
+        self.assertFalse(self.root().exists())
+
     def test_short_id_rechecks_reservations_after_confirmation(self):
         self.assertEqual(self.cli("-w", self.workspace), 0)
         name = self.sandbox()
@@ -7390,14 +7520,14 @@ class WorkspaceTests(unittest.TestCase):
         self.addCleanup(os.close, terminal)
         child = self.process("rm", short, stdin=terminal)
         self.assertTrue(select.select([child.stderr], [], [], 4)[0])
-        self.assertIn(name.encode(), os.read(child.stderr.fileno(), 4096))
+        self.assertIn(f"Type {short} to confirm:".encode(), os.read(child.stderr.fileno(), 4096))
         state = self.home / ".sbx/state"
         project, = state.glob("project-*.lock")
         with (state / "images.lock").open() as images, project.open() as disk:
             fcntl.flock(images, fcntl.LOCK_EX | fcntl.LOCK_NB)
             fcntl.flock(disk, fcntl.LOCK_EX | fcntl.LOCK_NB)
             (state / f"sbx-p-{short}{'0' * 20}.json").touch(mode=0o600, exist_ok=False)
-        os.write(master, (name + "\n").encode())
+        os.write(master, (short + "\n").encode())
         _, stderr = child.communicate(timeout=5)
         self.assertEqual(child.returncode, 1, stderr)
         self.assertIn("ambiguous", stderr)
@@ -7411,7 +7541,7 @@ class WorkspaceTests(unittest.TestCase):
         moved = self.workspace.rename(self.home / "moved")
         with patch("sys.stdin", io.StringIO(name + "\n")), self.assertRaisesRegex(SystemExit, "terminal"):
             self.cli("rm", name)
-        for answer in ("yes", name[:-1], name + " "):
+        for answer in ("yes", name[6:18], name[:-1], name + " "):
             self.confirm("rm", name, answer=answer, rejection="cancelled")
             self.assertTrue(self.root().exists())
         self.confirm("rm", name)
@@ -7431,14 +7561,14 @@ class WorkspaceTests(unittest.TestCase):
         self.wait_for(first, "pending")
         self.lose_owner(self.workspace)
         name = self.sandbox()
-        for args in (("stop",), ("stop", "--recover"), ("stop", "--force"), ("rm",)):
+        for args in (("stop",), ("stop", "-f"), ("stop", "--force"), ("rm",)):
             for target in (name, name.removeprefix("sbx-p-")[:12]):
                 with self.subTest(args=args, target=target), self.assertRaisesRegex(SystemExit, "active"):
                     self.cli(*args, target)
         first.kill()
         self.finish(first, -9)
         with self.assertRaisesRegex(SystemExit, "uncertain"):
-            self.force_stop(name, name + "\n")
+            self.cli("stop", name)
         owners = [r["process"] for _, r in self.calls("release")]
         self.assertEqual(len(set(owners)), 2)
         for process in owners:
@@ -7446,18 +7576,18 @@ class WorkspaceTests(unittest.TestCase):
                 if args[0] == "status":
                     self.container.receipt = b"" if args[1]["process"] == process else None
 
-            terminal = io.StringIO(name + "\n")
+            terminal = io.StringIO("y\n")
             terminal.isatty = lambda: True
             with (patch.object(self.container, "before", refuse), patch("sys.stdin", terminal),
                   self.assertRaisesRegex(SystemExit, "workspace reply")):
-                self.cli("stop", "--recover", name)
+                self.cli("stop", "--force", name, is_terminal=True)
             self.container.receipt = None
             self.assertFalse(self.calls("clean", "stop", "delete"))
         with patch("sys.stdin", io.StringIO(name + "\n")), self.assertRaisesRegex(SystemExit, "terminal"):
-            self.cli("stop", "--recover", name)
-        self.confirm("stop", "--recover", name, answer=name[:-1], rejection="cancelled")
+            self.cli("stop", "--force", name)
+        self.confirm("stop", "--force", name, answer=name[:-1], rejection="cancelled")
         self.assertEqual(self.calls("stop", "delete"), [])
-        self.confirm("stop", "--recover", name)
+        self.confirm("stop", "--force", name)
         self.assert_retired(1)
         self.assertEqual(self.cli("ubuntu", "-w", self.workspace), 0)
         self.assert_boots(2)

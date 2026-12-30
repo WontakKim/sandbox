@@ -421,7 +421,7 @@ class LifecycleTests(unittest.TestCase):
             self.launch()
         self.container.receipt = None
         name, = (disk.stem for disk in self.home.glob(".sbx/state/*.ext4"))
-        self.assertEqual(self.manage("stop", "--recover", name, answer=name), 0)
+        self.assertEqual(self.manage("stop", "--force", name, answer="y"), 0)
         self.assertRegex(self.errors.getvalue(), r"(?s)\[\+\] Stopping 1/1.*✔ Sandbox +ubuntu +Stopped")
         self.assertEqual(self.manage("stop", name), 0)
         self.assertEqual(self.errors.getvalue(), "")
@@ -443,7 +443,7 @@ class LifecycleTests(unittest.TestCase):
         name, = (disk.stem for disk in self.home.glob(".sbx/state/*.ext4"))
         self.container.failed_stop_state = "stopped"
         with self.assertRaises(SystemExit) as failure:
-            self.manage("stop", "--recover", name, answer=name)
+            self.manage("stop", "--force", name, answer="y")
         self.assertEqual(failure.exception.code, 9)
         self.assertRegex(self.errors.getvalue(), r"(?s)\[\+\] Stopping 0/1.*✘ Sandbox +ubuntu +Failed")
         self.assertNotIn("Stopped", self.errors.getvalue())

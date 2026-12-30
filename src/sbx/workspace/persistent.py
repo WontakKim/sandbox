@@ -370,10 +370,13 @@ def confirm_project_start(access: str, *, replacing: bool = False) -> None:
         raise SystemExit("sbx: cancelled")
 
 
-def confirm(record: dict, status: str, action: str, *, access: str = "") -> None:
+def confirm(record: dict, status: str, action: str, *, access: str = "", removal_id: str = "") -> None:
     instance = record["instance"]
-    name = instance["id"]
+    name = removal_id or instance["id"]
     if not is_terminal_stream(sys.stdin):
+        if action == "recover" and record["intent"]:
+            operation = record["intent"]["operation"]
+            raise SystemExit(f"sbx: recovery after interrupted {operation} on {name} requires a terminal")
         raise SystemExit(f"sbx: confirmation for {name} requires a terminal")
     if sys.stderr is None or sys.stderr.closed:
         raise SystemExit(f"sbx: cannot display confirmation for {name}")
@@ -386,28 +389,42 @@ def confirm(record: dict, status: str, action: str, *, access: str = "") -> None
                     status_colors=PROJECT_COLORS, stack_below=90, stderr=True)
         if action in ("force", "restart"):
             warning = (
-                f"Active Processes: {len(record['processes'])}. Stopping will end all Processes and background processes. "
+                f"Active Processes: {len(record['processes'])}. Stopping will end all Processes and their "
+                "descendants, including background processes. "
                 "You may lose unsaved work. sbx will keep the guest disk."
             )
             if action == "restart":
                 warning += (" A successful restart opens one new Process with the new settings. "
                             "Checks can fail after stopping the VM. Previous Processes won't be restored.")
+        elif action == "recover" and status != "running":
+            warning = (
+                f"Recorded Processes: {len(record['processes'])}. The VM is {status}. "
+                "Clearing stale run state cannot restore unsaved work. sbx will keep the guest disk."
+            )
         elif action == "recover":
-            warning = "Stopping may kill unseen jobs."
+            warning = (
+                f"Recorded Processes: {len(record['processes'])}. Stopping the entire VM will end all Processes "
+                "and their descendants and may kill unseen jobs. You may lose unsaved work. sbx will keep the guest disk."
+            )
         else:
             warning = ("This permanently deletes the guest disk and all Snapshots for every Image in both "
                        "config modes, not the host workspace.")
         warning = format_diagnostic(warning, is_warning=True) + "\n"
-    elif action in ("force", "restart"):
+    elif action != "rm":
         raise SystemExit(f"sbx: confirmation for {name} requires stderr on a terminal")
     else:
-        warning = ("Stopping may kill unobserved jobs. " if action == "recover" else
-                   "Permanently discard the guest disk. This removes all Snapshots in both config modes. ")
-    question = "Restart sandbox and apply changes? [y/N] " if action == "restart" else f"Type {name} to confirm: "
-    if access:
-        question = "Restart sandbox and grant this access until the VM stops? [y/N] "
+        warning = "Permanently discard the guest disk. This removes all Snapshots in both config modes. "
+    if action == "rm":
+        question = f"Type {name} to confirm: "
+    elif action == "restart":
+        question = ("Restart sandbox and grant this access until the VM stops? [y/N] " if access else
+                    "Restart sandbox and apply changes? [y/N] ")
+    elif status == "running":
+        question = "Stop the entire Workspace VM? [y/N] "
+    else:
+        question = "Clear stale Workspace run state? [y/N] "
     answer = read_confirmation(warning + access + question)
-    is_confirmed = answer.lower() in ("y\n", "yes\n") if action == "restart" else answer == name + "\n"
+    is_confirmed = answer.lower() in ("y\n", "yes\n") if action != "rm" else answer == name + "\n"
     if not is_confirmed:
         raise SystemExit("sbx: cancelled")
 
@@ -668,7 +685,7 @@ def list_projects(container: Path) -> int:
                             Run(container, state, key, record).inventory()
                     if status is None or (status == "stopped" and record["run_id"]):
                         status = "missing" if is_terminal else "unknown"
-                        raise SystemExit(f"sbx: unexpected VM state; check sbx stop --recover {instance['id']}")
+                        raise SystemExit(f"sbx: unexpected VM state; check sbx stop --force {instance['id']}")
                     if not record["run_id"] or has_live_owners(state, record):
                         count = 0
             except (SystemExit, OSError) as error:
@@ -1180,7 +1197,8 @@ def launch(
                 raise SystemExit(f"sbx: unresolved {intent['operation']} for {instance['id']}")
             locks.enter_context(lock_disk(state, record))
             if intent and not Run(container, state, key, record).recover_reply():
-                raise SystemExit(f"sbx: unresolved {intent['operation']} for {instance['id']}; check sbx stop --recover")
+                raise SystemExit(f"sbx: unresolved {intent['operation']} for {instance['id']}; "
+                                 f"check sbx stop --force {instance['id']}")
             if record["run_id"]:
                 Run(container, state, key, record).recover_peers()
         name = instance["id"]
@@ -1227,7 +1245,7 @@ def launch(
             check_record(state, key, record)
             check_generation()
             if inspect(container, record) != "running":
-                raise SystemExit(f"sbx: unexpected stop for {name}; check sbx stop --recover {name}")
+                raise SystemExit(f"sbx: unexpected stop for {name}; check sbx stop --force {name}")
             check_gateway(state, record["run_id"], snapshot["effective"]["forward"])
             check_settings()
             check_record(state, key, record)
@@ -1275,7 +1293,7 @@ def launch(
             if not is_network_snapshot(snapshot):
                 raise SystemExit(f"sbx: cannot verify network settings for {name}; close all Processes and retry")
             if record["phase"] not in ("ready", "draining"):
-                raise SystemExit(f"sbx: incomplete VM start or stop on {name}; check sbx stop --recover {name}")
+                raise SystemExit(f"sbx: incomplete VM start or stop on {name}; check sbx stop --force {name}")
             running = make_instance(record)
             destinations = {mount.destination for mount in running.mounts}
             current = running_subset(shares, destinations, running.forward_agent)
@@ -1507,7 +1525,7 @@ def has_live_owners(state: int, record: dict) -> bool:
 
 def require_live(state: int, record: dict) -> None:
     if not has_live_owners(state, record):
-        raise SystemExit(f"sbx: active or uncertain Processes; check sbx stop --recover {record['instance']['id']}")
+        raise SystemExit(f"sbx: active or uncertain Processes; check sbx stop --force {record['instance']['id']}")
 
 
 def manage(container: Path, action: str, requested: str) -> int:
@@ -1519,16 +1537,17 @@ def manage(container: Path, action: str, requested: str) -> int:
     key = index["key"]
 
     @contextmanager
-    def target():
+    def target(expected: dict | None = None):
         with ExitStack() as locks:
             state = locks.enter_context(state_lock(key))
             record = read_project(state, key)
             if not record or record["instance"]["id"] != name or record["instance"]["token"] != index.get("token"):
                 raise SystemExit(f"sbx: stale persistent ID {name}")
             operation = record["intent"] and record["intent"]["operation"]
-            if operation == "provision" or (operation and action != "recover" and not (
-                operation == "remove" and action == "rm"
-            )):
+            if expected is not None and record != expected:
+                raise SystemExit(f"sbx: sandbox changed during confirmation: {name}")
+            can_recover = action == "force" and record["run_id"] is not None
+            if operation and not can_recover and not (operation == "remove" and action == "rm"):
                 raise SystemExit(f"sbx: unresolved {operation} for {name}")
             fd = None
             if operation == "remove" and get_entry_info(name + ".ext4", dir_fd=state) is None:
@@ -1538,7 +1557,9 @@ def manage(container: Path, action: str, requested: str) -> int:
                 fd = locks.enter_context(lock_disk(state, record))
                 status = inspect(container, record)
             owners = record["processes"]
-            if action == "recover":
+            mode = action
+            if can_recover and (operation or status != "running" or not has_live_owners(state, record)):
+                require_lost(state, record)
                 if operation in GUEST_MUTATIONS:
                     if not Run(container, state, key, record).recover_reply():
                         raise SystemExit(f"sbx: unresolved {operation} for {name}")
@@ -1546,12 +1567,12 @@ def manage(container: Path, action: str, requested: str) -> int:
                 completed = {"create": "stopped", "start": "running", "stop": "stopped", "delete": None}
                 if operation and operation != "admit" and (operation not in completed or completed[operation] != status):
                     raise SystemExit(f"sbx: unresolved {operation} for {name}")
-                if not record["run_id"]:
-                    raise SystemExit(f"sbx: no recoverable Processes on {name}")
-                require_lost(state, record)
-                Run(container, state, key, record).recover_cleans()
+                if expected is None:
+                    Run(container, state, key, record).recover_cleans()
+                if owners or operation or status != "running":
+                    mode = "recover"
             elif owners:
-                if action == "rm" or status != "running":
+                if action == "rm":
                     raise SystemExit(f"sbx: active or uncertain Processes on {name}")
                 require_live(state, record)
                 if action == "stop":
@@ -1561,19 +1582,19 @@ def manage(container: Path, action: str, requested: str) -> int:
             if requested != name and resolve_id(state, requested) != name:
                 raise SystemExit(f"sbx: stale persistent ID {name}")
             check_record(state, key, record)
-            yield state, record, status, fd
+            yield state, record, status, fd, mode
 
-    with target() as (state, record, status, _):
+    with target() as (state, record, status, _, mode):
         if action in ("force", "stop") and not record["run_id"]:
             return 0
         if action == "stop":
             if status != "running":
-                raise SystemExit(f"sbx: unexpected VM state; check sbx stop --recover {name}")
+                raise SystemExit(f"sbx: unexpected VM state; check sbx stop --force {name}")
             stop_running(container, state, key, record)
             return 0
-    confirm(record, status or "absent", action)
-    with target() as (state, current, observed, fd):
-        if (current, observed) != (record, status):
+    confirm(record, status or "absent", mode, removal_id=requested if action == "rm" else "")
+    with target(record) as (state, current, observed, fd, current_mode):
+        if (current, observed, current_mode) != (record, status, mode):
             raise SystemExit(f"sbx: sandbox changed during confirmation: {name}")
         if action == "rm":
             with Lifecycle("Removing") as progress:
@@ -1582,6 +1603,8 @@ def manage(container: Path, action: str, requested: str) -> int:
                     begin(state, key, record, "remove")
                     inspect(container, record)
                     check_record(state, key, record)
+                    if resolve_id(state, requested) != name:
+                        raise SystemExit(f"sbx: stale persistent ID {name}")
                     check_disk_entry(state, get_disk(record), fd)
                     os.unlink(name + ".ext4", dir_fd=state)
                     os.fsync(state)
@@ -1589,11 +1612,11 @@ def manage(container: Path, action: str, requested: str) -> int:
                 os.unlink(key + ".json", dir_fd=state)
                 os.fsync(state)
         elif status == "running":
-            stop_running(container, state, key, record, recover=action == "recover")
+            stop_running(container, state, key, record, recover=mode == "recover")
         else:
             run = Run(container, state, key, record)
-            if status not in ("stopped", None) or action != "recover":
-                raise SystemExit(f"sbx: unexpected VM state; check sbx stop --recover {name}")
+            if status not in ("stopped", None) or mode != "recover":
+                raise SystemExit(f"sbx: unexpected VM state; check sbx stop --force {name}")
             require_lost(state, record)
             # A verified stopped or absent VM fences its entire generation.
             owners = run.processes.copy()
@@ -1671,12 +1694,15 @@ def reconcile(scope: ownership.Scope, observe: ownership.Observe) -> bool:
                 return False
             if record["phase"] not in ("ready", "draining"):
                 return False
+            should_check_vm = False
             for process, owner in list(run.processes.items()):
                 if (record["intent"] or {}).get("process") == process:
+                    should_check_vm = True
                     continue
                 evidence = observe(state, process, owner["proof"])
                 if (evidence is ownership.Ownership.UNKNOWN and
                         ownership.check_lease(state, scope, process, owner["proof"]) is ownership.Ownership.UNKNOWN):
+                    should_check_vm = True
                     continue
                 try:
                     if "clean" in owner:
@@ -1687,8 +1713,16 @@ def reconcile(scope: ownership.Scope, observe: ownership.Observe) -> bool:
                         run.inventory(cleaning=process)
                         run.clean(process, status)
                 except (Uncertain, NotSubmitted):
-                    # Keep this owner fenced; the next poll can still observe its exact reply.
-                    continue
+                    should_check_vm = True
+            if should_check_vm:
+                # Only a verified stop fences the generation. Leave its records for confirmed cleanup.
+                try:
+                    if run.vm.inspect() in ("stopped", None):
+                        return False
+                except SystemExit as error:
+                    if isinstance(error.code, int):
+                        raise
+                    return True
             active = {owner["container"] for owner in run.processes.values()}
             if run.tasks.keys() - active or not run.processes:
                 run.drain()

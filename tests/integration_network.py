@@ -500,7 +500,7 @@ class NetworkIntegrationTests(WorkspaceTestCase):
 
     def force_stop(self, count):
         terminal = Terminal(self, "stop", self.disk, "--force")
-        self.warning(terminal, count, f"Type {self.disk} to confirm:")
+        self.warning(terminal, count, "Stop the entire Workspace VM? [y/N]")
         return terminal
 
     def approval(self, terminal, forward, reverse, *, restart=False):
@@ -1080,13 +1080,13 @@ cp SKILL.md workspace/probe
         if not self.wait_for_owner_cleanup(original):
             self.assertEqual(self.target(), ("running", 1, original))
             self.verify_rows("running", "unknown")
-            refused(f"sbx stop --recover {self.disk}")
+            refused(f"sbx stop --force {self.disk}")
             self.assertEqual(self.target(), ("running", 1, original))
-            recover = Terminal(self, "stop", "--recover", self.disk)
-            prompt = recover.expect(f"Type {self.disk} to confirm:".encode())
+            recover = Terminal(self, "stop", "--force", self.disk)
+            prompt = recover.expect(re.escape(b"[y/N]"))
             self.assertIn("unseen jobs", prompt)
             self.assertEqual(self.target(), ("running", 1, original))
-            recover.send(self.disk)
+            recover.send("y")
             recover.finish(0)
         shell.finish(143)
         self.verify(0)
@@ -1112,7 +1112,7 @@ cp SKILL.md workspace/probe
         pending = self.force_stop(1)
         peer = Terminal(self).shell()
         self.assertEqual(self.verify(2), original)
-        pending.reject(self.disk, "sandbox changed during confirmation")
+        pending.reject("y", "sandbox changed during confirmation")
         self.assertEqual(self.verify(2), original)
         self.reverse(peer, self.first, True)
         refused = run(*CLI, "stop", self.disk, cwd=self.workspace, check=False)
@@ -1125,7 +1125,7 @@ cp SKILL.md workspace/probe
         peer.command("true")
         stop = self.force_stop(2)
         self.assertEqual(self.verify(2), original)
-        stop.send(self.disk)
+        stop.send("y")
         stop.finish(0)
         first.finish()
         peer.finish()
