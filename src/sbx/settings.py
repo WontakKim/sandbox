@@ -16,8 +16,19 @@ from .state import get_entry_info, get_private_root
 
 
 MAX_CONFIG_BYTES = 64 * 1024
-BUILTIN_IMAGES = ("ubuntu", "claude", "codex")
-MANAGEMENT_VERBS = ("images", "profiles", "build", "ls", "ps", "shell", "stop", "rm")
+BUILTIN_AGENTS = ("claude", "codex", "pi")
+BUILTIN_IMAGES = ("ubuntu", *BUILTIN_AGENTS)
+MANAGEMENT_VERBS = ("images", "build", "cache", "ls", "ps", "shell", "stop")
+
+
+def is_workspace_image(name: str) -> bool:
+    return re.fullmatch(r"workspace-[0-9a-f]{48}", name) is not None
+
+
+def image_source(name: str) -> str:
+    if name in BUILTIN_IMAGES:
+        return "builtin"
+    return "workspace" if is_workspace_image(name) else "global"
 
 
 def is_image_path(value: str) -> bool:
@@ -28,7 +39,8 @@ def is_image_path(value: str) -> bool:
 def validate_user_name(name: str) -> None:
     if not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", name):
         raise ValueError(f"invalid name {name!a}: use up to 63 lowercase letters, digits and internal hyphens")
-    if name in MANAGEMENT_VERBS or name in BUILTIN_IMAGES or name.startswith("sbx-"):
+    if (name in MANAGEMENT_VERBS or name in BUILTIN_IMAGES or name.startswith("sbx-")
+            or name == "workspace" or is_workspace_image(name)):
         raise ValueError(f"reserved name: {name!r}")
 
 
@@ -231,17 +243,7 @@ def load_project_defaults(workspace: Path, identity: os.stat_result) -> dict:
         except FileNotFoundError:
             return {}
         stack.callback(os.close, directory)
-        legacy = get_entry_info("config.yml", dir_fd=directory)
         info = get_entry_info("config.yaml", dir_fd=directory)
-        if legacy is not None:
-            if info is not None:
-                raise ValueError("both .sbx/config.yml and .sbx/config.yaml exist; "
-                                 "review them manually without overwriting either")
-            if not stat.S_ISREG(legacy.st_mode) or legacy.st_nlink != 1:
-                raise ValueError("inspect .sbx/config.yml manually; expected a regular file without links")
-            raise ValueError("review .sbx/config.yml first. Guests could edit it in older versions, and its settings "
-                             "can now grant host access. If you trust its contents, manually rename it to "
-                             ".sbx/config.yaml without overwriting any file.")
         if info is None:
             return {}
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
@@ -316,9 +318,6 @@ def load_defaults() -> dict:
         try:
             # Another first launch can create state/ while we read the defaults.
             root = stack.enter_context(open_private_directory(get_private_root(), check_entries=False))
-            if get_entry_info("config.toml", dir_fd=root) is not None:
-                raise ValueError("migrate ~/.sbx/config.toml manually without overwriting config.yaml, "
-                                 "then move the old file aside")
             info = os.stat("config.yaml", dir_fd=root, follow_symlinks=False)
         except FileNotFoundError:
             return {}

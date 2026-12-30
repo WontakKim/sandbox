@@ -28,11 +28,11 @@ SECOND = "d" * 32
 def reconcile(scope, observe):
     home = Path.home()
     with state_lock("project") as state:
-        owners = read_state(state, "owners")
+        owners = read_state(state, "workspaces", "owners")
         if not owners or scope != RUN:
             return False
         observed = {key: observe(state, key, proof).name for key, proof in owners.items()}
-        write_state(state, "observed", {
+        write_state(state, "workspaces", "observed", {
             "watcher": os.getppid(), "reaper": os.getpid(), "owners": observed,
             "cwd": os.getcwd(), "path": os.environ["PATH"], "isolated": sys.flags.isolated,
             "extras": sorted(os.environ.keys() & {"PYTHONPATH", "SSH_AUTH_SOCK", "SECRET"}),
@@ -53,9 +53,9 @@ def admit(resources, process=FIRST, **options):
         proof = resources.enter_context(ownership.foreground(
             state, RUN, process, entrypoint=Path(__file__).resolve(), **options,
         ))
-        owners = read_state(state, "owners") or {}
+        owners = read_state(state, "workspaces", "owners") or {}
         owners[process] = proof
-        write_state(state, "owners", owners)
+        write_state(state, "workspaces", "owners", owners)
         return proof
 
 
@@ -105,7 +105,7 @@ class LeaseTests(unittest.TestCase):
                     with self.assertRaises(OSError):
                         discard(self.state, scope, process, evidence)
             self.assertIs(check_lease(self.state, RUN, FIRST, proof), Ownership.LIVE)
-            path = self.home / ".sbx/state" / ownership._name(FIRST)
+            path = self.home / ".sbx/state" / "operations" / ownership._name(FIRST)
             original = path.with_suffix(".old")
             path.rename(original)
             path.symlink_to(original)
@@ -141,7 +141,7 @@ class LeaseTests(unittest.TestCase):
 
     def test_malformed_terminal_cannot_prove_ownership(self):
         with ownership._lease(self.state, RUN, FIRST) as proof:
-            path = self.home / ".sbx/state" / ownership._name(FIRST)
+            path = self.home / ".sbx/state" / "operations" / ownership._name(FIRST)
             prefix = path.read_bytes()
             for terminal in ("-0:2:3", "-01:2:3", "+1:2:3", "1:-2:3", "1:2:-3", "-1:2:3x"):
                 with self.subTest(terminal=terminal):
@@ -152,10 +152,29 @@ class LeaseTests(unittest.TestCase):
                         discard(self.state, RUN, FIRST, invalid)
 
     def test_failed_lease_persistence_leaves_no_unpublished_owner(self):
+        (self.home / ".sbx/state/operations").mkdir(mode=0o700, exist_ok=True)
         with patch.object(os, "fsync", side_effect=OSError("lease not durable")):
             with self.assertRaisesRegex(OSError, "lease not durable"), ownership._lease(self.state, RUN, FIRST):
                 self.fail("published an undurable lease")
-        self.assertNotIn(ownership._name(FIRST), os.listdir(self.state))
+        self.assertFalse(os.path.lexists(self.home / ".sbx/state/operations" / ownership._name(FIRST)))
+
+    def test_redirected_operation_directory_cannot_authorize_or_remove_a_lease(self):
+        operations = self.home / ".sbx/state/operations"
+        with ownership._lease(self.state, RUN, FIRST) as proof:
+            original = operations.rename(self.home / "saved")
+            operations.symlink_to(original)
+            self.assertIs(check_lease(self.state, RUN, FIRST, proof), Ownership.UNKNOWN)
+            with self.assertRaises(OSError):
+                discard(self.state, RUN, FIRST, proof)
+            self.assertTrue((original / ownership._name(FIRST)).is_file())
+
+    def test_lease_creation_rejects_an_exposed_operation_directory(self):
+        operations = self.home / ".sbx/state/operations"
+        operations.mkdir(exist_ok=True)
+        operations.chmod(0o755)
+        with self.assertRaises(OSError), ownership._lease(self.state, RUN, FIRST):
+            self.fail("published a lease in an exposed directory")
+        self.assertEqual(list(operations.iterdir()), [])
 
     def test_only_the_cli_holds_a_lifetime_lease(self):
         with ownership._lease(self.state, RUN, FIRST) as proof:
@@ -190,7 +209,7 @@ class SupervisionTests(unittest.TestCase):
 
     def snapshot(self):
         with state_lock("project") as state:
-            return read_state(state, "observed") or {}
+            return read_state(state, "workspaces", "observed") or {}
 
     def finish(self):
         (self.home / "main-exited").touch()
@@ -241,9 +260,9 @@ class SupervisionTests(unittest.TestCase):
             admit(self.resources, terminal=slave)
             admit(self.resources, SECOND)
             with state_lock("project") as state:
-                owners = read_state(state, "owners")
+                owners = read_state(state, "workspaces", "owners")
                 owners["0" * 32] = {}
-                write_state(state, "owners", owners)
+                write_state(state, "workspaces", "owners", owners)
             expected = {FIRST: "LIVE", SECOND: "LIVE", "0" * 32: "UNKNOWN"}
             self.wait_for(lambda: self.snapshot().get("owners") == expected)
             first = self.snapshot()
@@ -261,7 +280,7 @@ class SupervisionTests(unittest.TestCase):
         proof = admit(self.resources)
         first = self.wait_for(self.snapshot)
         with state_lock("project") as state:
-            os.unlink(f"watch-{RUN.generation}.lock", dir_fd=state)
+            (self.home / ".sbx/state/locks" / f"watch-{RUN.generation}.lock").unlink()
             with self.assertRaises(OSError), ownership.foreground(
                 state, RUN, SECOND, entrypoint=Path(__file__).resolve(),
             ):
@@ -333,9 +352,9 @@ class SupervisionTests(unittest.TestCase):
             proof = admit(owner, terminal=slave)
             self.wait_for(lambda: self.snapshot().get("owners") == {FIRST: "LIVE", SECOND: "LIVE"})
         with state_lock("project") as state:
-            owners = read_state(state, "owners")
+            owners = read_state(state, "workspaces", "owners")
             del owners[FIRST]
-            write_state(state, "owners", owners)
+            write_state(state, "workspaces", "owners", owners)
             discard(state, RUN, FIRST, proof)
         self.wait_for(lambda: self.snapshot()["owners"] == {SECOND: "LIVE"})
         poll = select.poll()
@@ -381,7 +400,7 @@ class SupervisionTests(unittest.TestCase):
                 state, RUN, FIRST, entrypoint=self.home / "missing.py",
             ):
                 self.fail("admitted without supervision")
-            self.assertNotIn(ownership._name(FIRST), os.listdir(state))
+            self.assertFalse(os.path.lexists(self.home / ".sbx/state/operations" / ownership._name(FIRST)))
 
     def test_rejects_relative_entrypoints_and_path_injection(self):
         for index, (entrypoint, tools) in enumerate((
@@ -404,6 +423,7 @@ class SupervisionTests(unittest.TestCase):
         snapshot = self.wait_for(self.snapshot)
         self.assertEqual(snapshot["owners"], {FIRST: "LIVE"})
         self.assertEqual(snapshot["cwd"], "/")
+        self.assertTrue((self.home / ".sbx/state/operations" / f"{RUN.generation}.sock").is_socket())
 
     def test_armed_before_admission_and_polls_guest_exit_while_cli_still_live(self):
         (self.home / "sbx.py").write_text("raise ImportError('untrusted workspace')")

@@ -26,9 +26,10 @@ import unittest
 from unittest.mock import patch
 
 import sbx
+from sbx.image.definitions import load_builtin
 from sbx.image.generations import current_image
 from sbx.runtime import ownership
-from sbx.runtime.container import BindMount, Instance, cleanup_disposable
+from sbx.runtime.container import BindMount
 from sbx.workspace import persistent
 from sbx.workspace.shares import capture_shares
 from sbx.settings import open_private_directory
@@ -54,9 +55,11 @@ def read_ubuntu_record():
           open_private_directory("state", root, check_entries=False) as state):
         if stat.S_IMODE(os.fstat(state).st_mode) != 0o700:
             raise PermissionError("expected private state with mode 0700")
-        record = read_state(state, "image-ubuntu")
-    if not record or set(record) != {"current"}:
-        raise RuntimeError("need a completed, managed sbx/ubuntu:latest build")
+        record = read_state(state, "images", "image-ubuntu")
+    # A stale definition would trigger an automatic rebuild during the live checks.
+    if (not record or set(record) != {"current", "inputs"} or not isinstance(record["current"], dict)
+            or record["inputs"] != load_builtin("ubuntu").build_identity("ubuntu", None)):
+        raise RuntimeError("need a completed, managed sbx/ubuntu:latest build matching this checkout")
     return record
 
 
@@ -231,7 +234,7 @@ class WorkspaceTestCase(unittest.TestCase):
         self.assertEqual(properties["vminit"]["image"], INIT)
         run(self.container, "image", "inspect", INIT)
         with state_lock("images") as state:
-            write_state(state, "image-ubuntu", record)
+            write_state(state, "images", "image-ubuntu", record)
             self.generation = current_image(self.container, state, "ubuntu")
             self.assertIsNotNone(self.generation)
         self.before = {row["id"] for row in self.inventory()}
@@ -242,7 +245,6 @@ class WorkspaceTestCase(unittest.TestCase):
         self.config.write_text(DEFAULTS)
         self.state = self.home / ".sbx/state"
         self.disk = None
-        self.disposable = None
         self.expected_shares = {}
         self.addCleanup(self.remove_disk)
 
@@ -331,8 +333,10 @@ esac
             self.assertFalse(name in self.before, "refusing a pre-existing ID")
             self.assertEqual(instance["project"], project)
             self.assertEqual(instance["generation"], self.generation)
-            self.assertTrue(record["slots"])
-            self.modes = {"off" if slot["use_config"] else "bare" for slot in record["slots"].values()}
+            if record["slots"]:
+                self.environment, = record["slots"]
+            else:
+                self.assertTrue(for_cleanup and not record["tasks"] and not record["processes"])
             self.active_mode = "off" if record.get("use_config") else "bare"
             for slot in record["slots"].values():
                 self.assertEqual(slot["image"], "ubuntu")
@@ -344,7 +348,7 @@ esac
             run_id = record["run_id"]
             if for_cleanup:
                 pins = self.home.parent / "bin"
-                self.assertTrue(json.loads((pins / "disk").read_text()) == [instance, record["disk"]],
+                self.assertTrue(json.loads((pins / name).read_text()) == [instance, record["disk"]],
                                 "refusing to clean up an unverified disk")
                 if run_id:
                     self.assertTrue((pins / run_id).read_text() == persistent.make_instance(record).token,
@@ -360,7 +364,10 @@ esac
                 info = os.fstat(fd)
                 status = persistent.inspect(self.container, record)
                 self.assertEqual(status, "running" if run_id else "stopped")
-            if self.disk is None:
+            if self.disk is not None and name != self.disk:
+                self.assertFalse((self.home / ".sbx/runtime" / self.disk).exists())
+                self.assertTrue(persistent.read_state(state, "workspaces", self.disk)["removed"])
+            if name != self.disk:
                 self.disk = name
                 self.identity = info
             self.assertTrue(os.path.samestat(self.identity, info))
@@ -368,20 +375,28 @@ esac
             return status, len(record["processes"]), run_id
 
     def verify(self, count):
-        status = "running" if count else "stopped"
-        actual, processes, run_id = self.target()
-        self.assertEqual((actual, processes), (status, count))
-        self.verify_rows(status, count)
         if not count:
-            self.assertFalse(list(self.state.glob("*.lease")))
+            self.assertIsNone(self.target())
+            self.assertFalse(self.workspace_ids())
+            self.assertFalse(list(self.state.glob("operations/*.lease")))
+            self.assertFalse(list(self.home.glob(".sbx/runtime/sbx-p-*")))
+            self.assertFalse(list(self.state.glob("operations/*.sock")))
+            self.assertEqual(self.inventory_json("ls"), [])
+            self.assertEqual(self.inventory_json("ps"), [])
+            return None
+        actual, processes, run_id = self.target()
+        self.assertEqual((actual, processes), ("running", count))
+        self.verify_rows("running", count)
         return run_id
 
     def inventory_json(self, *query):
         # A Reaper poll can briefly exclude inventory. Never mask a second diagnostic.
         key, _ = persistent.project_identity(self.workspace)
-        disk = f"disk-{self.identity.st_dev}-{self.identity.st_ino}"
+        locks = ["startup", key]
+        if self.disk is not None:
+            locks.append(f"disk-{self.identity.st_dev}-{self.identity.st_ino}")
         busy = BlockingIOError(errno.EWOULDBLOCK, os.strerror(errno.EWOULDBLOCK))
-        contention = {f"sbx: cannot lock ~/.sbx/state/{lock}.lock: {busy}\n" for lock in ("startup", key, disk)}
+        contention = {f"sbx: cannot lock ~/.sbx/state/locks/{lock}.lock: {busy}\n" for lock in locks}
         remaining = 30
         deadline = time.monotonic() + remaining
         while True:
@@ -398,51 +413,51 @@ esac
                 return json.loads(result.stdout)
 
     def verify_rows(self, status, count):
-        # Every persistent scenario starts configured, even when it later adds a bare Snapshot.
-        self.assertIn("off", self.modes)
         summary, = self.inventory_json("ls")
         self.assertEqual(summary["id"], self.disk)
         self.assertEqual(summary["workspace"], str(self.workspace))
         self.assertEqual(summary["access"], "rw")
         self.assertEqual((summary["state"], summary["processes"]), (status, count))
         details = self.inventory_json("ls", self.disk)
-        slots = details.pop("slots")
-        for field in ("id", "workspace", "access", "state", "processes"):
+        self.assertEqual(summary["environment_count"], 1)
+        for field in ("id", "workspace", "access", "state", "processes", "environment_count"):
             self.assertEqual(details[field], summary[field])
-        expected = []
-        for mode in self.modes:
-            total = count if count is None or mode == self.active_mode else 0
-            expected.append({"image": "ubuntu", "trust": mode, "processes": total, "notes": []})
-        self.assertCountEqual(slots, expected)
+        self.assertEqual(details["environments"], [{
+            "id": self.environment, "image": "ubuntu", "trust": self.active_mode,
+            "source": "builtin", "mode": "shared", "processes": count, "notes": [],
+        }])
 
     def remove_directory(self, root):
         if self.keep:
             self.fail(f"cleanup not confirmed; retained test home and workspace in {root}")
         shutil.rmtree(root)
 
+    def verify_seeds(self):
+        self.assertFalse(list(self.home.glob(".sbx/cache/staging/*")), "unconfirmed seed disk")
+        saved = self.home.parent / "bin/seed-vm"
+        if saved.exists():
+            seed = json.loads(saved.read_text())["request"]
+            self.assertFalse(os.path.lexists(seed["workspace"]), "unconfirmed seed placeholder")
+            for row in self.inventory():
+                self.assertNotEqual(seed["run"]["id"], row["id"], "unconfirmed seed VM")
+                for mount in row["configuration"]["mounts"]:
+                    source = Path(mount["source"])
+                    self.assertFalse(source.is_relative_to(self.home / ".sbx/cache"), "cache is still mounted")
+                    self.assertNotEqual(source, Path(seed["workspace"]), "seed placeholder is still mounted")
+
     def remove_disk(self):
         self.keep = True
-        vm = self.disposable
-        if vm is not None and vm.inspect(self.container, for_launch=True) is not None:
-            self.assertTrue(cleanup_disposable(self.home.parent / "bin/container", vm))
-            self.assertIsNone(vm.inspect(self.container))
+        self.verify_seeds()
         target = self.target(for_cleanup=True)
         if target:
-            if target[:2] == ("running", 0):
-                run(*CLI, "stop", self.disk, cwd=self.workspace)
-                target = self.target(for_cleanup=True)
-            self.assertEqual(target[:2], ("stopped", 0))
-            delete = Terminal(self, "rm", self.disk)
-            prompt = delete.expect(f"Type {self.disk} to confirm:".encode())
-            for warning in ("permanently deletes the guest disk", "all Snapshots", "every Image", "both config modes"):
-                self.assertIn(warning, prompt)
+            self.assertEqual(target[1], 0)
             self.assertEqual(self.target(for_cleanup=True), target)
-            delete.send(self.disk)
-            delete.finish(0)
+            run(*CLI, "stop", self.disk, cwd=self.workspace)
+            self.assertIsNone(self.target(for_cleanup=True))
         self.assertFalse(self.workspace_ids())
-        self.assertFalse(list(self.state.glob("*.ext4")))
-        self.assertFalse(list(self.state.glob("project-*.json")))
-        self.assertFalse(list(self.state.glob("*.lease")))
+        self.assertFalse(list(self.home.glob(".sbx/runtime/sbx-p-*")))
+        self.assertFalse(list(self.state.glob("workspaces/project-*.json")))
+        self.assertFalse(list(self.state.glob("operations/*.lease")))
         self.keep = False
 
 
@@ -516,28 +531,29 @@ class NetworkIntegrationTests(WorkspaceTestCase):
         prompt = terminal.expect(rb"Choice \[3\]:")
         self.assertIn(self.disk, prompt)
         self.assertIn(f"Active Processes: {count}", prompt)
-        for text in ("1. Restart sandbox", "2. Continue with current settings", "3. Cancel", *changes):
+        for text in ("1. Restart Workspace", "2. Continue with current settings", "3. Cancel", *changes):
             self.assertIn(text, prompt)
         return terminal
 
     def warning(self, terminal, count, question):
         prompt = terminal.expect(re.escape(question.encode()))
         for text in (f"Active Processes: {count}", "end all Processes", "background processes",
-                     "unsaved work", "keep the guest disk"):
+                     "unsaved work", "discard", "mounted host"):
             self.assertIn(text, prompt)
         return prompt
 
     def force_stop(self, count):
         terminal = Terminal(self, "stop", self.disk, "--force")
-        self.warning(terminal, count, "Stop the entire Workspace VM? [y/N]")
+        self.warning(terminal, count, "Stop the entire Workspace? [y/N]")
         return terminal
 
     def approval(self, terminal, forward, reverse, *, restart=False):
         if restart:
             terminal.send("1")
-            prompt = self.warning(terminal, 1, "Restart sandbox and grant this access until the VM stops? [y/N]")
+            question = "Restart Workspace and grant this access until the Workspace stops? [y/N]"
+            prompt = self.warning(terminal, 1, question)
         else:
-            prompt = terminal.expect(rb"Allow this access until the VM stops\? \[y/N\]")
+            prompt = terminal.expect(rb"Allow this access until the Workspace stops\? \[y/N\]")
         self.assertIn(".sbx/config.yaml", prompt)
         if forward:
             self.assertIn(f"Forward TCP {forward}:", prompt)
@@ -562,20 +578,20 @@ read -r && exit 37'''
     def test_missing_workspace_settings_are_protected_even_without_config(self):
         settings = self.workspace / ".sbx"
         self.assertFalse(settings.exists())
-        shell = Terminal(self, "-e", "--no-config").shell()
+        shell = Terminal(self, "--no-config").shell()
         shell.command("test -d .sbx")
         shell.command(f"{CHECK_READ_ONLY} .sbx/config.yaml")
         shell.command("mkdir -p nested/.sbx && touch nested/.sbx/source")
         shell.exit()
-        self.assertFalse(self.workspace_ids())
+        self.verify(0)
         self.assertEqual(list(settings.iterdir()), [])
         self.assertTrue((self.workspace / "nested/.sbx/source").is_file())
 
-    def test_ephemeral_guest_arguments(self):
-        terminal = self.open_argument_probe("-e")
+    def test_guest_arguments_without_config(self):
+        terminal = self.open_argument_probe("--no-config")
         terminal.send("")
         terminal.finish(37)
-        self.assertFalse(self.workspace_ids())
+        self.verify(0)
 
     def test_project_process_settings(self):
         self.config.write_text(DEFAULTS + "env: [MODE=global, KEEP=host]\n"
@@ -619,10 +635,33 @@ read -r && exit 37'''
         first.exit()
         self.verify(0)
 
-    def test_config_modes_retain_distinct_writable_homes_on_one_disk(self):
+    def test_image_shell_shares_workspace_and_localhost_but_isolates_guest_writes(self):
+        first = Terminal(self).shell()
+        original = self.verify(1)
+        first.command(f"printf %s {self.token} > ~/saved && cp ~/saved source && cp ~/saved /tmp/saved")
+        port = free_port()
+        self.listen(first, port)
+        peer = Terminal(self, "shell", "ubuntu").shell()
+        self.assertEqual(self.verify(2), original)
+        peer.command(f'[[ $(< ~/saved) == {self.token} && $(< /tmp/saved) == {self.token} ]]')
+        isolated = Terminal(self, "shell", "ubuntu", "-i").shell()
+        isolated.command(f'[[ $(< source) == {self.token} && ! -e ~/saved && ! -e /tmp/saved ]]')
+        isolated.command(f"perl -MIO::Socket::INET -e {shlex.quote(READY)} {port} {self.token}-{port}")
+        isolated.command("touch ~/private /tmp/private && printf %s updated > source")
+        peer.command('[[ $(< source) == updated && ! -e ~/private && ! -e /tmp/private ]]')
+        details = self.inventory_json("ls", self.disk)
+        self.assertCountEqual([(item["mode"], item["processes"]) for item in details["environments"]],
+                              [("shared", 2), ("isolated", 1)])
+        isolated.exit()
+        self.assertEqual(self.verify(2), original)
+        peer.exit()
+        first.exit()
+        self.verify(0)
+
+    def test_config_mode_restart_and_final_exit_discard_writable_homes(self):
         first = Terminal(self).shell()
         runs = {self.verify(1)}
-        self.assertEqual(self.modes, {"off"})
+        self.assertEqual(self.active_mode, "off")
         first.command(f"printf %s {self.token}-off > ~/saved")
 
         bare = Terminal(self, "--no-config")
@@ -631,7 +670,7 @@ read -r && exit 37'''
             self.assertIn(detail, prompt)
         self.assertNotIn("Continue with current settings", prompt)
         bare.send("1")
-        self.warning(bare, 1, "Restart sandbox and apply changes? [y/N]")
+        self.warning(bare, 1, "Restart Workspace and apply changes? [y/N]")
         self.assertIn(self.verify(1), runs)
         bare.send("y")
         bare.shell()
@@ -640,7 +679,6 @@ read -r && exit 37'''
         self.assertNotIn(run_id, runs)
         runs.add(run_id)
         self.assertEqual(self.active_mode, "bare")
-        self.assertEqual(self.modes, {"off", "bare"})
         bare.command(f"test ! -e ~/saved && printf %s {self.token}-bare > ~/saved")
         bare.exit()
         self.verify(0)
@@ -651,12 +689,11 @@ read -r && exit 37'''
             self.assertNotIn(run_id, runs)
             runs.add(run_id)
             self.assertEqual(self.active_mode, mode)
-            self.assertEqual(self.modes, {"off", "bare"})
-            shell.command(f'test "$(< ~/saved)" = {self.token}-{mode}')
+            shell.command("test ! -e ~/saved")
             shell.exit()
             self.verify(0)
 
-    def test_additional_shares_and_file_replacement_on_retained_disk(self):
+    def test_additional_shares_and_file_replacement_across_fresh_workspaces(self):
         script = self.home / ".claude/statusline.sh"
         script.parent.mkdir()
         script.write_text(self.token)
@@ -701,18 +738,18 @@ read -r && exit 37'''
         self.expected_shares = persistent.share_record(current)
         resumed = Terminal(self)
         prompt = resumed.expect(rb"\[y/N\]")
-        for detail in ("replac", str(script), self.disk):
+        for detail in ("replac", str(script), str(self.workspace)):
             self.assertIn(detail, prompt)
         self.assertIsNone(self.verify(0))
         resumed.send("y")
         resumed.shell()
         self.assertNotEqual(self.verify(1), original)
-        resumed.command(f'test "$(< ~/saved)" = {self.token} && test "$(< ~/.claude/statusline.sh)" = replacement')
+        resumed.command('test ! -e ~/saved && test "$(< ~/.claude/statusline.sh)" = replacement')
         resumed.command(f"{CHECK_READ_ONLY} ~/.claude/statusline.sh")
         resumed.exit()
         self.verify(0)
 
-    def test_disk_keeps_guest_package_across_mount_changes(self):
+    def test_new_environment_discards_guest_package_and_applies_mount_changes(self):
         first = Terminal(self).shell()
         runs = {self.verify(1)}
         first.command(f"cd ~ && printf %s {self.token} > saved && "
@@ -723,6 +760,9 @@ read -r && exit 37'''
                       "chmod +x package/usr/bin/sbx-probe")
         first.command('dpkg-deb --build package probe.deb && '
                       'dpkg --force-not-root --root="$HOME/installed" -i probe.deb')
+        first.command('test "$(~/installed/usr/bin/sbx-probe)" = installed')
+        first.command('status=$(dpkg-query --admindir="$HOME/installed/var/lib/dpkg" '
+                      "-W -f='${Status}' sbx-probe) && test \"$status\" = 'install ok installed'")
         first.exit()
         self.verify(0)
 
@@ -744,7 +784,7 @@ read -r && exit 37'''
             shell = Terminal(self)
             if source == "two":
                 prompt = shell.expect(rb"\[y/N\]")
-                for text in (self.disk, "replacement", str(inputs / source), "/mnt/note", "read-only"):
+                for text in (str(self.workspace), "replacement", str(inputs / source), "/mnt/note", "read-only"):
                     self.assertIn(text, prompt)
                 self.verify(0)
                 shell.send("y")
@@ -752,10 +792,8 @@ read -r && exit 37'''
             run_id = self.verify(1)
             self.assertNotIn(run_id, runs)
             runs.add(run_id)
-            shell.command(f'test "$(< ~/saved)" = {self.token}')
-            shell.command('test "$(~/installed/usr/bin/sbx-probe)" = installed')
-            shell.command('status=$(dpkg-query --admindir="$HOME/installed/var/lib/dpkg" '
-                          "-W -f='${Status}' sbx-probe) && test \"$status\" = 'install ok installed'")
+            shell.command("test ! -e ~/saved")
+            shell.command("test ! -e ~/installed && test ! -e ~/probe.deb")
             if source:
                 shell.command("test -f /mnt/note && test -d /mnt/data")
                 for target, path, host in (("/mnt/note", "/mnt/note", inputs / source),
@@ -777,7 +815,7 @@ read -r && exit 37'''
             shell.exit()
             self.verify(0)
 
-    def test_linked_known_hosts_on_retained_disk(self):
+    def test_linked_known_hosts_across_fresh_workspaces(self):
         source = self.home / "hosts"
         source.touch(mode=0o644)
         source.write_text(self.token)
@@ -815,7 +853,7 @@ read -r && exit 37'''
         resumed.send("y")
         resumed.shell()
         self.verify(1)
-        resumed.command(f'cmp ~/saved {destination} && test "$(< ~/saved)" = {self.token}')
+        resumed.command(f'test ! -e ~/saved && test "$(< {destination})" = {self.token}')
         resumed.exit()
         self.verify(0)
 
@@ -840,28 +878,22 @@ read -r && exit 37'''
         destination = "/home/sandbox/.claude/skills/example"
         self.assertEqual(shares.mounts, (BindMount(str(source), destination, "directory"),))
         self.assertFalse(shares.forward_agent)
-        vm = Instance(f"sbx-{secrets.token_hex(16)}", secrets.token_hex(16), self.workspace,
-                      self.generation, mounts=shares.mounts)
-        self.assertNotIn(vm.name, self.before)
-        self.assertIsNone(vm.inspect(self.container))
-        self.disposable = vm
-        guarded = self.home.parent / "bin/container"
-        vm.create(guarded)
-        run(guarded, "start", vm.name)
-        self.assertEqual(vm.inspect(self.container, for_launch=True), "running")
-
-        script = f'''
-test "$(id -u)" -ne 0
-cd {destination}
-test "$(readlink SKILL.md)" = guide
-test "$(readlink external)" = ../outside
-test ! -e external
-cp SKILL.md workspace/probe
-{CHECK_READ_ONLY} SKILL.md
-'''
-        probe = run(guarded, "exec", "--user", "sandbox", vm.name,
-                    "/bin/bash", "-eux", "-c", script, check=False)
-        self.assertEqual(probe.returncode, 0, probe.stderr)
+        # Use the approved source as a read-only share with Ubuntu's Bash command.
+        destination = "/mnt/skill"
+        entries = [{"source": "~/.claude/skills/example", "target": destination}]
+        self.config.write_text(DEFAULTS + f"share: {json.dumps(entries)}\n")
+        selected = capture_shares({"share": entries}, ["bash"], self.workspace, use_config=True)
+        self.assertEqual(selected.mounts, (BindMount(str(source), destination, "directory", writable=False),))
+        self.expected_shares = persistent.share_record(selected)
+        shell = Terminal(self).shell()
+        self.verify(1)
+        shell.command(f"cd {destination}")
+        shell.command('test "$(readlink SKILL.md)" = guide')
+        shell.command('test "$(readlink external)" = ../outside && test ! -e external')
+        shell.command("cp SKILL.md workspace/probe")
+        shell.command(f"{CHECK_READ_ONLY} SKILL.md")
+        shell.exit()
+        self.verify(0)
         self.assertEqual((self.workspace / "probe").read_text(), self.token)
 
     def test_project_egress_controls_gateway_dns_without_mac_network_settings(self):
@@ -878,7 +910,7 @@ cp SKILL.md workspace/probe
         project.write_text("network: {default: deny, rules: [{allow: 192.168.127.1}]}\n")
         restart = self.changed(1, changes=("+Outbound: allow 192.168.127.1",))
         restart.send("1")
-        self.warning(restart, 1, "Restart sandbox and apply changes? [y/N]")
+        self.warning(restart, 1, "Restart Workspace and apply changes? [y/N]")
         first.command(f"{connect}; test $? = 124")
         restart.send("y")
         restart.shell()
@@ -888,23 +920,23 @@ cp SKILL.md workspace/probe
         restart.exit()
         self.verify(0)
 
-    def test_ephemeral_reverse_under_default_deny(self):
-        shell = Terminal(self, "-e", "-r", self.first.server_port).shell()
-        name, = self.workspace_ids()
-        self.assertFalse(name in self.before)
+    def test_reverse_under_default_deny(self):
+        shell = Terminal(self, "-r", self.first.server_port).shell()
+        self.verify(1)
         shell.command("getent ahostsv4 host.sbx | grep -q '^192[.]168[.]127[.]1 '")
         self.reverse(shell, self.first, True)
         self.reverse(shell, self.second, False)
         self.reverse(shell, self.second, False, "192.168.127.1")
         self.reverse(shell, self.first, False, LOOPBACK)
         shell.exit()
-        self.assertFalse(self.workspace_ids())
+        self.verify(0)
 
     def test_join_and_restart_with_two_processes(self):
         port = free_port()
         first = Terminal(self, "-f", port, "-r", self.first.server_port).shell()
         original = self.verify(1)
-        first.command(f"printf %s {self.token} > ~/saved && cp /proc/sys/kernel/random/boot_id ~/boot")
+        first.command(f"printf %s {self.token} > ~/saved && cp /proc/sys/kernel/random/boot_id ~/boot "
+                      "&& cp ~/boot /workspace/previous-boot")
         self.reverse(first, self.first, True)
         self.closed(port)
         peer = Terminal(self).shell()
@@ -924,7 +956,7 @@ cp SKILL.md workspace/probe
         self.assertEqual(self.verify(1), original)
         decline = self.changed(1, *args)
         decline.send("1")
-        question = "Restart sandbox and apply changes? [y/N]"
+        question = "Restart Workspace and apply changes? [y/N]"
         self.warning(decline, 1, question)
         decline.reject()
         self.assertEqual(self.verify(1), original)
@@ -949,8 +981,9 @@ cp SKILL.md workspace/probe
         peer.finish()
         ongoing.finish()
         self.assertNotEqual(self.verify(1), original)
-        restart.command(f'test "$(< ~/saved)" = {self.token}')
-        restart.command('read -r previous < ~/boot && read -r current < /proc/sys/kernel/random/boot_id && '
+        restart.command("test ! -e ~/saved")
+        restart.command('test ! -e ~/boot && read -r previous < /workspace/previous-boot && '
+                        'read -r current < /proc/sys/kernel/random/boot_id && '
                         'test -n "$previous" && test -n "$current" && test "$previous" != "$current"')
         restart.command(f"curl -q --noproxy '*' --max-time 3 http://127.0.0.1:{port}/; test $? = 7")
         self.listen(restart, port)
@@ -960,7 +993,7 @@ cp SKILL.md workspace/probe
         restart.exit()
         self.verify(0)
 
-    def test_disk_restart_reviews_project_mount_and_port_with_two_processes(self):
+    def test_workspace_restart_reviews_project_mount_and_port_with_two_processes(self):
         source = self.home / "note"
         source.write_text("shared")
         first = Terminal(self).shell()
@@ -984,7 +1017,8 @@ cp SKILL.md workspace/probe
         def review():
             terminal = self.changed(2, changes=changes)
             terminal.send("1")
-            prompt = self.warning(terminal, 2, "Restart sandbox and grant this access until the VM stops? [y/N]")
+            question = "Restart Workspace and grant this access until the Workspace stops? [y/N]"
+            prompt = self.warning(terminal, 2, question)
             for text in (self.disk, "one new Process", "read-only", str(source),
                          "/home/sandbox/note", f"Reverse TCP {port}"):
                 self.assertIn(text, prompt)
@@ -1004,7 +1038,7 @@ cp SKILL.md workspace/probe
         self.expected_shares = persistent.share_record(shares)
         new_run = self.verify(1)
         self.assertNotEqual(new_run, original)
-        restart.command(f'test "$(< ~/saved)" = {self.token} && test "$(< ~/note)" = shared')
+        restart.command('test ! -e ~/saved && test "$(< ~/note)" = shared')
         restart.command(f"{CHECK_READ_ONLY} ~/note")
         self.reverse(restart, self.first, True)
 
@@ -1019,13 +1053,13 @@ cp SKILL.md workspace/probe
         self.verify(0)
         project.write_text(settings)
         reopen = Terminal(self)
-        prompt = reopen.expect(rb"Allow this access until the VM stops\? \[y/N\]")
+        prompt = reopen.expect(rb"Allow this access until the Workspace stops\? \[y/N\]")
         self.assertIn(str(source), prompt)
         self.assertIn(f"Reverse TCP {port}", prompt)
         reopen.reject()
         self.verify(0)
 
-    def test_disk_rejects_occupied_and_aliased_targets_without_losing_data(self):
+    def test_guest_files_and_aliases_do_not_survive_a_mount_restart(self):
         (self.home / "note").write_text("host")
         first = Terminal(self).shell()
         original = self.verify(1)
@@ -1033,28 +1067,30 @@ cp SKILL.md workspace/probe
         self.config.write_text(DEFAULTS + "share: [~/note]\n")
         restart = self.changed(1, changes=("+Mac file (read-only)", "/home/sandbox/note"))
         restart.send("1")
-        self.warning(restart, 1, "Restart sandbox and apply changes? [y/N]")
+        self.warning(restart, 1, "Restart Workspace and apply changes? [y/N]")
         self.assertEqual(self.verify(1), original)
         restart.send("y")
-        self.assertGreater(restart.finish(), 0)
-        conflict = "workspace mount or target does not match the reviewed grants"
-        for message in (conflict.encode(), b"previous Processes ended", b"guest disk", b"sbx ls"):
-            self.assertIn(message, restart.output)
+        restart.shell()
         first.finish()
+        shares = capture_shares({"share": ["~/note"]}, ["bash"], self.workspace, use_config=True)
+        self.expected_shares = persistent.share_record(shares)
+        self.assertNotEqual(self.verify(1), original)
+        restart.command('test "$(< ~/note)" = host && test ! -L ~/alias')
+        restart.command(f"{CHECK_READ_ONLY} ~/note")
+        restart.exit()
         self.verify(0)
 
+        target = {"source": "~/note", "target": "/mnt/pending"}
         self.config.write_text(DEFAULTS + "share: [{source: ~/note, target: /mnt/pending}]\n")
-        refused = run(*CLI, cwd=self.workspace, check=False)
-        self.assertGreater(refused.returncode, 0)
-        self.assertIn(conflict, refused.stderr)
-        self.verify(0)
-        self.config.write_text(DEFAULTS)
+        self.expected_shares = persistent.share_record(capture_shares(
+            {"share": [target]}, ["bash"], self.workspace, use_config=True,
+        ))
         resumed = Terminal(self).shell()
         self.assertNotEqual(self.verify(1), original)
-        resumed.command(f'test "$(< ~/note)" = {self.token}')
-        resumed.command('test "$(readlink ~/alias)" = /mnt/pending && test ! -e ~/alias')
+        resumed.command('test "$(< /mnt/pending)" = host && test ! -L ~/alias && test ! -e ~/note')
         resumed.exit()
         self.verify(0)
+        self.assertEqual((self.home / "note").read_text(), "host")
 
     def test_cli_death_cleans_descendants_without_stopping_the_peer(self):
         first = Terminal(self).shell()
@@ -1077,21 +1113,25 @@ cp SKILL.md workspace/probe
         while True:
             with self.project_lock(key) as state:
                 record = persistent.read_project(state, key)
-                self.assertEqual(record["instance"]["id"], self.disk)
+                if record:
+                    self.assertEqual(record["instance"]["id"], self.disk)
                 if peer:
+                    self.assertIsNotNone(record)
                     self.assertEqual(record["run_id"], original)
                     if len(record["processes"]) == 1:
                         persistent.require_live(state, record)
                         return True
                 elif (not any(ownership._running(state, f"{role}-{original}") for role in ("watch", "reap"))
-                      and not os.path.lexists(self.state / f"{original}.sock")):
+                      and not os.path.lexists(self.state / "operations" / f"{original}.sock")):
+                    if record is None:
+                        return True
                     if not record["run_id"]:
                         self.assertEqual(record["last_run"], original)
-                        return True
-                    self.assertEqual(record["run_id"], original)
-                    self.assertEqual(len(record["processes"]), 1)
-                    persistent.require_lost(state, record)
-                    return False
+                    else:
+                        self.assertEqual(record["run_id"], original)
+                        self.assertEqual(len(record["processes"]), 1)
+                        persistent.require_lost(state, record)
+                        return False
             if time.monotonic() >= deadline:
                 self.fail("the foreground monitor did not finish cleanup")
             time.sleep(0.1)
@@ -1106,11 +1146,15 @@ cp SKILL.md workspace/probe
         shell = Terminal(self).shell()
         original = self.verify(1)
         shell.command(f"printf %s {self.token} > ~/saved")
+        lock = f"disk-{self.identity.st_dev}-{self.identity.st_ino}"
+        with self.project_lock(lock):
+            refused(f"cannot lock ~/.sbx/state/locks/{lock}")
+        self.assertEqual(self.verify(1), original)
         shell.process.terminate()
         self.assertEqual(shell.process.wait(timeout=15), 143)
         if not self.wait_for_owner_cleanup(original):
             self.assertEqual(self.target(), ("running", 1, original))
-            self.verify_rows("running", None)
+            self.verify_rows("recovery", None)
             refused(f"sbx stop --force {self.disk}")
             self.assertEqual(self.target(), ("running", 1, original))
             recover = Terminal(self, "stop", "--force", self.disk)
@@ -1121,29 +1165,20 @@ cp SKILL.md workspace/probe
             recover.finish(0)
         shell.finish(143)
         self.verify(0)
-
-        lock = f"disk-{self.identity.st_dev}-{self.identity.st_ino}"
-        with state_lock(lock, wait=False):
-            refused(f"cannot lock ~/.sbx/state/{lock}")
-        self.verify(0)
         resumed = Terminal(self).shell()
         self.assertNotEqual(self.verify(1), original)
-        resumed.command(f'test "$(< ~/saved)" = {self.token}')
+        resumed.command("test ! -e ~/saved")
         resumed.exit()
         self.verify(0)
-        remove = Terminal(self, "rm", self.disk)
-        remove.expect(f"Type {self.disk} to confirm:".encode())
-        remove.reject()
-        self.verify(0)
 
-    def test_force_stop_keeps_disk_and_last_exit_releases_forward(self):
+    def test_force_stop_discards_guest_changes_and_last_exit_releases_forward(self):
         first = Terminal(self, "-r", self.first.server_port).shell()
         first.command(f"printf %s {self.token} > ~/saved")
         original = self.verify(1)
         pending = self.force_stop(1)
         peer = Terminal(self).shell()
         self.assertEqual(self.verify(2), original)
-        pending.reject("y", "sandbox changed during confirmation")
+        pending.reject("y", "Workspace changed during confirmation")
         self.assertEqual(self.verify(2), original)
         self.reverse(peer, self.first, True)
         refused = run(*CLI, "stop", self.disk, cwd=self.workspace, check=False)
@@ -1171,7 +1206,7 @@ cp SKILL.md workspace/probe
         port = free_port()
         last = Terminal(self, "-r", self.first.server_port, "-f", port).shell()
         self.verify(1)
-        last.command(f'test "$(< ~/saved)" = {self.token}')
+        last.command("test ! -e ~/saved")
         self.reverse(last, self.first, True)
         self.listen(last, port)
         self.forwarded(port)
@@ -1288,6 +1323,6 @@ cp SKILL.md workspace/probe
         shell.exit()
         self.verify(0)
         self.closed(override)
-        self.approval(Terminal(self, "-e", "-f", override), None, ports).reject()
+        self.approval(Terminal(self, "-f", override), None, ports).reject()
         self.verify(0)
         self.assertFalse(self.workspace_ids())

@@ -58,9 +58,17 @@ if not is_system:
             import time
             time.sleep(30)
         sys.exit(9)
+    runtime = Container()
+    if action in ("workspace-prepare", "workspace-release"):
+        def permit():
+            print("ready", flush=True)
+            if sys.stdin.buffer.read() != b"invoke\\n":
+                sys.exit(1)
+
+        sys.stdout.buffer.write(runtime.exchange(sys.argv, sys.stdin.buffer.readline(), permit))
+        sys.exit(0)
     upload = name == "sbx-runtime" or sys.argv[1:3] == ["exec", "-i"]
     options = {"input": sys.stdin.buffer.read()} if upload else {"cwd": Path.cwd()}
-    runtime = Container()
     running = root / "running"
     if action == "workspace-invoke" and running.is_dir():
         def observe(operation, reply):
@@ -100,7 +108,7 @@ class StartupTests(unittest.TestCase):
         self.home.mkdir()
         self.private = self.home / ".sbx"
         self.state = self.private / "state"
-        self.lock = self.state / "startup.lock"
+        self.lock = self.state / "locks" / "startup.lock"
         executable = self.root / "container"
         executable.write_text(f"#!{sys.executable} -I\ntests = {str(Path(__file__).parent)!r}\n" + CONTAINER)
         executable.chmod(0o755)
@@ -135,6 +143,42 @@ class StartupTests(unittest.TestCase):
             with self.assertRaises(ValueError), state_lock("../outside"):
                 self.fail("lock escaped state")
         self.assertFalse((self.private / "outside.lock").exists())
+        self.assertFalse((self.state / "outside.lock").exists())
+
+    def test_lock_is_private_and_keeps_the_state_root_pinned(self):
+        with patch.dict(os.environ, HOME=str(self.home)), state_lock("startup") as state:
+            self.assertTrue(os.path.samefile(self.state, state))
+            self.assertEqual(stat.S_IMODE(self.lock.parent.stat().st_mode), 0o700)
+            with self.lock.open() as contender, self.assertRaises(BlockingIOError):
+                fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def test_replaced_lock_directory_cannot_grant_a_stale_lock(self):
+        flock = fcntl.flock
+
+        def replace_directory(fd, operation):
+            self.lock.parent.rename(self.home / "retired")
+            self.lock.parent.mkdir(mode=0o700)
+            self.lock.touch(mode=0o600)
+            flock(fd, operation)
+
+        with patch.dict(os.environ, HOME=str(self.home)), patch.object(fcntl, "flock", replace_directory):
+            with self.assertRaises(SystemExit), state_lock("startup"):
+                self.fail("accepted a lock from a retired directory")
+
+    def test_lock_directory_cannot_be_redirected_or_exposed(self):
+        self.create_state_directory()
+        target = self.root / "other"
+        self.lock.parent.rename(target)
+        self.lock.parent.symlink_to(target)
+        with patch.dict(os.environ, HOME=str(self.home)):
+            with self.assertRaises(SystemExit), state_lock("startup"):
+                self.fail("followed a symlink to acquire the lock")
+            self.assertEqual(list(target.iterdir()), [])
+            self.lock.parent.unlink()
+            self.lock.parent.mkdir(mode=0o755)
+            self.lock.parent.chmod(0o755)
+            with self.assertRaises(SystemExit), state_lock("startup"):
+                self.fail("locked in an exposed directory")
 
     def test_rejects_symlinked_state_directory(self):
         self.private.mkdir(mode=0o700)
@@ -154,6 +198,7 @@ class StartupTests(unittest.TestCase):
     def create_state_directory(self):
         self.private.mkdir(mode=0o700)
         self.state.mkdir(mode=0o700)
+        self.lock.parent.mkdir(mode=0o700)
 
     def test_rejects_exposed_state_without_changing_it(self):
         self.create_state_directory()
@@ -239,10 +284,14 @@ class StartupTests(unittest.TestCase):
             time.sleep(0.05)
 
     def wait_for_retirement(self):
-        project, = self.state.glob("project-*.json")
-        self.wait_until(lambda: json.loads(project.read_text())["run_id"] is None)
-        self.assertEqual(len(self.guest_calls("delete")), 1)
-        self.assertFalse(list(self.state.glob("*.lease")))
+        self.wait_until(lambda: not list(self.state.glob("workspaces/project-*.json")))
+        seed, = self.guest_calls("seed-workspace-create")
+        runtime, = self.guest_calls("workspace-create")
+        runs = [seed[1]["run"]["id"], runtime[1]["run"]["id"]]
+        self.assertNotEqual(*runs)
+        for action in ("stop", "delete"):
+            self.assertEqual(self.guest_calls(action), [[action, name] for name in runs])
+        self.assertFalse(list(self.state.glob("operations/*.lease")))
 
     def test_real_watcher_cleans_cli_loss_and_retires_the_vm(self):
         (self.root / "early-eof").touch()
@@ -250,9 +299,11 @@ class StartupTests(unittest.TestCase):
         guest.kill()
         guest.communicate(timeout=10)
         self.wait_for_retirement()
-        for action in ("clean", "retire", "shutdown", "stop"):
-            self.assertEqual(len(self.guest_calls(action)), 1, action)
-        self.assertEqual(len(list(self.state.glob("*.ext4"))), 1)
+        actions = [json.loads(line)[0] for line in (self.home / "calls").read_text().splitlines()]
+        self.assertEqual([a for a in actions if a in ("clean", "retire", "shutdown", "stop")],
+                         ["shutdown", "stop", "clean", "retire", "shutdown", "stop"])
+        self.assertFalse(list(self.home.glob(".sbx/runtime/*/disk.ext4")))
+        self.assertFalse(list(self.state.glob("operations/*.sock")))
 
     def test_live_cli_exits_on_primary_status_without_waiting_for_client_streams(self):
         (self.root / "nonzero").touch()
@@ -262,7 +313,7 @@ class StartupTests(unittest.TestCase):
         self.assertEqual(guest.wait(timeout=25), 37)
         self.wait_for_retirement()
         self.assertEqual(len(self.guest_calls("clean")), 1)
-        self.assertFalse(list(self.state.glob("exit-*")))
+        self.assertFalse(list(self.state.glob("operations/exit-*")))
 
     def test_foreground_io_survives_reaper_replacement(self):
         retirement = self.enterContext(ExitStack())
@@ -320,7 +371,7 @@ class StartupTests(unittest.TestCase):
         self.assertTrue(select.select([reader], [], [], 5)[0], "attach helper did not exit")
         self.assertEqual(os.read(reader, 1), b"")
         running = self.root / "running"
-        project, = self.state.glob("project-*.json")
+        project, = self.state.glob("workspaces/project-*.json")
         with patch.dict(os.environ, HOME=str(self.home)):
             # Fence out any status request already in flight when the writer closed.
             with state_lock(project.stem):
@@ -340,16 +391,9 @@ class StartupTests(unittest.TestCase):
         (self.root / "kernels").mkdir()
         self.assert_serialized_setup("kernel")
 
-    def test_concurrent_ephemeral_launches_start_service_once(self):
-        self.assert_serialized_setup("start", "--ephemeral")
-
-    def test_concurrent_ephemeral_launches_install_kernel_once(self):
-        (self.root / "kernels").mkdir()
-        self.assert_serialized_setup("kernel", "--ephemeral")
-
-    def assert_serialized_setup(self, setup_action, *options):
-        first = self.launch("first", *options)
-        second = self.launch("second", *options)
+    def assert_serialized_setup(self, setup_action):
+        first = self.launch("first")
+        second = self.launch("second")
         ready, _, _ = select.select([first.stderr, second.stderr], [], [], 5)
         self.assertTrue(ready)
         if ready[0] == second.stderr:

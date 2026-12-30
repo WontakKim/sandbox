@@ -34,17 +34,26 @@ type imageIdentity struct {
 
 type request struct {
 	Action     string            `json:"action"`
+	Seed       bool              `json:"seed"`
 	Generation string            `json:"generation"`
 	Container  string            `json:"container"`
 	Process    string            `json:"process"`
 	Slot       string            `json:"slot"`
 	Identity   imageIdentity     `json:"identity"`
 	Create     bool              `json:"create"`
+	Prepared   bool              `json:"prepared"`
 	Previous   map[string]string `json:"previous"`
 	Mounts     []share           `json:"mounts"`
 	SSH        bool              `json:"ssh"`
 	Args       []string          `json:"args"`
 	Env        map[string]string `json:"env"`
+}
+
+func canInvoke(action string, seed bool) bool {
+	if seed {
+		return action == "prepare-image" || action == "inventory" || action == "shutdown"
+	}
+	return action != "prepare-image"
 }
 
 func readOperation(dir, operation, generation string) (request, error) {
@@ -74,11 +83,28 @@ func readOperation(dir, operation, generation string) (request, error) {
 	if d.Decode(&r) != nil || d.Decode(new(any)) != io.EOF || r.Generation != generation {
 		return r, invalid
 	}
+	if r.Seed && (r.Action != "bootstrap" || len(r.Mounts) != 0 || r.SSH) {
+		return r, invalid
+	}
+	if r.Prepared && (r.Action != "ensure" || !r.Create || len(r.Previous) != 0) {
+		return r, invalid
+	}
+	if r.Prepared || r.Action == "prepare-image" {
+		if _, err := r.Identity.chainID(); err != nil {
+			return r, err
+		}
+	}
 	switch r.Action {
 	case "bootstrap", "inventory", "shutdown":
 		return r, nil
+	case "prepare-image":
+		if r.Container != "" || r.Process != "" || r.Slot != "" || r.Create || r.Previous != nil ||
+			len(r.Mounts) != 0 || r.SSH || r.Args != nil || r.Env != nil {
+			return r, invalid
+		}
+		return r, nil
 	case "ensure":
-		if !token.MatchString(r.Slot) || r.Previous == nil {
+		if !token.MatchString(r.Slot) || !r.Create || r.Previous == nil || len(r.Previous) != 0 {
 			return r, invalid
 		}
 	case "retire":

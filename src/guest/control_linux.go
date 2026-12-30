@@ -15,6 +15,9 @@ import (
 )
 
 func dispatch(ctx context.Context, home, path string, r request) (reply, error) {
+	if r.Action == "prepare-image" {
+		defer os.Remove(path + ".tar")
+	}
 	mode := unix.LOCK_SH
 	if r.Action == "bootstrap" || r.Action == "shutdown" || r.Action == "retire" {
 		mode = unix.LOCK_EX
@@ -24,8 +27,17 @@ func dispatch(ctx context.Context, home, path string, r request) (reply, error) 
 		return nil, err
 	}
 	defer access.Close()
+	const seedFile = stateDir + "/seed"
 	if r.Action == "bootstrap" {
-		return bootstrap(ctx, home, r)
+		result, err := bootstrap(ctx, home, r)
+		if err != nil {
+			return nil, err
+		}
+		return result, writeJSON(seedFile, r.Seed)
+	}
+	var seed *bool
+	if readJSON(seedFile, &seed) != nil || seed == nil || !canInvoke(r.Action, *seed) {
+		return nil, conflict
 	}
 	var b bootRecord
 	if readJSON(bootFile, &b) != nil || b.Generation != r.Generation || !current(b.Daemon, home+"/containerd") {
@@ -38,7 +50,7 @@ func dispatch(ctx context.Context, home, path string, r request) (reply, error) 
 	defer c.Close()
 	m := machine{c, b, home}
 	switch r.Action {
-	case "ensure", "inventory":
+	case "ensure", "prepare-image", "inventory":
 		// Import can take seconds. Serialize writers without blocking cleanup
 		// and status on unrelated, already running containers.
 		store, err := lock(ctx, home+"/store", unix.LOCK_EX)
@@ -46,10 +58,13 @@ func dispatch(ctx context.Context, home, path string, r request) (reply, error) 
 			return nil, err
 		}
 		defer store.Close()
+		if r.Action == "prepare-image" {
+			return m.prepareImage(ctx, path, r.Identity)
+		}
 		if r.Action == "ensure" {
 			return m.ensure(ctx, path, r)
 		}
-		records, err := m.inventory(ctx, false)
+		records, err := m.inventory(ctx)
 		return reply{"state": "ready", "slots": records.Slots, "containers": records.Containers}, err
 	case "retire":
 		return m.retire(ctx, r.Container)

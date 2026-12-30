@@ -17,7 +17,7 @@ import tempfile
 import threading
 import time
 
-from ..state import check_private_file, get_entry_info, get_private_root, state_lock
+from ..state import check_private_file, get_entry_info, get_private_root, open_state_root, state_directory, state_lock
 
 
 @dataclass(frozen=True)
@@ -88,27 +88,29 @@ def _lease(state: int, scope: Scope, process_id: str, terminal: int | None = Non
         raise OSError("expected a host terminal slave")
     identity = _terminal_id(terminal) if terminal is not None else b""
     name = _name(process_id)
-    fd = os.open(name, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=state)
-    with os.fdopen(fd, "wb") as lease, ExitStack() as rollback:
-        @rollback.callback
-        def remove_unpublished() -> None:
-            if os.path.samestat(os.fstat(fd), os.lstat(name, dir_fd=state)):
-                os.unlink(name, dir_fd=state)
+    with state_directory(state, "operations", create=True) as operations:
+        fd = os.open(name, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=operations)
+        with os.fdopen(fd, "wb") as lease, ExitStack() as rollback:
+            @rollback.callback
+            def remove_unpublished() -> None:
+                if os.path.samestat(os.fstat(fd), os.lstat(name, dir_fd=operations)):
+                    os.unlink(name, dir_fd=operations)
 
-        check_private_file(fd)
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        token = secrets.token_hex(32).encode()
-        lease.write(_binding(scope, process_id) + token + identity)
-        lease.flush()
-        os.fsync(fd)
-        proof = _proof(fd, token, identity)
-        rollback.pop_all()
-        yield proof
+            check_private_file(fd)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            token = secrets.token_hex(32).encode()
+            lease.write(_binding(scope, process_id) + token + identity)
+            lease.flush()
+            os.fsync(fd)
+            os.fsync(operations)
+            proof = _proof(fd, token, identity)
+            rollback.pop_all()
+            yield proof
 
 
 @contextmanager
-def _open(state: int, scope: Scope, process_id: str) -> Iterator[tuple[int, dict]]:
-    fd = os.open(_name(process_id), os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=state)
+def _open(operations: int, scope: Scope, process_id: str) -> Iterator[tuple[int, dict]]:
+    fd = os.open(_name(process_id), os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=operations)
     with os.fdopen(fd, "rb") as lease:
         check_private_file(fd)
         prefix = _binding(scope, process_id)
@@ -135,7 +137,7 @@ def _is_held(fd: int) -> bool:
 def check_lease(state: int, scope: Scope, process_id: str, proof: dict) -> Ownership:
     """Check only the CLI lease. A held lease does not rule out terminal loss or guest exit."""
     try:
-        with _open(state, scope, process_id) as (fd, current):
+        with state_directory(state, "operations") as operations, _open(operations, scope, process_id) as (fd, current):
             if current != proof:
                 return Ownership.UNKNOWN
             return Ownership.LIVE if _is_held(fd) else Ownership.LOST
@@ -145,14 +147,19 @@ def check_lease(state: int, scope: Scope, process_id: str, proof: dict) -> Owner
 
 def discard(state: int, scope: Scope, process_id: str, proof: dict) -> None:
     """Remove a verified process lease under the caller's stable lock after cleanup."""
-    with _open(state, scope, process_id) as (_, current):
+    with state_directory(state, "operations") as operations, _open(operations, scope, process_id) as (_, current):
         if current != proof:
             raise OSError("foreground lease changed")
-        os.unlink(_name(process_id), dir_fd=state)
+        os.unlink(_name(process_id), dir_fd=operations)
+        os.fsync(operations)
 
 
 def _connect(client: socket.socket, scope: Scope) -> None:
-    endpoint = get_private_root() / "state" / f"{scope.generation}.sock"
+    endpoint = get_private_root() / "state/operations" / f"{scope.generation}.sock"
+    with open_state_root() as state, state_directory(state, "operations") as operations:
+        info = os.stat(endpoint.name, dir_fd=operations, follow_symlinks=False)
+        if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.geteuid():
+            raise OSError("expected a private foreground socket")
     # Darwin's sockaddr_un has 104 bytes including NUL. Do not change a multithreaded CLI's cwd.
     if len(os.fsencode(endpoint)) < 104:
         client.connect(str(endpoint))
@@ -166,7 +173,8 @@ def _connect(client: socket.socket, scope: Scope) -> None:
 
 def _running(state: int, name: str) -> bool:
     try:
-        fd = os.open(f"{name}.lock", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=state)
+        with state_directory(state, "locks") as locks:
+            fd = os.open(f"{name}.lock", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=locks)
     except FileNotFoundError:
         return False
     with os.fdopen(fd, "rb"):
@@ -174,11 +182,19 @@ def _running(state: int, name: str) -> bool:
         return _is_held(fd)
 
 
+def _has_endpoint(state: int, generation: str) -> bool:
+    try:
+        with state_directory(state, "operations") as operations:
+            return get_entry_info(f"{generation}.sock", dir_fd=operations) is not None
+    except FileNotFoundError:
+        return False
+
+
 def check_retired(state: int, scope: Scope, *, wait: bool = False) -> None:
     deadline = time.monotonic() + 5 if wait else None
     generation = scope.generation
     while (_running(state, f"watch-{generation}") or _running(state, f"reap-{generation}")
-           or get_entry_info(f"{generation}.sock", dir_fd=state) is not None):
+           or _has_endpoint(state, generation)):
         if deadline is None or time.monotonic() >= deadline:
             raise SystemExit(f"sbx: monitor cleanup incomplete for {scope.vm_id}; retry sbx stop {scope.vm_id}")
         time.sleep(0.02)
@@ -321,10 +337,10 @@ class _Terminals:
             for fd in fds:
                 os.close(fd)
 
-    def release_retired(self, state: int) -> None:
+    def release_retired(self, operations: int) -> None:
         with self.lock:
             for process_id in list(self.monitors):
-                if get_entry_info(_name(process_id), dir_fd=state) is None:
+                if get_entry_info(_name(process_id), dir_fd=operations) is None:
                     _, peer, fd = self.monitors.pop(process_id)
                     peer.close()
                     os.close(fd)
@@ -345,7 +361,7 @@ class _Terminals:
             return Ownership.LOST if events[0][1] & select.POLLHUP else Ownership.UNKNOWN
 
 
-def _listen(server: socket.socket, state: int, scope: Scope, terminals: _Terminals) -> None:
+def _listen(server: socket.socket, operations: int, scope: Scope, terminals: _Terminals) -> None:
     while True:
         peer, _ = server.accept()
         with peer:
@@ -354,7 +370,7 @@ def _listen(server: socket.socket, state: int, scope: Scope, terminals: _Termina
                 process_id = _receive(peer, 32).decode("ascii")
                 nonce = secrets.token_bytes(32)
                 challenge = _binding(scope, process_id) + _receive(peer, 32) + nonce
-                with _open(state, scope, process_id) as (fd, proof):
+                with _open(operations, scope, process_id) as (fd, proof):
                     peer.sendall(nonce + _signature(proof, b"reaper", challenge))
                     if not hmac.compare_digest(_receive(peer, 32), _signature(proof, b"owner", challenge)):
                         continue
@@ -390,7 +406,8 @@ def serve(reconcile: Callable[[Scope, Observe], bool]) -> None:
             raise SystemExit(1)
     if role != "reap":
         raise SystemExit("expected a private foreground monitor invocation")
-    with state_lock(f"reap-{generation}", wait=False) as directory, socket.socket(socket.AF_UNIX) as server:
+    with (state_lock(f"reap-{generation}", wait=False) as state,
+          state_directory(state, "operations", create=True) as directory, socket.socket(socket.AF_UNIX) as server):
         endpoint = f"{generation}.sock"
         previous = get_entry_info(endpoint, dir_fd=directory)
         if previous and stat.S_ISSOCK(previous.st_mode) and previous.st_uid == os.geteuid():

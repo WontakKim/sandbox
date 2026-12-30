@@ -2,6 +2,7 @@ from dataclasses import replace
 import hashlib
 import io
 import os
+from pathlib import Path
 import subprocess
 import tarfile
 from tempfile import TemporaryDirectory
@@ -47,7 +48,9 @@ class ImageTargetsTests(unittest.TestCase):
         instance = replace(INSTANCE, generation=GENERATION | {"identity": identity}, mounts=mounts)
 
         def save(args, **kwargs):
-            args[args.index("--output") + 1].write_bytes(container.saved_image)
+            path = args[args.index("--output") + 1]
+            self.assertEqual(path.parent.parent, Path.home() / ".sbx/state/operations")
+            path.write_bytes(container.saved_image)
             return subprocess.CompletedProcess(args, 0)
 
         with state_lock("test"), patch("subprocess.run", side_effect=save):
@@ -116,7 +119,9 @@ class ImageTargetsTests(unittest.TestCase):
         container = Container()
 
         def save(args, **kwargs):
-            args[args.index("--output") + 1].write_bytes(container.saved_image)
+            path = args[args.index("--output") + 1]
+            self.assertEqual(path.parent.parent, Path.home() / ".sbx/state/operations")
+            path.write_bytes(container.saved_image)
             return subprocess.CompletedProcess(args, 0)
 
         self.enterContext(patch("subprocess.run", side_effect=save))

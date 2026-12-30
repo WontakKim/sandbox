@@ -5,7 +5,7 @@ import subprocess
 import unittest
 from unittest.mock import patch
 
-from sbx.runtime.container import BindMount, Instance
+from sbx.runtime.container import BindMount, Instance, validate_share_runtime
 from sbx.workspace.persistent import make_instance, share_record
 from sbx.workspace.shares import ShareGrant, Shares
 from sbx.workspace.verification import verify_guest_mounts
@@ -13,10 +13,26 @@ from workspace_runtime import MOUNTINFO
 
 
 CONTAINER = Path("/fake/container")
+DISK = Path("/private/disk.ext4")
 GENERATION = {"stage": "sbx/ubuntu:test", "identity": {"index": "sha256:" + "a" * 64, "command": ["/bin/bash"]}}
 WORKSPACE = {"type": {"virtiofs": {}}, "source": "/project,readonly", "destination": "/workspace", "options": []}
 HOSTS = {"type": {"virtiofs": {}}, "source": "/private/test data/known_hosts",
          "destination": "/home/sandbox/.ssh/known_hosts", "options": ["ro"]}
+
+
+def managed_inspection(mounts, **kwargs):
+    row = inspection(mounts, **kwargs)
+    config = row["configuration"]
+    config["labels"]["sbx.project"] = "project"
+    config["platform"]["variant"] = "v8"
+    config["initProcess"]["environment"] = [
+        "HOME=/home/sandbox", "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    ]
+    config["mounts"] = [*mounts, {
+        "type": {"block": {"format": "ext4", "cache": {"on": {}}, "sync": {"fsync": {}}}},
+        "source": str(DISK), "destination": "/run/sbx-data", "options": [],
+    }]
+    return row
 
 
 def inspection(mounts, *, ssh=False, state="stopped"):
@@ -48,14 +64,11 @@ class RuntimeSharesTests(unittest.TestCase):
     def setUp(self):
         self.run_command = self.enterContext(patch("subprocess.run"))
 
-    def create(self, instance, row):
-        self.run_command.side_effect = [subprocess.CompletedProcess([], 0), inspected(row)]
-        instance.create(CONTAINER)
-        create, inspect = self.run_command.call_args_list
-        self.assertEqual(create.args[0][:2], [CONTAINER, "create"])
-        self.assertEqual(create.kwargs["cwd"], Path("/project,readonly"))
-        self.assertEqual(inspect.args[0], [CONTAINER, "inspect", "vm"])
-        return create.args[0]
+    def assert_inspected(self, instance, row):
+        self.run_command.return_value = inspected(row)
+        self.assertEqual(instance.inspect(CONTAINER, data_disk=DISK), row["status"]["state"])
+        self.run_command.assert_called_once()
+        self.assertEqual(self.run_command.call_args.args[0], [CONTAINER, "inspect", "vm"])
 
     def test_retained_mount_records_bind_sources_and_access_without_reopening_files(self):
         known = BindMount("/missing/.ssh/known_hosts", "/home/sandbox/.ssh/known_hosts", "file")
@@ -100,35 +113,26 @@ class RuntimeSharesTests(unittest.TestCase):
                 self.assertTrue(replacement_grants(record, stale))
 
     def test_workspace_settings_use_read_only_path_inside_writable_mount(self):
-        instance = Instance("vm", "token", Path("/project,readonly"), GENERATION)
-        args = self.create(instance, inspection([WORKSPACE]))
-        self.assertEqual([args[i + 1] for i, flag in enumerate(args) if flag == "--read-only-path"],
-                         ["/workspace/.sbx"])
+        instance = Instance("vm", "token", Path("/project,readonly"), GENERATION, project="project")
+        self.assert_inspected(instance, managed_inspection([WORKSPACE]))
 
     def test_workspace_settings_must_be_declared_on_the_created_container(self):
-        instance = Instance("vm", "token", Path("/project,readonly"), GENERATION)
+        instance = Instance("vm", "token", Path("/project,readonly"), GENERATION, project="project")
         for paths in ([], "/workspace/.sbx", ["/workspace/.sbx/config.yaml"], ["/workspace/.sbx", "/workspace"]):
-            row = inspection([WORKSPACE])
+            row = managed_inspection([WORKSPACE])
             row["configuration"]["readonlyPaths"] = paths
-            self.run_command.side_effect = [subprocess.CompletedProcess([], 0), inspected(row)]
-            with self.subTest(paths=paths):
-                with self.assertRaisesRegex(SystemExit, r"\.sbx") as error:
-                    instance.create(CONTAINER)
-                self.assertNotIn("sbx ls", str(error.exception))
+            self.run_command.return_value = inspected(row)
+            with self.subTest(paths=paths), self.assertRaisesRegex(SystemExit, r"\.sbx"):
+                instance.inspect(CONTAINER, data_disk=DISK)
 
     def test_file_volume_precedes_workspace_in_inspect(self):
-        instance = Instance("vm", "token", Path("/project,readonly"), GENERATION, mounts=(
+        instance = Instance("vm", "token", Path("/project,readonly"), GENERATION, project="project", mounts=(
             BindMount("/private/test data/known_hosts", "/home/sandbox/.ssh/known_hosts", "file"),
         ))
-        args = self.create(instance, inspection([HOSTS, WORKSPACE]))
-        self.assertEqual(args.count("--volume"), 1)
-        self.assertEqual(args[args.index("--volume") + 1], "/private/test data/known_hosts:/home/sandbox/.ssh/known_hosts:ro")
-        self.assertEqual(args.count("--mount"), 1)
-        self.assertEqual(args[args.index("--mount") + 1], "type=bind,source=.,target=/workspace")
-        self.assertNotIn("--ssh", args)
+        self.assert_inspected(instance, managed_inspection([HOSTS, WORKSPACE]))
 
     def test_selected_skill_is_read_only_and_follows_volumes_and_workspace_in_inspect(self):
-        instance = Instance("vm", "token", Path("/project,readonly"), GENERATION, mounts=(
+        instance = Instance("vm", "token", Path("/project,readonly"), GENERATION, project="project", mounts=(
             BindMount("/skill", "/home/sandbox/.claude/skills/example", "directory"),
             BindMount("/private/test data/known_hosts", "/home/sandbox/.ssh/known_hosts", "file"),
             BindMount("/settings", "/home/sandbox/.claude/settings.json", "file"),
@@ -137,18 +141,10 @@ class RuntimeSharesTests(unittest.TestCase):
                     "destination": "/home/sandbox/.claude/settings.json", "options": ["ro"]}
         skill = {"type": {"virtiofs": {}}, "source": "/skill",
                  "destination": "/home/sandbox/.claude/skills/example", "options": ["ro"]}
-        args = self.create(instance, inspection([HOSTS, settings, WORKSPACE, skill]))
-        self.assertEqual([args[i + 1] for i, flag in enumerate(args) if flag == "--volume"], [
-            "/private/test data/known_hosts:/home/sandbox/.ssh/known_hosts:ro",
-            "/settings:/home/sandbox/.claude/settings.json:ro",
-        ])
-        self.assertEqual([args[i + 1] for i, flag in enumerate(args) if flag == "--mount"], [
-            "type=bind,source=.,target=/workspace",
-            "type=bind,source=/skill,target=/home/sandbox/.claude/skills/example,readonly",
-        ])
+        self.assert_inspected(instance, managed_inspection([HOSTS, settings, WORKSPACE, skill]))
 
-    def test_additional_file_and_directory_modes_match_create_and_inspect(self):
-        instance = Instance("vm", "token", Path("/project,readonly"), GENERATION, mounts=(
+    def test_inspect_requires_approved_additional_file_and_directory_modes(self):
+        instance = Instance("vm", "token", Path("/project,readonly"), GENERATION, project="project", mounts=(
             BindMount("/out", "/home/sandbox/output", "directory", writable=True),
             BindMount("/cache/index", "/home/sandbox/index", "file", writable=True),
             BindMount("/docs", "/home/sandbox/docs", "directory", writable=False),
@@ -162,33 +158,21 @@ class RuntimeSharesTests(unittest.TestCase):
             {"type": {"virtiofs": {}}, "source": "/out", "destination": "/home/sandbox/output", "options": []},
             {"type": {"virtiofs": {}}, "source": "/docs", "destination": "/home/sandbox/docs", "options": ["ro"]},
         ]
-        args = self.create(instance, inspection(entries))
-        self.assertEqual([args[i + 1] for i, flag in enumerate(args) if flag == "--volume"], [
-            "/cache/index:/home/sandbox/index", "/scripts/status:/home/sandbox/.claude/statusline.sh:ro",
-        ])
-        self.assertEqual([args[i + 1] for i, flag in enumerate(args) if flag == "--mount"], [
-            "type=bind,source=.,target=/workspace", "type=bind,source=/out,target=/home/sandbox/output",
-            "type=bind,source=/docs,target=/home/sandbox/docs,readonly",
-        ])
-        self.run_command.side_effect = None
+        self.assert_inspected(instance, managed_inspection(entries))
         for index in (0, 1, 3, 4):
             drift = entries.copy()
             drift[index] = entries[index] | {"options": [] if entries[index]["options"] else ["ro"]}
-            self.run_command.return_value = inspected(inspection(drift))
+            self.run_command.return_value = inspected(managed_inspection(drift))
             with self.subTest(index=index), self.assertRaisesRegex(SystemExit, "cannot verify"):
-                instance.inspect(CONTAINER, for_launch=True)
+                instance.inspect(CONTAINER, data_disk=DISK)
 
     def test_only_the_explicit_transcript_bucket_can_be_writable_among_builtins(self):
         bucket = "/home/sandbox/.claude/projects/-workspace"
-        instance = Instance("vm", "token", Path("/project,readonly"), GENERATION, mounts=(
+        instance = Instance("vm", "token", Path("/project,readonly"), GENERATION, project="project", mounts=(
             BindMount("/bucket", bucket, "transcripts"),
         ))
         project = {"type": {"virtiofs": {}}, "source": "/bucket", "destination": bucket, "options": []}
-        args = self.create(instance, inspection([WORKSPACE, project]))
-        self.assertEqual([args[i + 1] for i, flag in enumerate(args) if flag == "--mount"], [
-            "type=bind,source=.,target=/workspace",
-            "type=bind,source=/bucket,target=/home/sandbox/.claude/projects/-workspace",
-        ])
+        self.assert_inspected(instance, managed_inspection([WORKSPACE, project]))
 
     def test_additional_access_requires_a_boolean_and_cannot_override_history(self):
         for access in (0, 1, "false", "rw", []):
@@ -263,6 +247,10 @@ class RuntimeSharesTests(unittest.TestCase):
             with self.subTest(directory=directory), self.assertRaises(ValueError):
                 BindMount("/source", f"/home/sandbox/{directory}", "directory")
 
+    def test_instance_requires_a_managed_generation_even_without_shares(self):
+        with self.assertRaises(ValueError):
+            Instance("vm", "token", Path("/project"), None)
+
     def test_disallows_unmanaged_or_overlapping_mounts(self):
         for parent, child in (
             (BindMount("/skill", "/home/sandbox/.claude/skills/demo", "directory"),
@@ -280,14 +268,14 @@ class RuntimeSharesTests(unittest.TestCase):
     def test_grants_cannot_change_after_admission(self):
         mounts = []
         try:
-            instance = Instance("vm", "token", Path("/project"), None, mounts=mounts)
+            instance = Instance("vm", "token", Path("/project"), GENERATION, mounts=mounts)
         except ValueError:
             return
         mounts.append(BindMount("/skill", "/home/sandbox/.agents/skills/tool", "directory"))
         self.assertFalse(instance.mounts)
 
-    def test_inspect_rejects_mount_drift_even_outside_launch(self):
-        instance = Instance("vm", "token", Path("/project,readonly"), GENERATION, mounts=(
+    def test_inspect_rejects_mount_drift(self):
+        instance = Instance("vm", "token", Path("/project,readonly"), GENERATION, project="project", mounts=(
             BindMount("/private/test data/known_hosts", "/home/sandbox/.ssh/known_hosts", "file"),
         ))
         for mounts in [
@@ -296,9 +284,9 @@ class RuntimeSharesTests(unittest.TestCase):
             [HOSTS | {"type": {"volume": {}}}, WORKSPACE], [HOSTS | {"options": []}, WORKSPACE],
             [HOSTS | {"options": ["ro", "rw"]}, WORKSPACE], [HOSTS, WORKSPACE | {"options": ["ro"]}],
         ]:
-            self.run_command.return_value = inspected(inspection(mounts))
+            self.run_command.return_value = inspected(managed_inspection(mounts))
             with self.subTest(mounts=mounts), self.assertRaisesRegex(SystemExit, "cannot verify"):
-                instance.inspect(CONTAINER)
+                instance.inspect(CONTAINER, data_disk=DISK)
 
     def test_launch_rejects_shadows_of_the_image_command_and_runtime_search_paths(self):
         for executable, variable, target in (
@@ -314,23 +302,14 @@ class RuntimeSharesTests(unittest.TestCase):
             ("agent", "PYTHONPATH=/mnt/lib", "/mnt/lib"),
             ("agent", "NODE_PATH=/mnt/lib", "/mnt/lib"),
         ):
-            generation = GENERATION | {"identity": GENERATION["identity"] | {"command": [executable]}}
             for destination in (target, "/mnt/tools-backup"):
                 mount = BindMount("/host", destination, "file", writable=False)
-                instance = Instance("vm", "token", Path("/project,readonly"), generation, mounts=(mount,))
-                row = inspection([mount.configuration(), WORKSPACE])
-                env = ["HOME=/home/sandbox", variable]
-                if not variable.startswith("PATH="):
-                    env.append("PATH=/bin")
-                row["configuration"]["initProcess"]["environment"] = env
-                self.run_command.return_value = inspected(row)
                 with self.subTest(executable=executable, variable=variable, destination=destination):
-                    self.assertEqual(instance.inspect(CONTAINER), "stopped")
                     if destination == target:
-                        with self.assertRaises(SystemExit):
-                            instance.inspect(CONTAINER, for_launch=True)
+                        with self.assertRaisesRegex(ValueError, "overlap"):
+                            validate_share_runtime((mount,), [executable], [variable])
                     else:
-                        self.assertEqual(instance.inspect(CONTAINER, for_launch=True), "stopped")
+                        validate_share_runtime((mount,), [executable], [variable])
 
     def observe_mounts(self, evidence, *modes):
         # stat %f is the raw Linux mode in hex; do not infer it from the intended mount.
@@ -379,13 +358,6 @@ class RuntimeSharesTests(unittest.TestCase):
             with self.subTest(entries=entries, mounts=mounts), self.assertRaisesRegex(SystemExit, "mount"):
                 verify_guest_mounts(CONTAINER, "vm", mounts)
 
-    def test_standalone_create_never_constructs_a_persistent_run_without_a_disk(self):
-        run = Instance("sbx-r-" + "0" * 32, "a" * 64, Path("/project,readonly"), GENERATION, project="b" * 64)
-        self.run_command.side_effect = AssertionError("attempted standalone creation of a persistent run")
-        with self.assertRaisesRegex(ValueError, "disk"):
-            run.create(CONTAINER)
-        self.run_command.assert_not_called()
-
     def test_live_workspace_and_settings_require_exact_virtiofs_modes(self):
         for invalid in (MOUNTINFO.splitlines(keepends=True)[1], MOUNTINFO.replace(b"workspace rw", b"workspace ro"),
                         MOUNTINFO.replace(b"virtiofs", b"tmpfs"), MOUNTINFO + MOUNTINFO.splitlines(keepends=True)[0]):
@@ -420,57 +392,15 @@ class RuntimeSharesTests(unittest.TestCase):
         for generation, flag in [(None, True), (GENERATION, 1), (GENERATION, "false")]:
             with self.subTest(generation=generation, flag=flag), self.assertRaises(ValueError):
                 Instance("vm", "token", Path("/project"), generation, forward_agent=flag)
-        instance = Instance("vm", "token", Path("/project,readonly"), GENERATION, forward_agent=True)
-        args = self.create(instance, inspection([WORKSPACE], ssh=True))
-        self.assertEqual(args.count("--ssh"), 1)
-        self.assertNotIn("--volume", args)
-        self.assertEqual(args.count("--mount"), 1)
+        instance = Instance("vm", "token", Path("/project,readonly"), GENERATION, project="project", forward_agent=True)
+        self.assert_inspected(instance, managed_inspection([WORKSPACE], ssh=True))
 
     def test_agent_permission_does_not_allow_additional_grants_or_drift(self):
-        instance = Instance("vm", "token", Path("/project,readonly"), GENERATION, forward_agent=True)
+        instance = Instance("vm", "token", Path("/project,readonly"), GENERATION, project="project", forward_agent=True)
         for change in [{"ssh": False}, {"ssh": 1}, {"publishedSockets": [{}]}, {"publishedPorts": [{}]},
-                       {"mounts": [HOSTS, WORKSPACE]}]:
-            row = inspection([WORKSPACE], ssh=True, state="running")
+                       {"mounts": managed_inspection([HOSTS, WORKSPACE])["configuration"]["mounts"]}]:
+            row = managed_inspection([WORKSPACE], ssh=True, state="running")
             row["configuration"].update(change)
             self.run_command.return_value = inspected(row)
             with self.subTest(change=change), self.assertRaisesRegex(SystemExit, "cannot verify"):
-                instance.inspect(CONTAINER, for_launch=True)
-
-    def test_preparation_never_executes_without_a_verified_running_forwarder(self):
-        Instance("vm", "token", Path("/project"), GENERATION).prepare_ssh_agent(CONTAINER)
-        self.run_command.assert_not_called()
-        instance = Instance("vm", "token", Path("/project,readonly"), GENERATION, forward_agent=True)
-        for state, forwarded in [("stopped", True), ("running", False)]:
-            self.run_command.return_value = inspected(inspection([WORKSPACE], ssh=forwarded, state=state))
-            with self.subTest(state=state, forwarded=forwarded), self.assertRaises(SystemExit):
-                instance.prepare_ssh_agent(CONTAINER)
-        for call in self.run_command.call_args_list:
-            self.assertEqual(call.args[0], [CONTAINER, "inspect", "vm"])
-
-    def test_only_fixed_guest_argv_runs_as_root_outside_the_workspace(self):
-        commands = []
-        for source in ["/first", "/other/$(hostname) files"]:
-            instance = Instance("vm", "token", Path("/project,readonly"), GENERATION, mounts=(
-                BindMount(source, "/home/sandbox/.ssh/known_hosts", "file"),
-            ), forward_agent=True)
-            row = inspection([HOSTS | {"source": source}, WORKSPACE], ssh=True, state="running")
-            self.run_command.side_effect = [inspected(row), subprocess.CompletedProcess([], 0)]
-            instance.prepare_ssh_agent(CONTAINER)
-            args = self.run_command.call_args.args[0]
-            self.assertEqual(args[:2], [CONTAINER, "exec"])
-            self.assertEqual(args[args.index("--workdir") + 1], "/")
-            self.assertIn(args[args.index("--user") + 1], ("root", "0:0"))
-            commands.append(args[args.index("vm") + 1:])
-        self.assertEqual(*commands)
-
-    def test_guest_agent_failure_aborts_launch(self):
-        instance = Instance("vm", "token", Path("/project,readonly"), GENERATION, forward_agent=True)
-        row = inspection([WORKSPACE], ssh=True, state="running")
-        self.run_command.side_effect = [inspected(row), subprocess.CompletedProcess([], 1)]
-        with self.assertRaises(SystemExit):
-            instance.prepare_ssh_agent(CONTAINER)
-        command = self.run_command.call_args
-        self.assertEqual(command.args[0][:2], [CONTAINER, "exec"])
-        self.assertIn("vm", command.args[0])
-        self.assertFalse(command.kwargs.get("shell"))
-        self.assertEqual(command.kwargs["stdin"], subprocess.DEVNULL)
+                instance.inspect(CONTAINER, data_disk=DISK)

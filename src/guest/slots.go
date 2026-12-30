@@ -29,26 +29,49 @@ type slotRecord struct {
 	Parent   string        `json:"parent"`
 }
 
-func (s slotRecord) key() string       { return "slot-" + s.Slot }
-func (s slotRecord) imageName() string { return "sbx.local/image@" + s.Identity.Manifest }
+func (s slotRecord) key() string { return "slot-" + s.Slot }
 
-func bindSlot(ctx context.Context, store snapshots.Snapshotter, key string, id imageIdentity, create bool) (slotRecord, error) {
-	slot := slotRecord{Slot: key, Identity: id}
-	if !token.MatchString(key) || !validDigest(id.Index) || !validDigest(id.Manifest) || len(id.Layers) == 0 {
-		return slot, badImage
+func (id imageIdentity) imageName() string {
+	// Different host indexes can select the same platform manifest.
+	return "sbx.local/image-" + strings.TrimPrefix(id.Index, "sha256:") + "@" + id.Manifest
+}
+
+func (id imageIdentity) chainID() (string, error) {
+	if !validDigest(id.Index) || !validDigest(id.Manifest) || len(id.Layers) == 0 || len(id.Command) == 0 {
+		return "", badImage
 	}
 	var layers []digest.Digest
 	for _, layer := range id.Layers {
 		if !validDigest(layer) {
-			return slot, badImage
+			return "", badImage
 		}
 		layers = append(layers, digest.Digest(layer))
 	}
-	slot.Parent = identity.ChainID(layers).String()
-	parent, err := store.Stat(ctx, slot.Parent)
-	if err != nil || parent.Name != slot.Parent || parent.Kind != snapshots.KindCommitted {
-		return slot, conflict
+	return identity.ChainID(layers).String(), nil
+}
+
+func committedParent(ctx context.Context, store snapshots.Snapshotter, id imageIdentity) (string, error) {
+	chain, err := id.chainID()
+	if err != nil {
+		return "", err
 	}
+	parent, err := store.Stat(ctx, chain)
+	if err != nil || parent.Name != chain || parent.Kind != snapshots.KindCommitted {
+		return "", conflict
+	}
+	return chain, nil
+}
+
+func bindSlot(ctx context.Context, store snapshots.Snapshotter, key string, id imageIdentity, create bool) (slotRecord, error) {
+	slot := slotRecord{Slot: key, Identity: id}
+	if !token.MatchString(key) {
+		return slot, badImage
+	}
+	parent, err := committedParent(ctx, store, id)
+	if err != nil {
+		return slot, err
+	}
+	slot.Parent = parent
 	encoded, err := json.Marshal(id)
 	if err != nil {
 		return slot, err
@@ -97,7 +120,31 @@ func listSlots(ctx context.Context, store snapshots.Snapshotter) (map[string]slo
 	return slots, nil
 }
 
-func deleteIdleMetadata(ctx context.Context, c *client.Client, id, key string) error {
+type unit struct {
+	Container string
+	Slot      string
+	Init      identityStamp
+	UID, GID  int
+	SSH       bool
+	Mounts    []share
+}
+
+type rootPreparer interface {
+	prepareRoot(context.Context, slotRecord, request) (unit, error)
+	SnapshotService(string) snapshots.Snapshotter
+}
+
+func prepareSlotRoot(ctx context.Context, m rootPreparer, slot slotRecord, r request) (unit, error) {
+	u, err := m.prepareRoot(ctx, slot, r)
+	if err != nil {
+		if cleanup := removeSlot(ctx, m.SnapshotService(snapshotter), slot.key()); cleanup != nil {
+			return unit{}, cleanup
+		}
+	}
+	return u, err
+}
+
+func deleteIdleEnvironment(ctx context.Context, c *client.Client, id, key string) error {
 	obj, err := c.LoadContainer(ctx, id)
 	if err != nil {
 		return err
@@ -109,15 +156,27 @@ func deleteIdleMetadata(ctx context.Context, c *client.Client, id, key string) e
 	if _, err := obj.Task(ctx, nil); !errdefs.IsNotFound(err) {
 		return conflict
 	}
-	// The pinned active snapshot outlives both the Task and the Container.
-	return obj.Delete(ctx)
+	if err := obj.Delete(ctx); err != nil {
+		return err
+	}
+	return removeSlot(ctx, c.SnapshotService(snapshotter), key)
 }
 
-func checkBindings(slots map[string]slotRecord, objects []containers.Container) error {
+func removeSlot(ctx context.Context, store snapshots.Snapshotter, key string) error {
+	if err := store.Remove(ctx, key); err != nil {
+		return err
+	}
+	if _, err := store.Stat(ctx, key); !errdefs.IsNotFound(err) {
+		return conflict
+	}
+	return nil
+}
+
+func checkBindings(slots map[string]slotRecord, objects []containers.Container, generation string) error {
 	seen := map[string]bool{}
 	for _, obj := range objects {
 		slot, ok := slots[obj.SnapshotKey]
-		if !ok || seen[obj.SnapshotKey] || !token.MatchString(obj.ID) || !token.MatchString(obj.Labels[generationLabel]) || obj.Image != slot.imageName() || obj.Snapshotter != snapshotter {
+		if !ok || seen[obj.SnapshotKey] || !token.MatchString(obj.ID) || !token.MatchString(generation) || obj.Labels[generationLabel] != generation || obj.Image != slot.Identity.imageName() || obj.Snapshotter != snapshotter {
 			return conflict
 		}
 		seen[obj.SnapshotKey] = true

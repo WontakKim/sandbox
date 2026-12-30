@@ -1,13 +1,18 @@
 from collections.abc import Iterator
+from contextlib import ExitStack
 from dataclasses import dataclass
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
 import re
 import stat
 
-from ..settings import BUILTIN_IMAGES, get_file_version, validate_private_permissions, validate_user_name
-from ..state import get_private_root
+from ..settings import (
+    BUILTIN_AGENTS, BUILTIN_IMAGES, get_file_version, image_source, open_private_directory,
+    validate_private_permissions, validate_user_name,
+)
+from ..state import get_entry_info, get_private_root
 
 
 PACKAGED = Path(__file__).parent / "builtin"
@@ -20,6 +25,21 @@ class Definition:
     recipe: bytes
     parent: str | None
     files: tuple[tuple[str, bytes], ...]
+
+    def build_identity(self, name: str, parent: dict | None) -> str:
+        files = [(source, sha256(data).hexdigest()) for source, data in self.files]
+        recipe = sha256(self.recipe).hexdigest()
+        inputs = ("sbx-build-v1", "linux/arm64", image_source(name), name, recipe, files, parent)
+        return sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
+
+    def pinned_recipe(self, parent: dict | None) -> bytes:
+        if parent is None:
+            return self.recipe
+        source = f"sbx/{self.parent}:latest".encode()
+        recipe, count = re.subn(rb"(?m)^([ \t]*FROM )" + source, rb"\1" + parent["stage"].encode(), self.recipe)
+        if count != 1:
+            raise SystemExit(f"sbx: cannot pin parent {self.parent}")
+        return recipe
 
     def get_command(self) -> list[str] | None:
         command = None
@@ -144,6 +164,60 @@ def _read_input(directory: Path, source: str) -> bytes:
         return file.read()
 
 
+def workspace_image_name(workspace: Path, device: int, inode: int) -> str:
+    # Ordinary stage names allow 63 characters. Bind both the canonical path and this checkout.
+    scope = (str(workspace), device, inode)
+    return "workspace-" + sha256(json.dumps(scope).encode()).hexdigest()[:48]
+
+
+def load_workspace_definition(workspace: Path, identity: os.stat_result) -> Definition | None:
+    with ExitStack() as stack:
+        root = os.open(workspace, os.O_DIRECTORY | os.O_NOFOLLOW)
+        stack.callback(os.close, root)
+        if not os.path.samestat(os.fstat(root), identity):
+            raise ValueError("workspace changed during capture; retry")
+        try:
+            directory = os.open(".sbx", os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=root)
+        except FileNotFoundError:
+            return None
+        stack.callback(os.close, directory)
+        original = os.fstat(directory)
+        if get_entry_info("Containerfile", dir_fd=directory) is None:
+            return None
+        validate_private_permissions(workspace, os.fstat(root))
+        validate_private_permissions(".sbx", original)
+
+        def capture(source: str) -> bytes:
+            parent = directory
+            *parts, filename = source.split("/")
+            for part in parts:
+                if part not in os.listdir(parent):
+                    raise ValueError(f"missing image input {source!r}")
+                parent = stack.enter_context(open_private_directory(part, parent))
+            if filename not in os.listdir(parent):
+                raise ValueError(f"missing image input {source!r}")
+            info = os.stat(filename, dir_fd=parent, follow_symlinks=False)
+            validate_private_permissions(source, info)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise ValueError(f"{source!r} must be a regular file, not a link")
+            fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+            with os.fdopen(fd, "rb") as file:
+                if get_file_version(info) != get_file_version(os.fstat(fd)):
+                    raise ValueError(f"{source!r} changed during capture; retry")
+                data = file.read()
+                if len(data) != info.st_size or get_file_version(info) != get_file_version(os.fstat(fd)):
+                    raise ValueError(f"{source!r} changed during capture; retry")
+                return data
+
+        recipe = capture("Containerfile")
+        parent, sources = validate_recipe(recipe)
+        files = tuple((source, capture(source)) for source in sources)
+        current = os.stat(".sbx", dir_fd=root, follow_symlinks=False)
+        if get_file_version(current) != get_file_version(original):
+            raise ValueError("workspace .sbx changed during capture; retry")
+        return Definition(recipe, parent, files)
+
+
 def load_definition(name: str) -> Definition:
     if name in BUILTIN_IMAGES:
         root = _check_directory(PACKAGED)
@@ -154,7 +228,7 @@ def load_definition(name: str) -> Definition:
         raise ValueError(f"unknown image {name!r}")
     directory = root / name
     recipe = _read_input(directory, "Containerfile")
-    parent, sources = validate_recipe(recipe, can_mount_download_ca=name in ("claude", "codex"))
+    parent, sources = validate_recipe(recipe, can_mount_download_ca=name in BUILTIN_AGENTS)
     files = tuple((source, _read_input(directory, source)) for source in sources)
     return Definition(recipe, parent, files)
 

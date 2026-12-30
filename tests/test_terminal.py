@@ -9,7 +9,6 @@ import subprocess
 import sys
 import tempfile
 import termios
-import textwrap
 import unittest
 from unittest.mock import patch
 
@@ -17,11 +16,11 @@ from rich.text import Text
 
 import sbx
 from fixtures import CA
-from test_sbx import install_client
 
 
 RUN_WITH_CONTAINER = """
 import os
+import subprocess
 import sys
 from unittest.mock import patch
 
@@ -30,12 +29,35 @@ from workspace_runtime import isolated_foreground, Container
 from sbx import main
 
 runtime = Container()
+if "LEAVE_GUEST" in os.environ:
+    runtime.after_guest = lambda: sys.exit(99)
 if "GATEWAY_TIMEOUT" in os.environ:
     patch("select.select", return_value=([], [], [])).start()
+if "FAIL_STOP" in os.environ:
+    runtime.failed_stop_state = "stopped"
+    runtime.status = 137
+
+def guest(command, environment):
+    print("guest output", end="")
+    print(os.environ["DETAIL"], file=sys.stderr)
+    return 37
+
+if os.getenv("FAIL_ACTION") == "guest":
+    runtime.on_guest = guest
+
+def run(command, **options):
+    if os.getenv("FAIL_ACTION") == "build" and command[1] == "build":
+        assert options.get("stderr") is None
+        print(os.environ["DETAIL"], file=sys.stderr)
+        return subprocess.CompletedProcess(command, 37)
+    if os.getenv("FAIL_ACTION") == "inspect" and command[1:3] == ["image", "inspect"]:
+        return subprocess.CompletedProcess(command, 1, b"", os.environ["DETAIL"].encode())
+    return runtime(command, **options)
+
 with (
     patch("shutil.which", side_effect=lambda name: None if name == os.getenv("MISSING") else f"/fake/{name}"),
     runtime.tools(), patch("sbx.runtime.ownership.foreground", isolated_foreground),
-    patch("subprocess.run", side_effect=runtime), patch("subprocess.Popen", runtime.client),
+    patch("subprocess.run", side_effect=run), patch("subprocess.Popen", runtime.client),
 ):
     sys.exit(main())
 """
@@ -76,12 +98,6 @@ class DiagnosticTests(unittest.TestCase):
         self.assertEqual(output, stdout)
         return errors
 
-    def install_client(self, script):
-        kernel = self.home / "runtime/kernels/default.kernel-arm64"
-        kernel.parent.mkdir(parents=True)
-        kernel.touch()
-        install_client(self.home, script)
-
     def test_disconnected_stderr_preserves_usage_exit_without_writing_to_stdout(self):
         reader, writer = os.pipe()
         self.addCleanup(os.close, writer)
@@ -90,7 +106,7 @@ class DiagnosticTests(unittest.TestCase):
         root = self.home / ".sbx"
         root.mkdir()
         root.chmod(0o777)
-        for args in (("ls", "--bad"), ("stop", "wrong"), ("profiles",)):
+        for args in (("ls", "--bad"), ("stop", "wrong"), ("--invalid",)):
             for prefix in ([], close_stderr):
                 with self.subTest(args=args, stderr="absent" if prefix else "broken pipe"):
                     result = subprocess.run(
@@ -126,12 +142,13 @@ class DiagnosticTests(unittest.TestCase):
         self.assertEqual(Text.from_ansi(colored.decode()).plain.splitlines(), plain.decode().splitlines())
 
     def test_invalid_id_explains_both_formats_only_on_a_terminal(self):
-        pipe = self.cli("rm", "BAD", status=2, is_stderr_tty=False)
-        self.assertEqual(pipe, b"usage: sbx rm [-h] ID\nsbx rm: error: argument ID: invalid parse_id value: 'BAD'\n")
-        error = self.cli("rm", "BAD", status=2, NO_COLOR="")
-        self.assertIn(b"usage: sbx rm", error)
+        pipe = self.cli("stop", "BAD", status=2, is_stderr_tty=False)
+        self.assertEqual(pipe, b"usage: sbx stop [-h] [-w DIRECTORY] [-a] [-f] [ID]\n"
+                               b"sbx stop: error: argument ID: invalid parse_id value: 'BAD'\n")
+        error = self.cli("stop", "BAD", status=2, NO_COLOR="")
+        self.assertIn(b"usage: sbx stop", error)
         self.assertIn(b"ERROR:", error)
-        self.assertIn(b"full persistent ID", error)
+        self.assertIn(b"full Workspace ID", error)
         self.assertIn(b"12 lowercase hexadecimal digits", error)
         self.assertNotIn(b"parse_id", error)
 
@@ -145,25 +162,25 @@ class DiagnosticTests(unittest.TestCase):
                 if problem == "incompatible":
                     row["variants"][0]["platform"]["architecture"] = "amd64"
                     tag.write_text(json.dumps(row))
-                pipe = self.cli("-e", "ubuntu", "-w", ".", use_runtime=True, is_stderr_tty=False)
+                pipe = self.cli("ubuntu", "-w", ".", use_runtime=True, is_stderr_tty=False)
                 self.assertEqual(pipe, b"sbx: missing or incompatible Linux ARM64 sandbox image: sbx/ubuntu:latest\n")
-                error = self.cli("-e", "ubuntu", "-w", ".", use_runtime=True, NO_COLOR="1").decode()
+                error = self.cli("ubuntu", "-w", ".", use_runtime=True, NO_COLOR="1").decode()
                 self.assertIn(f"ERROR: {problem}", error)
                 self.assertIn("Linux ARM64", error)
                 self.assertIn("sbx/ubuntu:latest", error)
                 self.assertNotRegex(error, "missing or incompatible|sbx build")
                 self.assertIn(action, error)
 
-    def test_stale_trust_identifies_the_disk_and_host_trust_without_exposing_certificates(self):
+    def test_stale_trust_identifies_the_workspace_and_host_trust_without_exposing_certificates(self):
         self.addCleanup(os.umask, os.umask(0o077))
         anchor = self.home / "host-cas"
         anchor.write_bytes(CA)
         launch = ("-w", ".")
-        self.cli(*launch, use_runtime=True, status=0, is_stderr_tty=False)
-        disk, = self.home.glob(".sbx/state/*.ext4")
-        name = disk.stem
+        self.cli(*launch, use_runtime=True, status=99, is_stderr_tty=False, LEAVE_GUEST="1")
+        disk, = self.home.glob(".sbx/runtime/*/disk.ext4")
+        name = disk.parent.name
         anchor.write_bytes(b"private-marker")
-        legacy = f"sbx: stale trust on {name}; review host CAs and recreate the sandbox\n"
+        legacy = f"sbx: stale trust on {name}; review host CAs and close the affected Workspace and retry\n"
         self.assertEqual(self.cli(*launch, use_runtime=True, is_stderr_tty=False), legacy.encode())
         error = self.cli(*launch, use_runtime=True, NO_COLOR="1").decode()
         self.assertIn("ERROR: stale trust", error)
@@ -176,10 +193,10 @@ class DiagnosticTests(unittest.TestCase):
     def test_gateway_timeout_reports_the_missing_handshake_after_cleanup(self):
         for terminal in (False, True):
             with self.subTest(terminal=terminal):
-                error = self.cli("-e", use_runtime=True, is_stderr_tty=terminal, GATEWAY_TIMEOUT="1", NO_COLOR="1")
+                error = self.cli(use_runtime=True, is_stderr_tty=terminal, GATEWAY_TIMEOUT="1", NO_COLOR="1")
                 calls = [json.loads(line) for line in (self.home / "calls").read_text().splitlines()]
                 name, = [call[1] for call in calls if call[0] == "start"]
-                self.assertIn(["delete", "--force", name], calls)
+                self.assertIn(["delete", name], calls)
                 self.assertNotIn("exec", [call[0] for call in calls])
                 if terminal:
                     self.assertIn(b"ERROR: network gateway timed out", error)
@@ -189,42 +206,36 @@ class DiagnosticTests(unittest.TestCase):
                     self.assertIn(b"check", error.lower())
                 else:
                     self.assertEqual(error, f"sbx: sbx-network timed out for {name}\n".encode())
-        invalid = self.cli("-e", "-w", ".", use_runtime=True, NETWORK_REPLY="private-marker", NO_COLOR="1")
+        invalid = self.cli("-w", ".", use_runtime=True, NETWORK_REPLY="private-marker", NO_COLOR="1")
         self.assertIn(b"not ready", invalid)
         self.assertNotIn(b"timed out", invalid)
         self.assertNotIn(b"private-marker", invalid)
 
     def test_numeric_failures_leave_client_and_guest_output_alone(self):
-        self.install_client('''
-if arguments[0] == os.environ.get("FAIL_ACTION"):
-    if arguments[0] == "exec":
-        print("guest output", end="")
-    print(os.environ["DETAIL"], file=sys.stderr)
-    sys.exit(37)
-''')
         detail = "sbx: [red]literal[/red]\x1b[0m"
-        for action in ("start", "exec"):
+        for action in ("build", "guest"):
             with self.subTest(action=action):
-                output = b"guest output" if action == "exec" else b""
-                errors = self.cli("-e", "-w", ".", status=37, stdout=output, FAIL_ACTION=action, DETAIL=detail)
+                output = b"guest output" if action == "guest" else b""
+                errors = self.cli("-w", ".", status=37, stdout=output, use_runtime=True, FAIL_ACTION=action, DETAIL=detail)
                 self.assertEqual(errors.count(detail.encode()), 1)
                 self.assertNotIn(b"ERROR:", errors)
 
     def test_cleanup_warning_preserves_the_guest_signal_and_pipe_format(self):
-        self.install_client('if arguments[0] == "exec":\n    os.kill(os.getpid(), signal.SIGKILL)\n')
-        pipe = self.cli("-e", "-w", ".", status=137, DELETE="failed", is_stderr_tty=False)
-        self.assertRegex(pipe, rb"^sbx: cannot confirm cleanup of sbx-[0-9a-f]{32}: delete failed\n\Z")
-        error = self.cli("-e", "-w", ".", status=137, DELETE="failed", NO_COLOR="1")
-        self.assertIn(b"WARNING: cannot confirm cleanup of sbx-", error)
-        self.assertEqual(error.count(b"delete failed"), 1)
+        options = {"use_runtime": True, "status": 137, "FAIL_STOP": "1"}
+        pipe = self.cli("-w", ".", is_stderr_tty=False, **options)
+        self.assertRegex(pipe, rb"^sbx: cleanup failed for sbx-p-[0-9a-f]{32}: 9\n\Z")
+        other = self.home / "other"
+        other.mkdir()
+        error = self.cli("-w", other, NO_COLOR="1", **options)
+        self.assertEqual(error.count(b"WARNING: cleanup failed for sbx-"), 1)
         self.assertNotIn(b"ERROR:", error)
 
     def test_unsafe_detail_is_literal_not_a_second_diagnosis(self):
-        self.install_client('if arguments[:2] == ["image", "inspect"]:\n    sys.exit(os.environ["DETAIL"])\n')
+        options = {"use_runtime": True, "FAIL_ACTION": "inspect"}
         detail = "[red]text[/red]\x1b[2J\r\n\u202esbx-network timed out for fake"
         legacy = f"sbx: cannot inspect sbx/ubuntu:latest: {detail}\n".encode()
-        self.assertEqual(self.cli("-e", "ubuntu", "-w", ".", DETAIL=detail, is_stderr_tty=False), legacy)
-        error = self.cli("-e", "ubuntu", "-w", ".", DETAIL=detail, NO_COLOR="1").decode()
+        self.assertEqual(self.cli("ubuntu", "-w", ".", DETAIL=detail, is_stderr_tty=False, **options), legacy)
+        error = self.cli("ubuntu", "-w", ".", DETAIL=detail, NO_COLOR="1", **options).decode()
         self.assertEqual(error.count("cannot inspect sbx/ubuntu:latest"), 1)
         self.assertEqual(error.count("ERROR: "), 1)
         diagnostic = error.partition("ERROR: ")[2]
@@ -239,12 +250,12 @@ if arguments[0] == os.environ.get("FAIL_ACTION"):
             with (
                 self.subTest(failure=failure), patch.object(stream, "isatty", side_effect=failure),
                 patch.dict(os.environ, HOME=str(self.home), PATH=str(self.home)),
-                patch("sys.stderr", stream), patch("sys.argv", ["sbx", "rm", "BAD"]),
+                patch("sys.stderr", stream), patch("sys.argv", ["sbx", "stop", "BAD"]),
             ):
                 with self.assertRaises(SystemExit) as error:
                     sbx.main()
                 self.assertEqual(error.exception.code, 2)
-                self.assertIn("sbx rm: error:", stream.getvalue())
+                self.assertIn("sbx stop: error:", stream.getvalue())
 
     def test_closed_stderr_does_not_replace_the_launch_failure(self):
         stream = io.StringIO()
@@ -273,7 +284,7 @@ if arguments[0] == os.environ.get("FAIL_ACTION"):
         ):
             self.assertEqual(sbx.main(), 0)
         self.assertIn("WARNING:", "".join(flush_attempts))
-        self.assertRegex(output.getvalue(), r"ubuntu\s+packaged\s+unknown")
+        self.assertRegex(output.getvalue(), r"ubuntu\s+builtin\s+unknown")
 
     def test_missing_tools_report_container_on_stderr_only(self):
         self.assertIn(b"ERROR: container not found on PATH", self.cli("ls", NO_COLOR="1"))
@@ -289,9 +300,9 @@ if arguments[0] == os.environ.get("FAIL_ACTION"):
 
     def test_missing_tools_report_network_helper_and_guest_installation(self):
         options = {"use_runtime": True, "MISSING": "sbx-network", "NO_COLOR": "1"}
-        self.assertEqual(self.cli("-e", "-w", ".", is_stderr_tty=False, **options),
+        self.assertEqual(self.cli("-w", ".", is_stderr_tty=False, **options),
                          b"sbx: install sbx-network and sbx-network-guest\n")
-        error = self.cli("-e", "-w", ".", **options)
+        error = self.cli("-w", ".", **options)
         self.assertIn(b"ERROR: ", error)
         self.assertIn(b"sbx-network", error)
         self.assertIn(b"PATH", error)
@@ -314,33 +325,35 @@ if arguments[0] == os.environ.get("FAIL_ACTION"):
 
 RUN_SHELL = """
 import os
-from subprocess import run
 import sys
 import termios
 from unittest.mock import patch
 
+sys.path.insert(0, sys.argv[1])
+from workspace_runtime import isolated_foreground, Container, spawn
 from sbx import main
 
-failure = sys.argv[1]
+failure, client = sys.argv[2:]
 if failure:
-    error = termios.error if failure == "termios.tcsetattr" else OSError
+    error = termios.error if failure.startswith("termios.") else OSError
     patch(failure, side_effect=error("disconnected")).start()
 
-# Observe the launcher's TTY, not the cleanup client's redirected stdin.
-def run_client(command, **options):
-    if command[1] == "host-cas":
-        return run(command, **options)
-    is_blocking = os.get_blocking(0)
-    result = run(command, **options)
-    if command[1] == "delete" and result.returncode == 0:
-        print("cleanup blocking:", is_blocking, file=sys.stderr)
-    return result
+runtime = Container()
 
-with patch("subprocess.run", run_client), patch("sbx.workspace.launch.prepare_runtime"):
-    sys.argv = ["sbx", "--ephemeral", "-w", "work"]
+def guest(command, environment):
+    with spawn([sys.executable, "-I", "-c", "import os, signal; " + client]) as child:
+        code = child.wait(timeout=3)
+    return 128 - code if code < 0 else code
+
+runtime.on_guest = guest
+with (
+    runtime.tools(), patch("sbx.runtime.ownership.foreground", isolated_foreground),
+    patch("shutil.which", side_effect=lambda name: f"/fake/{name}"),
+    patch("subprocess.run", side_effect=runtime), patch("subprocess.Popen", runtime.client),
+):
+    sys.argv = ["sbx", "-w", "work"]
     raise SystemExit(main())
 """
-
 
 CRASHING_CLIENT = """
 import tty
@@ -356,26 +369,38 @@ class TerminalTests(unittest.TestCase):
         self.addCleanup(os.close, master)
         self.addCleanup(os.close, self.terminal)
 
-    def launch(self, client, failure=""):
+    def launch(self, client, failure="", *, stderr=subprocess.PIPE):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             (root / "work").mkdir()
-            install_client(root, 'if arguments[0] == "exec":\n' + textwrap.indent(client, "    "))
             result = subprocess.run(
-                [sys.executable, "-I", "-c", RUN_SHELL, failure],
+                [sys.executable, "-I", "-c", RUN_SHELL, Path(__file__).parent, failure, client],
                 cwd=root, env={"HOME": str(root), "PATH": str(root)},
-                stdin=self.terminal, capture_output=True, text=True, timeout=5,
+                stdin=self.terminal, stdout=subprocess.PIPE, stderr=stderr, text=True, timeout=5,
             )
-            if failure == "os.get_blocking":
-                self.assertFalse((root / "calls").exists(), "unexpected Container call before terminal validation")
+            calls = [json.loads(line) for line in (root / "calls").read_text().splitlines()]
+            if failure in ("os.get_blocking", "termios.tcgetattr"):
+                self.assertFalse(any(call[0] in ("workspace-create", "start", "release") for call in calls))
+            else:
+                name, = [call[1] for call in calls if call[0] == "start"]
+                self.assertIn(["delete", name], calls)
             return result
 
-    def test_unreadable_blocking_mode_prevents_launch(self):
-        result = self.launch("import sys\nprint('called', file=sys.stderr)", failure="os.get_blocking")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("read terminal", result.stderr)
-        self.assertNotIn("Traceback", result.stderr)
-        self.assertNotIn("called", result.stderr)
+    def test_restore_warning_on_a_broken_pipe_does_not_hide_the_guest_signal(self):
+        reader, disconnected = os.pipe()
+        self.addCleanup(os.close, disconnected)
+        os.close(reader)
+        result = self.launch(CRASHING_CLIENT, failure="termios.tcsetattr", stderr=disconnected)
+        self.assertEqual(result.returncode, 137)
+
+    def test_unreadable_terminal_prevents_launch(self):
+        for failure in ("os.get_blocking", "termios.tcgetattr"):
+            with self.subTest(failure=failure):
+                result = self.launch("import sys\nprint('called', file=sys.stderr)", failure=failure)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("read terminal", result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertNotIn("called", result.stderr)
 
     def test_success_restores_blocking_stdin(self):
         os.set_blocking(self.terminal, True)
@@ -392,11 +417,10 @@ class TerminalTests(unittest.TestCase):
         self.assertFalse(os.get_blocking(self.terminal))
         self.assertEqual(termios.tcgetattr(self.terminal), settings)
 
-    def test_client_signal_restores_terminal_and_runs_cleanup_with_blocking_stdin(self):
+    def test_guest_signal_restores_terminal_and_runs_cleanup(self):
         settings = termios.tcgetattr(self.terminal)
         result = self.launch(CRASHING_CLIENT)
         self.assertEqual(result.returncode, 137, result.stderr)
-        self.assertIn("cleanup blocking: True", result.stderr)
         self.assertTrue(os.get_blocking(self.terminal))
         self.assertEqual(termios.tcgetattr(self.terminal), settings)
 
@@ -405,7 +429,6 @@ class TerminalTests(unittest.TestCase):
         result = self.launch(CRASHING_CLIENT, failure="os.set_blocking")
         self.assertEqual(result.returncode, 137, result.stderr)
         self.assertIn("restore terminal", result.stderr)
-        self.assertIn("cleanup blocking:", result.stderr)
         self.assertEqual(termios.tcgetattr(self.terminal), settings)
 
     def test_termios_restore_error_preserves_guest_failure_and_blocking(self):

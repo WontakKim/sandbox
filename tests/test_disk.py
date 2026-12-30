@@ -38,7 +38,7 @@ def inspected_run(state="stopped", mounts=None, ssh=False):
         "HOME=/home/sandbox", "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
     ]
     config["mounts"].append({"type": {"block": {"format": "ext4", "cache": {"on": {}}, "sync": {"fsync": {}}}},
-                             "source": str(Path.home().resolve() / ".sbx/state" / f"{SANDBOX}.ext4"),
+                             "source": str(Path.home().resolve() / ".sbx/runtime" / SANDBOX / "disk.ext4"),
                              "destination": "/run/sbx-data", "options": []})
     return response([row])
 
@@ -52,7 +52,9 @@ class DiskTests(unittest.TestCase):
         home = self.enterContext(TemporaryDirectory())
         self.enterContext(patch.dict(os.environ, HOME=home, SSH_AUTH_SOCK="sensitive"))
         self.enterContext(state_lock("test"))
-        self.path = Path(home) / ".sbx/state" / f"{SANDBOX}.ext4"
+        self.path = Path(home) / ".sbx/runtime" / SANDBOX / "disk.ext4"
+        self.path.parent.parent.mkdir(mode=0o700)
+        self.path.parent.mkdir(mode=0o700)
         self.lookup = self.enterContext(patch("shutil.which", return_value="/fake/sbx-runtime"))
         self.command = self.enterContext(patch("subprocess.run"))
 
@@ -106,6 +108,7 @@ class DiskTests(unittest.TestCase):
                 self.assertEqual(verify.args[0][1], "workspace-verify")
                 self.assertEqual(json.loads(verify.kwargs["input"]), {
                     "sandbox": SANDBOX, "disk": identity, "generation": GENERATION, "run": RUN,
+                    "workspace": WORKSPACE["source"], "ssh": False, "mounts": [],
                 })
                 self.assertEqual(inspect.args[0], [CONTAINER, "inspect", RUN["id"]])
         foreign = json.loads(inspected_run().stdout)
@@ -121,7 +124,7 @@ class DiskTests(unittest.TestCase):
         disk = Disk(SANDBOX, **self.make_disk())
         self.command.return_value = response({"state": "absent"})
         for fields in ({"name": SANDBOX}, {"name": "sbx-r-123"}, {"token": "a" * 32}, {"token": "A" * 64},
-                       {"project": None}, {"project": "g" * 64}, {"generation": None}):
+                       {"project": None}, {"project": "g" * 64}, {"generation": {}}):
             with self.subTest(fields=fields), self.assertRaises(SystemExit):
                 Workspace(CONTAINER, disk, replace(INSTANCE, **fields)).inspect()
         self.command.assert_not_called()
@@ -220,6 +223,23 @@ class DiskTests(unittest.TestCase):
                     provision(SANDBOX, GENERATION)
                 self.assertNotIn("sensitive", str(failure.exception))
         self.assertEqual(self.path.stat().st_ino, identity["inode"])
+
+    def test_disk_rejects_unsafe_parents_even_when_the_file_identity_matches(self):
+        disk = Disk(SANDBOX, **self.make_disk())
+        for parent in self.path.parents[:3]:
+            parent.chmod(0o777 if parent.name == ".sbx" else 0o755)
+            with self.subTest(parent=parent, unsafe="mode"):
+                with self.assertRaises(SystemExit):
+                    disk.verify_file()
+            parent.chmod(0o700)
+            moved = parent.rename(parent.with_name("moved"))
+            parent.symlink_to(moved)
+            with self.subTest(parent=parent, unsafe="link"):
+                with self.assertRaises(SystemExit):
+                    disk.verify_file()
+            parent.unlink()
+            moved.rename(parent)
+            disk.verify_file()
 
     def test_matching_identity_is_not_enough_for_an_unsafe_disk_file(self):
         self.command.return_value = response(self.make_disk())

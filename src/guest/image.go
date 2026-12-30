@@ -6,16 +6,89 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"os"
 	"slices"
 	"strings"
+	"syscall"
 
+	client "github.com/containerd/containerd/v2/client"
 	"github.com/containerd/containerd/v2/core/content"
 	"github.com/containerd/containerd/v2/core/images"
+	"github.com/containerd/containerd/v2/core/snapshots"
+	"github.com/containerd/errdefs"
 	"github.com/opencontainers/go-digest"
 	oci "github.com/opencontainers/image-spec/specs-go/v1"
 )
 
 var badImage = errors.New("local image does not match the pinned Linux arm64 generation")
+
+type imageStore interface {
+	ContentStore() content.Store
+	ImageService() images.Store
+	GetImage(context.Context, string) (client.Image, error)
+	SnapshotService(string) snapshots.Snapshotter
+}
+
+func prepareImage(ctx context.Context, store imageStore, path string, id imageIdentity, requireEmpty func(context.Context) error) (string, error) {
+	if err := requireEmpty(ctx); err != nil {
+		return "", err
+	}
+	if _, err := localImage(ctx, store, path, id, true); err != nil {
+		return "", err
+	}
+	parent, err := committedParent(ctx, store.SnapshotService(snapshotter), id)
+	if err != nil {
+		return "", err
+	}
+	return parent, requireEmpty(ctx)
+}
+
+func loadSlot(ctx context.Context, store imageStore, path string, r request) (client.Image, slotRecord, error) {
+	img, err := localImage(ctx, store, path, r.Identity, r.Create && !r.Prepared)
+	if err != nil {
+		return nil, slotRecord{}, err
+	}
+	slot, err := bindSlot(ctx, store.SnapshotService(snapshotter), r.Slot, r.Identity, r.Create)
+	return img, slot, err
+}
+
+func localImage(ctx context.Context, store imageStore, path string, id imageIdentity, fromArchive bool) (client.Image, error) {
+	name := id.imageName()
+	if fromArchive {
+		f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+		if err != nil {
+			return nil, err
+		}
+		defer f.Close()
+		if fi, err := f.Stat(); err != nil || !fi.Mode().IsRegular() {
+			return nil, badImage
+		}
+		blobs := store.ContentStore()
+		target, err := importManifest(ctx, blobs, f, id)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := images.SetChildrenLabels(blobs, images.ChildrenHandler(blobs))(ctx, target); err != nil {
+			return nil, err
+		}
+		if _, err := store.ImageService().Create(ctx, images.Image{Name: name, Target: target}); err != nil && !errdefs.IsAlreadyExists(err) {
+			return nil, err
+		}
+	}
+	img, err := store.GetImage(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := imageConfig(ctx, store.ContentStore(), img.Target(), id); err != nil {
+		return nil, err
+	}
+	if fromArchive {
+		if err := img.Unpack(ctx, snapshotter); err != nil {
+			return nil, err
+		}
+	}
+	return img, nil
+}
 
 type archiveFile interface {
 	io.ReadSeeker

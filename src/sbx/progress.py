@@ -144,12 +144,11 @@ class Progress:
 
 class Lifecycle(Progress):
     def __init__(
-        self, title: str, *, is_ephemeral: bool = False, has_ports: bool = False, reverse: list[int] | None = None,
+        self, title: str, *, has_ports: bool = False, reverse: list[int] | None = None,
     ):
         super().__init__(title)
         self.has_ports = has_ports
         self.reverse = reverse or []
-        self.is_ephemeral = is_ephemeral
         self.has_failed = False
 
     def clear_for_guest(self) -> None:
@@ -171,8 +170,7 @@ class Lifecycle(Progress):
             self._start(f"{resource} {action}")
 
     def _header(self, now: float, done: int) -> Text:
-        suffix = " (ephemeral)" if self.is_ephemeral else ""
-        return Text(f"[+] {self.title} {done}/{self.number}{suffix}", style="bold cyan")
+        return Text(f"[+] {self.title} {done}/{self.number}", style="bold cyan")
 
     def _receipt(self, failure: str) -> None:
         if not self.has_failed:

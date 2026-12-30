@@ -73,55 +73,44 @@ brew test --HEAD local/sbx/sbx
 
 The formula test verifies the installed CLI and helper layout using a simulated image inventory. It doesn't launch a guest VM.
 
-## Test with disposable VMs
+## Test agent downloads with a real VM
 
-**These opt-in checks create and remove real VMs.** Run the standard Python checks first. Have Apple Container 1.8.0 running with its default kernel installed and both `ubuntu:24.04` and `ghcr.io/apple/containerization/vminit:0.60.1` cached for Linux ARM64. Run each check separately from the checkout root.
+**This opt-in check creates and removes a real VM.** Run the standard Python checks first. Have Apple Container 1.8.0 running with its default kernel installed and both `ubuntu:24.04` and `ghcr.io/apple/containerization/vminit:0.60.1` cached for Linux ARM64. From the checkout root, run:
 
-1. **Port forwarding.** Any local Mac client can reach the test listener on loopback. The test restarts the guest listener and checks a binary reply after the client closes its sending side. Keep the `-k` filter: the same file also contains a [persistent CLI check](#test-cli-networking-with-real-vms) with different prerequisites.
+```sh
+uv run --offline --frozen \
+  python -I -B -m unittest discover -s tests -p integration_download.py -v -f
+```
 
-   ```sh
-   uv run --offline --frozen \
-     python -I -B -m unittest discover -s tests -p integration_publish.py \
-     -k ListenerIntegrationTests -v -f
-   ```
-
-2. **Download trust and checksums.** A VM without networking or host mounts uses local fixtures in place of `curl` downloads. The check exercises trust selection, checksum failures, and installation without running an agent.
-
-   ```sh
-   uv run --offline --frozen \
-     python -I -B -m unittest discover -s tests -p integration_download.py -v -f
-   ```
-
-Expect `OK` for each check. Stop if a prerequisite fails. A failure before VM startup doesn't test guest behavior.
+Expect `OK`. A VM without networking or host mounts uses local fixtures instead of live downloads for Claude Code, Codex and Pi. This checks trust selection, checksum failure and installation steps, not real agent execution or sign-in. A setup failure before VM startup doesn’t test guest behavior.
 
 ## Test CLI networking with real VMs
 
-Use these opt-in checks for the foreground CLI and Workspace lifecycle. **They create real VMs, interrupt test launchers, confirm restarts and forced stops, and permanently remove test disks.** Run on a trusted Mac. Local clients can reach test listeners on Mac loopback, and guest processes can reach the Mac ports granted to them.
+Use these opt-in checks for the foreground CLI and Workspace lifecycle. **They create real preparation and Workspace VMs, interrupt test launchers, confirm restarts and forced stops, and remove test runtime disks.** Run on a trusted Mac. Local clients can reach test listeners on Mac loopback, and guest processes can reach the Mac ports granted to them.
 
 ### Prepare the Workspace checks
 
-Both the persistent exit check in `integration_publish.py` and the suite in `integration_network.py` require the following:
+Both `integration_publish.py` and `integration_network.py` require the following:
 
 - Run the standard Python and Go checks above. Use a regular, non-root account with Apple Container 1.8.0 running and its default kernel installed. [Check the VM init image](../how-tos/install.md#check-the-vm-init-image): `ghcr.io/apple/containerization/vminit:0.60.1` must be selected and cached for `linux/arm64`.
-- Have a completed, trusted [managed Ubuntu build](../how-tos/build-an-image.md#check-the-image-inventory). The runner reads `~/.sbx/state/image-ubuntu.json` from your account and verifies `sbx/ubuntu:latest` and its recorded generation. A `built` status or stock `ubuntu:24.04` alone isn’t enough. Don’t rebuild, retag, prune images, or change Container services during the run.
+- Have a completed [managed Ubuntu build](../how-tos/build-an-image.md#check-the-image-inventory) matching this checkout’s builtin recipe. The runner reads `~/.sbx/state/images/image-ubuntu.json` from your account and verifies `sbx/ubuntu:latest` and its recorded generation. Stock `ubuntu:24.04` alone isn’t enough. If you need to build Ubuntu, review the [build requirements](../how-tos/build-an-image.md) first. Don’t rebuild, retag, prune Images or change Container services during the run.
 - [Build the matching helpers](../how-tos/install.md#install-matching-helpers) from this checkout. The runner requires **you** to own the directory containing the resolved `sbx-runtime`, with mode **`0700`**. You must also own the four regular files beside it: `sbx-guest`, `containerd`, `containerd-shim-runc-v2` and `runc`. Use the private checkout layout, not a shared installation. Keep executable `sbx-network-guest` beside the resolved `sbx-network`. Put only the Mac helpers on your `PATH`.
-- Allow space for the private test disk, Snapshots and temporary image exports. [Check the helper paths](../how-tos/install.md#check-the-installation) before running the commands below in the same shell.
+- Use APFS for temporary test storage. Allow space for private prepared caches, runtime clones and temporary Image exports. [Check the helper paths](../how-tos/install.md#check-the-installation) before running the commands below in the same shell.
 
 Each test uses a temporary `HOME`, a new writable Workspace and only synthetic data for any additional shares. It doesn’t mount the checkout or use your `sbx` defaults. The runner still inspects the real Apple Container inventory. It uses guarded `container` and `sbx-runtime` commands and stages private, non-executable copies of the four Linux tools beside the runtime guard.
 
-Configured test launches use an outbound deny policy. **`--no-config` skips that policy** in both disposable and persistent tests. The `uv --offline` option doesn’t restrict guest networking.
+The runner starts with `trust_host_cas: false` and outbound deny in its temporary Mac defaults. Some tests change the policy. **`--no-config` skips configured restrictions.** The `uv --offline` option doesn’t restrict guest networking.
 
 ### Run the Workspace checks
 
-1. **Foreground exit.** This check launches a persistent Ubuntu Process through the checkout’s CLI in a pseudoterminal. It checks that stdin and stdout are terminals, the command runs as a non-root user in `/workspace`, and the CLI returns the guest’s exit status `37`. It then checks for a stopped VM and no leftover exit record.
+1. **Foreground exit and port forwarding.** Both test classes in `integration_publish.py` use the guarded Workspace runner. One checks a non-root terminal in `/workspace`, guest exit status `37` and cleanup. The other restarts a guest listener and checks a binary reply after the client closes its sending side.
 
    ```sh
    uv run --offline --frozen \
-     python -I -B -m unittest discover -s tests -p integration_publish.py \
-     -k PublishIntegrationTests -v -f
+     python -I -B -m unittest discover -s tests -p integration_publish.py -v -f
    ```
 
-2. **Networking and lifecycle.** Run the full suite for `-f`, `-r`, [project port approvals](../reference/configuration.md#project-port-requests), and [changes to a running VM](../reference/setting-lifetimes.md#review-changes-to-a-running-vm):
+2. **Networking and lifecycle.** Run the full suite for `-f`, `-r`, [project port approvals](../reference/configuration.md#project-port-requests), and [changes to a running Workspace](../reference/setting-lifetimes.md#review-changes-to-a-running-workspace):
 
    ```sh
    uv run --offline --frozen \
@@ -132,40 +121,29 @@ Expect `OK` for each command. If a prerequisite or cleanup check fails, stop bef
 
 ### What the networking suite checks
 
-Bash receives separate arguments after `--` in disposable and shared VMs. A restart must change the VM run ID without changing the disk ID, device or inode. Stopping the VM must detach the disk. Only confirmed `sbx rm` deletes it.
+The suite exercises the checkout CLI and checks the following behavior:
 
-- **Mount changes:** The guest builds a small Debian package and installs it with `dpkg` under its own home without root or downloads. This checks persistence of user files and package records, not system-wide `apt` installs. Its command, package record, and a guest-only file must survive adding, removing, and restoring file and directory shares, changing access modes, and switching sources. The suite checks live mount options in `/proc/self/mountinfo` and writes through to the Mac only when permitted.
-- **Shared restart:** With two Processes open, continuing with current settings or declining a restart must leave a new project share and reverse port unavailable. Confirming applies both to one new Process.
-- **Conflicting targets:** An occupied target can prevent startup after the old Processes end. The suite also checks that `sbx` rejects a target aliased by a guest link. Reopening without those shares must leave the guest file and link intact.
-- **Configuration modes:** Switching from configured Ubuntu (`off`) to `--no-config` (`bare`) requires a confirmed restart without a continue option. Both slots keep distinct guest home files on one disk across reopens. `sbx ls` must show one Workspace total. `sbx ls ID` must attribute those Processes only to the active slot.
-- **Launcher loss with a peer:** The runner kills one of its two launchers. The surviving shell must still work in the same VM after the other Process and its background child are gone.
-- **[Recovery](../how-tos/recover-a-workspace.md) after the last launcher exits:** The runner terminates its launcher and waits for cleanup. It exercises confirmed `sbx stop --force ID` only if the monitors have exited with a verified lost owner still recorded. It also checks that a held disk lock blocks another launch before attachment and that reopening preserves a guest file.
-
-With no network settings in the Mac file, the suite checks that `default: deny` in the workspace blocks TCP connections to gateway DNS. Adding a rule to allow the gateway takes effect only after a confirmed restart. The test sends no DNS query.
-
-The suite also checks host mounts with synthetic files. Opening a read-only share for writing must fail with a read-only filesystem error (`EROFS`), not just a permissions error.
-
-- **[Additional host paths](../reference/configuration.md#additional-host-paths):** Approve a workspace `share` list, join the VM, and write through to a Mac directory. After the VM stops, replace the read-only file and approve it again. The guest must see the new contents and retain a guest-only copy of the original on the same disk.
-- **Workspace settings:** A disposable `--no-config` launch starts with no `.sbx` directory. A persistent launch reads Git-tracked settings through a join, restart, and reopen. The guest must be able to write source files but not create, edit, delete, rename, or replace settings. After a Mac edit, a second shell in the same VM must receive the new merged environment and Git identity without changing the first shell's defaults or dirtying the tracked file.
-- **Linked `known_hosts` file:** Retargeting the link requires explicit review, even if the new file has identical contents. Replacing a link to reach the same file also requires review.
-- **Linked skill:** A separate disposable Ubuntu VM mounts a skill selected by `sbx` without running Claude. Links inside the skill resolve in the guest: they can reach the writable workspace but not an unshared Mac file.
+- **Shared and isolated shells:** Bash receives separate arguments after `--`. A shared shell sees its peer’s guest home and `/tmp`. An isolated shell can change the same project files and connect over guest `localhost`, but doesn’t share guest-only writes. Inventory distinguishes both Environments.
+- **Restarts and exits:** A confirmed restart starts a new run. Guest files, links and a package installed under the guest home don’t survive. Switching to `--no-config` requires a restart without a continue option. The suite checks that final exit and forced shutdown discard guest changes and that forwarding ends with the Workspace.
+- **Host access:** The tests use synthetic files to check read-only mounts, approved writes to the Mac and approval of replaced files and links between runs. A skill selected for Claude is tested as a read-only share in Ubuntu, not by running Claude. Links inside it resolve in the guest.
+- **Workspace settings:** The guest can read but not change the top-level `.sbx` files, even without configuration. A Mac edit can update the next Process’s Git identity and variables without changing the first Process’s defaults.
+- **Network and share review:** With two Processes open, canceling or continuing doesn’t grant new access. A confirmed restart can grant a project mount and reverse port to the new run. The suite checks gateway DNS reachability under outbound deny and after an allow rule, without issuing a DNS query.
+- **Launcher loss and [recovery](../how-tos/recover-a-workspace.md):** The runner checks that a live peer survives another launcher’s loss and cleanup of its descendants. While the test holds the disk lock, another launch must fail without disturbing the active run. The runner then terminates the last launcher and checks cleanup. If the lost launcher remains recorded, it attempts recovery with confirmation. A fresh run must not see the previous guest file.
 
 ### If Workspace cleanup fails
 
-If either Workspace check reports `cleanup not confirmed`, **keep the reported temporary directory intact and private**. The runner checks the test disk and VM identities before cleanup. Don’t bypass the guards or guess ownership from a name or creation time.
+If a Workspace check reports `cleanup not confirmed`, **keep the reported temporary directory intact and private**. Don’t bypass guards or infer ownership from a name or creation time. The harness checks both prepared-disk staging and the test Workspace. Don’t attach or delete disks yourself.
 
-- **Persistent disk:** Keep the helpers and use the original checkout and Python environment. Don’t run `uv` with the temporary `HOME` or use a system-wide `sbx`. From the checkout root, set `test_root` to the reported absolute path. Its `home` holds the test state; `bin` contains guards, identity records and private guest tools. With the default `uv` environment, run:
+Keep the original helpers, checkout and Python environment. Don’t run `uv` with the temporary `HOME` or use a system-wide `sbx`. From the checkout root, set `test_root` to the reported absolute path. Its `home` holds the test state; `bin` contains the guards, identity records and private guest tools. With the default `uv` environment, inspect the guarded inventory:
 
-  ```sh
-  test_root='/absolute/path/to/reported-directory'
-  env -i HOME="$test_root/home" CFFIXED_USER_HOME="$test_root/home" \
-    PATH="$test_root/bin:/usr/bin:/bin" TMPDIR="$test_root" \
-    .venv/bin/python -I -B .venv/bin/sbx ls
-  ```
+```sh
+test_root='/absolute/path/to/reported-directory'
+env -i HOME="$test_root/home" CFFIXED_USER_HOME="$test_root/home" \
+  PATH="$test_root/bin:/usr/bin:/bin" TMPDIR="$test_root" \
+  .venv/bin/python -I -B .venv/bin/sbx ls
+```
 
-  Match the Workspace to `$test_root/workspace` and verify the disk ID in that row. For [disk management](../how-tos/manage-disks.md#decide-what-to-do), repeat the same command with only `ls` replaced by the appropriate subcommand and arguments. If a guard refuses or ownership remains uncertain, preserve the directory and seek operator assistance.
-
-- **Disposable VM (`-e` or the skill test):** It won't appear in `sbx ls`. [Check the disposable guest](../how-tos/manage-disks.md#check-a-disposable-guest) in Apple Container. Confirm the exact ID, ownership, and mount from `<reported-directory>/workspace` before taking action.
+Match the Workspace to `$test_root/workspace` and verify the ID. For [Workspace recovery](../how-tos/recover-a-workspace.md), keep the same guarded invocation and replace only `ls` with the appropriate subcommand and arguments. An empty Workspace list doesn’t confirm preparation VM cleanup. If a guard refuses, staging remains or ownership is uncertain, preserve the directory and seek operator assistance.
 
 ## Test the standalone network helper
 

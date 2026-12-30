@@ -68,18 +68,23 @@ func TestPinnedSlot(t *testing.T) {
 
 func TestContainerAccounting(t *testing.T) {
 	slot := slotRecord{Slot: instance, Identity: imageIdentity{Manifest: digest.FromString("base").String()}}
-	binding := containers.Container{ID: processID, Image: slot.imageName(), SnapshotKey: slot.key(), Snapshotter: "overlayfs", Labels: map[string]string{"sbx.generation": generation}}
+	binding := containers.Container{ID: processID, Image: slot.Identity.imageName(), SnapshotKey: slot.key(), Snapshotter: "overlayfs", Labels: map[string]string{"sbx.generation": generation}}
 	known := map[string]slotRecord{slot.key(): slot}
-	if err := checkBindings(known, []containers.Container{binding}); err != nil {
+	stale := binding
+	stale.Labels = map[string]string{generationLabel: instance}
+	if err := checkBindings(known, []containers.Container{stale}, generation); err == nil {
+		t.Fatal("accepted another boot's environment")
+	}
+	if err := checkBindings(known, []containers.Container{binding}, generation); err != nil {
 		t.Fatal(err)
 	}
 	other := binding
 	other.ID = instance
-	if err := checkBindings(known, []containers.Container{binding, other}); err == nil {
+	if err := checkBindings(known, []containers.Container{binding, other}, generation); err == nil {
 		t.Fatal("two writers")
 	}
 	other.SnapshotKey = "foreign"
-	if err := checkBindings(known, []containers.Container{other}); err == nil {
+	if err := checkBindings(known, []containers.Container{other}, generation); err == nil {
 		t.Fatal("unknown writer")
 	}
 }

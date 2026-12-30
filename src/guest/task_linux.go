@@ -12,21 +12,10 @@ import (
 
 	tasks "github.com/containerd/containerd/api/services/tasks/v1"
 	client "github.com/containerd/containerd/v2/client"
-	"github.com/containerd/containerd/v2/core/images"
 	"github.com/containerd/containerd/v2/core/mount"
 	"github.com/containerd/containerd/v2/pkg/cio"
-	"github.com/containerd/errdefs"
 	"golang.org/x/sys/unix"
 )
-
-type unit struct {
-	Container string
-	Slot      string
-	Init      identityStamp
-	UID, GID  int
-	SSH       bool
-	Mounts    []share
-}
 
 func (u unit) verifyMounts() error {
 	table, err := os.ReadFile(proc(u.Init.PID, "mountinfo"))
@@ -108,14 +97,14 @@ func (m machine) currentTask(ctx context.Context, id string) (unit, client.Task,
 	return u, task, nil
 }
 
-func (m machine) inventory(ctx context.Context, recoverStale bool) (inventory, error) {
+func (m machine) inventory(ctx context.Context) (inventory, error) {
 	out := inventory{[]slotRecord{}, []reply{}}
 	slots, err := listSlots(ctx, m.SnapshotService(snapshotter))
 	if err != nil {
 		return out, err
 	}
 	for _, slot := range slots {
-		img, err := m.GetImage(ctx, slot.imageName())
+		img, err := m.GetImage(ctx, slot.Identity.imageName())
 		if err != nil {
 			return out, err
 		}
@@ -128,7 +117,7 @@ func (m machine) inventory(ctx context.Context, recoverStale bool) (inventory, e
 	if err != nil {
 		return out, err
 	}
-	if err := checkBindings(slots, objects); err != nil {
+	if err := checkBindings(slots, objects, m.Generation); err != nil {
 		return out, err
 	}
 	live, err := m.TaskService().List(ctx, &tasks.ListTasksRequest{})
@@ -139,12 +128,7 @@ func (m machine) inventory(ctx context.Context, recoverStale bool) (inventory, e
 	for _, t := range live.Tasks {
 		remaining[t.ID] = true
 	}
-	stale := map[string]string{}
 	for _, obj := range objects {
-		if recoverStale && obj.Labels[generationLabel] != m.Generation && !remaining[obj.ID] {
-			stale[obj.ID] = obj.SnapshotKey
-			continue
-		}
 		if !remaining[obj.ID] {
 			return out, conflict
 		}
@@ -162,50 +146,33 @@ func (m machine) inventory(ctx context.Context, recoverStale bool) (inventory, e
 	if len(remaining) != 0 {
 		return out, conflict
 	}
-	for id, key := range stale {
-		if err := deleteIdleMetadata(ctx, m.Client, id, key); err != nil {
-			return out, err
-		}
-	}
 	return out, nil
 }
 
-func (m machine) localImage(ctx context.Context, path string, r request) (client.Image, error) {
-	name := (slotRecord{Identity: r.Identity}).imageName()
-	if r.Create {
-		f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
-		if err != nil {
-			return nil, err
-		}
-		defer f.Close()
-		if fi, err := f.Stat(); err != nil || !fi.Mode().IsRegular() {
-			return nil, badImage
-		}
-		store := m.ContentStore()
-		target, err := importManifest(ctx, store, f, r.Identity)
-		if err != nil {
-			return nil, err
-		}
-		if _, err := images.SetChildrenLabels(store, images.ChildrenHandler(store))(ctx, target); err != nil {
-			return nil, err
-		}
-		if _, err := m.ImageService().Create(ctx, images.Image{Name: name, Target: target}); err != nil && !errdefs.IsAlreadyExists(err) {
-			return nil, err
-		}
+func (m machine) requireEmpty(ctx context.Context) error {
+	active, err := m.inventory(ctx)
+	if err != nil {
+		return err
 	}
-	img, err := m.GetImage(ctx, name)
+	if len(active.Slots) != 0 || len(active.Containers) != 0 {
+		return conflict
+	}
+	return nil
+}
+
+func (m machine) prepareImage(ctx context.Context, path string, id imageIdentity) (reply, error) {
+	if len(m.Mounts) != 0 || m.SSH {
+		return nil, unsafeMount
+	}
+	ctx, done, err := m.WithLease(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if _, err := imageConfig(ctx, m.ContentStore(), img.Target(), r.Identity); err != nil {
+	parent, err := prepareImage(ctx, m.Client, path+".tar", id, m.requireEmpty)
+	if err := errors.Join(err, done(ctx)); err != nil {
 		return nil, err
 	}
-	if r.Create {
-		if err := img.Unpack(ctx, snapshotter); err != nil {
-			return nil, err
-		}
-	}
-	return img, nil
+	return reply{"state": "prepared", "identity": id, "parent": parent}, nil
 }
 
 func (m machine) prepareRoot(ctx context.Context, slot slotRecord, r request) (unit, error) {
@@ -294,10 +261,10 @@ func (m machine) ensure(ctx context.Context, path string, r request) (reply, err
 	if err := checkShares(m.Mounts, r.Mounts); err != nil {
 		return nil, err
 	}
-	if r.SSH && !m.SSH || r.Create && len(r.Previous) > 0 {
+	if r.SSH && !m.SSH || !r.Create || len(r.Previous) > 0 {
 		return nil, invalid
 	}
-	active, err := m.inventory(ctx, false)
+	active, err := m.inventory(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -311,15 +278,11 @@ func (m machine) ensure(ctx context.Context, path string, r request) (reply, err
 		return nil, err
 	}
 	defer done(ctx)
-	img, err := m.localImage(ctx, path+".tar", r)
+	img, slot, err := loadSlot(ctx, m.Client, path+".tar", r)
 	if err != nil {
 		return nil, err
 	}
-	slot, err := bindSlot(ctx, m.SnapshotService(snapshotter), r.Slot, r.Identity, r.Create)
-	if err != nil {
-		return nil, err
-	}
-	u, err := m.prepareRoot(ctx, slot, r)
+	u, err := prepareSlotRoot(ctx, m, slot, r)
 	if err != nil {
 		return nil, err
 	}
@@ -349,13 +312,16 @@ func (m machine) ensure(ctx context.Context, path string, r request) (reply, err
 		return nil, err
 	}
 	if err := u.verifyMounts(); err != nil {
+		if _, cleanup := m.retire(ctx, r.Container); cleanup != nil {
+			return nil, cleanup
+		}
 		return nil, err
 	}
 	return reply{"state": "running", "container": r.Container, "slot": r.Slot, "parent": slot.Parent, "pid": u.Init.PID, "start": u.Init.Start}, nil
 }
 
 func (m machine) retire(ctx context.Context, id string) (reply, error) {
-	inv, err := m.inventory(ctx, false)
+	inv, err := m.inventory(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -388,7 +354,7 @@ func (m machine) retire(ctx context.Context, id string) (reply, error) {
 	if _, err := t.Delete(ctx); err != nil {
 		return nil, err
 	}
-	if err := deleteIdleMetadata(ctx, m.Client, id, "slot-"+u.Slot); err != nil {
+	if err := deleteIdleEnvironment(ctx, m.Client, id, "slot-"+u.Slot); err != nil {
 		return nil, err
 	}
 	if _, err := listSlots(ctx, m.SnapshotService(snapshotter)); err != nil {

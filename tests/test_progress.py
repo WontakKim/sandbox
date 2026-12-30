@@ -56,12 +56,12 @@ class AutoBuildProgressTests(LaunchCase, TrustCase):
     def test_only_missing_generations_trigger_one_receipt_before_the_guest(self):
         at_guest = []
 
-        def guest():
+        def guest(command, environment):
             at_guest.append(errors.getvalue())
             return 37
 
-        self.on_start = guest
-        args = ("--ephemeral", "ubuntu", "-w", self.workspace)
+        self.runtime.on_guest = guest
+        args = ("ubuntu", "-w", self.workspace)
         with (redirect_stderr(io.StringIO()) as errors, patch.object(errors, "isatty", return_value=True),
               patch.dict(os.environ, NO_COLOR="1", COLUMNS="100")):
             self.assertEqual(self.launch(*args), 37)
@@ -73,7 +73,9 @@ class AutoBuildProgressTests(LaunchCase, TrustCase):
             self.assertEqual(self.launch(*args), 37)
             self.assertEqual(errors.getvalue().count("[+] Building"), first.count("[+] Building"))
             self.host_cas = OTHER_CA
-            self.assertEqual(self.launch(*args), 37)
+            other = self.home / "other"
+            other.mkdir()
+            self.assertEqual(self.launch("ubuntu", "-w", other), 37)
             changed = errors.getvalue()[len(first):]
             self.assertIn("REUSED", changed)
             self.assertNotIn("[image] build ubuntu", changed)
@@ -82,7 +84,7 @@ class AutoBuildProgressTests(LaunchCase, TrustCase):
 
     def test_redirected_first_launch_is_silent_even_with_forced_color(self):
         with redirect_stderr(io.StringIO()) as errors, patch.dict(os.environ, FORCE_COLOR="1"):
-            self.assertEqual(self.launch("--ephemeral", "ubuntu", "-w", self.workspace), 37)
+            self.assertEqual(self.launch("ubuntu", "-w", self.workspace), 37)
         self.assertEqual(len(self.builds), 2)
         self.assertEqual(errors.getvalue(), "")
 

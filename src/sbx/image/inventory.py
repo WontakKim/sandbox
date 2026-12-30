@@ -1,6 +1,8 @@
 from datetime import UTC, datetime
+import fcntl
 import json
 import os
+from pathlib import Path
 import re
 import shutil
 import stat
@@ -9,29 +11,64 @@ import subprocess
 from rich import filesize
 
 from ..diagnostics import write_diagnostic
-from ..settings import BUILTIN_IMAGES, open_private_directory, validate_user_name
-from .definitions import get_sandbox_root, get_user_images, load_definition
-from .generations import read_image_status
+from ..settings import BUILTIN_IMAGES, image_source, is_workspace_image, open_private_directory, validate_user_name
+from ..state import check_private_file, get_entry_info
+from .definitions import (
+    Definition, get_sandbox_root, get_user_images, load_workspace_definition, workspace_image_name,
+)
+from .generations import image_identity, read_image_record
+from .selection import load_build_definition
 
 
-def _list_image_records() -> dict[str, str]:
-    records = {}
-    with open_private_directory(get_sandbox_root() / "state") as directory:
+def _building_images(state: int) -> set[str]:
+    building = set()
+    if get_entry_info("locks", dir_fd=state) is None:
+        return building
+    with open_private_directory("locks", state) as directory:
         if stat.S_IMODE(os.fstat(directory).st_mode) != 0o700:
-            raise PermissionError("state directory must have mode 0700")
+            raise PermissionError("locks directory must have mode 0700")
         for filename in sorted(os.listdir(directory)):
-            record_name = re.fullmatch(r"image-(.+)\.json", filename)
-            if not record_name:
-                continue
-            name = record_name[1]
-            try:
-                if name not in BUILTIN_IMAGES:
-                    validate_user_name(name)
-                records[name] = read_image_status(directory, name)
-            except (OSError, ValueError, RecursionError, SystemExit) as error:
-                write_diagnostic(f"sbx: cannot read image record {name!r}: {error}")
-                records[name] = "invalid"
-    return records
+            if match := re.fullmatch(r"building-([a-z0-9-]+)\.lock", filename):
+                fd = os.open(filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+                try:
+                    check_private_file(fd)
+                    try:
+                        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        building.add(match[1])
+                finally:
+                    os.close(fd)
+    return building
+
+
+def _list_image_records(workspace_name: str | None) -> tuple[dict[str, dict | None], set[str]]:
+    records = {}
+    with (open_private_directory(get_sandbox_root(), check_entries=False) as root,
+          open_private_directory("state", root) as state):
+        if stat.S_IMODE(os.fstat(state).st_mode) != 0o700:
+            raise PermissionError("state directory must have mode 0700")
+        building = _building_images(state)
+        if get_entry_info("images", dir_fd=state) is None:
+            return records, building
+        with open_private_directory("images", state) as directory:
+            if stat.S_IMODE(os.fstat(directory).st_mode) != 0o700:
+                raise PermissionError("images directory must have mode 0700")
+            for filename in sorted(os.listdir(directory)):
+                record_name = re.fullmatch(r"image-(.+)\.json", filename)
+                if not record_name:
+                    continue
+                name = record_name[1]
+                try:
+                    if is_workspace_image(name):
+                        if name != workspace_name:
+                            continue
+                    elif name not in BUILTIN_IMAGES:
+                        validate_user_name(name)
+                    records[name] = read_image_record(state, name)
+                except (OSError, ValueError, RecursionError, SystemExit) as error:
+                    write_diagnostic(f"sbx: cannot read image record {name!r}: {error}")
+                    records[name] = None
+    return records, building
 
 
 def _list_image_tags() -> dict[str, dict | None] | None:
@@ -110,58 +147,106 @@ def _image_metadata(tags: dict[str, dict | None] | None, tag: str, now: datetime
     return size_text, _format_created(created, now)
 
 
+def _verified_generation(name: str, record: dict, tags: dict[str, dict | None]) -> dict | None:
+    if set(record) != {"current", "inputs"}:
+        return None
+    generation = record["current"]
+    stage = generation.get("stage")
+    if not isinstance(stage, str) or not re.fullmatch(rf"sbx/{name}:[0-9a-f]{{32}}", stage):
+        return None
+    for reference in (stage, f"sbx/{name}:latest"):
+        try:
+            identity = image_identity(tags.get(reference), reference, name)
+        except SystemExit:
+            return None
+        if generation != {"stage": stage, "identity": identity}:
+            return None
+    return generation
+
+
 def get_image_inventory(*, include_metadata: bool = False) -> tuple[list[tuple[str, ...]], int]:
     status = 0
-    sources = {}
+    definitions: dict[str, Definition | None] = {}
     try:
         users = sorted(os.listdir(get_user_images()))
     except FileNotFoundError:
         users = []
     except (OSError, ValueError) as error:
-        write_diagnostic(f"sbx: cannot list user images: {error}")
+        write_diagnostic(f"sbx: cannot list global images: {error}")
         users = []
         status = 1
-    for origin, names in (("packaged", BUILTIN_IMAGES), ("user", users)):
+    for origin, names in (("builtin", BUILTIN_IMAGES), ("global", users)):
         for name in names:
             try:
-                if origin == "user":
+                if origin == "global":
                     validate_user_name(name)
-                load_definition(name)
-            except (OSError, ValueError) as error:
+                definitions[name] = load_build_definition(name)
+            except (OSError, ValueError, SystemExit) as error:
                 write_diagnostic(f"sbx: invalid {origin} image {name!r}: {error}")
                 status = 1
-                continue
-            sources[name] = origin
+    workspace_name = None
+    invalid_workspace = False
     try:
-        records = _list_image_records()
+        workspace = Path.cwd()
+        identity = workspace.stat()
+        if workspace != Path.home() and (definition := load_workspace_definition(workspace, identity)):
+            workspace_name = workspace_image_name(workspace, identity.st_dev, identity.st_ino)
+            definitions[workspace_name] = definition
+    except (OSError, ValueError) as error:
+        invalid_workspace = True
+        write_diagnostic(f"sbx: invalid workspace image .sbx/Containerfile: {error}")
+        status = 1
+    building = set()
+    try:
+        records, building = _list_image_records(workspace_name)
     except FileNotFoundError:
         records = {}
     except (OSError, ValueError) as error:
         write_diagnostic(f"sbx: cannot list image records: {error}")
         status = 1
-        records = dict.fromkeys(sources, "invalid")
-    for name, record in records.items():
-        if record == "invalid":
-            status = 1
-        else:
-            sources.setdefault(name, "recorded")
-
+        records = dict.fromkeys(definitions)
     tags = _list_image_tags()
+    verified = {}
+    for name, record in records.items():
+        if record is None:
+            status = 1
+            continue
+        if name not in BUILTIN_IMAGES and name not in users:
+            definitions.setdefault(name, None)
+        if tags is not None:
+            verified[name] = _verified_generation(name, record, tags)
+
+    def image_status(name: str) -> str:
+        if name in building:
+            return "building"
+        if tags is None:
+            return "unknown"
+        if name not in records:
+            return "unknown" if f"sbx/{name}:latest" in tags else "not built"
+        if not verified.get(name):
+            return "unknown"
+        definition = definitions.get(name)
+        if definition is None:
+            # Global images remain runnable without their original build directory.
+            return "ready" if name not in BUILTIN_IMAGES else "unknown"
+        parent = None
+        if definition.parent:
+            parent = verified.get(definition.parent)
+            if parent is None:
+                return "unknown"
+            if definition.parent in BUILTIN_IMAGES:
+                parent_status = image_status(definition.parent)
+                if parent_status != "ready":
+                    return parent_status
+        return "ready" if records[name]["inputs"] == definition.build_identity(name, parent) else "outdated"
+
     now = datetime.now(UTC)
     rows = []
-    for name, source in sources.items():
-        record = records.get(name)
-        tag = f"sbx/{name}:latest"
-        if record == "pending":
-            state = "pending"
-        elif record == "invalid" or tags is None:
-            state = "unknown"
-        elif tag in tags:
-            state = "built"
-        else:
-            state = "missing" if record else "not built"
-        row = (name, source, state)
+    for name in definitions:
+        row = ("workspace" if name == workspace_name else name, image_source(name), image_status(name))
         if include_metadata:
-            row += _image_metadata(tags, tag, now)
+            row += _image_metadata(tags, f"sbx/{name}:latest", now)
         rows.append(row)
+    if invalid_workspace:
+        rows.append(("workspace", "workspace", "unknown") + (("?", "?") if include_metadata else ()))
     return rows, status

@@ -10,8 +10,9 @@ from subprocess import DEVNULL, run
 from unittest.mock import patch
 
 from sbx.image import trust
-from sbx.image.definitions import Definition, _iter_instructions
+from sbx.image.definitions import Definition, _iter_instructions, load_workspace_definition, workspace_image_name
 from sbx.image.generations import current_image
+from sbx.image.selection import build_selected_image, resolve_generation
 from sbx.host_cas import capture_host_cas
 from sbx.progress import Progress
 from sbx.state import state_lock
@@ -51,7 +52,7 @@ class TrustCase(BuildCase):
             return trust.build_variant(container, state, name, base, capture_host_cas(), progress)
 
     def check_context(self, context):
-        with (self.state / "images.lock").open() as contender, self.assertRaises(BlockingIOError):
+        with (self.state / "locks" / "images.lock").open() as contender, self.assertRaises(BlockingIOError):
             fcntl.flock(contender, fcntl.LOCK_SH | fcntl.LOCK_NB)
         files = {}
         for file in context.iterdir():
@@ -66,6 +67,26 @@ class TrustTests(TrustCase):
         if command[1] == "system":
             self.host_cas = b"replaced"
         return self.container(command, **options)
+
+    def test_workspace_build_returns_the_verified_generation_pair_for_preparation(self):
+        workspace = self.home / "project"
+        (workspace / ".sbx").mkdir(parents=True)
+        (workspace / ".sbx/Containerfile").write_bytes(USER_RECIPE)
+        definition = load_workspace_definition(workspace, workspace.stat())
+        name = workspace_image_name(workspace, workspace.stat().st_dev, workspace.stat().st_ino)
+        container = Path("/fake/container")
+        with state_lock("images") as state:
+            roots = capture_host_cas()
+            pair = build_selected_image(container, state, name, definition, roots)
+            base = current_image(container, state, name)
+            selected = trust.current_variant(container, state, name, base, roots)
+            self.assertEqual(pair, (base, selected))
+            self.assertIsNotNone(selected)
+            self.assertEqual(resolve_generation(container, state, name, roots, definition), pair)
+            self.assertEqual(resolve_generation(container, state, name, None, definition), (base, base))
+            self.assertEqual(len(self.builds), 2)
+            self.assertEqual(list(self.contexts[1][1].values()), [CA])
+            self.assertFalse(self.contexts[0][1])
 
     def test_derived_build_uses_only_captured_bytes_and_retained_ordinary_parent(self):
         self.host_cas = OTHER_CA + CA
@@ -154,7 +175,7 @@ class TrustTests(TrustCase):
         for field, value in [("PLATFORM", "linux/amd64"), ("RECIPE_VERSION", "future")]:
             with patch.object(trust, field, value):
                 self.assertIsNone(self.lookup(roots))
-        for record in self.state.glob("*.json"):
+        for record in self.state.rglob("*.json"):
             self.assertEqual(stat.S_IMODE(record.stat().st_mode), 0o600)
             self.assertNotIn(b"CERTIFICATE", record.read_bytes())
         for changed in (OTHER_CA, OTHER_CA + CA):
@@ -183,7 +204,7 @@ class TrustTests(TrustCase):
     def test_one_trust_mapping_cannot_authorize_another(self):
         self.build("ubuntu")
         original, _ = self.builds[-1]
-        record, = [file for file in self.state.glob("*.json") if original in file.read_text()]
+        record, = [file for file in self.state.rglob("*.json") if original in file.read_text()]
         roots = capture_host_cas()
         self.host_cas = OTHER_CA
         self.refresh_variant()
@@ -209,6 +230,14 @@ class TrustTests(TrustCase):
         self.assertEqual(recipe.splitlines()[0], f"FROM {first}".encode())
         self.assertEqual(updated.splitlines()[0], f"FROM {second}".encode())
 
+    def test_pi_download_uses_host_roots_unless_configuration_is_disabled(self):
+        self.expected_downloads["sbx/pi"] = CA
+        self.assertEqual(self.build("pi"), 0)
+        self.assertFalse(self.expected_downloads)
+        self.assertEqual(self.build("pi", "--no-config"), 0)
+        self.assertEqual([target for _, target in self.tags], [UBUNTU, "sbx/pi:latest", "sbx/pi:latest"])
+        self.assertEqual([list(files.values()) for _, files in self.contexts], [[], [], [CA], []])
+
     def test_only_missing_agent_parent_gets_download_secret_not_ubuntu_or_user_recipe(self):
         self.expected_downloads["sbx/claude"] = CA
         recipes = {name: (RECIPES / name / "Containerfile").read_bytes() for name in ("ubuntu", "claude")}
@@ -220,7 +249,10 @@ class TrustTests(TrustCase):
             if name not in recipes:
                 self.set_variant_metadata(stage)
                 return
-            self.assertEqual(self.builds[-1][1], recipes[name])
+            expected = recipes[name]
+            for parent, alias in self.tags:
+                expected = expected.replace(alias.encode(), parent.encode())
+            self.assertEqual(self.builds[-1][1], expected)
             if name == "extension":
                 self.tag("sbx/claude:latest", stage)
 

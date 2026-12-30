@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 import yaml
 
+import sbx
 from sbx.settings import NetworkRequest, parse_defaults
 from fixtures import CA, OTHER_CA, simulate_owner
 from test_build import UBUNTU
@@ -16,6 +17,11 @@ class SelectionTests(LaunchCase, TrustCase):
     def setUp(self):
         super().setUp()
         self.config = self.home / ".sbx/config.yaml"
+
+    def assert_cleaned_up(self):
+        created = [entry["run"]["id"] for entry in self.events("workspace-create")]
+        self.assertTrue(created)
+        self.assertEqual(self.events("delete"), created)
 
     def write_config(self, text):
         self.config.write_text(text)
@@ -40,30 +46,11 @@ class SelectionTests(LaunchCase, TrustCase):
                 self.assertNotIn("private-marker", output.getvalue())
         self.assertEqual(self.calls, [])
 
-    def test_config_toml_blocks_build_and_launch_even_with_yaml_or_cli_overrides(self):
-        legacy = self.home / ".sbx/config.toml"
-        legacy.write_text('default_image = "private-marker"')
-        for has_yaml in (False, True):
-            if has_yaml:
-                self.write_config("default_image: codex")
-            for args in [("build", "ubuntu"), ("-e", "ubuntu", "-w", self.workspace)]:
-                with self.subTest(has_yaml=has_yaml, args=args), redirect_stderr(io.StringIO()) as errors:
-                    with self.assertRaises(SystemExit):
-                        self.launch(*args)
-                    self.assertIn("config.toml", errors.getvalue())
-                    self.assertNotIn("private-marker", errors.getvalue())
-                    self.assertEqual(legacy.read_text(), 'default_image = "private-marker"')
-                    if has_yaml:
-                        self.assertEqual(self.config.read_text(), "default_image: codex")
-                    else:
-                        self.assertFalse(self.config.exists())
-        self.assertEqual(self.calls, [])
-
     def test_no_config_ignores_defaults_and_preserves_an_explicit_image(self):
         self.write_config("default_image: claude")
-        self.assertEqual(self.launch("-e", "-w", self.workspace, "--no-config"), 37)
+        self.assertEqual(self.launch("-w", self.workspace, "--no-config"), 37)
         self.write_config("private-marker: [")
-        self.assertEqual(self.launch("--no-config", "-e", "codex", "-w", self.workspace), 37)
+        self.assertEqual(self.launch("--no-config", "codex", "-w", self.workspace), 37)
         self.assertEqual(self.commands, [["/bin/bash"], ["codex"]])
         self.assertEqual([ref for _, ref in self.tags], [UBUNTU, "sbx/codex:latest"])
 
@@ -82,41 +69,39 @@ class SelectionTests(LaunchCase, TrustCase):
 
     def test_bypassed_missing_user_image_suggests_a_build_that_preserves_the_bypass(self):
         self.write_config("private-marker: [")
-        for flags in ((), ("--ephemeral",)):
-            with self.subTest(flags=flags), redirect_stderr(io.StringIO()) as errors:
-                with self.assertRaises(SystemExit):
-                    self.launch("--no-config", *flags, "dev", "-w", self.workspace)
-                self.assertIn("`sbx build dev --no-config`", errors.getvalue())
-                self.assertNotIn("trust_host_cas", errors.getvalue())
+        with redirect_stderr(io.StringIO()) as errors:
+            with self.assertRaises(SystemExit):
+                self.launch("--no-config", "dev", "-w", self.workspace)
+            self.assertIn("`sbx build dev --no-config`", errors.getvalue())
+            self.assertNotIn("trust_host_cas", errors.getvalue())
         self.assertEqual(self.exports, 0)
         self.assertEqual(self.calls, [])
 
-    def test_no_config_skips_yaml_and_legacy_defaults_for_build(self):
+    def test_no_config_skips_yaml_defaults_for_build(self):
         self.write_config("private-marker: [")
         self.assertEqual(self.build("ubuntu", "--no-config"), 0)
-        (self.home / ".sbx/config.toml").write_text('default_profile = "company"')
         self.assertEqual(self.build("--no-config", "codex"), 0)
         self.assertEqual([ref for _, ref in self.tags], [UBUNTU, "sbx/codex:latest"])
         self.assertEqual(len(self.builds), 2)
 
-    def test_disposable_default_image_yields_to_an_explicit_image(self):
+    def test_default_image_yields_to_an_explicit_image(self):
         self.expected_downloads["sbx/codex"] = CA
         self.write_config("default_image: codex")
-        self.assertEqual(self.launch("-w", self.workspace, "--ephemeral"), 37)
+        self.assertEqual(self.launch("-w", self.workspace), 37)
         self.variant_parent = UBUNTU
-        self.assertEqual(self.launch("--ephemeral", "ubuntu", "-w", self.workspace), 37)
+        self.assertEqual(self.launch("ubuntu", "-w", self.workspace), 37)
         self.assertEqual(self.commands, [["codex"], ["/bin/bash"]])
 
-    def test_short_ephemeral_keeps_host_trust_with_an_explicit_or_default_image(self):
+    def test_host_trust_with_an_explicit_or_default_image(self):
         self.expected_downloads["sbx/codex"] = CA
-        self.assertEqual(self.launch("-e", "codex", "-w", self.workspace), 37)
+        self.assertEqual(self.launch("codex", "-w", self.workspace), 37)
         self.write_config("default_image: codex")
-        self.assertEqual(self.launch("-w", self.workspace, "-e"), 37)
+        self.assertEqual(self.launch("-w", self.workspace), 37)
         self.assertEqual(list(self.contexts[-1][1].values()), [CA])
         variant = self.builds[-1][0]
-        self.assertEqual([stage for _, _, stage in self.created], [variant, variant])
+        self.assert_workloads(variant, variant)
         self.assertEqual(self.commands, [["codex"], ["codex"]])
-        self.assertEqual(self.deleted, [name for name, _, _ in self.created])
+        self.assert_cleaned_up()
 
     def test_build_applies_host_trust_only_to_requested_final_image(self):
         self.host_cas = CA
@@ -139,32 +124,33 @@ class SelectionTests(LaunchCase, TrustCase):
         with chdir(self.workspace):
             self.assertEqual(self.build("ubuntu"), 0)
         self.assertEqual(list(self.contexts[-1][1].values()), [CA])
-        self.assertEqual(self.launch("-e", "-w", self.workspace), 37)
-        self.assertEqual(self.created[0][2], self.builds[0][0])
+        self.assertEqual(self.launch("-w", self.workspace), 37)
+        self.assert_workloads(self.builds[0][0])
 
     def test_launch_host_trust_with_and_without_default_image(self):
-        self.assertEqual(self.launch("--ephemeral", "-w", self.workspace), 37)
+        self.assertEqual(self.launch("-w", self.workspace), 37)
         self.write_config("default_image: claude")
         self.expected_downloads["sbx/claude"] = CA
-        self.assertEqual(self.launch("-w", self.workspace, "--ephemeral"), 37)
+        self.assertEqual(self.launch("-w", self.workspace), 37)
         self.write_config("default_image: claude\ntrust_host_cas: false")
-        self.assertEqual(self.launch("--ephemeral", "-w", self.workspace), 37)
+        (self.home / "other").mkdir()
+        self.assertEqual(self.launch("-w", self.home / "other"), 37)
         (_, _), (trusted_base, _), (agent, _), (trusted_agent, _) = self.builds
-        self.assertEqual([stage for _, _, stage in self.created], [trusted_base, trusted_agent, agent])
+        self.assert_workloads(trusted_base, trusted_agent, agent)
 
     def test_missing_default_image_fails_before_runtime_unless_overridden(self):
         self.write_config("default_image: missing")
         with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
-            self.launch("--ephemeral", "-w", self.workspace)
+            self.launch("-w", self.workspace)
         self.assertEqual(self.calls, [])
         self.assertEqual(self.build("ubuntu"), 0)
-        self.assertEqual(self.launch("--ephemeral", "ubuntu", "-w", self.workspace), 37)
+        self.assertEqual(self.launch("ubuntu", "-w", self.workspace), 37)
         self.assertEqual(len(self.builds), 2)
-        self.assertEqual(self.created[0][2], self.builds[1][0])
+        self.assert_workloads(self.builds[1][0])
 
     def assert_invalid_config(self):
         self.calls.clear()
-        for args in [("build", "ubuntu"), ("--ephemeral", "ubuntu", "-w", self.workspace)]:
+        for args in [("build", "ubuntu"), ("ubuntu", "-w", self.workspace)]:
             with self.subTest(args=args), redirect_stderr(io.StringIO()) as errors:
                 with self.assertRaises(SystemExit):
                     self.launch(*args)
@@ -354,7 +340,7 @@ class SelectionTests(LaunchCase, TrustCase):
         self.expected_downloads["sbx/codex"] = CA
         data = "default_image: codex\n#".ljust(64 * 1024, "x")
         self.write_config(data)
-        self.assertEqual(self.launch("-e", "-w", self.workspace), 37)
+        self.assertEqual(self.launch("-w", self.workspace), 37)
         self.assertEqual(self.commands, [["codex"]])
         self.write_config(data + "x")
         self.assert_invalid_config()
@@ -368,7 +354,7 @@ class SelectionTests(LaunchCase, TrustCase):
         self.config.chmod(0o600)
         with simulate_owner(self.config, os.getuid()):
             self.assertEqual(self.launch("build", "ubuntu"), 0)
-            self.assertEqual(self.launch("--ephemeral", "ubuntu", "-w", self.workspace), 37)
+            self.assertEqual(self.launch("ubuntu", "-w", self.workspace), 37)
         for path in (self.config.parent, self.config):
             with self.subTest("foreign owner", path=path), simulate_owner(path, os.getuid() + 1):
                 self.assert_invalid_config()
@@ -437,7 +423,7 @@ class SelectionTests(LaunchCase, TrustCase):
             return info
 
         with patch("os.fstat", side_effect=concurrent_startup):
-            self.assertEqual(self.launch("--ephemeral", "ubuntu", "-w", self.workspace), 37)
+            self.assertEqual(self.launch("ubuntu", "-w", self.workspace), 37)
         self.assertTrue(created)
 
     def test_workspace_option_after_launch_flags_keeps_the_literal_directory(self):
@@ -446,17 +432,17 @@ class SelectionTests(LaunchCase, TrustCase):
                 (self.home / name).symlink_to(self.workspace)
                 for args in [(), ("ubuntu",)]:
                     with self.subTest(name=name, args=args):
-                        self.assertEqual(self.launch(*args, "--ephemeral", f"--workspace={name}"), 37)
+                        self.assertEqual(self.launch(*args, f"--workspace={name}"), 37)
         self.assertEqual(len(self.builds), 2)
-        self.assertEqual([stage for _, _, stage in self.created], [self.builds[-1][0]] * 6)
+        self.assert_workloads(*([self.builds[-1][0]] * 6))
 
     def assert_user_variant_required(self):
         count = len(self.builds)
-        with redirect_stderr(io.StringIO()) as error, self.assertRaises(SystemExit):
-            self.launch("--ephemeral", "dev", "-w", self.workspace)
-        self.assertIn("`sbx build dev`", error.getvalue())
+        with redirect_stderr(io.StringIO()) as error, self.assertRaises(SystemExit) as failure:
+            self.launch("dev", "-w", self.workspace)
+        self.assertIn("`sbx build dev`", error.getvalue() + str(failure.exception))
         self.assertEqual(len(self.builds), count)
-        self.assertEqual(self.created, [])
+        self.assertEqual(self.events("workspace-create"), [])
 
     def test_user_variant_never_builds_on_launch_and_gives_the_matching_command(self):
         self.write_recipe("dev")
@@ -477,9 +463,9 @@ class SelectionTests(LaunchCase, TrustCase):
             if has_base:
                 self.assertEqual(self.build("dev"), 0)
             with self.subTest(has_base=has_base), redirect_stderr(io.StringIO()) as errors:
-                with self.assertRaises(SystemExit):
-                    self.launch("-e", "dev")
-                message = " ".join(errors.getvalue().replace("`", "").split())
+                with self.assertRaises(SystemExit) as failure:
+                    self.launch("dev")
+                message = " ".join((errors.getvalue() + str(failure.exception)).replace("`", "").split())
                 self.assertIn("sbx build dev", message)
                 self.assertIn("host CA", message)
                 enable_trust = r"(?:enable trust_host_cas|(?:set )?trust_host_cas(?::| to) true)"
@@ -492,7 +478,7 @@ class SelectionTests(LaunchCase, TrustCase):
 
         self.write_config("trust_host_cas: true")
         self.assertEqual(self.build("dev"), 0)
-        self.assertEqual(self.launch("-e", "dev"), 37)
+        self.assertEqual(self.launch("dev"), 37)
 
     def test_user_variant_requires_the_current_base_and_trust_but_not_the_recipe(self):
         recipe = self.write_recipe("dev")
@@ -505,34 +491,36 @@ class SelectionTests(LaunchCase, TrustCase):
         self.assertEqual(self.build("dev"), 0)
         variant = self.builds[-1][0]
         recipe.unlink()
-        self.assertEqual(self.launch("--ephemeral", "dev", "-w", self.workspace), 37)
-        self.assertEqual(len(self.builds), 5)
-        self.assertEqual(self.created[0][2], variant)
+        self.assertEqual(self.launch("dev", "-w", self.workspace), 37)
+        self.assertEqual([alias for _, alias in self.tags], ["sbx/dev:latest"] * 3 + [UBUNTU])
+        self.assertEqual(sum(bool(files) for _, files in self.contexts), 2)
+        self.assert_workloads(variant)
         self.assertEqual(self.commands, [["/bin/bash"]])
 
     def test_packaged_agent_reuses_only_the_matching_variant(self):
         self.expected_downloads["sbx/codex"] = CA
-        self.assertEqual(self.launch("codex", "-w", self.workspace, "--ephemeral"), 37)
-        self.assertEqual(self.launch("codex", "--ephemeral", "-w", self.workspace), 37)
+        self.assertEqual(self.launch("codex", "-w", self.workspace), 37)
+        self.assertEqual(self.launch("codex", "-w", self.workspace), 37)
         self.host_cas = OTHER_CA
-        self.assertEqual(self.launch("codex", "--ephemeral", "-w", self.workspace), 37)
-        self.assertEqual(self.launch("--ephemeral", "--no-config", "codex", "-w", self.workspace), 37)
+        (self.home / "other").mkdir()
+        self.assertEqual(self.launch("codex", "-w", self.home / "other"), 37)
+        self.assertEqual(self.launch("--no-config", "codex", "-w", self.workspace), 37)
         (ubuntu, _), (codex, _), (first, _), (second, _) = self.builds
         self.assertEqual(self.tags, [(ubuntu, UBUNTU), (codex, "sbx/codex:latest")])
         self.assertEqual([list(files.values()) for _, files in self.contexts], [[], [], [CA], [OTHER_CA]])
-        self.assertEqual([stage for _, _, stage in self.created], [first, first, second, codex])
+        self.assert_workloads(first, first, second, codex)
         self.assertEqual(self.commands, [["codex"]] * 4)
 
     def test_helper_failure_stops_launch_before_runtime_unless_trust_is_off(self):
         self.host_cas = b"private-marker"
         with redirect_stderr(io.StringIO()) as error, self.assertRaises(SystemExit):
-            self.launch("-e", "-w", self.workspace)
+            self.launch("-w", self.workspace)
         self.assertIn("host CA", error.getvalue())
         self.assertNotIn("private-marker", error.getvalue())
         self.assertEqual(self.calls, [])
         self.write_config("trust_host_cas: false")
-        self.assertEqual(self.launch("-e", "-w", self.workspace), 37)
-        self.assertEqual(self.launch("--no-config", "-e", "-w", self.workspace), 37)
+        self.assertEqual(self.launch("-w", self.workspace), 37)
+        self.assertEqual(self.launch("--no-config", "-w", self.workspace), 37)
         self.assertEqual(self.exports, 1)
 
     def test_host_trust_must_still_match_at_admission(self):
@@ -541,13 +529,15 @@ class SelectionTests(LaunchCase, TrustCase):
             self.on_create = lambda instance: setattr(self, "host_cas", changed)
             with self.subTest(size=len(changed)), redirect_stderr(io.StringIO()) as errors:
                 with self.assertRaises(SystemExit) as failure:
-                    self.launch("--ephemeral", "-w", self.workspace)
+                    workspace = self.home / f"project-{len(self.events('workspace-create'))}"
+                    workspace.mkdir()
+                    self.launch("-w", workspace)
                 message = errors.getvalue() + str(failure.exception)
-                self.assertIn("host CA", message)
+                self.assertIn("stale trust", message)
                 self.assertNotIn("private-marker", message)
-        self.assertEqual(len(self.created), 4)
-        self.assertEqual(self.started, [])
-        self.assertEqual(self.deleted, [name for name, *_ in self.created])
+        self.assertEqual(len(self.events("workspace-create")), 4)
+        self.assertEqual(self.events("start"), [])
+        self.assert_cleaned_up()
 
     def test_gateway_loss_during_final_host_ca_check_blocks_the_command(self):
         def disconnect(command, **options):
@@ -556,52 +546,58 @@ class SelectionTests(LaunchCase, TrustCase):
                 self.helper.wait(timeout=2)
             return self.container(command, **options)
 
-        with patch("subprocess.run", side_effect=disconnect), self.assertRaisesRegex(SystemExit, "network"):
-            self.launch("--ephemeral", "-w", self.workspace)
-        self.assertEqual(self.commands, [])
-        self.assertEqual(self.deleted, [self.created[0][0]])
+        def client(command, **options):
+            child = self.runtime.client(command, **options)
+            if str(command[0]) == "/fake/sbx-network":
+                self.helper = child
+            return child
 
-    def test_disposable_trust_drift_during_boot_blocks_the_command(self):
-        self.on_boot = lambda instance: setattr(self, "host_cas", OTHER_CA)
-        with self.assertRaises(SystemExit), redirect_stderr(io.StringIO()) as error:
-            self.launch("--ephemeral", "-w", self.workspace)
-        self.assertIn("host CA", error.getvalue())
+        with (patch("subprocess.run", side_effect=disconnect), patch("subprocess.Popen", client),
+              patch("sys.argv", ["sbx", "-w", str(self.workspace)]), self.assertRaisesRegex(SystemExit, "network")):
+            sbx.main()
         self.assertEqual(self.commands, [])
-        self.assertEqual(self.deleted, [self.created[0][0]])
+        self.assert_cleaned_up()
+
+    def test_trust_drift_during_boot_blocks_the_command(self):
+        self.on_boot = lambda instance: setattr(self, "host_cas", OTHER_CA)
+        with self.assertRaisesRegex(SystemExit, "stale trust"):
+            self.launch("-w", self.workspace)
+        self.assertEqual(self.commands, [])
+        self.assert_cleaned_up()
 
     def test_changed_variant_manifest_blocks_attach_and_cannot_be_reused_or_rebuilt(self):
         def replace_manifest(instance):
-            stage = self.created[-1][2]
+            stage = self.builds[-1][0]
             self.images[stage]["variants"][0]["digest"] = "sha256:" + "c" * 64
 
         self.on_create = replace_manifest
         for _ in range(2):
             with self.assertRaises(SystemExit):
-                self.launch("--ephemeral", "-w", self.workspace)
+                self.launch("-w", self.workspace)
         self.assertEqual(len(self.builds), 2)
-        self.assertEqual(len(self.created), 1)
-        self.assertEqual(self.started, [])
-        self.assertEqual(self.deleted, [self.created[0][0]])
+        self.assertEqual(len(self.events("workspace-create")), 1)
+        self.assertEqual(self.events("start"), [])
+        self.assert_cleaned_up()
 
     def test_lost_variant_binding_during_create_blocks_attach_and_cleans_up(self):
         def lose_binding(instance):
-            stage = self.created[-1][2]
-            record, = [path for path in self.state.glob("*.json") if stage in path.read_text()]
+            stage = self.builds[-1][0]
+            record, = [path for path in self.state.glob("images/trust-*.json") if stage in path.read_text()]
             record.unlink()
 
         self.on_create = lose_binding
         self.expected_downloads["sbx/codex"] = CA
         with self.assertRaises(SystemExit):
-            self.launch("--ephemeral", "codex", "-w", self.workspace)
-        self.assertEqual(self.started, [])
-        self.assertEqual(self.deleted, [self.created[0][0]])
+            self.launch("codex", "-w", self.workspace)
+        self.assertEqual(self.events("start"), [])
+        self.assert_cleaned_up()
 
     def test_default_trust_prepares_and_runs_a_managed_ubuntu_variant(self):
-        self.assertEqual(self.launch("--ephemeral", "-w", self.workspace), 37)
+        self.assertEqual(self.launch("-w", self.workspace), 37)
         (base, _), (variant, recipe) = self.builds
         self.assertEqual(self.tags, [(base, UBUNTU)])
         self.assertEqual(recipe.splitlines()[0], f"FROM {base}".encode())
         self.assertEqual(list(self.contexts[-1][1].values()), [CA])
-        self.assertEqual(self.created[0][2], variant)
+        self.assert_workloads(variant)
         self.assertEqual(self.commands, [["/bin/bash"]])
-        self.assertEqual(self.started, [self.created[0][0]])
+        self.assertEqual(self.events("start"), [self.events("workspace-create")[0]["run"]["id"]])

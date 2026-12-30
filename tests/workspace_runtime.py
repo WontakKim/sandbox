@@ -1,13 +1,13 @@
 """Apple CLI boundary double shared by the in-process and competing launchers."""
 
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 import fcntl
-import getopt
 from hashlib import sha256
 import io
 import json
 import os
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tarfile
@@ -92,6 +92,19 @@ while True:
         os.write(1, b'\x00END')
         break
     os.write(1, sys.stdin.buffer.read(size))
+'''
+
+
+# The managed monitor runs outside the test runner's process.
+RECORD_LISTENERS = r'''
+import json, socket
+from pathlib import Path
+listen = socket.socket.listen
+def record(server, *args):
+    with (Path.home() / "listeners").open("a") as log:
+        print(json.dumps(server.getsockname()), file=log)
+    listen(server, *args)
+socket.socket.listen = record
 '''
 
 
@@ -185,7 +198,6 @@ class Container:
         self.transport = 0
         self.receipt = None
         self.mountinfo = MOUNTINFO
-        self.writable_files = set()
         self.mount_modes = {}
         self.manifest = None
         self.guest_error = None
@@ -203,29 +215,42 @@ class Container:
         self.manifest = add_blob(json.dumps({"layers": descriptors}).encode())
         self.saved_image = archive(blobs)
 
+    @contextmanager
     def tools(self):
         from unittest.mock import patch
+        from sbx.cache import prepare_bundle
+
+        # LaunchCase also uses BuildCase's autospecced build boundary.
+        cache = nullcontext() if hasattr(prepare_bundle, "mock") else patch("sbx.cache.prepare_bundle", autospec=True)
         directory = self.root / "bin"
         directory.mkdir(exist_ok=True)
         install_guest_tools(directory)
         (directory / "sbx-runtime").touch()
-        return patch("sbx.runtime.workspace.runtime_executable", return_value=directory / "sbx-runtime")
+        # Keep seed VM events separate from the managed lifecycle under test.
+        with (cache, patch("sbx.cache._seed", autospec=True),
+              patch("sbx.runtime.workspace.runtime_executable", return_value=directory / "sbx-runtime"),
+              patch("sbx.runtime.workspace._exchange", self.exchange)):
+            yield
+
+    def exchange(self, command, packet, permit):
+        request = json.loads(packet)
+        payload = request.pop("request")
+        assert command[1] == "workspace-" + payload["action"]
+        event = [command[1], request]
+        with (self.root / "calls").open("a") as log:
+            print(json.dumps(event), file=log)
+        self.before(event)
+        staged = self.root / (request["operation"] + ".json")
+        staged.write_text(json.dumps(payload))
+        permit()
+        self.guest(request)
+        return staged.with_suffix(".reply").read_bytes()
 
     def transfer(self, args, options):
         path = next((self.root / Path(arg).name for arg in args if arg.startswith("/opt/sbx/")), None)
         data = b""
         if path and path.suffix == ".json":
             path.write_bytes(options["input"])
-        if path and path.suffix == ".reply":
-            if "rm -f" in args[-3]:
-                path.unlink()
-            elif path.exists():
-                data = path.read_bytes()
-                if data == b"hang":
-                    assert 0 < options["timeout"] <= 160
-                    raise subprocess.TimeoutExpired(args, options["timeout"])
-            else:
-                return subprocess.CompletedProcess(args, 1, b"", b"")
         return subprocess.CompletedProcess(args, 0, data, b"")
 
     def guest(self, request):
@@ -250,23 +275,31 @@ class Container:
         if self.guest_error == action:
             result = {"state": "error", "error": "workspace mount or target does not match the reviewed grants"}
         elif action == "bootstrap":
-            assert (self.root / ("network-" + name)).exists()
+            if request["sandbox"].startswith("sbx-s-"):
+                assert fields == {"seed": True, "mounts": [], "ssh": False}
+            else:
+                assert (self.root / ("network-" + name)).exists()
             result = {"state": "ready"}
         elif action == "inventory":
             result = {"state": "ready", "slots": list(slots.values()), "containers": list(tasks.values())}
-        elif action == "ensure":
-            slot = fields["slot"]
-            assert fields["create"] == (slot not in slots)
+        elif action in ("prepare-image", "ensure"):
             identity = fields["identity"]
             parent, *layers = identity["layers"]
             for layer in layers:
                 parent = "sha256:" + sha256(f"{parent} {layer}".encode()).hexdigest()
-            if fields["create"]:
-                slots[slot] = {"slot": slot, "identity": identity, "parent": parent}
-            assert slots[slot]["identity"] == identity
-            result = {"container": task, "slot": slot, "parent": parent, "pid": 100 + int(task[:6], 16), "start": "42"}
-            tasks[task] = {**result, "processes": []}
-            result["state"] = "running"
+            if action == "prepare-image":
+                assert request["sandbox"].startswith("sbx-s-") and not (slots or tasks or processes)
+                result = {"state": "prepared", "identity": identity, "parent": parent}
+            else:
+                slot = fields["slot"]
+                assert fields["create"] == (slot not in slots)
+                if fields["create"]:
+                    slots[slot] = {"slot": slot, "identity": identity, "parent": parent}
+                assert slots[slot]["identity"] == identity
+                result = {"container": task, "slot": slot, "parent": parent,
+                          "pid": 100 + int(task[:6], 16), "start": "42"}
+                tasks[task] = {**result, "processes": []}
+                result["state"] = "running"
         elif action == "prepare":
             processes[process] = {"state": "prepared"}
             tasks[task]["processes"].append(process)
@@ -288,7 +321,9 @@ class Container:
                     tasks[task]["processes"].remove(process)
                 receipt.unlink(missing_ok=True)
         elif action == "retire":
-            assert not tasks.pop(task)["processes"]
+            retired = tasks.pop(task)
+            assert not retired["processes"]
+            del slots[retired["slot"]]
             result = {"state": "retired"}
         else:
             assert action == "shutdown" and not tasks
@@ -341,6 +376,8 @@ class Container:
             executable.write_text(f"#!{sys.executable} -I\nWATCH = {WATCH!r}\nRELAY = {RELAY!r}\n" + PORT_CLIENT)
             executable.chmod(0o700)
             args = [executable if str(arg) == "/fake/container" else arg for arg in command]
+            if (self.root / "listeners").exists():
+                args[3] = RECORD_LISTENERS + args[3]
             self.port_worker = spawn(args, **options)
             return self.port_worker
         if str(command[0]) == "/fake/sbx-network":
@@ -359,9 +396,11 @@ class Container:
     def runtime(self, command, options):
         operation = command[1]
         request = json.loads(options["input"])
+        seed = request["sandbox"].startswith("sbx-s-")
+        event = ["seed-" + operation if seed else operation, request]
         with (self.root / "calls").open("a") as log:
-            print(json.dumps([operation, request]), file=log)
-        self.before([operation, request])
+            print(json.dumps(event), file=log)
+        self.before(event)
 
         def reply(value):
             return subprocess.CompletedProcess(command, 0, json.dumps(value).encode(), b"")
@@ -369,11 +408,39 @@ class Container:
         def failure():
             return subprocess.CompletedProcess(command, 1, b"", b"private-marker")
 
-        path = self.root / ".sbx/state" / (request["sandbox"] + ".ext4")
+        images = {}
+        if "workload" in request:
+            for key in ("generation", "workload", "base"):
+                if key not in request:
+                    continue
+                stage = request[key]["stage"]
+                tag = self.root / ("tag-" + stage.replace("/", "-"))
+                if not tag.exists():
+                    return failure()
+                images[stage] = json.loads(tag.read_text())
+        if operation == "workspace-images":
+            return reply({"images": images})
+        cache = self.root / ".sbx/cache"
+        directory = cache / "staging" if seed else self.root / ".sbx/runtime"
+        path = directory / request["sandbox"] / "disk.ext4"
         if operation == "workspace-provision":
+            if not seed:
+                directory.mkdir(mode=0o700, exist_ok=True)
+                path.parent.mkdir(mode=0o700)
             with path.open("xb") as root:
                 path.chmod(0o600)
-                root.write(b"private root")
+                if source := request.get("source"):
+                    original = cache / "prepared" / source["bundle"] / "disk.ext4"
+                    info = original.stat()
+                    assert source["disk"] == {"device": info.st_dev, "inode": info.st_ino}
+                    root.write(original.read_bytes())
+                else:
+                    # Tiny synthetic ext4 superblock, as in the cache storage tests.
+                    data = bytearray(8192)
+                    struct.pack_into("<I", data, 1024 + 4, 8)
+                    struct.pack_into("<HH", data, 1024 + 56, 0xef53, 1)
+                    struct.pack_into("<I", data, 1024 + 92, 4)
+                    root.write(data)
         info = path.stat()
         identity = {"device": info.st_dev, "inode": info.st_ino}
         if operation == "workspace-provision":
@@ -384,6 +451,26 @@ class Container:
         owners = [row for row in rows if row.get("disk") == identity]
         if operation == "workspace-detached":
             return failure() if owners else reply({"state": "absent"})
+        if operation == "workspace-inventory":
+            packet = self.root / (request["operation"] + ".json")
+            packet.write_text(json.dumps({"action": "inventory", "generation": request["run"]["id"][6:]}))
+            self.guest(request)
+            receipt = packet.with_suffix(".reply")
+            data = receipt.read_bytes()
+            receipt.unlink()
+            return subprocess.CompletedProcess(command, 0, data, b"")
+        if operation in ("workspace-observe", "workspace-ack"):
+            receipt = self.root / (request["operation"] + ".reply")
+            if operation == "workspace-ack":
+                receipt.unlink(missing_ok=True)
+                return reply({"state": "acknowledged"})
+            if not receipt.exists():
+                return failure()
+            data = receipt.read_bytes()
+            if data == b"hang":
+                assert 0 < options["timeout"] <= 160
+                raise subprocess.TimeoutExpired(command, options["timeout"])
+            return subprocess.CompletedProcess(command, 0, data, b"")
         if operation == "workspace-invoke":
             self.guest(request)
             return reply({"state": "completed"})
@@ -398,7 +485,10 @@ class Container:
             if (len(owners) != 1 or owners != matches or owners[0]["id"] != name
                     or owners[0]["configuration"]["labels"] != labels):
                 return failure()
-            return reply({"state": owners[0]["status"]["state"]})
+            result = {"state": owners[0]["status"]["state"]}
+            if images:
+                result.update(images=images, instance=owners[0])
+            return reply(result)
         assert operation == "workspace-create"
         if owners or matches:
             return failure()
@@ -491,7 +581,7 @@ class Container:
             if self.manifest:
                 row["variants"][0]["digest"] = self.manifest
             agent = stage.split("/")[1].split(":")[0]
-            if agent in ("claude", "codex"):
+            if agent in ("claude", "codex", "pi"):
                 child = row["variants"][0]["config"]
                 parent = json.loads(tag("sbx/ubuntu:latest").read_text())["variants"][0]["config"]
                 child["rootfs"]["diff_ids"] = parent["rootfs"]["diff_ids"] + ["sha256:" + "d" * 64]
@@ -522,64 +612,6 @@ class Container:
         if args[0] == "inspect":
             path = self.root / ("vm-" + args[1])
             return result([json.loads(path.read_text())]) if path.exists() else missing("container", args[1])
-        if args[0] == "create":
-            flags, target = getopt.getopt(args[1:], "", [
-                "name=", "label=", "platform=", "init", "entrypoint=", "mount=", "workdir=",
-                "network=", "dns=", "cap-add=", "user=", "volume=", "ssh", "read-only-path=",
-            ])
-            stage, idle = target
-            labels = dict(value.split("=", 1) for flag, value in flags if flag == "--label")
-            volumes = [value for flag, value in flags if flag == "--volume"]
-            binds = [value for flag, value in flags if flag == "--mount"]
-            fields = {flag: value for flag, value in flags if flag not in ("--label", "--mount", "--volume")}
-            assert len(fields) + len(labels) + len(volumes) + len(binds) == len(flags)
-            assert fields["--platform"] == "linux/arm64"
-            assert fields.get("--network") == "none"
-            assert fields.get("--dns") == "192.168.127.1"
-            assert fields.get("--cap-add") == "NET_ADMIN"
-            assert binds[0] == "type=bind,source=.,target=/workspace"
-            mounts = []
-            for volume in volumes:
-                source, destination, *mode = volume.split(":")
-                assert mode == ([] if destination in self.writable_files else ["ro"])
-                mounts.append({"type": {"virtiofs": {}}, "source": source, "destination": destination, "options": mode})
-            for bind in binds:
-                kind, source, target, *mode = bind.split(",")
-                assert kind == "type=bind" and source.startswith("source=") and target.startswith("target=")
-                assert mode in ([], ["readonly"])
-                path = Path(options["cwd"]) / source.removeprefix("source=")
-                mounts.append({"type": {"virtiofs": {}}, "source": str(path.resolve()),
-                               "destination": target.removeprefix("target="), "options": ["ro"] if mode else []})
-            assert len({mount["destination"] for mount in mounts}) == len(mounts)
-            name = fields["--name"]
-            assert not name.startswith(("sbx-p-", "sbx-r-"))
-            assert fields["--user"] == "sandbox"
-            image_row = json.loads(tag(stage).read_text())
-            source = image_row["configuration"]
-            process = {
-                "executable": fields["--entrypoint"], "arguments": [idle], "terminal": False,
-                "workingDirectory": fields["--workdir"], "user": {"raw": {"userString": fields.get("--user", "sandbox")}},
-                "environment": image_row["variants"][0]["config"]["config"]["Env"],
-            }
-            config = {
-                "id": name, "labels": labels, "useInit": "--init" in args, "initProcess": process,
-                "platform": {"os": "linux", "architecture": "arm64"}, "readOnly": False,
-                "ssh": "--ssh" in fields, "publishedSockets": [], "publishedPorts": [],
-                "networks": [], "capAdd": ["CAP_NET_ADMIN"], "capDrop": [],
-                "dns": {"nameservers": ["192.168.127.1"], "options": [], "searchDomains": []},
-                "image": {"reference": source["name"], "descriptor": source["descriptor"]},
-                "mounts": mounts,
-                "readonlyPaths": [value for flag, value in flags if flag == "--read-only-path"],
-            }
-            with (self.root / ("vm-" + name)).open("x") as file:
-                json.dump({"id": name, "configuration": config, "status": {"state": "stopped", "networks": []}}, file)
-            return result(name)
-        if args[:2] == ["delete", "--force"]:
-            name = args[2]
-            assert not name.startswith(("sbx-p-", "sbx-r-"))
-            (self.root / ("vm-" + name)).unlink()
-            (self.root / ("network-" + name)).unlink(missing_ok=True)
-            return result(name)
         if args[0] in ("start", "stop", "delete"):
             action, name = args
             path = self.root / ("vm-" + name)
@@ -597,32 +629,6 @@ class Container:
                 row["status"]["state"] = "running" if action == "start" else "stopped"
                 path.write_text(json.dumps(row))
             return result(name)
-        if args[0] == "exec" and args[1] in ("--user", "--workdir"):
-            flags, (name, *target) = getopt.getopt(args[1:], "", ["workdir=", "user="])
-            assert dict(flags) == {"--workdir": "/", "--user": "0:0"}
-            row = json.loads((self.root / ("vm-" + name)).read_text())
-            assert row["configuration"]["ssh"] and row["status"]["state"] == "running"
-            return result(None)
-        if args[:2] == ["exec", "-it"]:
-            flags, (name, *target) = getopt.getopt(args[2:], "", ["env="])
-            row = json.loads((self.root / ("vm-" + name)).read_text())
-            assert row["status"]["state"] == "running"
-            assert target[:3] == ["/usr/bin/setpriv", "--no-new-privs", "--"]
-            guest_command = target[3:]
-            status = self.status
-            if self.on_guest:
-                entries = row["configuration"]["initProcess"]["environment"]
-                environment = dict(entry.split("=", 1) for entry in entries)
-                # Apple appends --env entries; a dict would silently resolve duplicates.
-                for _, key in flags:
-                    assert key not in environment, f"duplicate environment variable: {key}"
-                    environment[key] = options["env"][key]
-                status = self.on_guest(guest_command, environment)
-            else:
-                assert not flags
-                stage = row["configuration"]["image"]["reference"].removeprefix("docker.io/")
-                assert guest_command == json.loads(tag(stage).read_text())["variants"][0]["config"]["config"]["Cmd"]
-            return subprocess.CompletedProcess(command, status)
         if args[0] == "exec" and args[-1] == "/proc/self/mountinfo":
             row = json.loads((self.root / ("vm-" + args[1])).read_text())
             assert row["status"]["state"] == "running"

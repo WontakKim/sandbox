@@ -37,7 +37,7 @@ def _overlap(path: Path, route: list, peer: Path, saved: list, *, allow_equal_di
 def admit_mounts(
     container: Path, instance: Instance, shares: Shares, *, action: Literal["create", "start", "join"],
 ) -> Iterator[None]:
-    # Hold the same lock through start on every project, including disposable and --no-config launches.
+    # Hold the same lock through start on every project, including --no-config launches.
     with state_lock("shares") as state:
         peers = instance.active_peers(container, creating=action == "create")
         # Inspect reports paths, not their mounted inodes or the links used to authorize them.
@@ -52,7 +52,7 @@ def admit_mounts(
         for grant in shares.mac_grants:
             route = routes[grant.mount.destination]
             route.extend(hop for hop in map(list, grant.hops) if hop not in route)
-        previous = read_state(state, "share-routes") or {}
+        previous = read_state(state, "workspaces", "share-routes") or {}
         active = {}
         try:
             for peer in peers:
@@ -74,5 +74,5 @@ def admit_mounts(
         if action == "start":
             active[instance.token] = routes
             if active != previous:
-                write_state(state, "share-routes", active)
+                write_state(state, "workspaces", "share-routes", active)
         yield
