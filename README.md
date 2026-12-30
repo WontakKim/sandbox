@@ -162,7 +162,11 @@ Run `sbx ls` on the Mac to [inspect a disk](docs/how-tos/manage-disks.md). Each 
 
 Run [`sbx ps ID`](docs/how-tos/manage-disks.md#find-the-terminals-using-a-workspace) to see recorded Processes and their Mac terminals. Omit `ID` to check all persistent Workspaces. `lost` means the launcher is gone, not that guest work ended.
 
-`sbx stop ID` targets the whole idle VM. **Save everyone’s work before using `sbx stop ID --force`.** A [confirmed forced stop](docs/how-tos/manage-disks.md#stop-an-active-vm) ends all active Processes and keeps the disk. **`sbx rm ID` permanently deletes the stopped disk and every Snapshot.** Answer `y` to confirm a forced stop. To confirm removal, type the exact short or full ID shown in the prompt.
+`sbx stop ID` targets one idle VM. [`sbx stop -a`](docs/how-tos/manage-disks.md#stop-all-persistent-workspaces) checks all persistent Workspaces first. If any of those initial checks fail, it stops none. Both commands keep the disks.
+
+**Save everyone’s work before using `sbx stop ID --force` or `sbx stop -af`.** A [confirmed forced stop](docs/how-tos/manage-disks.md#stop-an-active-vm) ends all active Processes in the selected VMs. `-af` asks once for all listed runs. Answer `y` to confirm or press Enter to cancel.
+
+**`sbx rm ID` permanently deletes the stopped disk and every Snapshot.** To confirm removal, type the exact short or full ID shown in the prompt.
 
 If `PROCESSES` shows `?`, don’t assume the VM is idle. [Check whether recovery is safe](docs/how-tos/recover-a-workspace.md) before using `sbx stop -f ID`.
 

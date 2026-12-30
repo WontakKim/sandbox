@@ -576,6 +576,13 @@ class WorkspaceTests(unittest.TestCase):
         self.assertFalse(self.calls("retire", "stop", "delete"))
         path, contents = saved[0]
         path.write_bytes(contents)
+        project, = self.home.glob(".sbx/state/project-*.json")
+        before = project.read_bytes()
+        for target in ("--all", name):
+            with self.assertRaises(SystemExit):
+                self.force_stop(target, "\n")
+            self.assertEqual(project.read_bytes(), before)
+            self.assertEqual(path.read_bytes(), contents)
         self.confirm("stop", "--force", name)
         self.assertEqual(len(self.calls("clean")), 1)
         self.assert_boots(1)
@@ -7687,8 +7694,10 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(len(self.calls("stop")), 4)
 
     def create_idle_vm(self):
+        previous = self.calls("clean") if (self.home / "calls").exists() else []
+
         def interrupt(event):
-            if event[0] == "inventory" and self.calls("clean"):
+            if event[0] == "inventory" and self.calls("clean") != previous:
                 raise KeyboardInterrupt
 
         with patch.object(self.container, "before", interrupt), self.assertRaises(KeyboardInterrupt):
@@ -7710,6 +7719,339 @@ class WorkspaceTests(unittest.TestCase):
     def hold_guest(self, marker="guest", **env):
         child = self.process("-w", self.workspace, WAIT="guest", NAME=marker, **env)
         return child, self.wait_for(child, marker)
+
+    def test_stop_all_requires_one_selector_and_accepts_empty_inventory(self):
+        for args in ((), ("-f",), ("-a", "012345abcdef"), ("012345abcdef", "--all", "--force")):
+            with self.subTest(args=args), self.assertRaises(SystemExit) as error:
+                self.cli("stop", *args)
+            self.assertEqual(error.exception.code, 2)
+        self.run_container.assert_not_called()
+        (self.home / "calls").touch()
+        for args in (("-a",), ("--all",), ("-af",), ("-fa",), ("--all", "--force")):
+            with self.subTest(args=args):
+                self.assertEqual(self.cli("stop", *args), 0)
+                self.assertRegex(self.output.getvalue() + self.errors.getvalue(), r"(?i)all workspaces.*stopped")
+        self.assertFalse(self.calls("stop", "delete"))
+
+    def test_stop_all_retires_each_idle_run_and_preserves_disks(self):
+        first = self.create_idle_vm()
+        other = self.home / "other-workspace"
+        other.mkdir()
+        with patch.object(self, "workspace", other):
+            second = self.create_idle_vm()
+        runs = [call[1] for call in self.calls("start")]
+        self.assertEqual(self.cli("stop", "-a"), 0)
+        for verb in ("stop", "delete"):
+            self.assertCountEqual(self.calls(verb), [[verb, run] for run in runs])
+        for name in (first, second):
+            self.assertTrue((self.home / ".sbx/state" / f"{name}.ext4").is_file())
+        self.assertEqual(self.cli("stop", "-af"), 0)
+
+    def test_stop_all_preflights_busy_peers_before_stopping_idle_runs(self):
+        self.create_idle_vm()
+        busy = self.home / "busy-workspace"
+        busy.mkdir()
+        child = self.process("-w", busy, WAIT="guest", NAME="busy")
+        self.wait_for(child, "busy")
+        key, _ = persistent.project_identity(busy)
+        with persistent.state_lock(key) as state:
+            name = persistent.read_project(state, key)["instance"]["id"]
+        for live in (True, False):
+            if not live:
+                child.kill()
+                self.finish(child, -9)
+            with self.assertRaises(SystemExit) as error:
+                self.cli("stop", "--all")
+            details = self.errors.getvalue() + str(error.exception)
+            self.assertRegex(details, r"(?i)1 (?:recorded |active )?Process(?:es)?\b|Processes: 1\b")
+            for text in (name, busy.name, "sbx ps", "sbx stop -af"):
+                self.assertIn(text, details)
+            self.assertFalse(self.calls("stop", "delete"))
+
+    def test_stop_all_does_not_consume_pending_release(self):
+        def interrupt(command, **options):
+            if command[1] == "workspace-invoke":
+                op = json.loads(options["input"])["operation"]
+                if json.loads((self.home / (op + ".json")).read_text())["action"] == "release":
+                    self.container(command, **options)
+                    raise KeyboardInterrupt
+            return self.container(command, **options)
+
+        with patch("subprocess.run", side_effect=interrupt), self.assertRaises(KeyboardInterrupt):
+            self.cli("-w", self.workspace)
+        project, = self.home.glob(".sbx/state/project-*.json")
+        before = project.read_bytes()
+        reply = self.home / (json.loads(before)["intent"]["id"] + ".reply")
+        contents = reply.read_bytes()
+        with self.assertRaises(SystemExit) as error:
+            self.force_stop("--all", "\n")
+        self.assertEqual(project.read_bytes(), before)
+        self.assertEqual(reply.read_bytes(), contents)
+        self.assertIn(f"sbx stop -f {self.sandbox()}", self.errors.getvalue() + str(error.exception))
+        with self.assertRaisesRegex(SystemExit, "cancelled"):
+            self.force_stop(self.sandbox(), "\n")
+        self.assertEqual(project.read_bytes(), before)
+        self.assertEqual(reply.read_bytes(), contents)
+        self.assertEqual(self.force_stop(self.sandbox(), "y\n"), 0)
+        self.assert_retired(1)
+
+    def test_stop_all_force_confirms_once_for_running_and_stale_runs(self):
+        self.lose_owner(self.workspace)
+        stale = self.sandbox()
+        self.disconnect_gateway(self.calls("start")[0][1])
+        row = json.loads(self.disk().read_text())
+        row["status"]["state"] = "stopped"
+        self.disk().write_text(json.dumps(row))
+        other = self.home / "live-workspace"
+        other.mkdir()
+        child = self.process("-w", other, WAIT="guest", NAME="live")
+        self.wait_for(child, "live")
+        projects = {path: path.read_bytes() for path in self.home.glob(".sbx/state/project-*.json")}
+        for stream in ("input_tty", "error_tty"):
+            with self.assertRaisesRegex(SystemExit, "terminal"):
+                self.force_stop("--all", "y\n", **{stream: False})
+        for answer in ("", "\n", "yes"):
+            with self.assertRaisesRegex(SystemExit, "cancelled"):
+                self.force_stop("-a", answer)
+        self.assertEqual({path: path.read_bytes() for path in projects}, projects)
+        self.assertFalse(self.calls("clean", "stop", "delete"))
+
+        def approve():
+            preview = Text.from_ansi(self.errors.getvalue()).plain
+            for value in ("ID", "VERSION", "STATE", "PROCESSES", "WORKSPACE", stale, other.name,
+                          "stale", "running", "unsaved", "disk", "unseen", "[y/N]"):
+                self.assertIn(value, preview)
+            for data in projects.values():
+                record = json.loads(data)
+                self.assertIn(record["instance"]["id"], preview)
+                self.assertIn(record["runtime_version"], preview)
+            for path in self.home.glob(".sbx/state/*.lock"):
+                if path.name.startswith(("project-", "disk-", "startup.")):
+                    with path.open() as competitor:
+                        fcntl.flock(competitor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return "yes\n"
+
+        answer = Mock(side_effect=approve)
+        self.assertEqual(self.force_stop("-a", answer), 0)
+        answer.assert_called_once()
+        result = Text.from_ansi(self.errors.getvalue()).plain.split("[y/N]")[-1]
+        self.assertRegex(result, rf"(?i)(cleared|recovered).*{stale}")
+        self.assertNotIn(f"Stopped {stale}", result)
+        self.assertEqual(self.calls("stop"), [["stop", self.calls("start")[1][1]]])
+        self.assertEqual(len(self.calls("delete")), 2)
+        for path in projects:
+            self.assertIsNone(json.loads(path.read_text())["run_id"])
+
+    def test_stop_all_rejects_new_target_before_first_mutation(self):
+        self.create_idle_vm()
+        other = self.home / "arriving-workspace"
+        other.mkdir()
+
+        def add_target():
+            with patch.object(self, "workspace", other):
+                self.create_idle_vm()
+            return "y\n"
+
+        with self.assertRaisesRegex(SystemExit, "changed"):
+            self.force_stop("--all", add_target)
+        self.assertFalse(self.calls("stop", "delete"))
+
+    def test_stop_all_preflights_guest_before_prompt_and_rechecks_after_consent(self):
+        self.hold_guest()
+        answer = Mock(return_value="y\n")
+
+        def uncertain(action, reply):
+            return {"state": "prepared"} if action == "status" else reply
+
+        with patch.object(self.container, "mutate", uncertain), self.assertRaises(SystemExit):
+            self.force_stop("--all", answer)
+        answer.assert_not_called()
+        self.assertFalse(self.calls("clean", "stop", "delete"))
+
+        def change_status(action, reply):
+            if action == "status" and answer.called:
+                return {"state": "exited", "exit": 0}
+            return reply
+
+        with patch.object(self.container, "mutate", change_status), self.assertRaisesRegex(SystemExit, "changed"):
+            self.force_stop("--all", answer)
+        answer.assert_called_once()
+        self.assertFalse(self.calls("clean", "stop", "delete"))
+
+    def test_stop_all_reports_failure_and_finishes_independent_target(self):
+        first = self.create_idle_vm()
+        other = self.home / "other-workspace"
+        other.mkdir()
+        with patch.object(self, "workspace", other):
+            second = self.create_idle_vm()
+        attempted = []
+
+        def fail_first_stop(args):
+            if args[0] == "stop":
+                attempted.append(args[1])
+                self.container.failed_stop_state = "running" if len(attempted) == 1 else None
+
+        with patch.object(self.container, "before", fail_first_stop):
+            self.assertNotEqual(self.cli("stop", "-a"), 0)
+        self.assertEqual(len(attempted), 2)
+        self.assertEqual(self.calls("delete"), [["delete", attempted[1]]])
+        for name in (first, second):
+            self.assertIn(name, self.errors.getvalue())
+        records = [json.loads(path.read_text()) for path in self.home.glob(".sbx/state/project-*.json")]
+        self.assertCountEqual([record["run_id"] for record in records], [None, attempted[0]])
+
+    def test_stop_all_stops_when_new_run_arrives_during_execution(self):
+        self.create_idle_vm()
+        second = self.home / "second-workspace"
+        second.mkdir()
+        with patch.object(self, "workspace", second):
+            self.create_idle_vm()
+        other = self.home / "arriving-workspace"
+        other.mkdir()
+        arrivals = []
+
+        def arrive(args):
+            if args[0] == "stop" and not arrivals:
+                with patch.object(self, "workspace", other):
+                    arrivals.append(self.create_idle_vm())
+
+        with patch.object(self.container, "before", arrive):
+            self.assertNotEqual(self.cli("stop", "--all"), 0)
+        self.assertEqual(len(arrivals), 1)
+        self.assertEqual(len(self.calls("stop")), 1)
+        self.assertEqual(len(self.calls("delete")), 1)
+
+    def test_stop_all_shows_unknown_version_and_rejects_lease_loss_during_consent(self):
+        child, _ = self.hold_guest()
+        project, = self.home.glob(".sbx/state/project-*.json")
+        with persistent.state_lock(project.stem) as state:
+            record = persistent.read_project(state, project.stem)
+            del record["runtime_version"]
+            persistent.save_project(state, project.stem, record)
+
+        def lose_lease():
+            self.assertRegex(Text.from_ansi(self.errors.getvalue()).plain, r"VERSION\s+\?")
+            child.kill()
+            self.finish(child, -9)
+            return "y\n"
+
+        with patch.dict(os.environ, COLUMNS="80"), self.assertRaisesRegex(SystemExit, "changed"):
+            self.force_stop("-a", lose_lease)
+        self.assertFalse(self.calls("clean", "stop", "delete"))
+        self.assertEqual(self.force_stop("--all", "y\n"), 0)
+        self.assert_retired(1)
+
+    def test_stop_all_blocks_unverified_reservation_without_inventing_owner(self):
+        self.create_idle_vm()
+        other = self.home / "other-workspace"
+        other.mkdir()
+        with patch.object(self, "workspace", other):
+            orphan = self.create_idle_vm()
+        key, _ = persistent.project_identity(other)
+        (self.home / ".sbx/state" / f"{key}.json").unlink()
+        with self.assertRaises(SystemExit) as error:
+            self.cli("stop", "-a")
+        self.assertIn(orphan, self.errors.getvalue() + str(error.exception))
+        self.assertFalse(self.calls("stop", "delete"))
+
+    def test_stop_all_rechecks_other_launcher_before_mutating_first_guest(self):
+        other = self.home / "other-workspace"
+        other.mkdir()
+        owners = {}
+        for path in (self.workspace, other):
+            child = self.process("-w", path, WAIT="guest", NAME="held-" + path.name)
+            self.wait_for(child, "held-" + path.name)
+            owners[self.calls("release")[-1][1]["process"]] = child
+        observed = set()
+
+        def lose_other_owner(event):
+            if event[0] != "status":
+                return
+            process = event[1]["process"]
+            if observed and process not in observed:
+                self.container.before = lambda args: None
+                peer = next(child for nonce, child in owners.items() if nonce != process)
+                peer.kill()
+                self.finish(peer, -9)
+            observed.add(process)
+
+        def approve():
+            self.container.before = lose_other_owner
+            return "y\n"
+
+        with patch.object(self.container, "before", lambda args: None):
+            self.assertNotEqual(self.force_stop("--all", approve), 0)
+        self.assertFalse(self.calls("clean", "stop", "delete"))
+
+    def test_stop_all_tolerates_brief_workspace_contention_but_refuses_a_held_lock(self):
+        name = self.create_idle_vm()
+        key, _ = persistent.project_identity(self.workspace)
+        competitor = self.enterContext(ExitStack())
+        competitor.enter_context(persistent.state_lock(key))
+        with self.assertRaises(SystemExit) as error:
+            self.cli("stop", "--all")
+        self.assertIn(name, self.errors.getvalue() + str(error.exception))
+        self.assertFalse(self.calls("stop", "delete"))
+
+        def release(delay):
+            with persistent.state_lock("startup", wait=False):
+                competitor.close()
+
+        with patch.object(persistent, "time", wraps=time) as clock:
+            clock.sleep.side_effect = release
+            self.assertEqual(self.cli("stop", "-a"), 0)
+        self.assert_retired(1)
+
+    def test_stop_all_can_limit_preflight_and_execution_to_selected_runs(self):
+        name = self.create_idle_vm()
+        run = self.calls("start")[0][1]
+        other = self.home / "other-workspace"
+        other.mkdir()
+        child = self.process("-w", other, WAIT="guest", NAME="other")
+        self.wait_for(child, "other")
+
+        def selected(record):
+            return record["instance"]["id"] == name
+
+        with redirect_stderr(io.StringIO()) as messages:
+            self.assertEqual(persistent.stop_all(Path("/fake/container"), force=False, select=selected), 0)
+            self.assertEqual(persistent.stop_all(Path("/fake/container"), force=False, select=selected), 0)
+        self.assertNotIn("All workspaces are stopped", messages.getvalue())
+        self.assertEqual(self.calls("stop", "delete"), [["stop", run], ["delete", run]])
+        self.assertIsNone(child.poll())
+
+    def test_stop_all_checks_stopped_monitor_before_touching_running_peer(self):
+        self.assertEqual(self.cli("-w", self.workspace), 0)
+        generation = self.calls("start")[0][1]
+        endpoint = self.root().parent / f"{generation}.sock"
+        endpoint.touch()
+        other = self.home / "other-workspace"
+        other.mkdir()
+        with patch.object(self, "workspace", other):
+            self.create_idle_vm()
+        before = self.calls("stop", "delete")
+        with patch.object(ownership, "time", wraps=time) as clock:
+            clock.monotonic.side_effect = range(100)
+            clock.sleep.return_value = None
+            with self.assertRaises(SystemExit):
+                self.cli("stop", "--all")
+        self.assertIn("monitor", self.errors.getvalue())
+        self.assertEqual(self.calls("stop", "delete"), before)
+        self.assertTrue(endpoint.exists())
+
+    def test_stop_all_leaves_ephemeral_guest_running(self):
+        self.create_idle_vm()
+        run = self.calls("start")[0][1]
+        checked = []
+
+        def stop_persistent(args):
+            if args[:2] == ["exec", "-it"]:
+                checked.append(self.cli("stop", "--all"))
+                self.assertEqual(self.calls("stop", "delete"), [["stop", run], ["delete", run]])
+
+        with patch.object(self.container, "before", stop_persistent):
+            self.assertEqual(self.cli("-e", "-w", self.workspace), 0)
+        self.assertEqual(checked, [0])
 
     def test_stop_active_suggests_force_for_live_or_lost_launchers(self):
         first, _ = self.hold_guest()

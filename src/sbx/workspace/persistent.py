@@ -1,6 +1,6 @@
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager, suppress
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from difflib import unified_diff
 import fcntl
 import hashlib
@@ -13,7 +13,9 @@ import sys
 import time
 from uuid import uuid4
 
-from ..diagnostics import DiagnosticError, format_diagnostic, is_terminal as is_terminal_stream, write_diagnostic
+from ..diagnostics import (
+    DiagnosticError, format_diagnostic, is_terminal as is_terminal_stream, write_diagnostic, write_stderr,
+)
 from ..host_cas import HostCAs, has_current_host_cas
 from ..image.generations import verify_generation
 from ..image.selection import missing_build, resolve_generation
@@ -29,7 +31,7 @@ from ..runtime.workspace import (
 )
 from ..settings import BUILTIN_IMAGES, NetworkRequest, is_network_snapshot, validate_user_name
 from ..state import check_private_file, get_entry_info, get_private_root, read_state, state_lock, write_state
-from ..terminal import print_table
+from ..terminal import escape_controls, print_table
 from ..version import get_version, is_version
 from .admission import admit_mounts
 from .publish import report_conflicts, start_monitor
@@ -761,7 +763,7 @@ class Run:
             raise
         self.complete(result)
 
-    def recover_reply(self) -> bool:
+    def recover_reply(self, *, preview: bool = False) -> bool:
         intent = self.record["intent"]
         if not intent:
             return True
@@ -778,7 +780,8 @@ class Run:
             result = self.vm.observe(intent["id"], action, **fields)
         except Uncertain:
             return False
-        self.complete(result)
+        if not preview:
+            self.complete(result)
         return True
 
     def complete(self, result: dict) -> None:
@@ -834,6 +837,12 @@ class Run:
             raise Uncertain(f"sbx: uncertain Process status for {self.scope.vm_id}")
         return reply
 
+    def stop_statuses(self) -> dict:
+        if self.record["phase"] not in ("ready", "draining"):
+            return {}
+        self.inventory()
+        return {process: self.status(process) for process in self.processes}
+
     def clean(self, process: str, status: dict) -> None:
         self.check()
         owner = self.processes[process]
@@ -877,11 +886,14 @@ class Run:
         op = self.processes[process]["clean"]
         self.finish_clean(process, self.vm.observe(op, "clean"))
 
-    def recover_cleans(self) -> None:
+    def recover_cleans(self, *, preview: bool = False) -> None:
         for process, owner in list(self.processes.items()):
             if "clean" in owner:
                 try:
-                    self.recover_clean(process)
+                    if preview:
+                        self.vm.observe(owner["clean"], "clean")
+                    else:
+                        self.recover_clean(process)
                 except Uncertain as error:
                     raise SystemExit(f"sbx: unresolved clean for {self.scope.vm_id}") from error
 
@@ -1457,74 +1469,255 @@ def wait_for_retirement(state: int, record: dict, locks: ExitStack) -> None:
         os.close(directory)
 
 
+@contextmanager
+def locked_target(
+    container: Path, action: str, requested: str, name: str, index: dict,
+    expected: dict | None = None, *, batch: bool = False,
+):
+    key = index["key"]
+    with ExitStack() as locks:
+        # Reaper polls briefly take the project lock. Never wait indefinitely on a busy batch target.
+        deadline = time.monotonic() + 0.5 if batch else None
+        while True:
+            try:
+                state = locks.enter_context(state_lock(key, wait=not batch))
+                break
+            except SystemExit as error:
+                if deadline is None or not isinstance(error.__context__, BlockingIOError) or time.monotonic() >= deadline:
+                    raise
+                time.sleep(0.02)
+        record = read_project(state, key)
+        if not record or record["instance"]["id"] != name or record["instance"]["token"] != index.get("token"):
+            raise SystemExit(f"sbx: stale persistent ID {name}")
+        operation = record["intent"] and record["intent"]["operation"]
+        if expected is not None and record != expected:
+            raise SystemExit(f"sbx: sandbox changed during confirmation: {name}")
+        can_recover = action == "force" and record["run_id"] is not None
+        if operation and not can_recover and not (operation == "remove" and action == "rm"):
+            raise SystemExit(f"sbx: unresolved {operation} for {name}")
+        fd = None
+        if operation == "remove" and get_entry_info(name + ".ext4", dir_fd=state) is None:
+            require_idle_project(container, record)
+            status = "removed"
+        else:
+            fd = locks.enter_context(lock_disk(state, record))
+            status = inspect(container, record)
+        owners = record["processes"]
+        if batch and (operation in GUEST_MUTATIONS or any("clean" in owner for owner in owners.values())):
+            raise SystemExit(f"sbx: interrupted guest operation; check sbx ps {name} before using sbx stop -f {name}")
+        mode = action
+        if can_recover and (operation or status != "running" or not has_live_owners(state, record)):
+            require_lost(state, record)
+            mode = "recover"
+            if operation in GUEST_MUTATIONS:
+                if not Run(container, state, key, record).recover_reply(preview=True):
+                    raise SystemExit(f"sbx: unresolved {operation} for {name}")
+                operation = None
+            completed = {"create": "stopped", "start": "running", "stop": "stopped", "delete": None}
+            if operation and operation != "admit" and (operation not in completed or completed[operation] != status):
+                raise SystemExit(f"sbx: unresolved {operation} for {name}")
+            if not batch:
+                Run(container, state, key, record).recover_cleans(preview=True)
+        elif owners:
+            if action == "rm":
+                raise SystemExit(f"sbx: active or uncertain Processes on {name}")
+            require_live(state, record)
+            if action == "stop":
+                raise SystemExit(f"sbx: active Processes on {name}; check sbx ps {name}, then exit them normally "
+                                 f"or use sbx stop {name} --force to end all work in the VM")
+        if action == "rm":
+            if record["run_id"]:
+                raise SystemExit(f"sbx: stop {name} before removing it")
+            if "last_run" in record:
+                ownership.check_retired(state, ownership.Scope(name, record["last_run"]))
+        if requested != name and resolve_id(state, requested) != name:
+            raise SystemExit(f"sbx: stale persistent ID {name}")
+        if action == "stop" and record["run_id"] and status != "running":
+            raise SystemExit(f"sbx: unexpected VM state; check sbx stop --force {name}")
+        check_record(state, key, record)
+        yield state, record, status, fd, mode, locks
+
+
+def stop_target(container: Path, state: int, key: str, record: dict, status: str | None,
+                mode: str, locks: ExitStack, *, expected_statuses: dict | None = None,
+                before_stop: Callable[[], object] | None = None) -> None:
+    name = record["instance"]["id"]
+    if not record["run_id"]:
+        wait_for_retirement(state, record, locks)
+    elif status == "running":
+        stop_running(container, state, key, record, locks, recover=mode == "recover",
+                     expected_statuses=expected_statuses, before_stop=before_stop)
+    else:
+        run = Run(container, state, key, record)
+        if status not in ("stopped", None) or mode != "recover":
+            raise SystemExit(f"sbx: unexpected VM state; check sbx stop --force {name}")
+        if before_stop:
+            before_stop()
+        require_lost(state, record)
+        # A verified stopped or absent VM fences its entire generation.
+        owners = run.processes.copy()
+        run.processes.clear()
+        run.tasks.clear()
+        run.begin("delete")
+        run.stop(status)
+        for process, owner in owners.items():
+            ownership.discard(state, run.scope, process, owner["proof"])
+        wait_for_retirement(state, record, locks)
+
+
+@dataclass(frozen=True)
+class StopTarget:
+    key: str
+    record: dict
+    status: str | None
+    mode: str
+    statuses: dict
+
+    @property
+    def name(self) -> str:
+        return self.record["instance"]["id"]
+
+    @property
+    def workspace(self) -> str:
+        return display_workspace(self.record["instance"]["project"]["workspace"])
+
+
+def stop_records(state: int, select: Callable[[dict], bool] | None) -> dict[str, dict]:
+    paths = os.listdir(state)
+    keys = sorted(path[:-5] for path in paths if path.startswith("project-") and path.endswith(".json"))
+    records = {key: read_project(state, key) for key in keys}
+    if not all(records.values()):
+        raise SystemExit("sbx: Workspace changed; check sbx ls")
+    verified = {record["instance"]["id"] for record in records.values()}
+    for path in paths:
+        name = path[:-5]
+        if not FULL_ID.fullmatch(name) or name in verified or not path.endswith((".json", ".ext4")):
+            continue
+        if path.endswith(".json") and (read_state(state, name) or {}).get("removed") is True:
+            continue
+        raise SystemExit(f"sbx: cannot verify ownership of {name}; preserve ~/.sbx/state and check sbx ls")
+    return {key: record for key, record in records.items() if select is None or select(record)}
+
+
+def preflight_stops(container: Path, action: str, select: Callable[[dict], bool] | None) -> list[StopTarget]:
+    targets = []
+    blocked = 0
+    with state_lock("startup", wait=False) as state:
+        records = stop_records(state, select)
+    for key, record in records.items():
+        instance = record["instance"]
+        name = instance["id"]
+        index = {"key": key, "token": instance["token"]}
+        try:
+            with locked_target(container, action, name, name, index, record, batch=True) as locked:
+                state, current, status, _, mode, locks = locked
+                if not current["run_id"]:
+                    wait_for_retirement(state, current, locks)
+                else:
+                    statuses = Run(container, state, key, current).stop_statuses() if status == "running" else {}
+                    if mode == "recover":
+                        require_lost(state, current)
+                    else:
+                        require_live(state, current)
+                    targets.append(StopTarget(key, current, status, mode, statuses))
+        except (SystemExit, OSError) as error:
+            if isinstance(error, SystemExit) and isinstance(error.code, int) and error.code >= 128:
+                raise
+            blocked += 1
+            workspace = display_workspace(instance["project"]["workspace"])
+            write_diagnostic(f"{name} {workspace} (recorded Processes: {len(record['processes'])}): {error}")
+    if blocked:
+        raise SystemExit(f"sbx: {blocked} blocked; check sbx ps and resolve errors before considering sbx stop -af")
+    return targets
+
+
+def confirm_stops(targets: list[StopTarget]) -> None:
+    if not is_terminal_stream(sys.stdin) or not is_terminal_stream(sys.stderr):
+        raise SystemExit("sbx: confirmation requires input and stderr on a terminal")
+    rows = [(target.name, target.record.get("runtime_version", "?"),
+             "running" if target.status == "running" else "stale",
+             str(len(target.record["processes"])), target.workspace) for target in targets]
+    print_table(("ID", "VERSION", "STATE", "PROCESSES", "WORKSPACE"), rows,
+                status_colors=PROJECT_COLORS, stack_below=108, stderr=True)
+    warning = format_diagnostic(
+        "Counts show recorded Processes. Lost launchers can leave unseen jobs. Stopping running VMs ends "
+        "all Processes and descendants, including background jobs. You may lose unsaved work. Clearing "
+        "stale runs cannot restore it. sbx keeps all guest disks.", is_warning=True,
+    )
+    if read_confirmation(warning + "\nStop or clear all listed runs? [y/N] ").lower() not in ("y\n", "yes\n"):
+        raise SystemExit("sbx: cancelled")
+
+
+def stop_all(container: Path, *, force: bool, select: Callable[[dict], bool] | None = None) -> int:
+    """Reapply select to verified records on every scan. Never extend consent to a new run."""
+    action = "force" if force else "stop"
+    targets = preflight_stops(container, action, select)
+    if targets and force:
+        confirm_stops(targets)
+    if targets and preflight_stops(container, action, select) != targets:
+        raise SystemExit("sbx: selected Workspaces changed; check sbx ls and retry")
+    remaining = {target.key: target for target in targets}
+    failed_runs = set()
+
+    def check_selection() -> None:
+        with state_lock("startup", wait=False) as state:
+            current = {key: record for key, record in stop_records(state, select).items()
+                       if record["run_id"] and record["run_id"] not in failed_runs}
+            if current != {key: item.record for key, item in remaining.items()}:
+                raise SystemExit("sbx: selected Workspaces changed; check sbx ls and retry")
+            for item in remaining.values():
+                if item.mode == "recover":
+                    require_lost(state, item.record)
+                else:
+                    require_live(state, item.record)
+
+    def before_stop() -> None:
+        # A failed selection check invalidates the batch; a VM operation can fail independently.
+        nonlocal started
+        check_selection()
+        started = True
+
+    for target in targets:
+        started = False
+        try:
+            index = {"key": target.key, "token": target.record["instance"]["token"]}
+            with locked_target(container, action, target.name, target.name, index, target.record, batch=True) as locked:
+                state, current, status, _, mode, locks = locked
+                if (status, mode) != (target.status, target.mode):
+                    raise SystemExit(f"sbx: sandbox changed during confirmation: {target.name}")
+                stop_target(container, state, target.key, current, status, mode, locks,
+                            expected_statuses=target.statuses, before_stop=before_stop)
+        except (SystemExit, OSError) as error:
+            if isinstance(error, SystemExit) and isinstance(error.code, int) and error.code >= 128:
+                raise
+            failed_runs.add(target.record["run_id"])
+            write_diagnostic(f"{target.name} {target.workspace}: stop failed ({error}); check sbx ls")
+            if not started:
+                return 1
+        else:
+            result = "Stopped" if target.status == "running" else "Cleared stale run for"
+            write_stderr(f"{result} {target.name} {escape_controls(target.workspace)}\n")
+        del remaining[target.key]
+    if failed_runs:
+        return 1
+    check_selection()
+    if not targets and select is None:
+        write_stderr("All workspaces are stopped.\n")
+    return 0
+
+
 def manage(container: Path, action: str, requested: str) -> int:
     with state_lock("startup") as state:
         name, index = project_index(state, requested)
     key = index["key"]
 
-    @contextmanager
-    def target(expected: dict | None = None):
-        with ExitStack() as locks:
-            state = locks.enter_context(state_lock(key))
-            record = read_project(state, key)
-            if not record or record["instance"]["id"] != name or record["instance"]["token"] != index.get("token"):
-                raise SystemExit(f"sbx: stale persistent ID {name}")
-            operation = record["intent"] and record["intent"]["operation"]
-            if expected is not None and record != expected:
-                raise SystemExit(f"sbx: sandbox changed during confirmation: {name}")
-            can_recover = action == "force" and record["run_id"] is not None
-            if operation and not can_recover and not (operation == "remove" and action == "rm"):
-                raise SystemExit(f"sbx: unresolved {operation} for {name}")
-            fd = None
-            if operation == "remove" and get_entry_info(name + ".ext4", dir_fd=state) is None:
-                require_idle_project(container, record)
-                status = "removed"
-            else:
-                fd = locks.enter_context(lock_disk(state, record))
-                status = inspect(container, record)
-            owners = record["processes"]
-            mode = action
-            if can_recover and (operation or status != "running" or not has_live_owners(state, record)):
-                require_lost(state, record)
-                if operation in GUEST_MUTATIONS:
-                    if not Run(container, state, key, record).recover_reply():
-                        raise SystemExit(f"sbx: unresolved {operation} for {name}")
-                    operation = None
-                completed = {"create": "stopped", "start": "running", "stop": "stopped", "delete": None}
-                if operation and operation != "admit" and (operation not in completed or completed[operation] != status):
-                    raise SystemExit(f"sbx: unresolved {operation} for {name}")
-                if expected is None:
-                    Run(container, state, key, record).recover_cleans()
-                if owners or operation or status != "running":
-                    mode = "recover"
-            elif owners:
-                if action == "rm":
-                    raise SystemExit(f"sbx: active or uncertain Processes on {name}")
-                require_live(state, record)
-                if action == "stop":
-                    raise SystemExit(f"sbx: active Processes on {name}; check sbx ps {name}, then exit them normally "
-                                     f"or use sbx stop {name} --force to end all work in the VM")
-            if action == "rm":
-                if record["run_id"]:
-                    raise SystemExit(f"sbx: stop {name} before removing it")
-                if "last_run" in record:
-                    ownership.check_retired(state, ownership.Scope(name, record["last_run"]))
-            if requested != name and resolve_id(state, requested) != name:
-                raise SystemExit(f"sbx: stale persistent ID {name}")
-            check_record(state, key, record)
-            yield state, record, status, fd, mode, locks
-
-    with target() as (state, record, status, _, mode, locks):
-        if action in ("force", "stop") and not record["run_id"]:
-            wait_for_retirement(state, record, locks)
-            return 0
-        if action == "stop":
-            if status != "running":
-                raise SystemExit(f"sbx: unexpected VM state; check sbx stop --force {name}")
-            stop_running(container, state, key, record, locks)
+    with locked_target(container, action, requested, name, index) as (state, record, status, _, mode, locks):
+        if action == "stop" or (action == "force" and not record["run_id"]):
+            stop_target(container, state, key, record, status, mode, locks)
             return 0
     confirm(record, status or "absent", mode, removal_id=requested if action == "rm" else "")
-    with target(record) as (state, current, observed, fd, current_mode, locks):
+    with locked_target(container, action, requested, name, index, record) as locked:
+        state, current, observed, fd, current_mode, locks = locked
         if (current, observed, current_mode) != (record, status, mode):
             raise SystemExit(f"sbx: sandbox changed during confirmation: {name}")
         if action == "rm":
@@ -1542,22 +1735,13 @@ def manage(container: Path, action: str, requested: str) -> int:
                 write_state(state, name, {**index, "removed": True})
                 os.unlink(key + ".json", dir_fd=state)
                 os.fsync(state)
-        elif status == "running":
-            stop_running(container, state, key, record, locks, recover=mode == "recover")
         else:
-            run = Run(container, state, key, record)
-            if status not in ("stopped", None) or mode != "recover":
-                raise SystemExit(f"sbx: unexpected VM state; check sbx stop --force {name}")
-            require_lost(state, record)
-            # A verified stopped or absent VM fences its entire generation.
-            owners = run.processes.copy()
-            run.processes.clear()
-            run.tasks.clear()
-            run.begin("delete")
-            run.stop(status)
-            for process, owner in owners.items():
-                ownership.discard(state, run.scope, process, owner["proof"])
-            wait_for_retirement(state, record, locks)
+            if mode == "recover":
+                run = Run(container, state, key, record)
+                if record["intent"] and record["intent"]["operation"] in GUEST_MUTATIONS and not run.recover_reply():
+                    raise SystemExit(f"sbx: unresolved guest operation for {name}")
+                run.recover_cleans()
+            stop_target(container, state, key, record, status, mode, locks)
     return 0
 
 
@@ -1574,17 +1758,15 @@ def require_lost(state: int, record: dict) -> None:
 
 def stop_running(
     container: Path, state: int, key: str, record: dict, locks: ExitStack, *, recover: bool = False,
-    before_stop: Callable[[], object] | None = None,
+    before_stop: Callable[[], object] | None = None, expected_statuses: dict | None = None,
 ) -> None:
     run = Run(container, state, key, record)
     run.check()
     if run.vm.inspect() != "running":
         raise SystemExit(f"sbx: VM changed before stopping {run.scope.generation}")
-    statuses = {}
-    if record["phase"] in ("ready", "draining"):
-        run.inventory()
-        for process in run.processes:
-            statuses[process] = run.status(process)
+    statuses = run.stop_statuses()
+    if expected_statuses is not None and statuses != expected_statuses:
+        raise SystemExit(f"sbx: Process status changed for {run.scope.vm_id}")
     with Lifecycle("Stopping") as progress:
         progress.operation(sandbox_label(record), "Stopping", "Stopped")
         if before_stop:
