@@ -133,18 +133,23 @@ If the VM or Process list changes during confirmation, check `sbx ls` before ret
 Before starting or joining a persistent VM, `sbx` checks recorded runs across **all** your persistent Workspaces. The version must match `sbx --version` exactly, even after a patch update or downgrade. Disposable launches (`-e`) skip this check.
 
 1. **Save everyone’s work first.** Review the installed version and each listed Workspace. Stopping a running VM ends all Processes and background jobs. Clearing a stale run can’t recover lost work. Both actions keep the disks.
-2. Press Enter to cancel. Or, with stdin and stderr attached to a terminal, answer `y` to stop or clear only the listed mismatched runs and continue your original launch. This doesn’t approve new access or a separate restart.
+
+   If the list includes the VM you’re trying to join, review your [current launch settings](../reference/setting-lifetimes.md) before confirming. After stopping that VM, `sbx` starts a new one with those settings. This can change guest access to Mac files and the network **without a separate restart prompt**. You still need to approve any required grants.
+
+2. Press Enter to cancel. Or, with stdin and stderr attached to a terminal, answer `y` to stop or clear only the listed mismatched runs and continue your original launch.
 3. If the launch fails, run `sbx ls` and `sbx ps` again. Some VMs may already have stopped. A changed selection, incomplete cleanup, unknown version (`?`) or unverifiable state can block launch. Without a terminal, `sbx` won’t confirm shutdown for you.
 4. Exit commands normally where possible. Use `sbx stop ID` for an idle VM or to recheck cleanup. If a run is stale or uncertain, [check recovery](recover-a-workspace.md) before forcing a stop. Don’t edit the records to supply a version.
 
 ## Stop all persistent Workspaces
 
-Use `sbx stop -a` or `sbx stop --all` instead of specifying an ID. This keeps the guest disks and excludes disposable VMs. `sbx` checks every persistent Workspace, including cleanup for stopped VMs. If any check fails or any Process is active or uncertain, it stops none. If there’s nothing to stop, the command succeeds without a prompt.
+`sbx` first checks every persistent Workspace, including cleanup for stopped VMs. If any initial check fails, it stops none. **Once shutdown starts, a failure can leave some VMs stopped and others running, with or without `--force`.** Both modes keep the guest disks and exclude disposable VMs.
+
+Use `sbx stop -a` or `sbx stop --all` instead of specifying an ID. Without `--force`, any active or uncertain Process blocks the initial checks. If there’s nothing to stop, the command succeeds without a prompt.
 
 1. Run `sbx ls` and `sbx ps` on your Mac. Exit live commands normally and retry `sbx stop -a` if you can. If a launcher is lost or a run is stale, [check recovery](recover-a-workspace.md) first. Some interrupted operations require recovery by ID.
 2. **Only if everyone has saved their work**, run `sbx stop -af` (`sbx stop --all --force`) with stdin and stderr attached to a terminal. Stopping a VM ends all Processes and their descendants, including unseen jobs. Clearing a stale run can’t recover unsaved work.
 3. Review every ID, runtime version, state, recorded Process count and Workspace. Answer `y` once for the entire list or press Enter to cancel. A changed selection or Process can invalidate confirmation.
-4. Check the exit status and run `sbx ls` again. Once shutdown starts, a failure can leave some VMs stopped and others running. `sbx` reports failures and exits nonzero without restarting completed VMs. Check `sbx ps` before retrying.
+4. Check the exit status and run `sbx ls` again. `sbx` reports failures and exits nonzero without restarting VMs it already stopped. Check `sbx ps` before retrying.
 
 ## Reopen a retained disk
 
