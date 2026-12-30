@@ -120,16 +120,79 @@ private actor RecordingAgent: GuestAgent {
     }
 }
 
-@Test(arguments: ["prepare", "release"])
-func guestRejectsDriftAndCancellationBeforeInvocation(action: String) async throws {
-    let run = Run(id: id, token: String(repeating: "b", count: 64), project: String(repeating: "c", count: 64))
+private func mutationRequest(_ action: String) -> [String: Any] {
     var request: [String: Any] = ["action": action, "generation": String(id.dropFirst(6)), "container": operation,
                                   "process": String(repeating: "d", count: 32)]
     if action == "prepare" {
         request["args"] = ["true"]
         request["env"] = [String: String]()
     }
-    let guest = try GuestOperation(action: action, run: run, operation: operation, request: request)
+    return request
+}
+
+private func runGuestTransfer(_ transfer: GuestTransfer, in directory: URL) throws -> Data {
+    let config = transfer.configuration(operation: operation)
+    try #require(config.executable == "/bin/sh")
+    var arguments = config.arguments.map { $0.replacingOccurrences(of: "/opt/sbx", with: ".") }
+    try #require(arguments.indices.contains(3))
+    try #require(arguments[3] == "./" + operation)
+    // Model a root-owned guest directory and translate GNU metadata queries to macOS stat.
+    arguments[1] = #"""
+    readlink() { printf '%s\n' "$2"; }
+    stat() {
+        format=$(printf '%s\n' "$2" | sed 's/%u:%g/0:0/;s/%a/%Lp/;s/%h/%l/;s/%s/%z/')
+        /usr/bin/stat -f "$format" "$3"
+    }
+    \#(arguments[1])
+    """#
+    let input = Pipe()
+    if case .stage(let payload) = transfer { try input.fileHandleForWriting.write(contentsOf: payload) }
+    try input.fileHandleForWriting.close()
+    let output = Pipe()
+    let process = Foundation.Process()
+    process.currentDirectoryURL = directory
+    process.executableURL = URL(fileURLWithPath: config.executable)
+    process.arguments = arguments
+    process.environment = ["PATH": "/usr/bin:/bin"]
+    process.standardInput = input.fileHandleForReading
+    process.standardOutput = output
+    try process.run()
+    let result = try output.fileHandleForReading.readToEnd()
+    process.waitUntilExit()
+    guard process.terminationStatus == 0 else { throw RuntimeError.invoke }
+    return result ?? Data()
+}
+
+@Test(arguments: ["prepare", "release"])
+func nativeMutationReplySurvivesUntilAcknowledgement(action: String) async throws {
+    let manager = FileManager.default
+    let directory = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try manager.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+    defer { try? manager.removeItem(at: directory) }
+    let path = directory.appendingPathComponent(operation + ".reply")
+    let receipt = Data((action == "prepare" ? #"{"state":"prepared"}"# : #"{"state":"running","pid":42,"start":123}"#).utf8)
+    let run = Run(id: id, token: String(repeating: "b", count: 64), project: String(repeating: "c", count: 64))
+    func perform(_ command: String) async throws -> Data {
+        let guest = try GuestOperation(action: command, run: run, operation: operation,
+                                       request: command == action ? mutationRequest(action) : nil)
+        return try await guest.perform(verify: {}, transfer: { try runGuestTransfer($0, in: directory) }, authorize: {}, invoke: {
+            try #require(command == action)
+            try receipt.write(to: path, options: .withoutOverwriting)
+            try manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path.path)
+        })
+    }
+    #expect(try await perform(action) == receipt)
+    #expect(try await perform("observe") == receipt)
+    #expect(try Data(contentsOf: path) == receipt)
+    _ = try await perform("ack")
+    #expect(!manager.fileExists(atPath: path.path))
+    await #expect(throws: RuntimeError.invoke) { try await perform("observe") }
+}
+
+@Test(arguments: ["prepare", "release"])
+func guestRejectsDriftAndCancellationBeforeInvocation(action: String) async throws {
+    let run = Run(id: id, token: String(repeating: "b", count: 64), project: String(repeating: "c", count: 64))
+    let guest = try GuestOperation(action: action, run: run, operation: operation, request: mutationRequest(action))
     for drift in [true, false] {
         var staged = false
         var permitted = false
