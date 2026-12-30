@@ -92,7 +92,9 @@ Check diagnostics and `STATE` before counting Processes. `sbx stop` and `sbx rm`
 | `?` under `PROCESSES` | Don’t assume the VM is idle. [Check Process ownership and recovery](recover-a-workspace.md). |
 | `running` with at least one Process | Exit the commands normally, or [stop the active VM](#stop-an-active-vm) to end all of them. |
 | `running` with `0` | [Stop the idle VM](#stop-an-idle-vm) if any remaining work can safely end. |
-| `stopped` with `0` | [Reopen a retained slot](#reopen-a-retained-disk) or [remove the entire disk](#remove-a-stopped-disk). |
+| `stopped` with `0` and no diagnostics | [Reopen a retained slot](#reopen-a-retained-disk) or [remove the entire disk](#remove-a-stopped-disk). |
+
+If `sbx ls` reports **monitor cleanup incomplete**, the VM is stopped but the last run’s monitor may still be shutting down. `sbx ls` exits nonzero without waiting or changing the run. Check that the Workspace hasn’t reopened, then retry `sbx stop ID`. If the warning persists, preserve the state and seek operator assistance.
 
 If `sbx ls` reports a busy lock or invalid state, it can skip a record and exit nonzero even if it lists other disks. Missing output doesn’t mean a disk is gone. If a check stalls, ownership is uncertain, or you can’t account for a disk, preserve `~/.sbx/state` in place and seek operator assistance. Don’t edit records, delete locks, or force removal.
 
@@ -100,8 +102,10 @@ If `sbx ls` reports a busy lock or invalid state, it can skip a record and exit 
 
 **Stopping the VM ends any remaining jobs inside it.** A normal stop requires no active or uncertain Processes across all Images. If a Process blocks `sbx stop`, exit live commands normally or follow the [recovery procedure](recover-a-workspace.md).
 
-1. On your Mac, run `sbx stop ID`. If the disk is already stopped, the command does nothing.
+1. On your Mac, run `sbx stop ID`. If the VM is already stopped, the command rechecks cleanup without starting the VM.
 2. Run `sbx ls`. Expect the row for that ID to show `stopped` and `0` unless someone already reopened it.
+
+Both normal and forced stops verify that the VM is gone, the disk is detached and the network is released. They then wait up to five seconds for that run’s monitor locks and socket to clear. This limit applies only to the monitor check. If it times out, the command exits nonzero and keeps the disk. [Check the diagnostic](#decide-what-to-do) before retrying.
 
 ## Stop an active VM
 
@@ -154,7 +158,7 @@ An editor may replace a file rather than edit it in place. The same review appli
 
 **Back up every Snapshot you need, across all Images and both modes.** If a missing share blocks launch, [recover the files first](#export-a-stopped-guest-filesystem). `sbx rm` permanently deletes the entire disk, not your Mac project directory or local images. There’s no single-slot removal command.
 
-Removal requires a verified, detached disk without active or uncertain Processes. Use a Mac terminal for stdin and stderr so you can inspect the preview.
+Removal requires a verified, detached disk without active or uncertain Processes. `sbx rm` checks monitor cleanup before and after confirmation. Use a Mac terminal for stdin and stderr so you can inspect the preview.
 
 1. Run `sbx rm ID`.
 2. Check the Workspace, all Images and trust modes, and the state in the preview. To delete this disk and all its Snapshots, type the **exact ID shown in the prompt**. A unique short ID requires that short ID; a full ID requires the full ID.

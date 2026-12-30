@@ -1078,15 +1078,17 @@ cp SKILL.md workspace/probe
             with self.project_lock(key) as state:
                 record = persistent.read_project(state, key)
                 self.assertEqual(record["instance"]["id"], self.disk)
-                if not peer and not record["run_id"]:
-                    self.assertEqual(record["last_run"], original)
-                    return True
-                self.assertEqual(record["run_id"], original)
                 if peer:
+                    self.assertEqual(record["run_id"], original)
                     if len(record["processes"]) == 1:
                         persistent.require_live(state, record)
                         return True
-                elif not any(ownership._running(state, f"{role}-{original}") for role in ("watch", "reap")):
+                elif (not any(ownership._running(state, f"{role}-{original}") for role in ("watch", "reap"))
+                      and not os.path.lexists(self.state / f"{original}.sock")):
+                    if not record["run_id"]:
+                        self.assertEqual(record["last_run"], original)
+                        return True
+                    self.assertEqual(record["run_id"], original)
                     self.assertEqual(len(record["processes"]), 1)
                     persistent.require_lost(state, record)
                     return False

@@ -946,7 +946,7 @@ def result_for(state: int, process: str, binding: str) -> int | None:
     return code
 
 
-def finish_process(run: Run, process: str, image: str, reports: ExitStack) -> bool:
+def finish_process(run: Run, process: str, image: str, reports: ExitStack, cleanup: ExitStack) -> bool:
     if "clean" in run.processes[process]:
         run.recover_clean(process)
         run.drain()
@@ -957,15 +957,18 @@ def finish_process(run: Run, process: str, image: str, reports: ExitStack) -> bo
     reports.close()
     run.inventory(cleaning=process)
     remaining = len(run.processes) - 1
-    with Lifecycle("Detaching" if remaining else "Stopping") as progress:
-        progress.resume()
-        if remaining:
-            noun = "Process" if remaining == 1 else "Processes"
-            progress.operation(f"Sandbox  {image}", "Detaching", f"Detached ({remaining} {noun} remaining)")
-        else:
-            progress.operation(f"Sandbox  {image}", "Stopping", "Stopped")
-        run.clean(process, result)
-        run.drain()
+    can_stop = not remaining and not run.record["intent"]
+    progress = cleanup.enter_context(Lifecycle("Stopping" if can_stop else "Detaching"))
+    progress.resume()
+    if remaining:
+        noun = "Process" if remaining == 1 else "Processes"
+        progress.operation(f"Sandbox  {image}", "Detaching", f"Detached ({remaining} {noun} remaining)")
+    elif can_stop:
+        progress.operation(f"Sandbox  {image}", "Stopping", "Stopped")
+    else:
+        progress.operation(f"Sandbox  {image}", "Detaching", "Detached")
+    run.clean(process, result)
+    run.drain()
     return True
 
 
@@ -974,38 +977,42 @@ def wait_for_exit(container: Path, key: str, scope: ownership.Scope, process: st
     warned = False
     while True:
         attached = child.poll() is None
-        with state_lock(key) as state:
+        with ExitStack() as locks:
+            state = locks.enter_context(state_lock(key))
             code = result_for(state, process, binding)
-            if code is not None:
-                return code
-            record = read_project(state, key)
-            if not record or record["run_id"] != scope.generation or process not in record["processes"]:
-                raise SystemExit(f"sbx: cannot verify Process exit for {scope.vm_id}")
-            # The Reaper already polls every Process. A live CLI takes over the
-            # status check during replacement or after attach ends, never its exit code.
-            if not attached or not ownership._running(state, f"reap-{scope.generation}"):
-                with lock_disk(state, record):
+            try:
+                record = read_project(state, key)
+                if code is not None:
+                    if record and not record["run_id"] and record.get("last_run") == scope.generation:
+                        wait_for_retirement(state, record, locks)
+                    return code
+                if not record or record["run_id"] != scope.generation or process not in record["processes"]:
+                    raise SystemExit(f"sbx: cannot verify Process exit for {scope.vm_id}")
+                # A live CLI takes over status checks during Reaper replacement or after attach ends.
+                if not attached or not ownership._running(state, f"reap-{scope.generation}"):
+                    locks.enter_context(lock_disk(state, record))
                     run = Run(container, state, key, record)
-                    try:
-                        finished = finish_process(run, process, image, reports)
-                    except (OSError, SystemExit) as error:
-                        code = result_for(state, process, binding)
-                        if code is not None:
-                            write_diagnostic(f"sbx: cleanup failed for {scope.vm_id}: {error}", is_warning=True)
-                            return code or (error.code if isinstance(error, SystemExit) and isinstance(error.code, int) else 1)
-                        if not isinstance(error, (Uncertain, NotSubmitted)) or isinstance(error.code, int):
-                            raise
-                        if not warned:
-                            write_diagnostic(f"sbx: uncertain Process status for {scope.vm_id}; checking again. "
-                                             "Interrupt to leave and check sbx ls.", is_warning=True)
-                            warned = True
-                    else:
-                        if finished:
+                    with ExitStack() as cleanup:
+                        if finish_process(run, process, image, reports, cleanup):
                             code = result_for(state, process, binding)
                             if code is None:
                                 raise SystemExit(f"sbx: uncertain Process exit for {scope.vm_id}")
+                            if not record["run_id"]:
+                                wait_for_retirement(state, record, locks)
                             return code
                         warned = False
+            except (OSError, SystemExit) as error:
+                if code is None:
+                    code = result_for(state, process, binding)
+                if code is not None:
+                    write_diagnostic(f"sbx: cleanup failed for {scope.vm_id}: {error}", is_warning=True)
+                    return code or (error.code if isinstance(error, SystemExit) and isinstance(error.code, int) else 1)
+                if not isinstance(error, (Uncertain, NotSubmitted)) or isinstance(error.code, int):
+                    raise
+                if not warned:
+                    write_diagnostic(f"sbx: uncertain Process status for {scope.vm_id}; checking again. "
+                                     "Interrupt to leave and check sbx ls.", is_warning=True)
+                    warned = True
         time.sleep(0.2)
 
 
@@ -1220,7 +1227,12 @@ def launch(
                 raise SystemExit("sbx: host shares changed during approval; review the changes and retry")
             shares = prepared
         if is_restart:
-            stop_running(container, state, key, record, before_stop=check_change)
+            stop_running(container, state, key, record, locks, before_stop=check_change)
+            if new_slot:
+                locks.enter_context(state_lock("images"))
+            state = locks.enter_context(state_lock(key))
+            locks.enter_context(lock_disk(state, record))
+            check_record(state, key, record)
             check_settings()
             is_running = False
             snapshot = fresh
@@ -1424,6 +1436,22 @@ def project_index(state: int, requested: str) -> tuple[str, dict]:
     return name, index
 
 
+def wait_for_retirement(state: int, record: dict, locks: ExitStack) -> None:
+    name = record["instance"]["id"]
+    if record["run_id"]:
+        raise SystemExit(f"sbx: run still active for {name}")
+    if "last_run" not in record:
+        return
+    scope = ownership.Scope(name, record["last_run"])
+    # The Reaper needs the workspace lock to observe retirement. Keep only the pinned state directory.
+    directory = os.dup(state)
+    try:
+        locks.close()
+        ownership.check_retired(directory, scope, wait=True)
+    finally:
+        os.close(directory)
+
+
 def manage(container: Path, action: str, requested: str) -> int:
     with state_lock("startup") as state:
         name, index = project_index(state, requested)
@@ -1471,23 +1499,27 @@ def manage(container: Path, action: str, requested: str) -> int:
                 if action == "stop":
                     raise SystemExit(f"sbx: active Processes on {name}; check sbx ps {name}, then exit them normally "
                                      f"or use sbx stop {name} --force to end all work in the VM")
-            if action == "rm" and record["run_id"]:
-                raise SystemExit(f"sbx: stop {name} before removing it")
+            if action == "rm":
+                if record["run_id"]:
+                    raise SystemExit(f"sbx: stop {name} before removing it")
+                if "last_run" in record:
+                    ownership.check_retired(state, ownership.Scope(name, record["last_run"]))
             if requested != name and resolve_id(state, requested) != name:
                 raise SystemExit(f"sbx: stale persistent ID {name}")
             check_record(state, key, record)
-            yield state, record, status, fd, mode
+            yield state, record, status, fd, mode, locks
 
-    with target() as (state, record, status, _, mode):
+    with target() as (state, record, status, _, mode, locks):
         if action in ("force", "stop") and not record["run_id"]:
+            wait_for_retirement(state, record, locks)
             return 0
         if action == "stop":
             if status != "running":
                 raise SystemExit(f"sbx: unexpected VM state; check sbx stop --force {name}")
-            stop_running(container, state, key, record)
+            stop_running(container, state, key, record, locks)
             return 0
     confirm(record, status or "absent", mode, removal_id=requested if action == "rm" else "")
-    with target(record) as (state, current, observed, fd, current_mode):
+    with target(record) as (state, current, observed, fd, current_mode, locks):
         if (current, observed, current_mode) != (record, status, mode):
             raise SystemExit(f"sbx: sandbox changed during confirmation: {name}")
         if action == "rm":
@@ -1506,7 +1538,7 @@ def manage(container: Path, action: str, requested: str) -> int:
                 os.unlink(key + ".json", dir_fd=state)
                 os.fsync(state)
         elif status == "running":
-            stop_running(container, state, key, record, recover=mode == "recover")
+            stop_running(container, state, key, record, locks, recover=mode == "recover")
         else:
             run = Run(container, state, key, record)
             if status not in ("stopped", None) or mode != "recover":
@@ -1520,6 +1552,7 @@ def manage(container: Path, action: str, requested: str) -> int:
             run.stop(status)
             for process, owner in owners.items():
                 ownership.discard(state, run.scope, process, owner["proof"])
+            wait_for_retirement(state, record, locks)
     return 0
 
 
@@ -1535,7 +1568,7 @@ def require_lost(state: int, record: dict) -> None:
 
 
 def stop_running(
-    container: Path, state: int, key: str, record: dict, *, recover: bool = False,
+    container: Path, state: int, key: str, record: dict, locks: ExitStack, *, recover: bool = False,
     before_stop: Callable[[], object] | None = None,
 ) -> None:
     run = Run(container, state, key, record)
@@ -1562,6 +1595,7 @@ def stop_running(
             run.drain()
         else:
             run.stop("running")
+        wait_for_retirement(state, record, locks)
 
 
 def reconcile(scope: ownership.Scope, observe: ownership.Observe) -> bool:

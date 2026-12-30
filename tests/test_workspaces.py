@@ -1,4 +1,4 @@
-from contextlib import chdir, nullcontext, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, chdir, nullcontext, redirect_stderr, redirect_stdout
 import errno
 import fcntl
 from hashlib import sha256
@@ -419,7 +419,16 @@ class WorkspaceTests(unittest.TestCase):
         self.assert_boots(1)
 
     def test_pending_ensure_fences_shutdown_but_not_another_process_exit(self):
-        first, marker = self.hold_guest()
+        master, terminal = os.openpty()
+        self.addCleanup(os.close, master)
+        self.addCleanup(os.close, terminal)
+        first = self.process("-w", self.workspace, WAIT="guest", stderr=terminal, NO_COLOR="1")
+        marker = self.home / "guest"
+        deadline = time.monotonic() + 4
+        while not marker.exists():
+            self.assertLess(time.monotonic(), deadline)
+            if select.select([master], [], [], 0.05)[0]:
+                os.read(master, 16384)
         saved = []
 
         def interrupt(command, **options):
@@ -439,6 +448,10 @@ class WorkspaceTests(unittest.TestCase):
         self.finish(first, 0)
         self.assertEqual(len(self.calls("clean")), 1)
         self.assertFalse(self.calls("shutdown", "stop", "delete"))
+        output = b""
+        while select.select([master], [], [], 0)[0]:
+            output += os.read(master, 16384)
+        self.assertNotIn(b"Stopped", output)
         command, options = saved[0]
         self.container(command, **options)
         for _ in range(3):
@@ -7134,6 +7147,17 @@ class WorkspaceTests(unittest.TestCase):
         self.assertEqual(restart(), 0)
         self.assert_boots(2)
 
+    def test_monitor_retirement_blocks_restart_until_old_run_is_clear(self):
+        self.hold_guest()
+        generation = self.calls("start")[0][1]
+        with (persistent.state_lock("reap-" + generation), patch.object(ownership, "time", wraps=time) as clock):
+            clock.monotonic.side_effect = range(100)
+            clock.sleep.return_value = None
+            with self.assertRaisesRegex(SystemExit, "monitor.*sbx stop"):
+                self.launch_with_answers(["1\n", "yes\n"], "-r", 8080)
+        self.assert_boots(1)
+        self.assertEqual(self.cli("stop", self.sandbox()), 0)
+
     def test_network_change_failure_stopping_does_not_start_or_join(self):
         self.hold_guest()
         self.container.failed_stop_state = "stopped"
@@ -7444,6 +7468,35 @@ class WorkspaceTests(unittest.TestCase):
         self.finish(first, 0)
         self.assertEqual(self.calls("stop"), [["stop", self.calls("start")[0][1]]])
 
+    def test_monitor_retirement_last_launcher_preserves_guest_failure(self):
+        self.container.status = 37
+
+        def leave_monitor(args):
+            if args[0] == "stop":
+                self.enterContext(persistent.state_lock("watch-" + args[1]))
+
+        self.container.before = leave_monitor
+        with patch.object(ownership, "time", wraps=time) as clock:
+            clock.monotonic.side_effect = range(100)
+            clock.sleep.return_value = None
+            self.assertEqual(self.cli("-w", self.workspace, is_terminal=True), 37)
+        self.assertIn("monitor", self.errors.getvalue())
+        self.assertNotIn("Stopped", self.errors.getvalue())
+        self.assert_retired(1)
+
+    def test_monitor_retirement_last_launcher_checks_reaper_receipt(self):
+        child, release = self.hold_guest()
+        scope = ownership.Scope(self.sandbox(), self.calls("start")[0][1])
+        process = self.calls("release")[0][1]["process"]
+        (self.home / process).write_text("37")
+        with persistent.state_lock("reap-" + scope.generation):
+            self.assertFalse(self.reconcile(scope))
+            release.unlink()
+            _, errors = child.communicate(timeout=9)
+        self.assertEqual(child.returncode, 37, errors)
+        self.assertIn("monitor", errors)
+        self.assertEqual(self.cli("stop", scope.vm_id), 0)
+
     def test_terminal_cleanup_warning_preserves_guest_failure(self):
         self.container.status = 37
         self.container.failed_stop_state = "running"
@@ -7508,6 +7561,115 @@ class WorkspaceTests(unittest.TestCase):
         self.assertIn(f"sbx stop --force {name}", str(error.exception))
         self.assertIn(f"sbx ps {name}", str(error.exception))
         self.assertFalse(self.calls("stop", "delete"))
+
+    def test_monitor_retirement_releases_workspace_locks_and_checks_only_stopped_run(self):
+        name = self.create_idle_vm()
+        generation = self.calls("start")[0][1]
+        directory = self.root().parent
+        monitors = self.enterContext(ExitStack())
+        monitors.enter_context(persistent.state_lock("watch-" + generation))
+        self.enterContext(persistent.state_lock("watch-" + change_last_hex_digit(generation)))
+        project, = directory.glob("project-*.lock")
+        disk, = directory.glob("disk-*.lock")
+        endpoint = directory / f"{generation}.sock"
+        stages = []
+
+        def retire(delay):
+            for path in (project, disk):
+                with path.open() as competitor:
+                    fcntl.flock(competitor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertNotIn("Stopped", self.errors.getvalue())
+            stages.append(delay)
+            if len(stages) == 1:
+                monitors.close()
+                monitors.enter_context(persistent.state_lock("reap-" + generation))
+            elif len(stages) == 2:
+                endpoint.touch()
+                monitors.close()
+            elif len(stages) == 3:
+                endpoint.unlink()
+
+        with patch.object(ownership, "time", wraps=time) as clock:
+            clock.sleep.side_effect = retire
+            self.assertEqual(self.cli("stop", name, is_terminal=True), 0)
+        self.assertGreaterEqual(len(stages), 3)
+        self.assertIn("Stopped", self.errors.getvalue())
+        for role in ("watch", "reap"):
+            self.assertTrue((directory / f"{role}-{generation}.lock").is_file())
+
+    def test_monitor_retirement_timeout_and_retry(self):
+        name = self.create_idle_vm()
+        generation = self.calls("start")[0][1]
+        project, = self.root().parent.glob("project-*.json")
+        endpoint = project.parent / f"{generation}.sock"
+        endpoint.touch()
+        with patch.object(ownership, "time", wraps=time) as clock:
+            clock.monotonic.side_effect = range(100)
+            clock.sleep.return_value = None
+            for attempt in (lambda: self.force_stop(name, "y\n"), lambda: self.cli("stop", name),
+                            lambda: self.cli("stop", "-f", name)):
+                with self.assertRaisesRegex(SystemExit, "monitor.*sbx stop"):
+                    attempt()
+                self.assertNotIn("Stopped", self.errors.getvalue())
+                record = json.loads(project.read_text())
+                self.assertIsNone(record["run_id"])
+                self.assertEqual(record["last_run"], generation)
+                self.assertTrue(self.root().exists())
+                self.assertTrue(endpoint.exists())
+        endpoint.unlink()
+        self.assertEqual(self.cli("stop", name), 0)
+        self.assert_retired(1)
+
+    def test_monitor_retirement_live_runner_waits_for_automatic_cleanup(self):
+        from integration_network import NetworkIntegrationTests
+
+        self.assertEqual(self.cli("-w", self.workspace), 0)
+        runner = NetworkIntegrationTests()
+        runner.workspace = self.workspace
+        runner.disk = self.sandbox()
+        runner.state = self.root().parent
+        generation = self.calls("start")[0][1]
+        endpoint = self.root().parent / f"{generation}.sock"
+        endpoint.touch()
+        with patch("integration_network.time", wraps=time) as clock:
+            clock.sleep.side_effect = lambda delay: endpoint.unlink()
+            self.assertTrue(runner.wait_for_owner_cleanup(generation))
+        self.assertFalse(endpoint.exists())
+
+    def test_monitor_retirement_inventory_and_removal(self):
+        self.assertEqual(self.cli("-w", self.workspace), 0)
+        name = self.sandbox()
+        generation = self.calls("start")[0][1]
+        project, = self.root().parent.glob("project-*.json")
+        before = project.read_bytes()
+        with persistent.state_lock("reap-" + generation):
+            self.assertEqual(self.cli("ls", "--format", "json"), 1)
+            row, = json.loads(self.output.getvalue())
+            self.assertEqual((row["state"], row["processes"]), ("stopped", 0))
+            self.assertIn("sbx stop", self.errors.getvalue())
+            with self.assertRaisesRegex(SystemExit, "monitor"):
+                self.cli("rm", name)
+        self.assertEqual(project.read_bytes(), before)
+        self.assertTrue(self.root().exists())
+        self.confirm("rm", name)
+
+    def test_monitor_retirement_removal_rechecks_after_prompt(self):
+        self.assertEqual(self.cli("-w", self.workspace), 0)
+        name = self.sandbox()
+        generation = self.calls("start")[0][1]
+        endpoint = self.root().parent / f"{generation}.sock"
+        terminal = io.StringIO()
+        terminal.isatty = lambda: True
+
+        def answer():
+            endpoint.touch()
+            return name + "\n"
+
+        terminal.readline = answer
+        with patch("sys.stdin", terminal), self.assertRaisesRegex(SystemExit, "monitor"):
+            self.cli("rm", name)
+        self.assertTrue(self.root().exists())
+        self.assertTrue(endpoint.exists())
 
     def test_force_stop_on_stopped_disk_is_a_no_op_in_either_flag_position(self):
         self.assertEqual(self.cli("-w", self.workspace), 0)

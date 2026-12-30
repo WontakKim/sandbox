@@ -79,6 +79,8 @@ def inspect_project(
             if not record["run_id"]:
                 row["state"] = inspect(container, record)
                 row["processes"] = 0
+                if "last_run" in record:
+                    ownership.check_retired(state, ownership.Scope(name, record["last_run"]))
                 return row, 0
             run = Run(container, state, key, record)
             vm = run.vm.inspect_details()
