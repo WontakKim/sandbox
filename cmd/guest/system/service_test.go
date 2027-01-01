@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"sbx/cmd/guest/share"
 	"sbx/proto"
 	"sbx/proto/guest"
 )
@@ -26,7 +27,7 @@ func (m *fakeMachine) prepare(context.Context, *guest.Prepare) error {
 
 func (m *fakeMachine) mountImage(*guest.MountImage) error { return nil }
 
-func (m *fakeMachine) create(*guest.CreateContainer) error { return nil }
+func (m *fakeMachine) create(*guest.CreateContainer, *share.Files) error { return nil }
 
 func (m *fakeMachine) stop(string) error { return nil }
 

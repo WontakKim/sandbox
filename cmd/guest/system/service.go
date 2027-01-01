@@ -7,6 +7,7 @@ import (
 
 	"sbx/cmd/guest/bootstrap"
 	"sbx/cmd/guest/image"
+	"sbx/cmd/guest/share"
 	"sbx/proto"
 	"sbx/proto/guest"
 )
@@ -15,7 +16,7 @@ type machine interface {
 	configure(context.Context, *guest.Configure) error
 	prepare(context.Context, *guest.Prepare) error
 	mountImage(*guest.MountImage) error
-	create(*guest.CreateContainer) error
+	create(*guest.CreateContainer, *share.Files) error
 	execute(context.Context, *guest.Process, guest.Guest_ExecuteServer) (*rpc.Exit, error)
 	listeners() ([]uint32, error)
 	stop(string) error
@@ -38,7 +39,8 @@ type service struct {
 	parent                              bool
 	images                              map[string]bool
 	imageTags, grantTags                map[string]bool
-	containers                          map[string]bool
+	containers                          map[string]*share.Files
+	pendingFiles                        sync.Map // Stream exit must not wait for a mount holding mu.
 	processes                           map[string]running
 }
 
@@ -46,8 +48,30 @@ func newService(mode guest.Mode, m machine) *service {
 	return &service{
 		results: newResults(), machine: m, mode: mode,
 		images: map[string]bool{}, imageTags: map[string]bool{}, grantTags: map[string]bool{},
-		containers: map[string]bool{}, processes: map[string]running{},
+		containers: map[string]*share.Files{}, processes: map[string]running{},
 	}
+}
+
+func (s *service) ShareFiles(stream guest.Guest_ShareFilesServer) error {
+	files, err := share.Receive(stream)
+	if err != nil {
+		return err
+	}
+	defer files.Close()
+	id := files.ContainerID()
+	s.mu.Lock()
+	_, active := s.containers[id]
+	if s.mode != guest.Mode_RUNTIME || !s.ready || s.closed || active {
+		s.mu.Unlock()
+		return errors.New("cannot offer files to this container")
+	}
+	_, duplicate := s.pendingFiles.LoadOrStore(id, files)
+	s.mu.Unlock()
+	if duplicate {
+		return errors.New("container already has a file offer")
+	}
+	defer s.pendingFiles.CompareAndDelete(id, files)
+	return files.Serve()
 }
 
 func (s *service) Apply(ctx context.Context, r *guest.Mutation) (*guest.Result, error) {
@@ -83,6 +107,10 @@ func (s *service) apply(ctx context.Context, r *guest.Mutation) error {
 			return errors.New("stop containers before shutdown")
 		}
 		s.closed = true
+		s.pendingFiles.Range(func(_, files any) bool {
+			files.(*share.Files).Close()
+			return true
+		})
 		return s.machine.shutdown()
 	}
 	if cfg := r.GetConfigure(); cfg != nil {
@@ -123,24 +151,17 @@ func (s *service) apply(ctx context.Context, r *guest.Mutation) error {
 		s.images[p.ManifestDigest] = true
 	case *guest.Mutation_CreateContainer:
 		p := a.CreateContainer
-		if !bootstrap.ValidID(p.ContainerId) || s.containers[p.ContainerId] || !s.images[p.ManifestDigest] {
-			return errors.New("invalid container or image not mounted")
-		}
-		for _, m := range p.Mounts {
-			if s.imageTags[m.GetTag()] {
-				return errors.New("image source cannot be used as a workload grant")
-			}
-		}
-		for _, m := range p.Mounts {
-			s.grantTags[m.GetTag()] = true
-		}
-		if err := s.machine.create(p); err != nil {
+		pending, _ := s.pendingFiles.LoadAndDelete(p.ContainerId)
+		files, _ := pending.(*share.Files)
+		if err := s.create(p, files); err != nil {
+			files.Close()
 			return err
 		}
-		s.containers[p.ContainerId] = true
+		s.containers[p.ContainerId] = files
 	case *guest.Mutation_StopContainer:
 		id := a.StopContainer.ContainerId
-		if !s.containers[id] {
+		files, active := s.containers[id]
+		if !active {
 			return errors.New("container not found")
 		}
 		for _, p := range s.processes {
@@ -151,11 +172,32 @@ func (s *service) apply(ctx context.Context, r *guest.Mutation) error {
 		if err := s.machine.stop(id); err != nil {
 			return err
 		}
+		files.Close()
 		delete(s.containers, id)
 	default:
 		return errors.New("invalid guest action")
 	}
 	return nil
+}
+
+func (s *service) create(p *guest.CreateContainer, files *share.Files) error {
+	if _, active := s.containers[p.ContainerId]; !bootstrap.ValidID(p.ContainerId) || active || !s.images[p.ManifestDigest] {
+		return errors.New("invalid container or image not mounted")
+	}
+	if !files.Matches(p.Mounts) {
+		return errors.New("container files do not match the Host offer")
+	}
+	for _, m := range p.Mounts {
+		if s.imageTags[m.GetTag()] {
+			return errors.New("image source cannot be used as a workload grant")
+		}
+	}
+	for _, m := range p.Mounts {
+		if m.GetTag() != "" {
+			s.grantTags[m.Tag] = true
+		}
+	}
+	return s.machine.create(p, files)
 }
 
 func (s *service) Inventory(context.Context, *rpc.Empty) (*guest.InventoryReply, error) {
@@ -191,7 +233,8 @@ func (s *service) Execute(stream guest.Guest_ExecuteServer) error {
 
 func (s *service) run(stream guest.Guest_ExecuteServer, p *guest.Process) (*rpc.Exit, error) {
 	s.mu.Lock()
-	if !s.containers[p.ContainerId] || !bootstrap.ValidID(p.ProcessId) || s.processes[p.ProcessId].cancel != nil {
+	files, active := s.containers[p.ContainerId]
+	if !active || !files.Active() || !bootstrap.ValidID(p.ProcessId) || s.processes[p.ProcessId].cancel != nil {
 		s.mu.Unlock()
 		return nil, errors.New("invalid process or inactive container")
 	}

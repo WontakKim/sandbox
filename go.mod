@@ -14,6 +14,7 @@ require (
 	github.com/containers/gvisor-tap-vsock v0.9.1
 	github.com/creack/pty v1.1.24
 	github.com/google/gopacket v1.1.19
+	github.com/hanwen/go-fuse/v2 v2.12.1
 	github.com/klauspost/compress v1.21.0
 	github.com/mdlayher/vsock v1.4.0
 	github.com/miekg/dns v1.1.73

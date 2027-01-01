@@ -17,6 +17,7 @@ import (
 	"sbx/cmd/guest/bootstrap"
 	"sbx/cmd/guest/container"
 	"sbx/cmd/guest/process"
+	"sbx/cmd/guest/share"
 	"sbx/proto"
 	"sbx/proto/guest"
 )
@@ -27,6 +28,7 @@ type instance struct {
 	pins             []string
 	overlay, created bool
 	closeAgent       func()
+	unmountFiles     func() error
 	done             chan struct{}
 }
 
@@ -48,7 +50,7 @@ func runc(args ...string) ([]byte, error) {
 	return data, nil
 }
 
-func (m *linuxMachine) create(r *guest.CreateContainer) (err error) {
+func (m *linuxMachine) create(r *guest.CreateContainer, files *share.Files) (err error) {
 	id := r.ContainerId
 	if r.AgentPort != 0 && !agentAllowed(r.AgentPort) {
 		return errors.New("invalid agent port")
@@ -86,10 +88,20 @@ func (m *linuxMachine) create(r *guest.CreateContainer) (err error) {
 	if err != nil {
 		return err
 	}
-	for i, b := range mounts {
-		dir, err := m.share(b.Tag, b.Writable || b.Target == container.Settings)
+	fileDir := c.dir + "/files"
+	if files != nil {
+		c.unmountFiles, err = files.Mount(fileDir, c.user)
 		if err != nil {
-			return err
+			return fmt.Errorf("mount approved files: %w", err)
+		}
+	}
+	for i, b := range mounts {
+		dir := fileDir
+		if b.Kind != guest.Mount_FILE {
+			dir, err = m.share(b.Tag, b.Writable || b.Target == container.Settings)
+			if err != nil {
+				return err
+			}
 		}
 		dst := container.Source(c.dir, i)
 		if err := pin(dir, b, dst); err != nil {
@@ -186,7 +198,9 @@ func pin(dir string, b *guest.Mount, dst string) error {
 	}
 	defer unix.Close(root)
 	path := b.RelativePath
-	if path == "" {
+	if b.Kind == guest.Mount_FILE {
+		path = b.FileId
+	} else if path == "" {
 		path = "."
 	}
 	fd, err := unix.Openat2(root, path, &unix.OpenHow{
@@ -267,6 +281,11 @@ func (c *instance) remove() error {
 	}
 	for _, p := range c.pins {
 		if err := unix.Unmount(p, 0); err != nil {
+			return err
+		}
+	}
+	if c.unmountFiles != nil {
+		if err := c.unmountFiles(); err != nil {
 			return err
 		}
 	}

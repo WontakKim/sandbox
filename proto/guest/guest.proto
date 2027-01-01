@@ -18,6 +18,47 @@ service Guest {
   rpc Execute(stream ExecuteRequest) returns (stream ExecuteEvent);
   // Host opens one stream per approved TCP connection to Guest 127.0.0.1.
   rpc Forward(stream ForwardRequest) returns (stream ForwardReply);
+  // Host offers one Container's regular files. After READY the Guest issues
+  // one request at a time; disconnection revokes all IDs without replay.
+  rpc ShareFiles(stream FileReply) returns (stream FileRequest);
+}
+
+message FileOffer {
+  Identity identity = 1;
+  string container_id = 2;
+  repeated Mount files = 3; // FILE only, matching CreateContainer exactly.
+}
+
+message FileRequest {
+  enum Kind {
+    KIND_UNSPECIFIED = 0;
+    READY = 1;
+    STAT = 2;
+    READ = 3;
+    WRITE = 4;
+    TRUNCATE = 5;
+    SYNC = 6;
+  }
+  Kind kind = 1;
+  string file_id = 2;
+  int64 offset = 3; // Read/write offset or new size for TRUNCATE.
+  uint32 length = 4; // READ only.
+  bytes data = 5; // WRITE only.
+}
+
+message FileReply {
+  enum Status {
+    STATUS_UNSPECIFIED = 0;
+    OK = 1;
+    DENIED = 2;
+    IO_ERROR = 3;
+  }
+  FileOffer offer = 1; // Opening frame only.
+  Status status = 2;
+  bytes data = 3; // READ only.
+  int64 size = 4;
+  int64 modified_ns = 5;
+  bool executable = 6;
 }
 
 enum Mode {
@@ -181,6 +222,7 @@ message Mount {
   string target = 3;
   Kind kind = 4;
   bool writable = 5;
+  string file_id = 6; // FILE only. Replaces both tag and relative_path.
 }
 
 message StopProcess {

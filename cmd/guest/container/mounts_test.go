@@ -11,7 +11,7 @@ import (
 func grants() []*guest.Mount {
 	return []*guest.Mount{
 		{Tag: "project", RelativePath: ".", Kind: guest.Mount_PROJECT, Writable: true, Target: "/workspace"},
-		{Tag: "grants", RelativePath: "entry/config file", Kind: guest.Mount_FILE, Target: "/mnt/share 1"},
+		{Tag: "grants", RelativePath: "entry/config file", Kind: guest.Mount_DIRECTORY, Target: "/mnt/share 1"},
 	}
 }
 
@@ -80,6 +80,49 @@ func TestObservedMounts(t *testing.T) {
 	}
 	if err := VerifyMounts(table+"5 1 0:7 / /other rw - virtiofs project rw\n", b); err == nil {
 		t.Fatal("extra virtiofs")
+	}
+}
+
+func TestFileCapabilityBindings(t *testing.T) {
+	for _, m := range []*guest.Mount{
+		{Kind: guest.Mount_FILE, Tag: "parent", RelativePath: "private"},
+		{Kind: guest.Mount_FILE, FileId: "cap", Tag: "directory"},
+		{Kind: guest.Mount_FILE, FileId: "cap", RelativePath: "sibling"},
+		{Kind: guest.Mount_FILE, FileId: "../other"},
+		{Kind: guest.Mount_DIRECTORY, Tag: "directory", FileId: "cap"},
+	} {
+		m.Target = "/mnt/file"
+		if _, err := Bindings(t.TempDir(), append(grants(), m)); err == nil {
+			t.Errorf("accepted ambiguous file source %v", m)
+		}
+	}
+	mounts := append(grants(), &guest.Mount{Kind: guest.Mount_FILE, FileId: "cap", Target: "/mnt/file"})
+	bound, err := Bindings(t.TempDir(), mounts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	table := `2 1 0:7 / /workspace rw,nodev,nosuid - virtiofs project rw
+3 2 0:7 /.sbx /workspace/.sbx ro,nodev,nosuid - virtiofs project rw
+4 1 0:8 /entry/config\040file /mnt/share\0401 ro,nodev,nosuid - virtiofs grants ro
+5 1 0:9 /cap /mnt/file ro,nodev,nosuid - fuse.sbx-files sbx-files rw
+`
+	if err := VerifyMounts(table, bound); err != nil {
+		t.Fatal(err)
+	}
+	for from, to := range map[string]string{
+		"/cap":             "/sibling",
+		"file ro":          "file rw",
+		"file ro,nodev":    "file ro",
+		"- fuse.sbx-files": "- virtiofs",
+		"sbx-files rw":     "other rw",
+		"virtiofs grants":  "fuse.sbx-files grants",
+	} {
+		if err := VerifyMounts(strings.Replace(table, from, to, 1), bound); err == nil {
+			t.Errorf("accepted %s -> %s", from, to)
+		}
+	}
+	if err := VerifyMounts(table+"6 1 0:9 / /mnt/all rw,nodev,nosuid - fuse.sbx-files sbx-files rw\n", bound); err == nil {
+		t.Fatal("accepted exposed FUSE root")
 	}
 }
 

@@ -22,7 +22,14 @@ func Bindings(root string, mounts []*guest.Mount) ([]*guest.Mount, error) {
 	var project *guest.Mount
 	var extra []*guest.Mount
 	for _, m := range mounts {
-		if !bootstrap.ValidID(m.GetTag()) || strings.ContainsRune(m.RelativePath+m.Target, 0) ||
+		if m.GetKind() == guest.Mount_FILE {
+			if !bootstrap.ValidID(m.FileId) || m.Tag != "" || m.RelativePath != "" {
+				return nil, unsafeMount
+			}
+		} else if !bootstrap.ValidID(m.GetTag()) || m.FileId != "" {
+			return nil, unsafeMount
+		}
+		if strings.ContainsRune(m.RelativePath+m.Target, 0) ||
 			m.RelativePath != "" && (!fs.ValidPath(m.RelativePath) || path.IsAbs(m.RelativePath)) ||
 			path.Clean(m.Target) != m.Target {
 			return nil, unsafeMount
@@ -160,12 +167,19 @@ func VerifyMounts(table string, bindings []*guest.Mount) error {
 		if n < 10 || f[n-4] != "-" {
 			return unsafeMount
 		}
-		if f[n-3] != "virtiofs" {
+		if f[n-3] != "virtiofs" && !strings.HasPrefix(f[n-3], "fuse") {
 			continue
 		}
 		target := unescape.Replace(f[4])
 		m := expected[target]
-		if m == nil || f[n-2] != m.Tag || unescape.Replace(f[3]) != path.Join("/", m.RelativePath) {
+		if m == nil {
+			return unsafeMount
+		}
+		typeName, source, root := "virtiofs", m.Tag, path.Join("/", m.RelativePath)
+		if m.Kind == guest.Mount_FILE {
+			typeName, source, root = "fuse.sbx-files", "sbx-files", "/"+m.FileId
+		}
+		if f[n-3] != typeName || f[n-2] != source || unescape.Replace(f[3]) != root {
 			return unsafeMount
 		}
 		opts := strings.Split(f[5], ",")
