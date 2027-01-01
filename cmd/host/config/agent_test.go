@@ -70,6 +70,7 @@ func TestAgentOptInAndReplacement(t *testing.T) {
 	if _, err := conn.Read(make([]byte, 1)); err != io.EOF {
 		t.Fatal("agent probe sent data or was left open", err)
 	}
+	must(t, a.Recheck())
 	must(t, ln.Close())
 	if a.Recheck() == nil {
 		t.Fatal("stale agent")

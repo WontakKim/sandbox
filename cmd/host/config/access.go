@@ -152,7 +152,7 @@ func (c *Plan) Authorize(image Image, agent string, decide Decide) (*Access, err
 		if err := c.approve(grants, decide, a.Recheck); err != nil {
 			return nil, err
 		}
-		a.Mounts = grants[:len(a.Mounts)]
+		copy(a.Mounts, grants)
 	}
 	return a, nil
 }
