@@ -1,0 +1,44 @@
+syntax = "proto3";
+
+package sbx.v1;
+option go_package = "sbx/proto;rpc";
+
+message Hello {
+  uint32 version = 1;
+}
+
+message Empty {}
+
+message Window {
+  uint32 rows = 1;
+  uint32 columns = 2;
+}
+
+message Input {
+  oneof data {
+    bytes stdin = 1;
+    // EOF closes stdin without closing the signal and resize channel.
+    Empty eof = 2;
+    Window resize = 3;
+    uint32 signal = 4; // Linux signal number, not the Darwin constant.
+  }
+}
+
+message Started {
+  string process_id = 1;
+}
+
+message Output {
+  oneof data {
+    bytes stdout = 1; // Also carries merged output for a PTY.
+    bytes stderr = 2;
+  }
+}
+
+message Exit {
+  oneof status {
+    uint32 code = 1;
+    uint32 signal = 2;
+    string failure = 3; // Execution infrastructure failed, not a command exit.
+  }
+}

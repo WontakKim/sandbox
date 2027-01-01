@@ -1,0 +1,204 @@
+syntax = "proto3";
+
+package sbx.host.v1;
+option go_package = "sbx/proto/host";
+
+import "proto/common.proto";
+
+service Host {
+  rpc Handshake(sbx.v1.Hello) returns (Identity);
+  rpc Inspect(InspectRequest) returns (InspectReply);
+  // One change per stream. Only decisions may follow the initial request.
+  rpc Change(stream ChangeRequest) returns (stream ChangeEvent);
+  // Launch first. Wait for Started before forwarding stdin. Exit follows all output.
+  rpc Execute(stream ExecuteRequest) returns (stream ExecuteEvent);
+}
+
+message Identity {
+  uint32 version = 1;
+  // Empty only for a one-shot management Host.
+  string workspace_id = 2;
+  string run_id = 3;
+  int64 pid = 4;
+}
+
+message InspectRequest {
+  enum View {
+    VIEW_UNSPECIFIED = 0;
+    WORKSPACES = 1;
+    PROCESSES = 2;
+    IMAGES = 3;
+    CACHE = 4;
+  }
+  View view = 1;
+  string id = 2;
+  string workspace = 3;
+  string image = 4;
+}
+
+message InspectReply {
+  repeated Workspace workspaces = 1;
+  repeated Process processes = 2;
+  repeated Image images = 3;
+  repeated CacheEntry cache = 4;
+}
+
+message Workspace {
+  string id = 1;
+  string path = 2;
+  string status = 3;
+  uint32 process_count = 4;
+  repeated uint32 forward = 5;
+  repeated uint32 reverse = 6;
+}
+
+message Process {
+  string workspace_id = 1;
+  string id = 2;
+  string image = 3;
+  string command = 4;
+  bool isolated = 5;
+  string status = 6;
+  int64 started_unix = 7;
+}
+
+message Image {
+  string source = 1;
+  string name = 2;
+  optional uint64 packed_bytes = 3;
+  optional uint64 unpacked_bytes = 4;
+  string status = 5;
+}
+
+message CacheEntry {
+  string source = 1;
+  string name = 2;
+  uint64 allocated_bytes = 3;
+  optional uint64 exclusive_bytes = 4;
+  int64 last_used_unix = 5;
+}
+
+message ChangeRequest {
+  oneof frame {
+    Change change = 1;
+    Decision decision = 2;
+  }
+}
+
+message ChangeEvent {
+  oneof frame {
+    Prompt prompt = 1;
+    string progress = 2;
+    string completed = 3;
+  }
+}
+
+message Change {
+  string operation_id = 1;
+  oneof action {
+    Build build = 2;
+    Stop stop = 3;
+    RemoveCache remove = 4;
+    PruneCache prune = 5;
+    RevokeTrust revoke = 6;
+  }
+}
+
+message Build {
+  string workspace = 1;
+  string image = 2; // Empty selects the project's Containerfile.
+  bool no_config = 3;
+}
+
+message Stop {
+  string workspace = 1;
+  string id = 2;
+  bool all = 3;
+  bool force = 4;
+}
+
+message RemoveCache {
+  string workspace = 1;
+  string image = 2;
+}
+
+message PruneCache {
+  bool all = 1;
+}
+
+message RevokeTrust {
+  string workspace = 1;
+}
+
+message Launch {
+  enum Command {
+    COMMAND_UNSPECIFIED = 0;
+    RUN = 1;
+    SHELL = 2;
+    EXEC = 3;
+  }
+  string operation_id = 1;
+  string workspace = 2;
+  Command command = 3;
+  string image = 4;
+  repeated string args = 5;
+  bool isolated = 6;
+  bool no_config = 7;
+  repeated uint32 forward = 8;
+  repeated uint32 reverse = 9;
+  sbx.v1.Window terminal = 10; // Absent for separate pipes.
+}
+
+message Prompt {
+  enum Kind {
+    KIND_UNSPECIFIED = 0;
+    PROJECT_TRUST = 1;
+    HOST_ACCESS = 2;
+    CONFIRM = 3;
+  }
+  string id = 1;
+  Kind kind = 2;
+  string text = 3;
+}
+
+message Decision {
+  enum Choice {
+    CHOICE_UNSPECIFIED = 0;
+    TRUST = 1;
+    APPROVE = 2;
+    RESTRICT = 3;
+    CANCEL = 4;
+  }
+  string prompt_id = 1;
+  Choice choice = 2;
+}
+
+// A reused Host must request just the approved keys from this invocation,
+// not inherit the first CLI's environment or receive the entire new one.
+message EnvironmentRequest {
+  repeated string names = 1;
+}
+
+message EnvironmentValues {
+  map<string, string> values = 1;
+}
+
+message ExecuteRequest {
+  oneof frame {
+    Launch launch = 1;
+    Decision decision = 2;
+    EnvironmentValues environment = 3;
+    sbx.v1.Input input = 4;
+  }
+}
+
+message ExecuteEvent {
+  oneof frame {
+    Prompt prompt = 1;
+    EnvironmentRequest environment = 2;
+    string progress = 3;
+    sbx.v1.Started started = 4;
+    sbx.v1.Output output = 5;
+    sbx.v1.Exit exit = 6;
+  }
+}
