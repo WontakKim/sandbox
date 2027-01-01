@@ -2,7 +2,7 @@ class Sbx < Formula
   include Language::Python::Virtualenv
 
   desc "Run project sandboxes in Linux VMs on Apple Silicon"
-  # Begin stable release (scripts/release.py)
+  # Begin stable release (scripts/release)
   url "https://github.com/WontakKim/sandbox/archive/f8727e3296220448fbe38be69430049cedd58d3f.tar.gz"
   version "0.10.0"
   sha256 "c96c107ee98e1355402ce0f41ef9740d64a420df72db1681523213af2525300c"

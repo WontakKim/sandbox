@@ -23,11 +23,17 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Build the release command
+        run: go build -mod=readonly -o "$RUNNER_TEMP/release" ./scripts/release
       - name: Check the version, main, tag and source archive
         id: version
         env:
           BEFORE: ${{ github.event.before }}
-        run: python3 -I scripts/release.py check
+        run: '"$RUNNER_TEMP/release" check'
 
   publish:
     needs: check
@@ -46,7 +52,13 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Build the release command
+        run: go build -mod=readonly -o "$RUNNER_TEMP/release" ./scripts/release
       - name: Verify the source archive, tag the commit and publish
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python3 -I scripts/release.py publish
+        run: '"$RUNNER_TEMP/release" publish'
