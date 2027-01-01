@@ -88,6 +88,7 @@ message Process {
   map<string, string> environment = 5;
   string working_directory = 6;
   sbx.v1.Window terminal = 7; // Absent for separate pipes.
+  bytes git_config = 8; // Temporary UTF-8 system file, only without GIT_CONFIG_SYSTEM.
 }
 
 message ExecuteRequest {
@@ -165,6 +166,7 @@ message CreateContainer {
   // Nonzero only for an approved, dedicated SSH agent vsock proxy. The
   // proxy carries the agent protocol only, never Host RPC or arbitrary dials.
   uint32 agent_port = 5;
+  bytes host_ca_pem = 6; // Approved public CAs for this Container, not the image.
 }
 
 message Mount {
