@@ -11,6 +11,7 @@ require (
 	github.com/Microsoft/hcsshim v0.15.0-rc.1
 	github.com/containerd/containerd/v2 v2.3.9
 	github.com/containers/gvisor-tap-vsock v0.9.1
+	github.com/creack/pty v1.1.24
 	github.com/google/gopacket v1.1.19
 	github.com/klauspost/compress v1.21.0
 	github.com/mdlayher/vsock v1.4.0
@@ -21,6 +22,7 @@ require (
 	github.com/vishvananda/netlink v1.3.1
 	go.yaml.in/yaml/v4 v4.0.0
 	golang.org/x/sys v0.50.0
+	golang.org/x/term v0.48.0
 	google.golang.org/grpc v1.86.0
 	google.golang.org/protobuf v1.36.12
 	gvisor.dev/gvisor v0.0.0-20260413194555-9680d69bf798
