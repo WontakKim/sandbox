@@ -1,6 +1,8 @@
 package builder
 
 import (
+	"context"
+	"errors"
 	"io"
 	"os"
 	"testing"
@@ -30,11 +32,13 @@ func TestPublicSolveInputs(t *testing.T) {
 	check(t, err)
 	dir := root + "/images/global/tool"
 	check(t, os.MkdirAll(dir, 0700))
-	check(t, os.WriteFile(dir+"/Containerfile", []byte("FROM ubuntu:24.04\nCOPY source /data\n"), 0600))
+	const recipe = "FROM ubuntu:24.04\nCOPY source /data\n"
+	check(t, os.WriteFile(dir+"/Containerfile", []byte(recipe), 0600))
 	check(t, os.WriteFile(dir+"/source", []byte("captured"), 0600))
 	check(t, os.WriteFile(dir+"/other", []byte("excluded"), 0600))
 	d, err := image.CaptureNamed(root, "tool")
 	check(t, err)
+	check(t, os.WriteFile(dir+"/Containerfile", []byte("FROM ubuntu:24.04\nCOPY source /changed\n"), 0600))
 	check(t, os.WriteFile(dir+"/source", []byte("changed"), 0600))
 	build, err := store.Select(t.Context(), d)
 	check(t, err)
@@ -54,22 +58,24 @@ func TestPublicSolveInputs(t *testing.T) {
 		t.Fatal("disabled within-build cache")
 	}
 	check(t, os.WriteFile(root+"/cache/staging/private", []byte("excluded"), 0600))
-	for _, mount := range opt.LocalMounts {
-		if r, err := mount.Open("../private"); err == nil {
-			r.Close()
-			t.Fatal("mount escaped the captured context")
-		}
-		r, err := mount.Open("source")
+	for _, input := range []struct{ mount, path, want string }{
+		{"dockerfile", "Containerfile", recipe},
+		{"context", "source", "captured"},
+	} {
+		mount := opt.LocalMounts[input.mount]
+		r, err := mount.Open(input.path)
 		check(t, err)
 		data, err := io.ReadAll(r)
-		check(t, err)
 		check(t, r.Close())
-		if string(data) != "captured" {
-			t.Fatal("not the captured source")
+		check(t, err)
+		if string(data) != input.want {
+			t.Fatalf("%s mount did not serve the captured %s", input.mount, input.path)
 		}
-		if r, err := mount.Open("other"); err == nil {
-			r.Close()
-			t.Fatal("unapproved file exposed")
+		for _, path := range []string{"../private", "other"} {
+			if r, err := mount.Open(path); err == nil {
+				r.Close()
+				t.Fatalf("%s mount exposed %q", input.mount, path)
+			}
 		}
 	}
 	if len(opt.Exports) != 1 || opt.Exports[0].Type != "oci" || opt.Exports[0].Attrs["tar"] != "false" || opt.Exports[0].OutputStore == nil || opt.Exports[0].OutputDir != "" || opt.Exports[0].Output != nil {
@@ -93,7 +99,7 @@ func TestCloseDrainsOutput(t *testing.T) {
 		synctest.Wait()
 		select {
 		case <-closed:
-			t.Fatal("allowed publication with active export writer")
+			t.Fatal("Close returned before the active export writer drained")
 		default:
 		}
 		check(t, w.Close())
@@ -105,25 +111,59 @@ func TestCloseDrainsOutput(t *testing.T) {
 	})
 }
 
-func TestStalledWriterBlocksPublicationNotQueue(t *testing.T) {
-	output, err := local.NewStore(t.TempDir())
+func TestStalledWriterPreservesImageAndReleasesQueueLock(t *testing.T) {
+	b := Builder{Home: t.TempDir()}
+	d, err := image.Builtin("ubuntu")
 	check(t, err)
-	in := &image.Inputs{Output: output, ContextDir: t.TempDir()}
+	r := Request{Definition: d, Explicit: true, Recheck: allow}
+	previous, err := b.resolve(t.Context(), r, func(_ context.Context, _ *queue, _ stage, in *image.Inputs, _ func(context.Context) error) (digest.Digest, error) {
+		return export(t, in, "/bin/bash", "published"), nil
+	})
+	check(t, err)
+	check(t, previous.Close())
+
 	synctest.Test(t, func(t *testing.T) {
-		opt, err := solveOptions(in)
-		check(t, err)
-		w, err := opt.Exports[0].OutputStore.Writer(t.Context(), content.WithRef("stalled"))
-		check(t, err)
-		defer w.Close()
-		closed := make(chan error, 1)
-		go func() { closed <- opt.Close() }()
-		select {
-		case err := <-closed:
-			if err == nil {
-				t.Fatal("unsafe to publish while stalled")
+		// Supply the real Close result at the runner boundary, without a VM or BuildKit.
+		var closeErr error
+		pin, err := b.resolve(t.Context(), r, func(ctx context.Context, _ *queue, _ stage, in *image.Inputs, _ func(context.Context) error) (digest.Digest, error) {
+			id := export(t, in, "/bin/bash", "replacement")
+			if id == previous.Manifest.Digest {
+				t.Fatal("replacement must be distinguishable from the published image")
 			}
-		case <-time.After(time.Hour):
-			t.Fatal("stalled export can wedge the build queue indefinitely")
+			opt, err := solveOptions(in)
+			check(t, err)
+			w, err := opt.Exports[0].OutputStore.Writer(ctx, content.WithRef("stalled"))
+			check(t, err)
+			t.Cleanup(func() { check(t, w.Close()) })
+			closed := make(chan error, 1)
+			go func() { closed <- opt.Close() }()
+			select {
+			case closeErr = <-closed:
+			case <-time.After(time.Hour):
+				t.Fatal("Close did not return with a stalled export writer")
+			}
+			return id, closeErr
+		})
+		if pin != nil {
+			pin.Close()
+			t.Fatal("received an image pin for a stalled export")
+		}
+		if !errors.Is(closeErr, errRecovery) || !errors.Is(err, errRecovery) {
+			t.Fatalf("expected recovery errors from Close and resolve, got %v and %v", closeErr, err)
+		}
+
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		q, err := acquire(ctx, b.Home)
+		check(t, err)
+		check(t, q.lock.Close())
+		store, err := image.Open(q.root)
+		check(t, err)
+		current, err := store.Pin(t.Context(), d.Reference())
+		check(t, err)
+		check(t, current.Close())
+		if current.Manifest.Digest != previous.Manifest.Digest {
+			t.Fatal("stalled export replaced the published image")
 		}
 	})
 }
