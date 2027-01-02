@@ -100,6 +100,9 @@ func Execute(ctx context.Context, peer host.HostClient, launch *host.Launch, sig
 					}
 				}()
 			}
+			if ctx.Err() == nil {
+				terminal.ClearForGuest(launch)
+			}
 			started = true
 			done := make(chan struct{})
 			go func() {

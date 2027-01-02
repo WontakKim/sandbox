@@ -78,7 +78,7 @@ Put options before `--`. Quote for your Mac shell. **Don't pass secrets in argum
 - `sbx shell --image claude -- -c 'command -v claude'` passes two arguments to Bash.
 - `sbx exec --image ubuntu -- git --version` supplies the entire command after the required separator. For shell syntax, invoke a shell explicitly.
 
-With terminal input and output, the guest command gets a terminal. With redirected streams you can pipe input and capture output. If approval is needed, run interactively first: standard input and stderr must be terminals.
+With terminal input and output, the guest command gets a terminal. Without guest arguments, `sbx run` and `sbx shell` clear the screen (not scrollback) before guest output if all three streams are terminals and your Mac's `TERM` is nonempty and neither `dumb` nor `unknown`. With redirected streams you can pipe input and capture output. If approval is needed, run interactively first: standard input and stderr must be terminals.
 
 The CLI needs both a start notification and a confirmed result to return the guest exit code or 128 plus the terminating signal number. If the Host recovers the result without the start notification, the CLI returns `1` and reports the guest code or signal on stderr. Check the command's effects before retrying.
 
