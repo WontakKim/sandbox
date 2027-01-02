@@ -1,66 +1,59 @@
 # Use one Workspace from two terminals
 
-Open two Ubuntu shells for one project. You’ll see what they share, try a separate guest home in the same Workspace, then check which files disappear when the last shell closes.
+Open two shells in one project, check which files they share and see what disappears when a Container ends.
 
 ## Before you start
 
-Install the [current CLI and matching helpers](../how-tos/install.md) and [check the VM init image](../how-tos/install.md#check-the-vm-init-image). From the [source checkout](../how-tos/install.md#run-from-a-checkout), substitute `uv run --locked sbx` for `sbx` and run Mac commands from the trusted checkout root. The first launch may start Apple Container, install a kernel, build Images and prepare a disk cache.
+[Build and check `sbx`](../how-tos/install.md). Use two Mac terminals, A and B, with the same installation on `PATH`. In both, enter the same new, empty project directory outside the installation, checkout and `~/.sbx`. Keep the directory and settings unchanged during the exercise.
 
-Choose a trusted writable test project with no secrets or running Workspace. Replace `~/Projects/example` with its path. **Both guest shells can change or delete original Mac files.** Don’t share the `sbx` checkout. Review `.sbx/config.yaml` and [what else the guest can access](../explanations/host-access.md). Use the builtin `ubuntu` Image with no extra mounts or custom shell setup. Keep the settings unchanged.
-
-Use Mac terminal tabs **A** and **B** for the shells. Open tab **C** at a Mac prompt for inspection. If asked to restart, cancel and [review what changed](../reference/setting-lifetimes.md#review-changes-to-a-running-workspace). Restarting ends every Process. If `PROCESSES` shows `?`, [check recovery](../how-tos/recover-a-workspace.md) before continuing.
+**The guest can change your real project files.** Choose **R** for a [restricted run](../explanations/host-access.md#project-trust) at each trust prompt. This skips automatic shares and both YAML files, including outbound restrictions. It still allows network access and can build Ubuntu. Don't grant ongoing trust for the exercise. If the project is already trusted or a launch reports a [conflict](../reference/setting-lifetimes.md#running-workspace), use a fresh project instead of stopping other people's work.
 
 ## 1. Open the first shell
 
-1. **A · Mac** — Open Ubuntu:
+In A on the Mac:
 
-   ```sh
-   sbx ubuntu -w ~/Projects/example
-   ```
+```sh
+sbx shell --image ubuntu
+```
 
-2. **A · Guest** — Run `pwd` and `id -un`. Expect `/workspace` and `sandbox`. Create a temporary guest-only file, print its path and change directories:
+In A in the guest, run:
 
-   ```sh
-   marker=$(mktemp "$HOME/demo.XXXXXXXX")
-   printf '%s\n' "$marker"
-   cd /tmp
-   ```
+```sh
+pwd
+id -un
+marker=$(mktemp "$HOME/demo.XXXXXXXX")
+printf '%s\n' "$marker"
+cd /tmp
+```
 
-   Keep A open. Note the printed path under `/home/sandbox`.
-
-3. **C · Mac** — Run `sbx ls`. Find the project with `STATE` `running`, `ENVIRONMENTS` `1` and `PROCESSES` `1`. Use that row’s `ID` for the following checks.
+Expect `/workspace`, `sandbox` and a path under `/home/sandbox`. Copy that path and keep A open.
 
 ## 2. Join from another terminal
 
-1. **B · Mac** — Open Bash in the same Image:
+In B on the Mac, run `sbx ls`. Find `running`, one Process and your project path. Then run:
 
-   ```sh
-   sbx shell ubuntu -w ~/Projects/example
-   ```
+```sh
+sbx shell --image ubuntu
+```
 
-2. **B · Guest** — Run `pwd`. Expect `/workspace`, not `/tmp`. Replace `MARKER` with the full path from A and run `ls MARKER`. Expect to see the file. The two Processes have separate working directories and shell variables but share a guest home.
-3. **C · Mac** — Run `sbx ls ID`. Expect one `shared` Environment with two Processes. Run [`sbx ps ID`](../how-tos/manage-disks.md#find-the-terminals-using-a-workspace). Expect two `running` rows with the same Environment but different Process IDs and Mac terminals.
+In B in the guest, run `pwd` and `ls MARKER`, replacing `MARKER` with the full path from A. Expect `/workspace`, not `/tmp`, and the file you made in A. You have separate working directories but share the guest home. Run `exit` in B. A is still open.
 
 ## 3. Try an isolated shell
 
-**Exiting a shell ends its own background jobs.** Wait for any work you need to finish first.
+In B on the Mac, run:
 
-1. **B · Guest** — Run `exit`. In C, `sbx ls ID` should show one Process. A still has the file.
-2. **B · Mac** — Start a fresh Environment:
+```sh
+sbx shell --image ubuntu -i
+```
 
-   ```sh
-   sbx shell ubuntu -i -w ~/Projects/example
-   ```
+In B in the guest, run `ls MARKER` with the same path. Expect a missing-file error. This Container has a fresh guest home. It still shares `/workspace` and guest `localhost` with A.
 
-3. **B · Guest** — Run `ls MARKER` with the same full path. Expect a missing-file error. The isolated guest home doesn’t include A’s changes. You still share `/workspace`, guest `localhost` and applicable host mounts.
-4. **C · Mac** — Run `sbx ls ID`. Expect two Environments, `shared` and `isolated`, each with one Process.
-5. **A · Guest** — Run `exit`. A’s Environment ends and its guest writes are discarded. In C, `sbx ls ID` should now show just the isolated Environment.
-6. **B · Guest** — Run `exit`. After successful cleanup, run `sbx ls` in C. Expect the original ID to be gone.
+If you have another Mac prompt, run `sbx ps` there while both shells are open. Expect two `running` rows with the same Workspace ID, different Process IDs and `ISOLATED` values `no` and `yes`.
 
 ## 4. Reopen the project
 
-1. **A · Mac** — Run `sbx ubuntu -w ~/Projects/example` again.
-2. **A · Guest** — Run `ls MARKER` with the original full path. Expect a missing-file error. A new Environment doesn’t inherit the guest home, even for the same Image.
-3. **C · Mac** — Run `sbx ls`. Expect a new Workspace ID and one Process. Run `exit` in A to finish.
+Run `exit` in A. That ends the shared Container, even though B keeps the Workspace open. Run `exit` in B too. After cleanup, run `sbx ls` on the Mac. The project row should be gone.
 
-See [how Processes share a Workspace](../explanations/workspace-lifecycle.md) for the lifetime of project files, credentials and background jobs, or [define tools for future runs](../how-tos/build-an-image.md).
+Repeat step 1's launch in A, **without recreating the marker**. Run `ls MARKER` with the original path. Expect a missing-file error. Run `exit` to finish.
+
+See [how Processes share a Workspace](../explanations/workspace-lifecycle.md) for the lifetime of logins and background jobs, or [build an Image](../how-tos/build-an-image.md) for tools you need again.

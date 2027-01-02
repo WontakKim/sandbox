@@ -1,41 +1,39 @@
 # How Processes share a Workspace
 
-Open two Ubuntu shells in the same project. Both start in `/workspace`, even if you changed directories in the first shell. They can reach each other’s servers on guest `localhost`. By default they also share a guest home, but only while their Environment is alive.
+Open two Ubuntu shells in the same project. Both start in `/workspace`, even if you changed directories in the first shell. They can reach each other's servers on guest `localhost`. Compatible commands also share a guest home while their Container is alive.
 
-| What you choose | What you share |
+| Scope | What it means for your commands |
 | --- | --- |
-| **Workspace** — the resolved Mac directory selected with `-w` or the current directory | One Linux VM and runtime disk for the active run. All Environments share the project, kernel, `localhost`, [network policy and ports](../reference/setting-lifetimes.md#running-workspace). |
-| **Image** — the software and startup command | A verified [build](image-generations.md), not a running shell or a saved home. Different Workspaces can use the same Image without sharing guest writes. |
-| **Environment** — the running instance of an Image | Processes in it share a writable filesystem, including guest files and saved logins. Different Images get separate Environments. `-i` creates a fresh one even for the same Image. |
-| **Process** — one foreground command started by `sbx` | Each launch has its own terminal I/O, working directory, [arguments and variables](../reference/setting-lifetimes.md#new-process), exit status and descendants. It doesn’t reattach to a previous Process. |
+| **Workspace** | The real project path and directory identity select one active Host and runtime VM. Every Container shares the project, Linux kernel, guest network, ports and outbound rules. |
+| **Image** | A verified [filesystem and default command](image-generations.md), not a saved shell. The same Image can serve many projects without sharing guest writes. |
+| **Container** | Commands in it share a writable filesystem, home, `/tmp` and process namespace. Different Containers have separate guest writes and process, mount, IPC and hostname namespaces. |
+| **Process** | One foreground command with its own arguments, variables, working directory, streams or terminal, exit status and descendant cleanup. A new launch never reconnects to an old terminal. |
 
 ## Choose what to share
 
-A symlink to the same project resolves to the same Workspace. `sbx` checks the actual directory’s identity, not just its path. Replacing the directory can block a join. Different Workspaces have separate VMs, kernels and guest loopback interfaces. They can still reach the same Mac files through overlapping projects or shared mounts.
+A symlink to the same directory selects the same Workspace. A different project has a separate VM, kernel and guest loopback. Replacing or moving the project changes its identity. Keep projects separate: overlapping writable paths can block launch, and approved Mac shares can still connect otherwise separate projects.
 
-Suppose you keep `sbx claude` open. In another Mac terminal in that project:
+With `sbx run --image claude` open, in another Mac terminal in that project:
 
-- `sbx shell claude` opens Bash as `sandbox` in the shared Claude Environment, with the same guest files and applicable Claude mounts. It doesn’t open a root shell or a management shell.
-- `sbx codex` uses its own Environment. If Codex needs new mounts, [review the request](../reference/setting-lifetimes.md#review-changes-to-a-running-workspace) before restarting. Restarting ends **all** Processes in the Workspace.
-- `sbx claude -i` creates an isolated Claude Environment. Later launches never join it. You get a separate writable filesystem and guest home, not a separate VM, project copy, or network. [Shared Mac paths](host-access.md#files-and-credentials), including any enabled writable history, still point to the originals.
+- `sbx shell --image claude` opens Bash in the compatible Claude Container, including its temporary files and applicable tool mounts.
+- `sbx run --image codex` can use a different Image in the same VM without replacing Claude's filesystem.
+- `sbx shell --image claude -i` creates a fresh Container that later launches won't join. You still share `/workspace`, applicable Mac mounts and guest `localhost`.
 
-Reusing an Environment requires the same Image build, configuration mode, trust and applicable access. `--isolated` doesn’t bypass these checks. **Don’t use Environments in one Workspace for mutually untrusted jobs.** A peer can edit code you run or connect to a service listening only on guest loopback.
+Reuse requires a healthy shared Container in this run with matching Image manifest, trust mode, CA settings and approved mounts and agent access. Different names alone aren't an isolation boundary. Changes to [Workspace-wide settings](../reference/setting-lifetimes.md#running-workspace) can prevent a launch entirely, including an isolated one.
+
+**Don't use Containers in one Workspace for mutually untrusted jobs.** A peer can edit code you run, read shared credentials or connect to a service listening only on guest loopback.
 
 ## Concurrent launches and exits
 
-`sbx` serializes Workspace changes. For a new run it clones a [prepared disk](image-generations.md#how-a-new-workspace-gets-its-images) and verifies the VM and guest inventory. A join uses the running VM and its existing disk. A build or cache change doesn’t replace a running filesystem.
+Keep a server's owning command open. Each command runs in its own Linux control group. When the foreground command exits, the Guest cleans up remaining descendants, including background jobs, without ending unrelated commands.
 
-**Keep a server’s owning Process open while you need the server.** When the foreground command exits, `sbx` cleans up its descendants, including background jobs. Other Processes keep running. On normal cleanup:
+1. After the last command using a Container finishes, its writable layer and unmounted home are discarded. Another Container can keep the VM running without preserving those files.
+2. When no Processes or pending launches remain, the Host shuts down the VM and releases the network, temporary runtime disk and Image clones. There's no idle period to reattach. The next run of the same project uses the same Workspace ID but starts fresh.
 
-1. The last Process in an Environment exits. `sbx` discards that Environment’s guest writes, even if another Environment keeps the Workspace running.
-2. The last Environment ends. `sbx` stops and removes the VM, verifies disk detachment and removes the runtime disk. The next launch starts a new run.
-
-**Guest cleanup doesn’t undo Mac writes.** Edits to `.git`, `node_modules` or `.venv` under `/workspace` survive. Files in an unmounted guest home or `/tmp` do not. Declare tools you need again in a [Containerfile](../how-tos/build-an-image.md). Save outputs you intend to keep to a trusted writable mount before exiting.
+Mac writes, trust, packed Images and reusable caches outlive the run. Save intended outputs on a trusted writable mount and [declare tools in a Containerfile](../how-tos/build-an-image.md) rather than relying on guest installs.
 
 ## Why an exit can be uncertain
 
-Each Mac launcher holds a private lock, called a lease, for its Process. A monitor checks ownership and guest status. `sbx` uses the guest exit status, not the terminal connection’s return code. A child holding output open doesn’t keep the foreground command alive. A cleanup failure can turn a successful command into a nonzero launcher exit.
+The CLI returns a confirmed guest exit code, or 128 plus the signal number for signal termination. A launch or transport error isn't necessarily a guest exit. Losing the CLI can trigger cleanup of its command while a peer keeps running. A timeout doesn't prove the command never started or that a disk detached. The Host checks recorded outcomes rather than replaying uncertain commands. [Inspect the Workspace before retrying](../how-tos/recover-a-workspace.md).
 
-Verified launcher loss or terminal hangup can trigger cleanup of that Process and its descendants without ending a live peer. Silence, end of input or a broken monitor connection alone doesn’t prove loss. A timed-out request can still take effect. `sbx` can block reuse or shutdown rather than repeat an uncertain operation or delete an unverified disk. [Check recovery](../how-tos/recover-a-workspace.md) if a run remains listed.
-
-To see the normal lifecycle in practice, [open two terminals on one project](../tutorials/two-terminals.md).
+[Try the two-terminal walkthrough](../tutorials/two-terminals.md).

@@ -1,71 +1,52 @@
 # What the guest can access
 
-The VM separates guest Linux processes from macOS, but it doesn't isolate the project directory you share with it. Inside `/workspace`, the guest works directly on your original Mac files—including `.git`, project settings, and any credentials stored in that directory.
+The VM separates Linux commands from macOS. It doesn't protect the project you give them. **Choose a directory whose entire contents the guest may read and change.** Keep secrets, the `sbx` checkout, its installation and private storage outside it. A guest can edit scripts or Git hooks that you later run on your Mac.
 
-**Choose a trusted project directory without secrets.** Keep the `sbx` checkout, its `.venv`, and helper binaries outside the writable workspace; otherwise, a guest could modify code that your Mac runs later.
+## Project trust
 
-**Review `.sbx/Containerfile`, every `COPY` input and `.sbx/config.yaml` before launching or joining.** A project can trigger a build without a separate recipe prompt. The builder gets captured inputs, not your live project or your SSH agent. Only the Mac publishes verified Images. `sbx` never turns a running guest or its disk into a [trusted Image or prepared cache](image-generations.md#how-a-new-workspace-gets-its-images).
+Review the physical directory, `.sbx/config.yaml`, `.sbx/Containerfile`, every `COPY` source and [Mac defaults](../reference/configuration.md) before launching. When you launch an untrusted project, the Mac terminal asks how to open it:
 
-The YAML file can [override your Mac defaults](../reference/configuration.md#defaults-and-precedence) without separate approval. Contributors can choose the Image, import exported variables, enable SSH agent forwarding, share Claude settings and writable project history, change host CA trust and loosen outbound rules.
+- **T — Trust project.** The Host can use project settings and automatically build the selected recipe, including future changes. Trust follows the real path and directory identity, not a branch, file digest or author. Switching branches doesn't revoke it.
+- **R — Restricted run**, offered without explicit port flags. Skip **both** YAML files, the project recipe and automatic Mac imports. Use Ubuntu or your explicit Image. No additional shares or ports, no saved trust. The guest can still read and change the project and use the default outbound network. A missing builtin may still need a build.
+- **C or Enter — Cancel.** Nothing runs. Launch setup can already have created the project's `.sbx` directory.
 
-The Mac terminal prompt covers additional project ports and [shares](../reference/configuration.md#additional-host-paths) for one Workspace run. On restart or the next launch, it can also ask you to [reapprove a replacement source](../how-tos/manage-disks.md#reapprove-a-replaced-file), even if your Mac settings grant access.
+**`--no-config` isn't a request for restricted access.** It skips configuration on this launch but still goes through project trust. Choosing T here trusts future configured requests too. Explicit port flags still apply and can need approval. Both modes omit configured outbound restrictions. [Explicit builds follow different rules](../how-tos/build-an-image.md#choose-a-parent).
+
+### Separate access decisions
+
+Trust doesn't grant every Mac permission. The Host asks separately for **new effective access**, including defaults and explicit flags. Review every `[y/N]` prompt. `y` saves the displayed access for this project, not just this command; Enter declines. Prompts require standard input and stderr on a terminal.
+
+- Initial requests can include public Mac CA roots, Git identity, named variable imports, looking up your SSH agent, outbound policy and TCP ports. Overridden settings don't themselves grant access.
+- Once the Image is known, check the actual files and directories, resolved targets, access modes and SSH socket. Even a shell or `exec` command can receive tool shares selected by the Image's default command. An automatic build can already have completed before this review.
+- An import approval covers the variable **name**, not one value. File grants cover particular sources and targets, not fixed contents. New targets, replacement files or links, a different agent socket or an upgrade to writes can need fresh approval. A write grant also covers matching read-only use.
+
+The Host stores trust and approved permissions under `~/.sbx/state/trust`. Disabling access in YAML doesn't erase a saved permission. Omitting a setting can restore an inherited default. A later refusal, failed build or incompatible join doesn't undo earlier approvals. If inputs change during review, inspect them again rather than assuming the same decision applies.
+
+### Revoke trust
+
+From the project root **on the Mac**, run `sbx trust revoke`. Verify the project and answer `y` to revoke trust and saved permissions. Future launches require a new decision. **Running commands retain access.** To end it, save everyone's work and [stop the Workspace](../how-tos/manage-disks.md#stop-an-active-workspace). Trusting it again doesn't let you join a run admitted under the old trust decision. Revocation doesn't remove local Images or recover data already copied.
 
 ## Files and credentials
 
-Where a file lives determines which guest changes reach your Mac and what survives cleanup. A login saved only in an unmounted guest home can be read by other Processes in that Environment and disappears when it ends. `sbx` doesn’t automatically import your agent logins. Credentials in the project, shared files or exported variables can still be copied or used before shutdown.
-
-| Location | Effect of a guest change |
+| Location | What can happen |
 | --- | --- |
-| `/workspace/notes.txt` | Edits and deletions affect your Mac immediately, even with `-i`. |
-| `/workspace/.sbx/` | The guest can read [workspace settings](../reference/configuration.md#configuration-file), not edit or replace them through this mount. This applies even with `--no-config`. |
-| `/home/sandbox/notes.txt` (not mounted) | Processes in the same Environment share this file. It disappears with that Environment, even if another keeps the Workspace running. |
-| Any shared Mac file or directory | Live host mount, not a copy. Discarding a guest doesn't roll back changes made through writable mounts. |
+| `/workspace` | Guest writes and deletions affect your Mac immediately, including `.git`, nested `.sbx` directories and build output. |
+| `/workspace/.sbx` | The top-level settings and recipe are readable but mounted read-only, even on restricted and `--no-config` launches. Edit them on the Mac. |
+| Unmounted guest home and `/tmp` | Compatible commands share files and saved logins until the Container ends. |
+| [Approved Mac shares](../reference/configuration.md#additional-host-paths) | Writes to writable sources persist. A read-only mount still permits copying and disclosure. In-place Mac edits can reach a running guest. |
 
-By default, `sbx` mounts your Mac's `~/.ssh/known_hosts` and [selected tool files](../reference/configuration.md#ssh-and-tool-sharing) read-only when present. A custom Image running `/opt/tools/claude` uses the Claude defaults regardless of its name.
+Check symbolic links **before approving**. A link in a selected read-only source path can share a target outside your home. A link *inside* a shared directory resolves in Linux instead. A link to `/workspace/file` can still reach a writable Mac file. Review directory contents, not just the chosen path.
 
-Tool shares follow the Image’s verified default command, **even with `sbx shell`**. Bash in a Claude Image can use the same settings and history as Claude. Bash in Ubuntu doesn’t automatically get those mounts. Pi has no dedicated tool-share defaults. If a new Image needs extra mounts, [review the changes](../reference/setting-lifetimes.md#review-changes-to-a-running-workspace) before restarting. **A restart ends every Process in the Workspace.**
-
-[Additional shares](../reference/configuration.md#additional-host-paths) apply across Images and can expose files and entire directories outside your home. All guest processes with sufficient permissions can use these mounts, not just the tool you intended. Review every file, even for a read-only share. Don't share credentials or let a guest write to scripts or configuration your Mac will run later.
-
-**Choose the workspace root carefully.** Only its top-level `.sbx` directory gets read-only protection. If you share a parent folder, `/workspace/project/.sbx` remains writable. Git can read tracked settings, but operations that need to update them in the working tree must run on your Mac. The guest can still modify `.git`, including the index.
-
-**Review link targets, not just filenames.** `sbx` follows symbolic links in read-only Mac share paths, including parent directories. The guest sees the target under the selected name. A linked `known_hosts` can expose an unrelated file, and a linked skill exposes the whole target directory, even outside your Mac home directory. Disable any share whose target you don't want the guest to read.
-
-Read-only mounts prevent writes through the mount, not copying or disclosure. In-place edits on your Mac can reach a running guest. Retargeting a link in the selected Mac source path doesn't redirect a running mount. It can block joins until you [review and apply the change](../reference/setting-lifetimes.md#review-changes-to-a-running-workspace).
-
-**Links inside a read-only directory stay links.** The guest can read the link text, but the link doesn't share an additional Mac file or directory. Linux resolves relative paths from the link's directory in the guest and absolute paths from the guest root. A link that works on your Mac can point elsewhere or be broken in Linux. A link to `/workspace/notes.txt` reaches the writable workspace, so editing that file through the link still changes your Mac project.
-
-By default, the guest can also receive your Mac's global Git name and email. `sbx` reads those fields without following includes; they identify the commit author but don't authenticate you. Set [`git.user`](../reference/configuration.md#git-identity) to supply a different name and email without reading your Mac's Git configuration.
-
-The guest doesn't inherit your entire Mac shell environment, but it can read, print, and save any [variables you pass](../reference/configuration.md#process-variables).
-
-The following permissions are off by default:
-
-- [SSH agent forwarding](../reference/configuration.md#ssh-and-tool-sharing) exposes the entire agent. The guest can request signatures from any key the agent makes available, not just a key for this project.
-- Sharing [Claude settings](../reference/configuration.md#ssh-and-tool-sharing) mounts the entire `~/.claude/settings.json` file read-only. The guest can read secrets in the file, and hooks can run commands.
-- Sharing [Claude project history](../reference/configuration.md#claude-project-history) gives the guest read-write access to the project's entire history directory, not just one conversation. Guest edits and deletions affect your Mac immediately and survive Workspace shutdown, even with `-i`.
+`sbx` doesn't automatically transfer agent logins, but credentials in files, [variables](../reference/configuration.md#process-variables) or arguments can be read, saved or sent elsewhere. Forwarding an SSH agent lets guest commands request signatures. Claude settings can contain secrets and hooks. [Claude project history](../reference/configuration.md#claude-project-history) shares a whole writable directory, even with `-i`. All three are off by default.
 
 ## Network and trust
 
-Each VM starts without Apple Container's default network. A guest helper sends traffic over a private `container exec` stream to a gateway on your Mac. If the gateway fails to start, `sbx` stops the launch instead of falling back to Apple Container's default network.
+The Host runs the Workspace gateway. Name lookup, outbound permission and [TLS certificate trust](../reference/configuration.md#host-ca-trust) are separate decisions. DNS success doesn't authorize a connection. The [outbound policy](../reference/configuration.md#outbound-network-rules) can allow reachable private networks. [Forward and reverse ports](../reference/configuration.md#tcp-ports) work independently of that policy. Don't expose a service that implicitly trusts local clients unless the whole Workspace should have that trust.
 
-Three separate decisions affect an outbound HTTPS request:
+`-i` separates guest writes, not the project, kernel, gateway or guest `localhost`. Use separate, non-overlapping projects for separate VMs and check for other shared Mac data. See [what commands share](workspace-lifecycle.md) and [when settings take effect](../reference/setting-lifetimes.md).
 
-1. **Name lookup.** With `network.default: deny`, allow `192.168.127.1` to use gateway DNS. A successful lookup doesn't grant access to the IP addresses it returns.
-2. **Connection.** The gateway filters IPv4 TCP and UDP by [exact destination address](../reference/configuration.md#outbound-network-rules). It [checks your Mac's interface addresses](../reference/configuration.md#built-in-exclusions) before forwarding TCP SYN packets and UDP datagrams, not when opening a socket. This doesn't guarantee your Mac is unreachable, and other reachable private networks are allowed by default.
-3. **Certificate verification.** [Host CA trust](../reference/configuration.md#host-ca-trust) adds eligible public roots to a separate guest image variant. It can't fix DNS failures or refused connections, and clients that use their own trust stores may need separate configuration.
+## What can become an Image
 
-All Environments in a Workspace share `localhost` and one outbound policy. A service listening only on guest loopback can still be reachable from other Images and isolated shells. VM network policies don’t restrict image builds, including automatic builds. Only the [builtin agent download steps](../how-tos/build-an-image.md#how-builds-use-host-cas) can receive eligible roots as a temporary build secret.
+The Host alone [publishes Images and prepared roots](image-generations.md#how-a-new-workspace-gets-its-images). A running Container has no command to commit its disk or publish a cache. The Builder receives captured inputs, not a live project mount, tool logins or your forwarded agent. Its network is separate from the Workspace's.
 
-[TCP port access](../reference/configuration.md#tcp-ports) is separate from outbound filtering and off by default. Grants apply to the entire running Workspace, not just one terminal or application:
-
-- [Forwarding](../../README.md#reach-a-development-server-from-your-mac) exposes a listening guest service on Mac loopback (`127.0.0.1`) to any local client. `Monitoring` means `sbx` is watching for a service, not that the port is open.
-- [Reverse access](../../README.md#reach-a-mac-service-from-the-guest) lets any guest process reach a selected Mac loopback port, even with `network.default: deny`. The guest helper maps `host.sbx` to the gateway in `/etc/hosts`; gateway DNS access isn't required. The gateway connects to `127.0.0.1` on the Mac, so a service that trusts loopback clients can grant the guest the same privileges.
-
-## Isolated Environments and host defaults
-
-`-i` (or `--isolated`) starts a fresh Environment that later launches won’t reuse. It doesn’t isolate the project, shared mounts, guest loopback, kernel or network policy. Don’t run mutually untrusted jobs in one Workspace. If you need independent project edits, select separate project copies and check for other shared host paths.
-
-**`--no-config` isn’t a security mode.** It skips automatic selection of `.sbx/Containerfile`, both YAML files, additional and built-in host shares, SSH forwarding, Git defaults and host CA import. That also skips configured outbound restrictions. Explicit Image and port flags and [built-in exclusions](../reference/configuration.md#built-in-exclusions) still apply. Neither option makes `/workspace` read-only. Changing configuration mode while the Workspace runs requires a confirmed restart.
-
-Before changing a running project, check [when each setting takes effect](../reference/setting-lifetimes.md).
+This boundary doesn't make project files trustworthy. A command can edit ordinary source, Git state or files you later place in a recipe's build context. Review those changes before using them as build inputs. Trust permits future recipe changes without a prompt for each file.
