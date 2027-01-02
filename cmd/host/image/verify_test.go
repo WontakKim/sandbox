@@ -171,15 +171,41 @@ func TestVerifyDescriptors(t *testing.T) {
 		for _, bad := range []string{"size", "hash", "missing", "symlink", "hardlink", "urls", "media"} {
 			t.Run(kind+"/"+bad, func(t *testing.T) {
 				f := fixture(t, temp(t), "a")
+				if bad == "hash" {
+					f.manifest.Annotations = map[string]string{"note": "old"}
+					f.config.Author = "old"
+				}
 				manifest := f.finish(t)
-				manifest.Platform = &f.config.Platform
+				verify := func() error {
+					if kind != "manifest" {
+						manifest = f.putManifest(t)
+					}
+					manifest.Platform = &f.config.Platform
+					_, err := verifyOutput(t.Context(), f.dir, f.index(t, manifest))
+					return err
+				}
 				d := map[string]*oci.Descriptor{"manifest": &manifest, "config": &f.manifest.Config, "layer": &f.manifest.Layers[0]}[kind]
 				p := blob(f.dir, d.Digest)
 				switch bad {
 				case "size":
 					d.Size++
 				case "hash":
-					write(t, p, strings.Repeat("x", int(d.Size)))
+					check(t, verify())
+					data := load(t, p)
+					if kind == "layer" {
+						data[4] ^= 1 // Change only gzip MTIME; the tar stream and DiffID stay identical.
+					} else {
+						data = bytes.Replace(data, []byte(`"old"`), []byte(`"new"`), 1)
+					}
+					changed := put(t, f.dir, d.MediaType, data)
+					if changed.Size != d.Size || changed.Digest == d.Digest {
+						t.Fatal("expected different content of the same size")
+					}
+					original := d.Digest
+					d.Digest = changed.Digest
+					check(t, verify())
+					d.Digest = original
+					check(t, os.Rename(blob(f.dir, changed.Digest), p))
 				case "missing":
 					check(t, os.Remove(p))
 				case "symlink":
@@ -192,11 +218,7 @@ func TestVerifyDescriptors(t *testing.T) {
 				case "media":
 					d.MediaType = "text/plain"
 				}
-				if kind != "manifest" {
-					manifest = f.putManifest(t)
-					manifest.Platform = &f.config.Platform
-				}
-				if _, err := verifyOutput(t.Context(), f.dir, f.index(t, manifest)); err == nil {
+				if verify() == nil {
 					t.Fatal("accepted invalid descriptor")
 				}
 			})

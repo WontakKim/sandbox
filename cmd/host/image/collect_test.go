@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"strings"
@@ -111,7 +112,10 @@ func TestCollectAcrossProcesses(t *testing.T) {
 	s, err := Open(root)
 	check(t, err)
 	d := global(t, root, "dev", "FROM alpine")
-	old := publish(t, s, d, "old")
+	in := stage(t, s, d)
+	previous := fixture(t, in.outputDir, "shared", "old")
+	old := previous.finish(t).Digest
+	check(t, in.Publish(t.Context(), old))
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestCollectAcrossProcesses$")
@@ -127,22 +131,33 @@ func TestCollectAcrossProcesses(t *testing.T) {
 	if digest.Digest(strings.TrimSpace(line)) != old {
 		t.Fatal(line)
 	}
-	publish(t, s, d, "updated")
+	publish(t, s, d, "shared", "updated")
 	check(t, s.Collect(ctx))
-	stat(t, blob(s.dir, old))
+	shared := previous.manifest.Layers[0].Digest
+	retired := []digest.Digest{old, previous.manifest.Config.Digest, previous.manifest.Layers[1].Digest}
+	for _, id := range append(retired, shared) {
+		data, err := os.ReadFile(blob(s.dir, id))
+		if err != nil || sum(data) != id {
+			t.Errorf("missing or corrupt pinned blob %s: %v", id, err)
+		}
+	}
 	check(t, release.Close())
 	check(t, cmd.Wait())
 	check(t, s.Collect(t.Context()))
-	absent(t, blob(s.dir, old))
+	for _, id := range retired {
+		absent(t, blob(s.dir, id))
+	}
+	stat(t, blob(s.dir, shared))
 }
 
 func TestConcurrentPublication(t *testing.T) {
 	root := temp(t)
 	s, err := Open(root)
 	check(t, err)
+	d := global(t, root, "a", "FROM alpine")
+	other := global(t, root, "b", "FROM alpine")
+	want := map[string]digest.Digest{}
 	for _, same := range []bool{false, true} {
-		d := global(t, root, "a", "FROM alpine")
-		other := global(t, root, "b", "FROM alpine")
 		if same {
 			other = d
 		}
@@ -152,23 +167,37 @@ func TestConcurrentPublication(t *testing.T) {
 			a = output(t, left, "third")
 			b = output(t, right, "fourth")
 		}
+		type result struct {
+			id  digest.Digest
+			err error
+		}
 		start := make(chan struct{})
-		done := make(chan error, 2)
-		go func() { <-start; done <- left.Publish(t.Context(), a) }()
-		go func() { <-start; done <- right.Publish(t.Context(), b) }()
+		done := make(chan result, 2)
+		go func() { <-start; done <- result{a, left.Publish(t.Context(), a)} }()
+		go func() { <-start; done <- result{b, right.Publish(t.Context(), b)} }()
 		close(start)
 		first, second := <-done, <-done
-		if same && ((first == nil) == (second == nil)) {
-			t.Fatal("expected one winner", first, second)
-		}
-		if !same {
-			check(t, first)
-			check(t, second)
+		if same {
+			if (first.err == nil) == (second.err == nil) {
+				t.Fatal("expected one winner", first, second)
+			}
+			if first.err != nil {
+				first = second
+			}
+			want["global/a"] = first.id
+		} else {
+			check(t, first.err)
+			check(t, second.err)
+			want["global/a"], want["global/b"] = a, b
 		}
 		rows, err := s.List(t.Context())
 		check(t, err)
-		if len(rows) != 2 {
-			t.Fatalf("lost reference: %+v", rows)
+		got := map[string]digest.Digest{}
+		for _, row := range rows {
+			got[row.Reference] = row.Manifest.Digest
+		}
+		if len(rows) != len(want) || !maps.Equal(got, want) {
+			t.Fatalf("published %v, want %v", got, want)
 		}
 	}
 }

@@ -1,18 +1,26 @@
 package image
 
 import (
-	"bytes"
 	"slices"
 	"strings"
 	"testing"
 )
+
+func builtinInstructions(recipe []byte) []string {
+	text := strings.ReplaceAll(string(recipe), "\r\n", "\n")
+	lines := strings.Split(strings.ReplaceAll(text, "\\\n", ""), "\n")
+	for i, line := range lines {
+		lines[i] = strings.TrimSpace(line)
+	}
+	return lines
+}
 
 func TestBuiltin(t *testing.T) {
 	ubuntu, err := Builtin("ubuntu")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if ubuntu.Parent() != "" || !slices.Equal(ubuntu.command, []string{"/bin/bash"}) || !bytes.HasPrefix(ubuntu.recipe, []byte("FROM ubuntu:24.04\n")) || ubuntu.downloadCA {
+	if ubuntu.Parent() != "" || !slices.Equal(ubuntu.command, []string{"/bin/bash"}) || !slices.Contains(builtinInstructions(ubuntu.recipe), "FROM ubuntu:24.04") || ubuntu.downloadCA {
 		t.Errorf("unexpected Ubuntu definition: %s", ubuntu.recipe)
 	}
 	for name, pin := range map[string][2]string{
@@ -27,15 +35,16 @@ func TestBuiltin(t *testing.T) {
 		if d.Parent() != "builtin/ubuntu" || !slices.Equal(d.command, []string{name}) || !d.downloadCA {
 			t.Errorf("wrong builtin: %s", name)
 		}
-		mount := "RUN --mount=type=secret,id=sbx-download-ca "
-		lines := strings.Split(strings.ReplaceAll(string(d.recipe), "\\\n", ""), "\n")
+		const mount = "--mount=type=secret,id=sbx-download-ca"
 		var downloads int
-		for _, line := range lines {
-			if !strings.HasPrefix(line, mount) {
+		for _, line := range builtinInstructions(d.recipe) {
+			fields := strings.Fields(line)
+			if len(fields) < 2 || fields[0] != "RUN" || fields[1] != mount {
 				continue
 			}
 			downloads++
-			for _, part := range []string{"curl ", "--cacert", pin[0], pin[1], "| sha256sum -c -"} {
+			// TestAgentDownloads exercises trust and checksum verification before installation.
+			for _, part := range pin {
 				if !strings.Contains(line, part) {
 					t.Errorf("%s: missing %s in download", name, part)
 				}
@@ -47,7 +56,7 @@ func TestBuiltin(t *testing.T) {
 		if _, err := parseRecipe("global/dev", d.recipe); err == nil {
 			t.Fatal("accepted secret in user recipe")
 		}
-		if _, err := parseRecipe("builtin/"+name, []byte(string(d.recipe)+"\n"+mount+"true\n")); err == nil {
+		if _, err := parseRecipe("builtin/"+name, []byte(string(d.recipe)+"\nRUN "+mount+" true\n")); err == nil {
 			t.Fatal("accepted second secret mount")
 		}
 	}
