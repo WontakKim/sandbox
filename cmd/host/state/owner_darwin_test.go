@@ -1,11 +1,13 @@
 package state_test
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"sbx/cmd/host/state"
@@ -74,39 +76,45 @@ func TestLockReplacedDuringAdmission(t *testing.T) {
 	s, home := fixture(t)
 	w := project(t, s, filepath.Join(home, "project"))
 	locks := filepath.Join(home, ".sbx/state/locks")
-	guard, err := storage.TryLock(filepath.Join(locks, "admission.lock"))
-	check(t, err)
-	defer guard.Close()
-	started := make(chan error, 1)
-	go func() {
-		o, err := s.Start(t.Context(), w)
-		if o != nil {
-			o.Close()
-		}
-		started <- err
-	}()
-	path := filepath.Join(locks, w.ID+".lock")
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		if _, err := os.Stat(path); err == nil {
-			probe, err := storage.TryLock(path)
-			if errors.Is(err, storage.ErrBusy) {
-				break
+	synctest.Test(t, func(t *testing.T) {
+		guard, err := storage.TryLock(filepath.Join(locks, "admission.lock"))
+		check(t, err)
+		defer guard.Close()
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		started := make(chan error, 1)
+		go func() {
+			o, err := s.Start(ctx, w)
+			if o != nil {
+				o.Close()
+				t.Error("returned an owner under a replaced lifecycle lock")
 			}
-			check(t, err)
-			check(t, probe.Close())
+			started <- err
+		}()
+
+		// Probing before Start parks on admission can steal the lifecycle lock.
+		synctest.Wait()
+		select {
+		case err := <-started:
+			t.Fatalf("Start did not wait for admission: %v", err)
+		default:
 		}
-		if time.Now().After(deadline) {
-			t.Fatal("start did not acquire lifecycle lock")
+		path := filepath.Join(locks, w.ID+".lock")
+		probe, err := storage.TryLock(path)
+		if probe != nil {
+			probe.Close()
 		}
-		time.Sleep(time.Millisecond)
-	}
-	check(t, os.Rename(path, path+".old"))
-	check(t, os.WriteFile(path, nil, 0600))
-	check(t, guard.Close())
-	if err := <-started; err == nil {
-		t.Fatal("claimed a replacement lock while holding the original")
-	}
+		if !errors.Is(err, storage.ErrBusy) {
+			t.Fatalf("Start did not hold the lifecycle lock: %v", err)
+		}
+		check(t, os.Rename(path, path+".old"))
+		check(t, os.WriteFile(path, nil, 0600))
+		check(t, guard.Close())
+		if err := <-started; err == nil || errors.Is(err, storage.ErrBusy) {
+			t.Errorf("expected rejection after lock replacement: %v", err)
+		}
+		check(t, ctx.Err())
+	})
 	rows, err := s.Records(t.Context())
 	check(t, err)
 	if len(rows) != 0 {
