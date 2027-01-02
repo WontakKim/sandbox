@@ -189,7 +189,7 @@ func TestIncompleteBuildHandoff(t *testing.T) {
 	err := cmd.Wait()
 	text := prompt + readPTYAfterExit(t, master, slave)
 	_, after, _ := strings.Cut(text, "Share files?")
-	if err != nil || strings.Contains(after, "Building image") || strings.Contains(text, "✔") || !strings.HasSuffix(text, visibleClear+"guest") {
+	if err != nil || strings.Contains(after, "Building image") || strings.Contains(text, "✔") || !strings.HasSuffix(text, visibleClear+"guest\r\nSession ended.\r\n") {
 		t.Fatalf("%v: progress over prompt or guest: %q", err, text)
 	}
 }

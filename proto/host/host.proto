@@ -214,6 +214,25 @@ message ExecuteRequest {
   }
 }
 
+// Host time since workspace setup began, excluding the image build.
+// Only STARTED and JOINED confirm networking and carry the active ports.
+message WorkspaceProgress {
+  enum Phase {
+    PHASE_UNSPECIFIED = 0;
+    FILESYSTEM = 1;
+    PREPARED = 2;
+    REUSED = 3;
+    STARTING = 4;
+    STARTED = 5;
+    JOINED = 6;
+  }
+  Phase phase = 1;
+  int64 elapsed_nanos = 2;
+  repeated uint32 forward = 3;
+  repeated uint32 reverse = 4;
+  bool isolated = 5; // Session requested by this launch, not the whole workspace.
+}
+
 message ExecuteEvent {
   oneof frame {
     Prompt prompt = 1;
@@ -223,5 +242,6 @@ message ExecuteEvent {
     sbx.v1.Output output = 5;
     sbx.v1.Exit exit = 6;
     BuildProgress build_progress = 7; // Only before Started.
+    WorkspaceProgress workspace_progress = 8; // Only before Started.
   }
 }

@@ -1,10 +1,16 @@
 package workspace
 
 import (
+	"context"
+	"errors"
 	"os"
+	"slices"
 	"testing"
+	"time"
 
 	"sbx/cmd/host/config"
+	"sbx/cmd/host/image"
+	"sbx/proto"
 	"sbx/proto/host"
 )
 
@@ -42,6 +48,13 @@ func TestWorkspacePolicy(t *testing.T) {
 	check(true, resolve(nil, r, false, false))
 	check(true, resolve(f, nil, false, false))
 	check(true, resolve(nil, nil, false, false))
+	for _, failure := range []string{"", "health", "mount", "lost during mount", "policy"} {
+		joining := resolve(nil, nil, false, false)
+		if failure == "policy" {
+			joining = resolve([]uint32{3000}, r, false, false)
+		}
+		checkWorkspaceJoin(t, h.home, active, joining, failure)
+	}
 	check(false, resolve([]uint32{3000}, r, false, false))
 	check(false, resolve(f, []uint32{4124}, false, false))
 	check(false, resolve(nil, nil, true, false))
@@ -70,4 +83,47 @@ func TestWorkspacePolicy(t *testing.T) {
 	checkRequest(t, project.Revoke())
 	check(false, resolve(nil, nil, false, true))
 	check(false, resolve(f, r, false, false))
+}
+
+func checkWorkspaceJoin(t *testing.T, home string, active, joining *request, failure string) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	joining.launch.Terminal = &rpc.Window{Rows: 24, Columns: 80}
+	joining.launch.Isolated = true
+	var events []*host.ExecuteEvent
+	joining.execute = commandStream{ctx: ctx, onEvent: func(e *host.ExecuteEvent) { events = append(events, e) }}
+	mounted := false
+	s := service{home: home, active: active, health: func() error {
+		if failure == "health" || failure == "lost during mount" && mounted {
+			return errors.New("monitor lost")
+		}
+		return nil
+	}}
+	pin := &image.Pin{}
+	s.boot.mounts.Store(pin.Manifest.Digest, func() error {
+		if failure == "mount" {
+			return errors.New("mount failed")
+		}
+		mounted = true
+		return nil
+	})
+	job := command{admission: &admission{ctx: ctx, cancel: cancel}, authority: &authority{request: joining}}
+	start := time.Now()
+	err := s.mount(&job, pin)
+	if failure != "" {
+		if err == nil || len(events) != 0 {
+			t.Fatalf("reported ready despite %s failure: %v %v", failure, events, err)
+		}
+		return
+	}
+	checkRequest(t, err)
+	if len(events) != 1 || !mounted {
+		t.Fatalf("expected a verified join, not fresh preparation: %v", events)
+	}
+	p := events[0].GetWorkspaceProgress()
+	if p.GetPhase() != host.WorkspaceProgress_JOINED || !p.Isolated || p.ElapsedNanos <= 0 || p.ElapsedNanos > time.Since(start).Nanoseconds() ||
+		len(p.Forward) != 2 || !slices.Contains(p.Forward, 3000) || !slices.Contains(p.Forward, 3001) || !slices.Equal(p.Reverse, []uint32{4123}) {
+		t.Fatalf("missing measured join with inherited port policy: %v", p)
+	}
 }

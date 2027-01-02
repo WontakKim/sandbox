@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"sbx/cmd/host/image"
 	"sbx/proto"
 	"sbx/proto/host"
 )
@@ -123,6 +124,92 @@ func TestServiceStopPending(t *testing.T) {
 		t.Fatal("pending approval survived confirmed stop")
 	}
 	c.stopped(t, h)
+}
+
+func TestWorkspaceProgressFailure(t *testing.T) {
+	h := requestFixture(t)
+	s := service{home: h.home, peers: Peers{Store: h.store}}
+	auth := launchAuthority(t, h)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	job := command{admission: &admission{ctx: ctx, cancel: cancel}, authority: auth}
+	var events []*host.ExecuteEvent
+	auth.request.execute = commandStream{ctx: ctx, onEvent: func(e *host.ExecuteEvent) { events = append(events, e) }}
+	for _, terminal := range []*rpc.Window{nil, {Rows: 20, Columns: 80}} {
+		auth.request.launch.Terminal = terminal
+		if err := s.mount(&job, &image.Pin{}); err == nil {
+			t.Fatal("accepted an invalid pin")
+		}
+		if terminal == nil && len(events) != 0 {
+			t.Fatalf("progress on pipes: %v", events)
+		}
+	}
+	if len(events) != 1 || events[0].GetWorkspaceProgress().GetPhase() != host.WorkspaceProgress_FILESYSTEM {
+		t.Fatalf("expected only filesystem setup before preparation failed: %v", events)
+	}
+}
+
+func TestWorkspaceProgressBlocked(t *testing.T) {
+	h := requestFixture(t)
+	s := service{home: h.home, peers: Peers{Store: h.store}}
+	auth := launchAuthority(t, h)
+	auth.request.launch.Terminal = &rpc.Window{Rows: 20, Columns: 80}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	job := command{admission: &admission{ctx: ctx, cancel: cancel}, authority: auth}
+	sending, release := make(chan struct{}), make(chan struct{})
+	defer close(release)
+	auth.request.execute = commandStream{ctx: t.Context(), onEvent: func(*host.ExecuteEvent) {
+		close(sending)
+		<-release
+	}}
+	done := make(chan error, 1)
+	go func() { done <- s.mount(&job, &image.Pin{}) }()
+	select {
+	case <-sending:
+		cancel()
+	case <-time.After(3 * time.Second):
+		t.Fatal("no startup update")
+	}
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("lost startup failure")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("blocked progress trapped canceled setup")
+	}
+}
+
+func TestWorkspaceProgressStartup(t *testing.T) {
+	for _, reused := range []bool{false, true} {
+		var s service
+		var events []host.WorkspaceProgress_Phase
+		report := func(phase host.WorkspaceProgress_Phase) { events = append(events, phase) }
+		filesystem := host.WorkspaceProgress_PREPARED
+		if reused {
+			filesystem = host.WorkspaceProgress_REUSED
+		}
+		boots := 0
+		boot := func() error {
+			boots++
+			if len(events) != 2 || events[0] != filesystem || events[1] != host.WorkspaceProgress_STARTING {
+				t.Errorf("expected filesystem outcome and start before boot, got %v", events)
+			}
+			return nil
+		}
+		phase, err := s.startWorkspace(&image.Prepared{Reused: reused}, boot, report)
+		checkRequest(t, err)
+		if phase != host.WorkspaceProgress_STARTED {
+			t.Fatalf("fresh boot reported %v", phase)
+		}
+		events = nil
+		phase, err = s.startWorkspace(&image.Prepared{Reused: reused}, boot, report)
+		checkRequest(t, err)
+		if boots != 1 || phase != host.WorkspaceProgress_JOINED || len(events) != 1 || events[0] != filesystem {
+			t.Fatalf("new mount on running workspace: boots %d, %v, %v", boots, phase, events)
+		}
+	}
 }
 
 func TestServiceGlobalLaunch(t *testing.T) {

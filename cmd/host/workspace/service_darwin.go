@@ -31,6 +31,7 @@ type service struct {
 	start      sync.Once
 	startErr   error
 	active     *request
+	health     func() error
 	boot       runtimeBoot
 }
 
@@ -151,7 +152,51 @@ func (s *service) checkJoin(r *request) error {
 	return nil
 }
 
-func (s *service) mount(job *command, pin *image.Pin) (err error) {
+func (s *service) mount(job *command, pin *image.Pin) error {
+	a, r := job.admission, job.authority.request
+	l := r.launch
+	if l.Terminal == nil || l.Command == host.Launch_EXEC || len(l.Args) != 0 {
+		return s.mountImage(job, pin, func(host.WorkspaceProgress_Phase) {})
+	}
+	// Buffer every boundary (filesystem, outcome, boot, ready). Stream
+	// flow control must not hold the prepared lock or the shared boot.
+	updates := make(chan *host.WorkspaceProgress, 4)
+	sent := make(chan error, 1)
+	go func() {
+		for p := range updates {
+			if err := r.execute.Send(&host.ExecuteEvent{Frame: &host.ExecuteEvent_WorkspaceProgress{WorkspaceProgress: p}}); err != nil {
+				a.cancel()
+				sent <- err
+				return
+			}
+		}
+		sent <- nil
+	}()
+	start := time.Now()
+	err := s.mountImage(job, pin, func(phase host.WorkspaceProgress_Phase) {
+		p := &host.WorkspaceProgress{Phase: phase, ElapsedNanos: time.Since(start).Nanoseconds()}
+		if phase == host.WorkspaceProgress_JOINED || phase == host.WorkspaceProgress_STARTED {
+			policy := s.active.policy()
+			p.Forward, p.Reverse = inventoryPorts(policy.Forward), inventoryPorts(policy.Reverse)
+			p.Isolated = l.Isolated
+		}
+		updates <- p
+	})
+	close(updates)
+	// Join before the next conversation. On cancellation gRPC may need
+	// the handler to return before a blocked Send can finish.
+	select {
+	case sendErr := <-sent:
+		if sendErr != nil {
+			return sendErr
+		}
+		return err
+	case <-a.ctx.Done():
+		return a.ctx.Err()
+	}
+}
+
+func (s *service) mountImage(job *command, pin *image.Pin, report func(host.WorkspaceProgress_Phase)) (err error) {
 	ctx, auth := job.admission.ctx, job.authority
 	// A runtime clone outlives its prepared cache. A mount is recorded
 	// only after this boot has published its immutable network policy.
@@ -162,12 +207,13 @@ func (s *service) mount(job *command, pin *image.Pin) (err error) {
 		if err := outcome.(func() error)(); err != nil {
 			return failure(err, "Cannot confirm the image mount. Check sbx ls and sbx images.")
 		}
-		return nil
+		return s.workspaceReady(host.WorkspaceProgress_JOINED, report)
 	}
 	images, err := image.Open(filepath.Join(s.home, ".sbx"))
 	if err != nil {
 		return failure(err, "Cannot open image storage. Check ~/.sbx permissions.")
 	}
+	report(host.WorkspaceProgress_FILESYSTEM)
 	prepared, err := images.Prepare(ctx, pin, s.peers.Store, filepath.Join(s.dir, "system"), func() (func(), error) {
 		release, err := auth.fence(ctx)
 		if err != nil {
@@ -191,9 +237,9 @@ func (s *service) mount(job *command, pin *image.Pin) (err error) {
 		return failure(err, "Project or Host access changed during preparation.")
 	}
 	r := auth.request
-	s.start.Do(func() { s.startErr = s.startRuntime(r) })
-	if s.startErr != nil {
-		return failure(s.startErr, "Unable to start the workspace. Check the installation, available disk space and sbx ls.")
+	phase, err := s.startWorkspace(prepared, func() error { return s.startRuntime(r) }, report)
+	if err != nil {
+		return failure(err, "Unable to start the workspace. Check the installation, available disk space and sbx ls.")
 	}
 	if err := s.checkJoin(r); err != nil {
 		return err
@@ -209,7 +255,31 @@ func (s *service) mount(job *command, pin *image.Pin) (err error) {
 	if err != nil {
 		return failure(err, "Cannot confirm the image mount. Check sbx ls and sbx images.")
 	}
+	return s.workspaceReady(phase, report)
+}
+
+func (s *service) workspaceReady(phase host.WorkspaceProgress_Phase, report func(host.WorkspaceProgress_Phase)) error {
+	// A mount can wait on another launch after checkJoin verified the monitor.
+	if err := s.health(); err != nil {
+		return failure(err, "Workspace networking or the Guest is unavailable. Check sbx ls.")
+	}
+	report(phase)
 	return nil
+}
+
+func (s *service) startWorkspace(prepared *image.Prepared, boot func() error, report func(host.WorkspaceProgress_Phase)) (host.WorkspaceProgress_Phase, error) {
+	filesystem := host.WorkspaceProgress_PREPARED
+	if prepared.Reused {
+		filesystem = host.WorkspaceProgress_REUSED
+	}
+	report(filesystem)
+	phase := host.WorkspaceProgress_JOINED
+	s.start.Do(func() {
+		report(host.WorkspaceProgress_STARTING)
+		s.startErr = boot()
+		phase = host.WorkspaceProgress_STARTED
+	})
+	return phase, s.startErr
 }
 
 func (s *service) startRuntime(r *request) error {
@@ -236,20 +306,18 @@ func (s *service) startRuntime(r *request) error {
 			return err
 		}
 	}
+	s.health = func() error {
+		select {
+		case <-m.Done():
+			return errors.New("workspace stopped")
+		default:
+			return m.Gateway.ForwardError()
+		}
+	}
 	if err := s.health(); err != nil {
 		return err
 	}
 	s.active = &request{plan: r.plan, launch: &host.Launch{Forward: r.launch.Forward, Reverse: r.launch.Reverse, NoConfig: r.launch.NoConfig}}
 	s.local.running(policy)
 	return nil
-}
-
-func (s *service) health() error {
-	m := s.boot.machine
-	select {
-	case <-m.Done():
-		return errors.New("workspace stopped")
-	default:
-		return m.Gateway.ForwardError()
-	}
 }

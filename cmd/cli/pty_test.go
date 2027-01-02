@@ -39,11 +39,13 @@ func requireNoScreenChange(t *testing.T, text string) {
 	}
 }
 
-func TestTerminalHandoff(t *testing.T) { testTerminalHandoff(t, false) }
+func TestTerminalHandoff(t *testing.T) { testTerminalHandoff(t, false, false) }
 
-func TestBuildHandoff(t *testing.T) { testTerminalHandoff(t, true) }
+func TestBuildHandoff(t *testing.T) { testTerminalHandoff(t, true, false) }
 
-func testTerminalHandoff(t *testing.T, withBuild bool) {
+func TestWorkspaceHandoff(t *testing.T) { testTerminalHandoff(t, true, true) }
+
+func testTerminalHandoff(t *testing.T, withBuild, withWorkspace bool) {
 	const guestStderr, guestStdout = "first\x00\xff", "second\x1b[0m"
 	const xterm = "TERM=xterm-256color"
 	for _, tc := range []struct {
@@ -54,6 +56,7 @@ func testTerminalHandoff(t *testing.T, withBuild bool) {
 	}{
 		{"run", "run", nil, "", xterm, true},
 		{"shell", "shell", nil, "", xterm, true},
+		{"isolated", "shell", []string{"-i"}, "", xterm, true},
 		{"options only", "run", []string{"--image", "ubuntu", "--"}, "", xterm, true},
 		{"empty argument", "run", []string{"--", ""}, "", xterm, false},
 		{"shell command", "shell", []string{"--", "-c", "pwd"}, "", xterm, false},
@@ -78,6 +81,11 @@ func testTerminalHandoff(t *testing.T, withBuild bool) {
 						if err := s.Send(&host.ExecuteEvent{Frame: &host.ExecuteEvent_BuildProgress{BuildProgress: p}}); err != nil {
 							return err
 						}
+					}
+				}
+				if withWorkspace {
+					if err := sendWorkspaceSetup(s, tc.name); err != nil {
+						return err
 					}
 				}
 				if err := started(s); err != nil {
@@ -122,22 +130,29 @@ func testTerminalHandoff(t *testing.T, withBuild bool) {
 			if cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != 37 || out != guestStdout || strings.Count(diag, guestStderr) != 1 {
 				t.Fatalf("%v: stdout=%q stderr=%q", err, out, diag)
 			}
-			if withBuild {
-				if !tc.wantClear && diag != guestStderr {
-					t.Fatalf("unexpected automatic progress: %q", diag)
+			if tc.wantClear {
+				var receipt bool
+				diag, receipt = strings.CutSuffix(diag, "\r\nSession ended.\r\n")
+				if !receipt || strings.Contains(diag, "Session ended.") {
+					t.Fatalf("expected one receipt after the incomplete guest line: %q", diag)
 				}
-				if tc.wantClear {
-					before, after, _ := strings.Cut(diag, visibleClear)
-					if after != guestStderr || !strings.Contains(before, "[+]") || !strings.Contains(before, "✔") {
-						t.Fatalf("progress not confined to setup: %q", diag)
+			} else if diag != guestStderr {
+				t.Fatalf("unexpected lifecycle output: %q", diag)
+			}
+			if withBuild && tc.wantClear {
+				before, after, _ := strings.Cut(diag, visibleClear)
+				if after != guestStderr || !strings.Contains(before, "[+]") || !strings.Contains(before, "✔") {
+					t.Fatalf("progress not confined to setup: %q", diag)
+				}
+				if withWorkspace {
+					checkWorkspaceSetup(t, before, tc.name)
+				}
+				if tc.name == "options only" {
+					if !strings.Contains(before, "Reused") || strings.Contains(before, "Building") || strings.Contains(before, "Built") {
+						t.Fatalf("incorrect reuse: %q", before)
 					}
-					if tc.name == "options only" {
-						if !strings.Contains(before, "Reused") || strings.Contains(before, "Building") || strings.Contains(before, "Built") {
-							t.Fatalf("incorrect reuse: %q", before)
-						}
-					} else if !strings.Contains(before, "Built") || !strings.Contains(before, "6.0s") {
-						t.Fatalf("missing measured build result: %q", before)
-					}
+				} else if !strings.Contains(before, "Built") || !strings.Contains(before, "6.0s") {
+					t.Fatalf("missing measured build result: %q", before)
 				}
 			}
 			if tc.wantClear {
@@ -148,6 +163,134 @@ func testTerminalHandoff(t *testing.T, withBuild bool) {
 				diag = strings.Replace(diag, visibleClear, "", 1)
 			}
 			requireNoScreenChange(t, diag)
+		})
+	}
+}
+
+func sendWorkspaceSetup(s host.Host_ExecuteServer, name string) error {
+	filesystem := host.WorkspaceProgress_PREPARED
+	if name == "shell" {
+		filesystem = host.WorkspaceProgress_REUSED
+	}
+	phases := []host.WorkspaceProgress_Phase{host.WorkspaceProgress_FILESYSTEM, filesystem, host.WorkspaceProgress_STARTING, host.WorkspaceProgress_STARTED}
+	if name == "options only" {
+		phases = []host.WorkspaceProgress_Phase{host.WorkspaceProgress_JOINED}
+	}
+	for i, phase := range phases {
+		p := &host.WorkspaceProgress{Phase: phase, ElapsedNanos: int64(i) * int64(2*time.Second)}
+		if phase == host.WorkspaceProgress_STARTED {
+			p.Isolated = name == "isolated"
+			p.Forward, p.Reverse = []uint32{3000, 3001}, []uint32{4123}
+		}
+		if err := s.Send(&host.ExecuteEvent{Frame: &host.ExecuteEvent_WorkspaceProgress{WorkspaceProgress: p}}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func checkWorkspaceSetup(t *testing.T, text, name string) {
+	t.Helper()
+	if !strings.Contains(text, "Network ready") || strings.Contains(strings.ToLower(text), "container") ||
+		strings.Contains(text, "isolated session") != (name == "isolated") {
+		t.Fatalf("wrong network or session: %q", text)
+	}
+	if name == "options only" {
+		if !strings.Contains(text, "Joined running workspace") || strings.Contains(text, "Starting workspace") ||
+			strings.Contains(text, "filesystem") || strings.Contains(text, "Monitoring") || strings.Contains(text, "Allowed") {
+			t.Fatalf("incorrect running join: %q", text)
+		}
+		return
+	}
+	_, summary, _ := strings.Cut(text, "Workspace ready")
+	for _, want := range []string{"Starting workspace", "2.0s", "Monitoring forward ports: 3000, 3001", "Allowed reverse port: 4123"} {
+		if !strings.Contains(summary, want) {
+			t.Fatalf("missing %q: %q", want, text)
+		}
+	}
+	if strings.Contains(text, "Reused cached filesystem") != (name == "shell") || strings.Contains(text, "Prepared filesystem") != (name != "shell") {
+		t.Fatalf("incorrect cache result: %q", text)
+	}
+}
+
+func TestWorkspaceInterrupted(t *testing.T) {
+	for _, reason := range []string{"prompt", "interrupt", "lost", "late", "backwards", "isolation mismatch"} {
+		t.Run(reason, func(t *testing.T) {
+			cmd := launchCLI(t, &runner{respond: func(s host.Host_ExecuteServer, _ *host.Launch) error {
+				p := &host.WorkspaceProgress{Phase: host.WorkspaceProgress_FILESYSTEM, ElapsedNanos: 1}
+				frame := &host.ExecuteEvent{Frame: &host.ExecuteEvent_WorkspaceProgress{WorkspaceProgress: p}}
+				if reason == "late" {
+					if err := started(s); err != nil {
+						return err
+					}
+					if err := output(s, []byte("guest")); err != nil {
+						return err
+					}
+					return s.Send(frame)
+				}
+				if err := s.Send(frame); err != nil {
+					return err
+				}
+				if err := s.Send(&host.ExecuteEvent{Frame: &host.ExecuteEvent_Progress{Progress: "Warning: check settings"}}); err != nil {
+					return err
+				}
+				switch reason {
+				case "prompt":
+					prompt := &host.Prompt{Id: "access", Kind: host.Prompt_HOST_ACCESS, Text: "Share files?"}
+					if err := s.Send(&host.ExecuteEvent{Frame: &host.ExecuteEvent_Prompt{Prompt: prompt}}); err != nil {
+						return err
+					}
+					_, err := s.Recv()
+					return err
+				case "interrupt":
+					<-s.Context().Done()
+				case "backwards", "isolation mismatch":
+					w := &host.WorkspaceProgress{Phase: host.WorkspaceProgress_PREPARED}
+					if reason == "isolation mismatch" {
+						w.Phase, w.ElapsedNanos = host.WorkspaceProgress_JOINED, 2
+					}
+					return s.Send(&host.ExecuteEvent{Frame: &host.ExecuteEvent_WorkspaceProgress{WorkspaceProgress: w}})
+				}
+				return nil
+			}}, "shell", "-i")
+			master, slave := openPTY(t)
+			cmd.Stdin, cmd.Stdout, cmd.Stderr = slave, slave, slave
+			cmd.Env = append(cmd.Env, "TERM=xterm", "NO_COLOR=1")
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			var text string
+			code := 1
+			switch reason {
+			case "prompt":
+				text = readUntil(t, master, "Share files?")
+				if _, err := master.WriteString("\n"); err != nil {
+					t.Fatal(err)
+				}
+			case "interrupt":
+				text = readUntil(t, master, "Warning: check settings")
+				if err := cmd.Process.Signal(os.Interrupt); err != nil {
+					t.Fatal(err)
+				}
+				code = 130
+			}
+			err := cmd.Wait()
+			text += readPTYAfterExit(t, master, slave)
+			if cmd.ProcessState.ExitCode() != code || strings.Contains(text, "Session ended") || strings.Contains(text, "Network ready") || strings.Contains(text, "Build") {
+				t.Fatalf("unexpected startup result: %v %q", err, text)
+			}
+			if reason == "late" {
+				if !strings.HasPrefix(text, visibleClear+"guest") || strings.Contains(text, "\x1b[2K") || !strings.Contains(text, "invalid") {
+					t.Fatalf("late progress after handoff: %q", text)
+				}
+				return
+			}
+			requireNoScreenChange(t, text)
+			_, after, _ := strings.Cut(text, "Share files?")
+			if !strings.Contains(text, "Warning: check settings\r\n") || strings.Contains(after, "filesystem") || !strings.Contains(text, "Workspace") ||
+				reason == "backwards" && !strings.Contains(text, "invalid") || reason == "interrupt" && !strings.Contains(text, "canceled") {
+				t.Fatalf("interrupted setup: %q", text)
+			}
 		})
 	}
 }
@@ -190,6 +333,36 @@ func TestNoHandoffBeforeStart(t *testing.T) {
 			}
 			requireNoScreenChange(t, text)
 		})
+	}
+}
+
+func TestSessionWarning(t *testing.T) {
+	for _, confirmed := range []bool{false, true} {
+		cmd := launchCLI(t, &runner{respond: func(s host.Host_ExecuteServer, _ *host.Launch) error {
+			if err := started(s); err != nil {
+				return err
+			}
+			if err := output(s, []byte("guest\r")); err != nil {
+				return err
+			}
+			if err := s.Send(&host.ExecuteEvent{Frame: &host.ExecuteEvent_Progress{Progress: "Warning: output incomplete\x1b[2J"}}); err != nil {
+				return err
+			}
+			if !confirmed {
+				return nil
+			}
+			return exited(s, &rpc.Exit{Status: &rpc.Exit_Code{Code: 42}})
+		}}, "run")
+		master, slave := openPTY(t)
+		cmd.Stdin, cmd.Stdout, cmd.Stderr = slave, slave, slave
+		cmd.Env = append(cmd.Env, "TERM=xterm", "NO_COLOR=1")
+		err := cmd.Run()
+		text := readPTYAfterExit(t, master, slave)
+		prefix := visibleClear + "guest\r\r\n" + `Warning: output incomplete\x1b[2J` + "\r\n"
+		if !strings.HasPrefix(text, prefix) || confirmed && (cmd.ProcessState.ExitCode() != 42 || text != prefix+"Session ended.\r\n") ||
+			!confirmed && (cmd.ProcessState.ExitCode() != 1 || strings.Contains(text, "Session ended.") || !strings.Contains(text, "not confirmed")) {
+			t.Errorf("warning or receipt overwrote guest output: %v %q", err, text)
+		}
 	}
 }
 
@@ -293,6 +466,10 @@ func TestInteractiveTerminal(t *testing.T) {
 		out := readPTYAfterExit(t, master, inherited)
 		if !strings.HasPrefix(out, "last\n") {
 			t.Fatalf("translated or echoed: %q", out)
+		}
+		// Raw guest output keeps LF; restored terminal output translates LF to CRLF.
+		if !disconnect && out != "last\nSession ended.\r\n" || disconnect && strings.Contains(out, "Session ended.") {
+			t.Fatalf("unexpected session receipt: %q", out)
 		}
 		requireNoScreenChange(t, strings.Replace(entry+out, visibleClear, "", 1))
 		after, err := term.GetState(fd)
