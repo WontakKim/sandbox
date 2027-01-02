@@ -33,6 +33,19 @@ func TestSparseHash(t *testing.T) {
 	first := hash()
 	_, err = f.WriteAt([]byte{0}, gib)
 	check(t, err)
+	_, err = f.WriteAt([]byte{255}, 2*gib)
+	check(t, err)
+	moved := hash()
+	if moved == first {
+		t.Fatal("hash did not distinguish identical data at different block offsets")
+	}
+	_, err = f.WriteAt([]byte{254}, 2*gib)
+	check(t, err)
+	if hash() == moved {
+		t.Fatal("hash did not distinguish different data at the same block offset")
+	}
+	_, err = f.WriteAt([]byte{0}, 2*gib)
+	check(t, err)
 	_, err = f.WriteAt([]byte{255}, disk.Size-1)
 	check(t, err)
 	last := hash()
