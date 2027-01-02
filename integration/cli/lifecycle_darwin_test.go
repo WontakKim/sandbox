@@ -53,6 +53,7 @@ COPY label /opt/image-label
 		run  func(sandbox)
 	}{
 		{"commands", sandbox.commands},
+		{"projects", sandbox.projects},
 		{"loss", sandbox.loss},
 		{"stop", sandbox.stop},
 		{"recovery", sandbox.recovery},
@@ -294,4 +295,52 @@ test "$(cat installed/usr/bin/probe)" = local`)
 	start = time.Now()
 	s.run("exec", "--", "bash", "-ec", `[[ ! -e ~/installed && ! -e ~/probe.deb ]]`)
 	t.Logf("repeated launch from prepared cache: %v", time.Since(start))
+}
+
+func (s sandbox) projects() {
+	t := s.t
+	other := s.project + "-other"
+	check(t, os.Mkdir(other, 0700))
+	write(t, s.project+"/project-name", "first")
+	write(t, other+"/project-name", "second")
+	const hold = `
+[[ $(cat project-name) == "$1" ]]
+cat /proc/sys/kernel/random/boot_id > project-boot
+echo "ready: $1"
+read -r
+cmp project-boot /proc/sys/kernel/random/boot_id
+[[ $(cat project-name) == "$1" ]]`
+	first := s.start("run", "--image", "ubuntu", "--", "-ec", hold, "probe", "first")
+	first.expect("ready: first")
+	id := s.workspace(1).Id
+	second := s.start("run", "-w", other, "--image", "ubuntu", "--", "-ec", hold, "probe", "second")
+	second.expect("(default):", other)
+	second.send("t")
+	second.expect("ready: second")
+
+	var rows []*host.Workspace
+	check(t, json.Unmarshal([]byte(s.run("ls", "--format", "json")), &rows))
+	ids := make(map[string]string)
+	for _, row := range rows {
+		if row.Status != "running" || row.ProcessCount != 1 {
+			t.Fatalf("expected one active command per project: %v", rows)
+		}
+		ids[row.Path] = row.Id
+	}
+	if len(rows) != 2 || ids[s.project] != id || ids[other] == "" || ids[other] == id {
+		t.Fatalf("expected distinct workspaces for %s and %s: %v", s.project, other, rows)
+	}
+	boot := func(project string) string {
+		data, err := os.ReadFile(project + "/project-boot")
+		check(t, err)
+		return strings.TrimSpace(string(data))
+	}
+	firstBoot, secondBoot := boot(s.project), boot(other)
+	if firstBoot == "" || secondBoot == "" || firstBoot == secondBoot {
+		t.Fatalf("expected distinct guest boots, got %q and %q", firstBoot, secondBoot)
+	}
+	second.send("done")
+	second.finish(0)
+	first.send("done")
+	first.finish(0)
 }

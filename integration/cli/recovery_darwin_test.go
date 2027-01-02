@@ -16,9 +16,41 @@ import (
 
 func (s sandbox) loss() {
 	t := s.t
-	peer := s.start("exec", "--", "bash", "-ec", `cp /proc/sys/kernel/random/boot_id loss-boot; echo alive; read -r reply; [[ $reply == done ]]; echo survived`)
+	peer := s.start("exec", "--", "bash", "-ec", `
+cp /proc/sys/kernel/random/boot_id loss-boot
+echo alive
+read -r
+read -r child < ~/foreground-child
+sleeper=$(command -v sleep)
+until [[ /proc/$child/exe -ef $sleeper ]]; do kill -0 "$child"; sleep 0.01; done
+echo child-running
+read -r
+[[ ! -e /proc/$child ]]
+cmp loss-boot /proc/sys/kernel/random/boot_id
+echo child-gone
+read -r reply
+[[ $reply == done ]]
+echo survived`)
 	peer.expect("alive")
 	id := s.workspace(1).Id
+
+	// The child must survive a shell hangup and closed terminal streams on its own.
+	foreground := s.start("exec", "--", "bash", "-ec", `
+nohup sleep 180 </dev/null >/dev/null 2>&1 &
+child=$!
+echo "$child" > ~/foreground-child
+echo child-ready
+read -r
+kill -0 "$child"`)
+	foreground.expect("child-ready")
+	s.workspace(2)
+	peer.send("check")
+	peer.expect("child-running")
+	foreground.send("finish")
+	foreground.finish(0)
+	peer.send("check")
+	peer.expect("child-gone")
+
 	for _, hangup := range []bool{false, true} {
 		client := s.start("exec", "--", "bash", "-ec", `nohup sleep 180 </dev/null >/dev/null 2>&1 & echo $! > ~/child; echo child-ready; wait`)
 		client.expect("child-ready")
