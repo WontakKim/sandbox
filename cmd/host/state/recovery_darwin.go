@@ -39,15 +39,19 @@ func (s *Store) Recover(ctx context.Context, expected Record, detached Detached)
 			return errors.Join(ErrRecovery, err)
 		}
 	}
-	return o.cleanup(ctx, detached)
+	return o.cleanup(ctx, detached, (*os.File).Sync)
 }
 
 // Finish releases the lifecycle lock only after cleanup. Close the listener
 // first. On failure, retain ownership until shutdown or retry Finish.
 func (o *Owner) Finish(ctx context.Context, detached Detached) error {
+	return o.finish(ctx, detached, (*os.File).Sync)
+}
+
+func (o *Owner) finish(ctx context.Context, detached Detached, syncParent func(*os.File) error) error {
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	if err := o.cleanup(ctx, detached); err != nil {
+	if err := o.cleanup(ctx, detached, syncParent); err != nil {
 		return err
 	}
 	return o.lock.Close()
@@ -130,7 +134,7 @@ func (s *Store) resources(r Record) ([]resource, error) {
 	return present, nil
 }
 
-func (o *Owner) cleanup(ctx context.Context, detached Detached) error {
+func (o *Owner) cleanup(ctx context.Context, detached Detached, syncParent func(*os.File) error) error {
 	if err := o.check(); err != nil {
 		return err
 	}
@@ -175,7 +179,7 @@ func (o *Owner) cleanup(ctx context.Context, detached Detached) error {
 		if err := n.check(); err != nil {
 			return err
 		}
-		if err := removeAndSync(n.path, n.mode.IsDir()); err != nil {
+		if err := removeAndSync(n.path, n.mode.IsDir(), syncParent); err != nil {
 			return err
 		}
 	}
@@ -185,10 +189,10 @@ func (o *Owner) cleanup(ctx context.Context, detached Detached) error {
 	if err := o.store.RemoveOperations(ctx, o.record.RunID); err != nil {
 		return err
 	}
-	return removeAndSync(path, false)
+	return removeAndSync(path, false, syncParent)
 }
 
-func removeAndSync(path string, directory bool) error {
+func removeAndSync(path string, directory bool, syncParent func(*os.File) error) error {
 	dir, err := os.OpenFile(filepath.Dir(path), unix.O_NOFOLLOW_ANY|unix.O_DIRECTORY, 0)
 	if err != nil {
 		return err
@@ -201,5 +205,5 @@ func removeAndSync(path string, directory bool) error {
 	if err := unix.Unlinkat(int(dir.Fd()), filepath.Base(path), flags); err != nil {
 		return err
 	}
-	return dir.Sync()
+	return syncParent(dir)
 }
