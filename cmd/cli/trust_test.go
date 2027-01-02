@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -15,57 +16,66 @@ import (
 	"sbx/proto/host"
 )
 
-// Keep each consequence with its condition, not just somewhere in the output.
-func requireStatement(t *testing.T, text string, claims ...string) {
+// Require one affirmative statement, not a particular order or a collection of
+// words from unrelated sentences. Keep meaningful relationships in each term.
+func requireStatement(t *testing.T, text string, terms ...string) {
 	t.Helper()
-	text = regexp.MustCompile(`[,;:()]+`).ReplaceAllString(text, " ")
-	text = strings.Join(strings.Fields(text), " ")
-	text = strings.ReplaceAll(text, ". ", "\n")
-	pattern := `(?im)(^| )` + strings.Join(claims, `\b.* `) + `\b`
-	if !regexp.MustCompile(pattern).MatchString(text) {
-		t.Errorf("missing statement about %q in %q", claims, text)
+	statements := regexp.MustCompile(`[.!?]\s+`).Split(strings.Join(strings.Fields(text), " "), -1)
+	negated := regexp.MustCompile(`(?i)\b(never|not|cannot|no longer|\w+n['’]t)\b`)
+	statements = slices.DeleteFunc(statements, negated.MatchString)
+	for _, term := range terms {
+		pattern := regexp.MustCompile(`(?i)(^|[^\w-])(` + term + `)\b`)
+		statements = slices.DeleteFunc(statements, func(s string) bool { return !pattern.MatchString(s) })
+	}
+	if len(statements) == 0 {
+		t.Errorf("missing affirmative statement about %q in %q", terms, text)
 	}
 }
 
 func requireBuildWarnings(t *testing.T, text string) {
 	t.Helper()
-	requireStatement(t, text, "review", `(?-i:\.sbx/config\.yaml)`, `(?-i:\.sbx/Containerfile)`,
-		"COPY inputs", "before", "trust(ing)?")
-	requireStatement(t, text, "builds (can|may) use the network", "even if workspace rules block outbound connections")
+	requireStatement(t, text, `review|inspect|check`, `(?-i:\.sbx/config\.yaml)`, `(?-i:\.sbx/Containerfile)`,
+		`COPY (inputs|sources)`, `before (you )?trust(ing)?`)
+	requireStatement(t, text, `builds (can|may) (use the network|go online)`, `even (if|when)|despite`, `workspace rules`, `block(ed)? outbound (connections|traffic)`)
+	requireStatement(t, text, `trust (persists|covers|includes|survives)`, `(future|later) changes`, `settings`, `build inputs`)
+	requireStatement(t, text, `(later|future) (launches|runs)`, `can|may`, `automatically rebuild|rebuild .*automatically|automatic rebuilds`)
 }
 
 func TestLaunchHelp(t *testing.T) {
 	for _, verb := range []string{"run", "shell", "exec"} {
 		t.Run(verb, func(t *testing.T) {
 			out := helpOutput(t, verb, "--help")
-			_, noConfig, found := strings.Cut(out, "--no-config")
-			if !found {
-				t.Fatal("missing --no-config help")
+			noConfig := regexp.MustCompile(`(?m)^[ \t]*--no-config\b.*(\n[ \t]*[^ \t\n-].*)*`).FindString(out)
+			noConfig = strings.Join(strings.Fields(noConfig), " ")
+			requireStatement(t, noConfig, `skips?|ignores?`, `global`, `project`, `settings`, `outbound (restrictions|limits)`, `automatic (Host|Mac) imports`)
+			requireStatement(t, noConfig, `skips?|ignores?`, `project recipe`)
+			requireStatement(t, noConfig, `allow(ed)?`, `outbound (connections|traffic|IPv4)`, `by default`, `built[- ]in exclusions`)
+			if !regexp.MustCompile(`(?i)(not|isn't) (a )?restricted (run|launch)`).MatchString(noConfig) ||
+				!regexp.MustCompile(`(?i)(not|doesn't) (bypass|skip) trust checks|trust checks still apply`).MatchString(noConfig) {
+				t.Errorf("--no-config is neither a restricted run nor a trust bypass: %q", noConfig)
 			}
-			noConfig, _, _ = strings.Cut(noConfig, "\n\n")
-			requireStatement(t, noConfig, "skip global and project settings", "outbound restrictions", "automatic host imports")
-			requireStatement(t, noConfig, "skip the project recipe")
-			requireStatement(t, noConfig, "allow outbound connections by default", "subject to built[- ]in exclusions")
-			requireStatement(t, noConfig, "not a restricted run", "does not bypass trust checks")
-			requireStatement(t, noConfig, "T", "trusts", "future configured (runs|launches)")
-			requireStatement(t, out, "without --image", `\.sbx/Containerfile`, "only for trusted projects", "settings enabled")
-			requireStatement(t, out, "settings enabled", "no recipe", "project default image", "global default", "Ubuntu")
-			requireStatement(t, out, "settings disabled", "Ubuntu unless you specify --image")
-			requireStatement(t, out, "trust persists", "future changes", "settings and build inputs")
-			requireStatement(t, out, "later launches (can|may) automatically rebuild")
-			requireStatement(t, out, "T", "(approves|allows)", "only", "(listed|shown|displayed) defaults", "future (requests|launches)")
-			requireStatement(t, out, "other new access", "separate approval")
+			requireStatement(t, noConfig, `T`, `trust(s|ed)?`, `(future|later) configured (runs|launches|requests)`)
+
+			requireStatement(t, out, `without --image|--image (is )?(omitted|unset)`, `\.sbx/Containerfile`, `only`, `trusted projects?`, `settings (are )?enabled`)
+			// The fallback order determines which image runs.
+			requireStatement(t, out, `settings (are )?enabled`, `no recipe|without a recipe`, `project default.*global default.*Ubuntu`)
+			requireStatement(t, out, `settings (are )?disabled`, `Ubuntu`, `unless .*--image|without --image|--image overrides`)
 			requireBuildWarnings(t, out)
-			requireStatement(t, out, "--workspace", "read-write", `\.sbx`, "read-only")
-			requireStatement(t, out, "--workspace", "default", "current directory")
-			requireStatement(t, out, "--isolated", "fresh home")
-			requireStatement(t, out, "project files", "approved shares", "kernel", "network", "localhost", "shared")
-			requireStatement(t, out, "without (-i|--isolated)", "compatible commands", "same image", "share temporary changes")
-			requireStatement(t, out, "automatic workspace shutdown (begins|starts) only (when|once)", "no commands or pending launches remain")
-			requireStatement(t, out, "--forward", "guest TCP port", `127\.0\.0\.1`)
-			requireStatement(t, out, "--reverse", "guest processes", "Mac loopback", `host\.sbx`)
-			requireStatement(t, out, "edits to Mac files remain")
-			requireStatement(t, out, "secrets in arguments", "other processes can see them")
+			requireStatement(t, out, `T`, `approve[ds]?|allow(s|ed)?|grant(s|ed)?`, `only|limited to`,
+				`(listed|shown|displayed) defaults|defaults (listed|shown|displayed)`, `(future|later) (requests|launches|runs)`)
+			requireStatement(t, out, `other (new )?access|additional access|new access`, `separate approval|approved separately`)
+
+			requireStatement(t, out, `--workspace`, `read[- ]write|writable`, `\.sbx (is |mounted )?read[- ]only|read[- ]only (top[- ]level )?\.sbx`)
+			requireStatement(t, out, `--workspace`, `default`, `current (directory|folder)`)
+			requireStatement(t, out, `--isolated`, `(fresh|new) home`)
+			requireStatement(t, out, `-i|--isolated`, `project files`, `approved shares`, `kernel`, `network`, `localhost`, `shared`)
+			requireStatement(t, out, `without (-i|--isolated)`, `compatible commands`, `same image`, `share(d)?`, `temporary changes`)
+			requireStatement(t, out, `automatic workspace shutdown (begins|starts)|workspace (automatically shuts down|shuts down automatically)`,
+				`only (when|once|after)`, `no commands (or|and no) pending launches|no pending launches (or|and no) commands`, `are left|remain`)
+			requireStatement(t, out, `--forward`, `(guest|workspace) TCP port`, `127\.0\.0\.1`)
+			requireStatement(t, out, `--reverse`, `(guest|workspace) processes`, `Mac loopback`, `host\.sbx`)
+			requireStatement(t, out, `edits|changes`, `Mac files`, `remain|persist`)
+			requireStatement(t, out, `secrets`, `arguments`, `other processes`, `see|read|visible`)
 		})
 	}
 }
@@ -145,8 +155,13 @@ func TestTrust(t *testing.T) {
 				}
 				text = sgr.ReplaceAllString(text, "")
 			}
-			beforeChoice, choices, found := strings.Cut(text, "[T]rust")
-			if !found || !strings.Contains(beforeChoice, `"/example"`) || strings.Contains(text, "\x1b") || !strings.Contains(choices, "[C]ancel") {
+			first := regexp.MustCompile(`\[[TRC]\]`).FindStringIndex(text)
+			if first == nil {
+				t.Fatalf("missing trust choices: %q", text)
+			}
+			beforeChoice, choices := text[:first[0]], text[first[0]:]
+			if !strings.Contains(beforeChoice, `"/example"`) || strings.Contains(text, "\x1b") ||
+				!strings.Contains(choices, "[T]rust") || !strings.Contains(choices, "[C]ancel") {
 				t.Errorf("missing project or trust choices: %s", text)
 			}
 			for line := range strings.SplitSeq(project, "\n") {
@@ -155,8 +170,9 @@ func TestTrust(t *testing.T) {
 				}
 			}
 			if tc.want == host.Decision_TRUST {
-				trustChoice, _, _ := strings.Cut(choices, "[R]")
-				requireStatement(t, trustChoice, "(allow|approve|grant)", `((listed|shown|displayed) (access|defaults|grants)|(access|defaults|grants) (listed|shown|displayed))`)
+				trustChoice := regexp.MustCompile(`\[T\][^\[]*`).FindString(choices)
+				requireStatement(t, trustChoice, `approve[ds]?|allow(s|ed)?|grant(s|ed)?`,
+					`(listed|shown|displayed) (access|defaults|grants)|(access|defaults|grants) (listed|shown|displayed)`)
 			}
 			if strings.Contains(choices, "[R]estricted once") == tc.ports ||
 				tc.ports && (strings.Contains(text, "[R]") || strings.Contains(strings.ToLower(text), "restricted")) {

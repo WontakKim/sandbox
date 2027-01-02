@@ -141,6 +141,16 @@ func TestHelpIndex(t *testing.T) {
 	}
 }
 
+func helpExamples(body, name string) []string {
+	// A command can stand alone or follow a label or shell prompt.
+	line := regexp.MustCompile(`(?m)^[ \t]*(?:[^:\n]+:[ \t]*)?(?:\$ )?(sbx ` + regexp.QuoteMeta(name) + `(?:[ \t]+.*)?)$`)
+	var examples []string
+	for _, match := range line.FindAllStringSubmatch(body, -1) {
+		examples = append(examples, match[1])
+	}
+	return examples
+}
+
 func TestHelpSelection(t *testing.T) {
 	for _, tc := range []struct {
 		command string
@@ -168,7 +178,7 @@ func TestHelpSelection(t *testing.T) {
 				t.Error("-h and --help disagree")
 			}
 			usage, body, _ := strings.Cut(out, "\n")
-			if !strings.Contains(usage, "sbx "+tc.command) || !regexp.MustCompile(`(?i)examples?:\s+sbx `+tc.command+`\b`).MatchString(body) {
+			if !strings.Contains(usage, "sbx "+tc.command) || len(helpExamples(body, tc.command)) == 0 {
 				t.Errorf("expected usage and an example for sbx %s", tc.command)
 			}
 			if tc.command == "shell" && !regexp.MustCompile(`(?m)sbx shell[ \t]*$`).MatchString(body) {
@@ -192,24 +202,30 @@ func TestHelpSelection(t *testing.T) {
 func TestHelpRunExamples(t *testing.T) {
 	out := helpOutput(t, "run", "--help")
 	_, body, _ := strings.Cut(out, "\n")
-	examples, _, _ := strings.Cut(body, "Options:")
-	var hasIsolated, hasForward, hasGuestArgs bool
-	commands := regexp.MustCompile(`sbx run [^\n]+`).FindAllString(examples, -1)
-	if len(commands) < 2 {
+	examples := helpExamples(body, "run")
+	if len(examples) < 2 {
 		t.Fatal("show multiple run examples")
 	}
-	for _, example := range commands {
+	var hasIsolated, hasForward, hasGuestArgs bool
+	for _, example := range examples {
 		args := strings.Fields(example)[1:]
 		request, err := command.Parse(args)
 		if err != nil || request.Launch == nil {
 			t.Fatalf("invalid example %q: %v", example, err)
 		}
-		hasIsolated = hasIsolated || request.Launch.Isolated
-		hasForward = hasForward || slices.Contains(args, "-w") && len(request.Launch.Forward) > 0
-		hasGuestArgs = hasGuestArgs || len(request.Launch.Args) > 0
+		launch := request.Launch
+		// Parse resolves an omitted workspace to the current directory, just like -w .
+		options := args[:len(args)-len(launch.Args)]
+		hasWorkspace := slices.ContainsFunc(options, func(arg string) bool {
+			flag, _, _ := strings.Cut(arg, "=")
+			return flag == "-w" || flag == "--workspace"
+		})
+		hasIsolated = hasIsolated || launch.Isolated
+		hasForward = hasForward || hasWorkspace && len(launch.Forward) > 0
+		hasGuestArgs = hasGuestArgs || len(launch.Args) > 0
 	}
 	if !hasIsolated || !hasForward || !hasGuestArgs {
-		t.Errorf("show isolation, forwarding for a project and guest arguments before options: %q", examples)
+		t.Errorf("show isolation, forwarding for a project and guest arguments: %q", examples)
 	}
 }
 
@@ -232,8 +248,7 @@ func TestHelpContext(t *testing.T) {
 func TestHelpBuild(t *testing.T) {
 	out := helpOutput(t, "build", "--help")
 	requireBuildWarnings(t, out)
-	requireStatement(t, out, "project build", "requires project trust", "even with --no-config")
-	requireStatement(t, out, "trust persists", "future changes", "settings and build inputs")
+	requireStatement(t, out, `project builds?`, `(requires?|needs?) project trust|project trust is required`, `even (with|under) --no-config`)
 }
 
 func TestHelpCacheRemoval(t *testing.T) {
@@ -249,7 +264,8 @@ func TestHelpCacheRemoval(t *testing.T) {
 		t.Fatal("cache remove help must show a required image argument or .")
 	}
 	description := strings.ToLower(strings.Join(strings.Fields(cache[usage[1]:]), " "))
-	description, _, _ = strings.Cut(description, "sbx cache ")
+	// The verb in an example isn't a description of what gets removed.
+	description = strings.ReplaceAll(description, "sbx cache remove", "")
 	action, _, hasPreparedCache := strings.Cut(description, "prepared cache")
 	if !hasPreparedCache || !(strings.Contains(action, "remove") || strings.Contains(action, "delete")) {
 		t.Errorf("cache remove help must describe removal of the prepared cache: %q", description)

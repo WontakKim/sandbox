@@ -172,6 +172,24 @@ func requireNotices(t *testing.T, prompt *host.Prompt, notices ...string) {
 	}
 }
 
+// Keep the terms together in one affirmative disclosure, in either order.
+func requireDisclosure(t *testing.T, text string, terms ...string) {
+	t.Helper()
+	statements := regexp.MustCompile(`[.!?]\s+|:\n`).Split(text, -1)
+	negated := regexp.MustCompile(`(?i)\b(never|not|cannot|no longer|\w+n['’]t)\b`)
+	statements = slices.DeleteFunc(statements, negated.MatchString)
+	for i, s := range statements {
+		statements[i] = strings.Join(strings.Fields(s), " ")
+	}
+	for _, term := range terms {
+		pattern := regexp.MustCompile(`(?i)(^|[^\w-])(` + term + `)\b`)
+		statements = slices.DeleteFunc(statements, func(s string) bool { return !pattern.MatchString(s) })
+	}
+	if len(statements) == 0 {
+		t.Errorf("missing affirmative disclosure about %q in %q", terms, text)
+	}
+}
+
 func launchDecision(t *testing.T, s host.Host_ExecuteClient, id string, choice host.Decision_Choice) {
 	t.Helper()
 	d := &host.Decision{PromptId: id, Choice: choice}
@@ -199,13 +217,12 @@ func TestLaunchScope(t *testing.T) {
 	putRequestFile(t, h.owner.Path+"/.sbx/Containerfile", "FROM sbx/ubuntu:latest\n")
 	l.NoConfig, l.Image = true, "pi"
 	s = h.execute(t, l)
-	id = nextReviewWithNotice(t, s, host.Prompt_PROJECT_TRUST, []string{h.owner.Path, "pi", "--no-config"},
-		`no config skips (settings from both )?global and project (settings|files) including outbound (restrictions|limits)`,
-		`automatic (host|Mac) imports and the project recipe`,
-		`outbound (connections|IPv4|traffic) (is |are )?allowed by default (subject to|with) built in exclusions`,
-		`not a restricted run`, `trust checks still apply`, `T (also )?trusts future configured (requests|launches|runs)`,
-		`R skips the same (items|settings) without (saving )?trust`)
-	launchDecision(t, s, id, host.Decision_TRUST)
+	event, err := s.Recv()
+	checkRequest(t, err)
+	p := event.GetPrompt()
+	requireReview(t, p, host.Prompt_PROJECT_TRUST, h.owner.Path, "pi", "--no-config")
+	requireNoConfigDisclosure(t, p, true)
+	launchDecision(t, s, p.Id, host.Decision_TRUST)
 	_, err = s.Recv()
 	r = h.resolved(t, err)
 	if r.plan.Restricted || r.plan.Image != "pi" || r.plan.WorkspaceImage || r.plan.TrustHostCAs {
@@ -214,6 +231,23 @@ func TestLaunchScope(t *testing.T) {
 	s = h.execute(t, l)
 	_, err = s.Recv()
 	h.resolved(t, err)
+}
+
+func requireNoConfigDisclosure(t *testing.T, p *host.Prompt, canRestrict bool) {
+	t.Helper()
+	requireDisclosure(t, p.Text, `--no-config`, `skips?|ignores?`, `global`, `project`, `settings|files`, `outbound (restrictions|limits)`)
+	requireDisclosure(t, p.Text, `skips?|ignores?`, `automatic (host|Mac) imports`, `project recipe`)
+	requireDisclosure(t, p.Text, `outbound (connections|IPv4|traffic)`, `allow(ed)?`, `by default`, `built[- ]in exclusions`)
+	requireNotices(t, p, `(not|isn t) (a )?restricted (run|launch)`, `trust checks still apply|(not|doesn t) (bypass|skip) trust checks`)
+	requireDisclosure(t, p.Text, `T`, `trust(s|ed)?`, `(future|later) configured (requests|launches|runs)`)
+	if canRestrict {
+		requireDisclosure(t, p.Text, `R`, `skips?|ignores?`, `same (items|settings)`, `without (saving )?trust`)
+	}
+	for _, term := range []string{`global`, `built[- ]in exclusions`} {
+		if len(regexp.MustCompile(`(?i)\b`+term+`\b`).FindAllString(p.Text, -1)) > 1 {
+			t.Errorf("duplicate --no-config disclosure about %q: %q", term, p.Text)
+		}
+	}
 }
 
 func TestNoConfigReview(t *testing.T) {
@@ -225,11 +259,8 @@ func TestNoConfigReview(t *testing.T) {
 		checkRequest(t, err)
 		p := event.GetPrompt()
 		requireTrustScope(t, p, h.owner.Path, len(ports) == 0)
-		requireReview(t, p, host.Prompt_PROJECT_TRUST, "--no-config", "future configured")
+		requireNoConfigDisclosure(t, p, len(ports) == 0)
 		requireCompactRows(t, strings.ReplaceAll(p.Text, h.owner.Path, "/example"))
-		if strings.Count(p.Text, "built-in exclusions") != 1 || strings.Count(p.Text, "global and project") != 1 {
-			t.Errorf("expected a single explanation of skipped settings and network defaults: %q", p.Text)
-		}
 	}
 }
 
@@ -251,10 +282,13 @@ network:
 	checkRequest(t, err)
 	grant := event.GetPrompt()
 	requireReview(t, grant, host.Prompt_HOST_ACCESS, h.owner.Path, "192.0.2.15", "127.0.0.1:65535", "host.sbx:1024", "127.0.0.1:1024")
-	requireNotices(t, grant,
-		`TCP (Mac )?127 0 0 1 65535 (to )?workspace port 65535`, `any local Mac client`,
-		`TCP workspace host sbx 1024 (to )?Mac 127 0 0 1 1024`,
-		`allow outbound IPv4 (to )?192 0 2 15 .*built in exclusions`, `now and for future requests`)
+	// Start a new statement at each TCP grant, but keep its wrapped lines.
+	grants := regexp.MustCompile(`(?im)^.*\bTCP\b`).ReplaceAllString(grant.Text, ". $0")
+	const to = `( *(→|->) *| (forwards? |connects? )?to )`
+	requireDisclosure(t, grants, `TCP`, `127\.0\.0\.1:65535`+to+`(the )?(workspace|guest) port 65535`, `(any|all) local Mac clients?`)
+	requireDisclosure(t, grants, `TCP`, `(workspace|guest) host\.sbx:1024`+to+`(the )?Mac 127\.0\.0\.1:1024`)
+	requireDisclosure(t, grant.Text, `allow(ed)?`, `outbound IPv4:? (to )?192\.0\.2\.15`, `built[- ]in exclusions`)
+	requireDisclosure(t, grant.Text, `allow|approve|grant`, `access`, `now`, `future (requests|launches|runs)`)
 	requireCompactRows(t, strings.ReplaceAll(grant.Text, h.owner.Path, "/example"))
 	launchDecision(t, s, grant.Id, host.Decision_APPROVE)
 	_, err = s.Recv()

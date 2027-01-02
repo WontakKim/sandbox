@@ -107,8 +107,12 @@ func TestFreshTrustPrompt(t *testing.T) {
 		t.Errorf("fresh prompt uses %d lines; want at most 13", rows)
 	}
 	requireCompactRows(t, strings.ReplaceAll(text, "\r\n", "\n"))
-	before, choices, found := strings.Cut(text, "[T]rust")
-	if !found || !strings.Contains(choices, "[R]") || !strings.Contains(choices, "[C]") || !strings.Contains(choices, "Enter") {
+	first := regexp.MustCompile(`\[[TRC]\]`).FindStringIndex(text)
+	if first == nil {
+		t.Fatal("missing trust choices")
+	}
+	before, choices := text[:first[0]], text[first[0]:]
+	if !strings.Contains(choices, "[T]rust") || !strings.Contains(choices, "[R]") || !strings.Contains(choices, "[C]") || !strings.Contains(choices, "Enter") {
 		t.Error("missing trust choices or Enter default")
 	}
 	for _, detail := range []string{project, ".sbx/config.yaml", ".sbx/Containerfile", "COPY", "CA", "Git", "IPv4"} {
@@ -121,16 +125,16 @@ func TestFreshTrustPrompt(t *testing.T) {
 func requireTrustScope(t *testing.T, p *host.Prompt, project string, canRestrict bool) {
 	t.Helper()
 	requireReview(t, p, host.Prompt_PROJECT_TRUST, project, "/workspace", ".sbx/config.yaml", ".sbx/Containerfile", "COPY")
-	requireNotices(t, p,
-		`Mac project (at )?workspace (is )?read write`,
-		`(top level|root) sbx (build context|recipe and COPY inputs) (is )?read only`,
-		`(file and Git (changes|edits)|changes to files or Git) (can|may) (affect|influence) (later|future) builds`,
-		`review sbx config yaml sbx Containerfile and (its )?COPY inputs before (you )?trust(ing)?`,
-		`(T|trust) (covers|includes|persists across) future changes to project settings`,
-		`automatic rebuilds (on|after) (build )?input changes without (asking|another approval)`,
-		`(other|new) (Mac |host )?access ((needs|requires) )?separate approval`,
-		`builds (can|may) (use the network|go online) (despite workspace (network )?rules|even if workspace rules block outbound (connections|traffic))`)
-	if regexp.MustCompile(`\bR\b`).MatchString(strings.ReplaceAll(p.Text, project, "")) != canRestrict {
+	text := strings.ReplaceAll(p.Text, project, "")
+	requireDisclosure(t, text, `Mac project`, `/workspace`, `read[- ]write|writable`)
+	requireDisclosure(t, text, `top[- ]level|root`, `\.sbx`, `build context|recipe and COPY inputs`, `read[- ]only`)
+	requireDisclosure(t, text, `files?`, `Git`, `changes|edits`, `(can|may) (affect|influence)`, `(later|future) builds`)
+	requireDisclosure(t, text, `review|inspect|check`, `\.sbx/config\.yaml`, `\.sbx/Containerfile`, `COPY (inputs|sources)`, `before (you )?trust(ing)?`)
+	requireDisclosure(t, text, `T|trust`, `covers|includes|persists|survives`, `(future|later) changes`, `project settings`)
+	requireDisclosure(t, text, `automatic rebuilds|automatically rebuild|rebuild .*automatically`, `input changes|inputs change`, `without (asking|another approval|prompting)`)
+	requireDisclosure(t, text, `(other|new|additional) (Mac |host )?access`, `separate approval|approved separately`)
+	requireDisclosure(t, text, `builds (can|may) (use the network|go online)`, `despite|even (if|when)`, `workspace (network )?rules`)
+	if regexp.MustCompile(`\bR\b`).MatchString(text) != canRestrict {
 		t.Errorf("wrong restricted option: %q", p.Text)
 	}
 }
@@ -143,13 +147,17 @@ func TestDefaultApproval(t *testing.T) {
 	checkRequest(t, err)
 	p := event.GetPrompt()
 	requireTrustScope(t, p, h.owner.Path, true)
-	requireNotices(t, p,
-		`T trusts (this |the )?project and (allows|approves|grants) (only )?(these|the following|listed) defaults now and for future (requests|launches|runs)`,
-		`trust public Mac CA (certificates|roots) for (eligible|supported) build downloads and (in the workspace|workspace use)`,
-		`use (your )?Mac( s)? Git (user )?name and email as workspace defaults`,
-		`allow outbound IPv4 (connections |traffic )?by default subject to built in exclusions`,
-		`R (once )?skips global and project settings automatic (Mac|Host) imports and the (project )?recipe`,
-		`project (files )?(stay|stays|remain|remains) writable outbound (traffic )?allowed by default (subject to )?built in exclusions`)
+	requireDisclosure(t, p.Text, `T`, `trusts? (this |the )?project|project (is trusted|trust)`, `approve[ds]?|allow(s|ed)?|grant(s|ed)?`,
+		`(these|the following|listed|shown) defaults|defaults (listed|shown|below)`, `now|this (and|run|launch)`, `(future|later) (requests|launches|runs)`)
+	requireDisclosure(t, p.Text, `trust(ed)?`, `public Mac CA (certificates|roots)`, `(eligible|supported) build downloads`, `workspace`)
+	requireDisclosure(t, p.Text, `use(d)?|import(ed)?`, `Mac`, `Git`, `name`, `email`, `workspace defaults`)
+	requireDisclosure(t, p.Text, `allow(ed)?`, `outbound IPv4`, `by default`, `built[- ]in exclusions`)
+
+	// The T default must not stand in for R's own network notice.
+	once := regexp.MustCompile(`(?s)\bR\b.*?(\bT\b|$)`).FindString(strings.ReplaceAll(p.Text, h.owner.Path, ""))
+	requireDisclosure(t, once, `R`, `skips?|ignores?`, `global`, `project`, `settings`, `automatic (Mac|Host) imports`, `recipe`)
+	requireDisclosure(t, once, `project`, `writable|read[- ]write`)
+	requireDisclosure(t, once, `outbound`, `allow(ed)?`, `by default`, `built[- ]in exclusions`)
 	launchDecision(t, s, p.Id, host.Decision_TRUST)
 	_, err = s.Recv()
 	r := h.resolved(t, err)
