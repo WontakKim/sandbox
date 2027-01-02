@@ -41,9 +41,12 @@ func TestReleaseWorkflow(t *testing.T) {
 		t.Error("release eligibility or checked-tag gate changed")
 	}
 	if !maps.Equal(workflow.Permissions, values{"contents": "read"}) || len(check.Permissions) != 0 ||
-		!maps.Equal(publish.Permissions, values{"contents": "write"}) ||
-		publish.Concurrency["group"] == "" || publish.Concurrency["cancel-in-progress"] != "false" {
-		t.Error("only a serialized publish job may write")
+		!maps.Equal(publish.Permissions, values{"contents": "write"}) {
+		t.Error("only the publish job may write")
+	}
+	// GitHub serializes publish jobs across workflow revisions only if they share the same group.
+	if publish.Concurrency["group"] != "sbx-release" || publish.Concurrency["cancel-in-progress"] != "false" {
+		t.Error("publish jobs must share the sbx-release group without canceling an active release")
 	}
 	if check.Outputs["tag"] != "${{ steps.version.outputs.tag }}" || check.Outputs["source_sha256"] != "${{ steps.version.outputs.source_sha256 }}" ||
 		publish.Env["TAG"] != "${{ needs.check.outputs.tag }}" || publish.Env["SOURCE_SHA256"] != "${{ needs.check.outputs.source_sha256 }}" {
