@@ -35,22 +35,37 @@ func requireBuildWarnings(t *testing.T, text string) {
 }
 
 func TestLaunchHelp(t *testing.T) {
-	out, _ := checkCLI(t, cli(t, "run", "--help"), 0)
-	_, noConfig, found := strings.Cut(out, "--no-config")
-	if !found {
-		t.Fatal("missing --no-config help")
+	for _, verb := range []string{"run", "shell", "exec"} {
+		t.Run(verb, func(t *testing.T) {
+			out := helpOutput(t, verb, "--help")
+			_, noConfig, found := strings.Cut(out, "--no-config")
+			if !found {
+				t.Fatal("missing --no-config help")
+			}
+			noConfig, _, _ = strings.Cut(noConfig, "\n\n")
+			requireStatement(t, noConfig, "skip global and project settings", "outbound restrictions", "automatic host imports")
+			requireStatement(t, noConfig, "skip the project recipe")
+			requireStatement(t, noConfig, "allow outbound connections by default", "subject to built[- ]in exclusions")
+			requireStatement(t, noConfig, "not a restricted run", "does not bypass trust checks")
+			requireStatement(t, noConfig, "T", "trusts", "future configured (runs|launches)")
+			requireStatement(t, out, "without --image", `\.sbx/Containerfile`, "only for trusted projects", "settings enabled")
+			requireStatement(t, out, "settings enabled", "no recipe", "project default image", "global default", "Ubuntu")
+			requireStatement(t, out, "settings disabled", "Ubuntu unless you specify --image")
+			requireStatement(t, out, "trust persists", "future changes", "settings and build inputs")
+			requireStatement(t, out, "later launches (can|may) automatically rebuild")
+			requireStatement(t, out, "T", "(approves|allows)", "only", "(listed|shown|displayed) defaults", "future (requests|launches)")
+			requireStatement(t, out, "other new access", "separate approval")
+			requireBuildWarnings(t, out)
+			requireStatement(t, out, "--workspace", "read-write", `\.sbx`, "read-only")
+			requireStatement(t, out, "--workspace", "default", "current directory")
+			requireStatement(t, out, "--isolated", "fresh home")
+			requireStatement(t, out, "project files", "approved shares", "kernel", "network", "localhost", "shared")
+			requireStatement(t, out, "--forward", "guest TCP port", `127\.0\.0\.1`)
+			requireStatement(t, out, "--reverse", "guest processes", "Mac loopback", `host\.sbx`)
+			requireStatement(t, out, "edits to Mac files remain")
+			requireStatement(t, out, "secrets in arguments", "other processes can see them")
+		})
 	}
-	noConfig, _, _ = strings.Cut(noConfig, "\n\n")
-	requireStatement(t, noConfig, "skip global and project settings", "outbound restrictions", "automatic host imports")
-	requireStatement(t, noConfig, "skip the project recipe")
-	requireStatement(t, noConfig, "allow outbound connections by default", "subject to built[- ]in exclusions")
-	requireStatement(t, noConfig, "not a restricted run", "does not bypass trust checks")
-	requireStatement(t, out, "without --image", `\.sbx/Containerfile`, "only for trusted projects", "settings enabled")
-	requireStatement(t, out, "settings enabled", "no recipe", "project default image", "global default", "Ubuntu")
-	requireStatement(t, out, "settings disabled", "Ubuntu unless you specify --image")
-	requireStatement(t, out, "trust persists", "future changes", "settings and build inputs")
-	requireStatement(t, out, "later launches (can|may) automatically rebuild")
-	requireBuildWarnings(t, out)
 }
 
 func TestTrust(t *testing.T) {
