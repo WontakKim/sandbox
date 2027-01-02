@@ -1,142 +1,105 @@
 class Sbx < Formula
-  include Language::Python::Virtualenv
-
   desc "Run project sandboxes in Linux VMs on Apple Silicon"
   # Begin stable release (scripts/release)
-  url "https://github.com/WontakKim/sandbox/archive/f8727e3296220448fbe38be69430049cedd58d3f.tar.gz"
-  version "0.10.0"
-  sha256 "c96c107ee98e1355402ce0f41ef9740d64a420df72db1681523213af2525300c"
   # End stable release
   head "file://#{File.dirname(__dir__)}", using: :git, branch: "main"
 
   depends_on "go" => :build
   depends_on arch: :arm64
   depends_on macos: :tahoe
-  depends_on "container"
-  depends_on "python@3.14"
 
-  resource "markdown-it-py" do
-    url "https://files.pythonhosted.org/packages/c9/31/5f0ac2f1a1c67423c995c731a11cd4ad05d081a2be969d74f868bdb9cc70/markdown_it_py-4.3.0-py3-none-any.whl"
-    sha256 "7aa1511a46c39138de78d9eba92ce47e63124d8003fc98b3a351909e04239efa"
+  resource "protoc" do
+    url "https://repo.maven.apache.org/maven2/com/google/protobuf/protoc/4.33.5/protoc-4.33.5-osx-aarch_64.exe",
+        using: :nounzip
+    sha256 "bb621b25a3dd7a1d0f431196f9249143f3992eb51d47891d5aaf935f5b583096"
   end
 
-  resource "mdurl" do
-    url "https://files.pythonhosted.org/packages/b3/38/89ba8ad64ae25be8de66a6d463314cf1eb366222074cfda9ee839c56a4b4/mdurl-0.1.2-py3-none-any.whl"
-    sha256 "84008a41e51615a49fc9966191ff91509e3c40b939176e643fd50a5c2196b8f8"
+  resource "kata" do
+    url "https://github.com/kata-containers/kata-containers/releases/download/4.5.0/kata-static-substrate-4.5.0-arm64.tar.zst",
+        using: :nounzip
+    sha256 "0d4f6e60f176226dc3419d0bfbf5670da596055a85f2009abaad424807f80ef6"
   end
 
-  resource "pygments" do
-    url "https://files.pythonhosted.org/packages/71/46/17f022dd3e953bf20a04a028a21ec746d942f8d2af30fa0f124fa0e6a684/pygments-2.21.0-py3-none-any.whl"
-    sha256 "2363c69b61c4a97c838da3b130dcd6468f4848992b21a82f2a63ec34377137d9"
+  resource "alpine" do
+    url "https://dl-cdn.alpinelinux.org/alpine/v3.25/releases/aarch64/alpine-minirootfs-3.25.1-aarch64.tar.gz",
+        using: :nounzip
+    sha256 "ec3045bc27d4fdb0a6f4405f7f8a71058477832225c03f853f062e949d442964"
   end
 
-  resource "pyyaml" do
-    url "https://files.pythonhosted.org/packages/66/ec/304dd51200232a60c94fcc654368a8fa3af2b28f026f340d0121e2b801cb/pyyaml-6.0.5-cp314-cp314-macosx_11_0_arm64.whl"
-    sha256 "cc7d000b00dad317f2a7498e5a1dad502aab02e1e174e6bd209e9c7b4eaece4b"
+  resource "ubuntu" do
+    url "https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/ubuntu-base-24.04.5-base-arm64.tar.gz",
+        using: :nounzip
+    sha256 "a91d5a93010193712d346d761372b7c9db6dfcf093893161c64ca107f05914f2"
   end
 
-  resource "rich" do
-    url "https://files.pythonhosted.org/packages/82/3b/64d4899d73f91ba49a8c18a8ff3f0ea8f1c1d75481760df8c68ef5235bf5/rich-15.0.0-py3-none-any.whl"
-    sha256 "33bd4ef74232fb73fe9279a257718407f169c09b78a87ad3d296f548e27de0bb"
+  resource "runc" do
+    url "https://github.com/opencontainers/runc/releases/download/v1.6.1/runc.arm64", using: :nounzip
+    sha256 "ee5749fa3e7478e8579c4c74db8d83f1a3636ce89f9527a83b573b468ab6eca5"
   end
 
-  guest_resources = proc do
-    resource "containerd-static" do
-      url "https://github.com/containerd/containerd/releases/download/v2.2.10/containerd-static-2.2.10-linux-arm64.tar.gz",
-          using: :nounzip
-      sha256 "6070f675c85cc24434d8e27979e6dba28650a5ebe3173573cf45256477496986"
-    end
-
-    resource "runc" do
-      url "https://github.com/opencontainers/runc/releases/download/v1.6.1/runc.arm64", using: :nounzip
-      sha256 "ee5749fa3e7478e8579c4c74db8d83f1a3636ce89f9527a83b573b468ab6eca5"
-    end
+  resource "buildkit" do
+    url "https://github.com/moby/buildkit/releases/download/v0.35.2/buildkit-v0.35.2.linux-arm64.tar.gz",
+        using: :nounzip
+    sha256 "57def7822b3159b49843bcce41adde80f5622d0f28352acd5779a082b6ab9eb1"
   end
-  head(&guest_resources)
-  stable(&guest_resources) if stable.version && stable.version >= Version.new("0.7.0")
 
   def install
-    ENV["PIP_NO_INDEX"] = "1"
-    venv = virtualenv_create(libexec, "python3.14", system_site_packages: false)
-    # Homebrew infers the wheel filename only for universal wheels, not PyYAML's arm64 wheel.
-    resources.each do |wheel|
-      next if %w[containerd-static runc].include?(wheel.name)
+    ENV["GOTOOLCHAIN"] = "local"
+    (buildpath/"proto/.build").mkpath
+    cp resource("protoc").cached_download, buildpath/"proto/.build/protoc"
+    system "make", "proto"
 
-      wheel.stage { venv.pip_install Pathname.pwd/wheel.downloader.basename }
-    end
-    libexec.install "src/sbx", "pyproject.toml"
-    (bin/"sbx").write <<~PYTHON
-      #!#{libexec}/bin/python -I
-      import sys
-      sys.path.insert(0, "#{libexec}")
-      from sbx import main
-      sys.exit(main())
-    PYTHON
+    ENV["GOARCH"] = "arm64"
+    ENV["GOOS"] = "darwin"
+    ENV["CGO_ENABLED"] = "0"
+    system "go", "build", "-mod=readonly", *std_go_args(output: libexec/"sbx"), "./cmd/cli"
+    host = libexec/"sbx-host"
+    system "env", "CGO_ENABLED=1", "go", "build", "-mod=readonly", *std_go_args(output: host), "./cmd/host"
+    system "/usr/bin/codesign", "--force", "--sign", "-", "--entitlements", "signing/virtualization.entitlements", host
 
-    cd "src/network" do
-      go = Formula["go"].opt_bin/"go"
-      system go, "build", *std_go_args(output: libexec/"sbx-network"), "."
-      ENV["CGO_ENABLED"] = "0"
-      ENV["GOOS"] = "linux"
-      ENV["GOARCH"] = "arm64"
-      system go, "build", *std_go_args(output: libexec/"sbx-network-guest"), "./guest"
-    end
+    guest = buildpath/"sbx-guest"
+    system "env", "GOOS=linux", "go", "build", "-mod=readonly", *std_go_args(output: guest), "./cmd/guest"
 
-    if build.head? || version >= Version.new("0.7.0")
-      system "bash", "src/guest/build.sh", libexec,
-             resource("containerd-static").cached_download, resource("runc").cached_download
-    end
+    # The assembler verifies the raw downloads under their upstream filenames, not Homebrew cache names.
+    inputs = buildpath/"system-inputs"
+    resources.each do |source|
+      next if source.name == "protoc"
 
-    cd "src/builder" do
-      system "swift", "build", *std_swift_args, "--force-resolved-versions"
-      libexec.install ".build/release/sbx-builder"
-      if build.head? || version >= Version.new("0.6.0")
-        libexec.install ".build/release/sbx-runtime"
-        bin.install_symlink libexec/"sbx-runtime"
-      end
+      directory = inputs/source.name
+      directory.mkpath
+      cp source.cached_download, directory/File.basename(source.url)
     end
-    bin.install_symlink libexec/"sbx-network", libexec/"sbx-builder"
+    system "make", "system-image", "GUEST=#{guest}", "SYSTEM_DIR=#{libexec}/system", "SYSTEM_INPUTS=#{inputs}"
+    bin.install_symlink libexec/"sbx"
   end
 
   test do
-    (testpath/"sbx.py").write "raise RuntimeError('imported sbx from the workspace')"
-    (testpath/"sitecustomize.py").write <<~PYTHON
-      from pathlib import Path
-      Path(__file__).with_suffix(".ran").touch()
-    PYTHON
-    ENV["PYTHONPATH"] = testpath.to_s
-    marker = testpath/"sitecustomize.ran"
-    system "#{libexec}/bin/python", "-c", "pass"
-    assert_path_exists marker
-    marker.unlink
-
-    (testpath/"container").write <<~SH
-      #!/bin/sh
-      [ "$*" = "image list --format json" ] || exit 1
-      printf '[]'
-    SH
-    (testpath/"container").chmod 0755
-    output = shell_output("HOME=#{testpath.realpath} PATH=#{testpath} #{bin}/sbx images")
-    refute_path_exists marker
-    images = output.lines(chomp: true).map { |line| line.split(/\s+/, 3) }
-    assert_equal %w[IMAGE SOURCE STATUS], images.shift
-    assert_equal %w[ubuntu claude codex pi].map { |name| [name, "builtin", "not built"] }, images
-
-    assert_match "usage: sbx-network", shell_output("#{bin}/sbx-network 2>&1", 1)
-    assert_match "expected a private builder invocation", shell_output("#{bin}/sbx-builder 2>&1", 1)
-    if build.head? || version >= Version.new("0.6.0")
-      assert_match "expected a private runtime invocation", shell_output("#{bin}/sbx-runtime 2>&1", 1)
+    cli = bin/"sbx"
+    assert_equal [cli], bin.children
+    assert_predicate cli, :symlink?
+    assert_equal libexec.realpath/"sbx", cli.realpath
+    assert_predicate (libexec/"system").lstat, :directory?
+    %w[sbx sbx-host system/kernel system/runtime.ext4 system/builder.ext4].each do |name|
+      file = (libexec/name).lstat
+      assert_predicate file, :file?
+      assert_predicate file, :owned?
+      assert_predicate file, :size?
+      assert_equal 1, file.nlink
+      assert_equal 0444, file.mode & 0777 if name.start_with?("system/")
     end
-    guest = (bin/"sbx-network").realpath.dirname/"sbx-network-guest"
-    assert_predicate guest, :executable?
-    refute_path_exists bin/"sbx-network-guest"
-    if (libexec/"sbx/runtime/workspace.py").file?
-      %w[sbx-guest containerd containerd-shim-runc-v2 runc].each do |name|
-        helper = (bin/"sbx-runtime").realpath.dirname/name
-        assert_predicate helper, :executable?
-        assert_equal "\x7FELF", helper.binread(4)
-        refute_path_exists bin/name
-      end
-    end
+
+    home = testpath/"home"
+    home.mkdir(0700)
+    ENV["HOME"] = home.realpath.to_s
+    ENV["PATH"] = testpath.to_s
+    assert_match(/\Asbx \d+\.\d+\.\d+\z/, shell_output("#{cli} --version").strip)
+    assert_match "sbx run", shell_output("#{cli} --help")
+
+    # The project must not contain the Host's ~/.sbx state.
+    project = testpath/"project"
+    project.mkdir
+    images = Dir.chdir(project) { JSON.parse(shell_output("#{cli} images --format json")) }
+    expected = %w[claude codex pi ubuntu].map { |name| ["builtin", name, "available"] }
+    assert_equal expected, images.map { |image| image.values_at("source", "name", "status") }.sort
   end
 end
