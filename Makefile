@@ -6,6 +6,10 @@ proto:
 test-go: proto
 	go test -mod=readonly $(value GO_TEST_FLAGS) ./...
 
+.PHONY: test-live
+test-live: proto
+	bash scripts/test-live.sh
+
 GUEST ?= build/sbx-guest
 SYSTEM_DIR ?= build/system
 

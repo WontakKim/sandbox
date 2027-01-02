@@ -67,7 +67,9 @@ func publish(t *testing.T, s *image.Store, root, name, from string, layers ...[]
 	build, err := s.Select(ctx, definition)
 	check(t, err)
 	defer build.Close()
-	in, err := build.Stage(temp(t), nil)
+	stage := temp(t)
+	check(t, os.Chmod(stage, 0700))
+	in, err := build.Stage(stage, nil)
 	check(t, err)
 	put := func(media string, data []byte) oci.Descriptor {
 		d := oci.Descriptor{Digest: digest.FromBytes(data), MediaType: media, Size: int64(len(data))}
