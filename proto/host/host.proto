@@ -244,4 +244,7 @@ message ExecuteEvent {
     BuildProgress build_progress = 7; // Only before Started.
     WorkspaceProgress workspace_progress = 8; // Only before Started.
   }
+  // Other started processes listed in this workspace at confirmed exit.
+  // Zero also covers an unavailable snapshot.
+  uint32 other_process_count = 9;
 }

@@ -97,5 +97,8 @@ func (c *command) execute(client *guest.Client, id *wire.Identity, lease *contai
 	if warning != "" && result.sendErr == nil {
 		result.sendErr = result.send(a.ctx, &host.ExecuteEvent{Frame: &host.ExecuteEvent_Progress{Progress: "Warning: " + warning}})
 	}
-	return result.reply(a.ctx)
+	if r.launch.Terminal == nil || len(r.launch.Args) != 0 {
+		return result.reply(a.ctx, nil)
+	}
+	return result.reply(a.ctx, a.countOtherProcesses)
 }

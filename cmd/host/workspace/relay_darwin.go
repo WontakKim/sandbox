@@ -26,7 +26,7 @@ type relayResult struct {
 }
 
 // relayCommand owns the approved stream from admission through reply. Pass a
-// cancellable child of stream.Context and keep it live through result.reply(ctx).
+// cancellable child of stream.Context and keep it live through result.reply.
 // onStarted runs before the CLI can observe the start. Only exit and errors.Is
 // on err are for lifecycle decisions; err may contain private storage details.
 func relayCommand(ctx context.Context, client *guest.Client, process *wire.Process, stream host.Host_ExecuteServer, onStarted func()) relayResult {
@@ -134,7 +134,7 @@ func newRelaySender(stream host.Host_ExecuteServer) func(context.Context, *host.
 	}
 }
 
-func (r relayResult) reply(ctx context.Context) error {
+func (r relayResult) reply(ctx context.Context, countOtherProcesses func() uint32) error {
 	if r.sendErr != nil {
 		return r.sendErr
 	}
@@ -157,7 +157,12 @@ func (r relayResult) reply(ctx context.Context) error {
 			return err
 		}
 	}
-	return r.send(ctx, &host.ExecuteEvent{Frame: &host.ExecuteEvent_Exit{Exit: r.cliExit()}})
+	exit := r.cliExit()
+	event := &host.ExecuteEvent{Frame: &host.ExecuteEvent_Exit{Exit: exit}}
+	if exit.GetFailure() == "" && countOtherProcesses != nil {
+		event.OtherProcessCount = countOtherProcesses()
+	}
+	return r.send(ctx, event)
 }
 
 func (r relayResult) cliExit() *rpc.Exit {

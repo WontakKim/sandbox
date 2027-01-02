@@ -11,15 +11,23 @@ import (
 	"sbx/proto/host"
 )
 
-func finishSession(partialLine bool, notices []string, confirmed bool) {
+func finishSession(partialLine bool, notices []string, confirmed bool, otherProcessCount uint32) {
 	if partialLine {
 		fmt.Fprintln(os.Stderr)
 	}
 	for _, message := range notices {
 		terminal.Notice(os.Stderr, message)
 	}
-	if confirmed {
+	if !confirmed {
+		return
+	}
+	switch otherProcessCount {
+	case 0:
 		fmt.Fprintln(os.Stderr, "Session ended.")
+	case 1:
+		fmt.Fprintln(os.Stderr, "Detached. 1 other process listed.")
+	default:
+		fmt.Fprintf(os.Stderr, "Detached. %d other processes listed.\n", otherProcessCount)
 	}
 }
 

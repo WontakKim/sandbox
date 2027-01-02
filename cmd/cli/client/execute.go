@@ -56,6 +56,7 @@ func Execute(ctx context.Context, peer host.HostClient, launch *host.Launch, sig
 	defer interrupt()
 	var started, partialLine bool
 	var notices []string
+	var otherProcessCount uint32
 	reply := func(d *host.Decision) error {
 		return stream.Send(&host.ExecuteRequest{Frame: &host.ExecuteRequest_Decision{Decision: d}})
 	}
@@ -109,7 +110,7 @@ func Execute(ctx context.Context, peer host.HostClient, launch *host.Launch, sig
 						result = errors.Join(result, fmt.Errorf("cannot restore terminal: %w", err))
 					}
 					if interactive {
-						finishSession(partialLine, notices, result == nil)
+						finishSession(partialLine, notices, result == nil, otherProcessCount)
 					}
 				}()
 			}
@@ -175,6 +176,7 @@ func Execute(ctx context.Context, peer host.HostClient, launch *host.Launch, sig
 			if !started {
 				return 1, invalidEvent
 			}
+			otherProcessCount = event.OtherProcessCount
 			if sig := frame.Exit.GetSignal(); sig != 0 {
 				return 128 + int(sig), nil
 			}

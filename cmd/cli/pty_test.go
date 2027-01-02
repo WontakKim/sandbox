@@ -39,13 +39,17 @@ func requireNoScreenChange(t *testing.T, text string) {
 	}
 }
 
-func TestTerminalHandoff(t *testing.T) { testTerminalHandoff(t, false, false) }
+func TestTerminalHandoff(t *testing.T) { testTerminalHandoff(t, false, false, 0, "Session ended.") }
 
-func TestBuildHandoff(t *testing.T) { testTerminalHandoff(t, true, false) }
+func TestBuildHandoff(t *testing.T) { testTerminalHandoff(t, true, false, 0, "Session ended.") }
 
-func TestWorkspaceHandoff(t *testing.T) { testTerminalHandoff(t, true, true) }
+func TestWorkspaceHandoff(t *testing.T) { testTerminalHandoff(t, true, true, 0, "Session ended.") }
 
-func testTerminalHandoff(t *testing.T, withBuild, withWorkspace bool) {
+func TestDetachHandoff(t *testing.T) {
+	testTerminalHandoff(t, false, false, 3, "Detached. 3 other processes listed.")
+}
+
+func testTerminalHandoff(t *testing.T, withBuild, withWorkspace bool, others uint32, wantReceipt string) {
 	const guestStderr, guestStdout = "first\x00\xff", "second\x1b[0m"
 	const xterm = "TERM=xterm-256color"
 	for _, tc := range []struct {
@@ -98,7 +102,8 @@ func testTerminalHandoff(t *testing.T, withBuild, withWorkspace bool) {
 				if err := output(s, []byte(guestStdout)); err != nil {
 					return err
 				}
-				return exited(s, &rpc.Exit{Status: &rpc.Exit_Code{Code: 37}})
+				exit := &rpc.Exit{Status: &rpc.Exit_Code{Code: 37}}
+				return s.Send(&host.ExecuteEvent{Frame: &host.ExecuteEvent_Exit{Exit: exit}, OtherProcessCount: others})
 			}}
 			cmd := launchCLI(t, r, tc.command, tc.args...)
 			if tc.termEnv != "" {
@@ -132,8 +137,8 @@ func testTerminalHandoff(t *testing.T, withBuild, withWorkspace bool) {
 			}
 			if tc.wantClear {
 				var receipt bool
-				diag, receipt = strings.CutSuffix(diag, "\r\nSession ended.\r\n")
-				if !receipt || strings.Contains(diag, "Session ended.") {
+				diag, receipt = strings.CutSuffix(diag, "\r\n"+wantReceipt+"\r\n")
+				if !receipt || strings.Contains(diag, "Session ended.") || strings.Contains(diag, "Detached.") {
 					t.Fatalf("expected one receipt after the incomplete guest line: %q", diag)
 				}
 			} else if diag != guestStderr {
@@ -343,7 +348,18 @@ func TestNoHandoffBeforeStart(t *testing.T) {
 }
 
 func TestSessionWarning(t *testing.T) {
-	for _, confirmed := range []bool{false, true} {
+	confirmed := &rpc.Exit{Status: &rpc.Exit_Code{Code: 42}}
+	for _, tc := range []struct {
+		exit                *rpc.Exit
+		others              uint32
+		receipt, diagnostic string
+	}{
+		{nil, 0, "", "not confirmed"},
+		{&rpc.Exit{Status: &rpc.Exit_Failure{Failure: "execution failed"}}, 3, "", "execution failed"},
+		{confirmed, 0, "Session ended.", ""},
+		{confirmed, 1, "Detached. 1 other process listed.", ""},
+		{confirmed, 2, "Detached. 2 other processes listed.", ""},
+	} {
 		cmd := launchCLI(t, &runner{respond: func(s host.Host_ExecuteServer, _ *host.Launch) error {
 			if err := started(s); err != nil {
 				return err
@@ -354,10 +370,10 @@ func TestSessionWarning(t *testing.T) {
 			if err := s.Send(&host.ExecuteEvent{Frame: &host.ExecuteEvent_Progress{Progress: "Warning: output incomplete\x1b[2J"}}); err != nil {
 				return err
 			}
-			if !confirmed {
+			if tc.exit == nil {
 				return nil
 			}
-			return exited(s, &rpc.Exit{Status: &rpc.Exit_Code{Code: 42}})
+			return s.Send(&host.ExecuteEvent{Frame: &host.ExecuteEvent_Exit{Exit: tc.exit}, OtherProcessCount: tc.others})
 		}}, "run")
 		master, slave := openPTY(t)
 		cmd.Stdin, cmd.Stdout, cmd.Stderr = slave, slave, slave
@@ -365,9 +381,13 @@ func TestSessionWarning(t *testing.T) {
 		err := cmd.Run()
 		text := readPTYAfterExit(t, master, slave)
 		prefix := visibleClear + "guest\r\r\n" + `Warning: output incomplete\x1b[2J` + "\r\n"
-		if !strings.HasPrefix(text, prefix) || confirmed && (cmd.ProcessState.ExitCode() != 42 || text != prefix+"Session ended.\r\n") ||
-			!confirmed && (cmd.ProcessState.ExitCode() != 1 || strings.Contains(text, "Session ended.") || !strings.Contains(text, "not confirmed")) {
-			t.Errorf("warning or receipt overwrote guest output: %v %q", err, text)
+		if tc.receipt != "" {
+			if cmd.ProcessState.ExitCode() != 42 || text != prefix+tc.receipt+"\r\n" {
+				t.Errorf("want %q after restored warning, got %v %q", tc.receipt, err, text)
+			}
+		} else if cmd.ProcessState.ExitCode() != 1 || !strings.HasPrefix(text, prefix) || !strings.Contains(text, tc.diagnostic) ||
+			strings.Contains(text, "Session ended.") || strings.Contains(text, "Detached.") {
+			t.Errorf("unexpected warning or receipt on failure: %v %q", err, text)
 		}
 	}
 }
