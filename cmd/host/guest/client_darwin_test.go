@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
@@ -27,6 +28,22 @@ const runID = "0123456789abcdef0123456789abcdef"
 const bootID = "62e7340f-e268-4367-8ab8-d7432e935330"
 const secret = "private-fixture-content"
 
+// After transport loss the server cannot observe attempted replays or ACKs.
+type observedClient struct {
+	wire.GuestClient
+	executions, acks atomic.Int32
+}
+
+func (c *observedClient) Execute(ctx context.Context, opts ...grpc.CallOption) (wire.Guest_ExecuteClient, error) {
+	c.executions.Add(1)
+	return c.GuestClient.Execute(ctx, opts...)
+}
+
+func (c *observedClient) Acknowledge(ctx context.Context, op *wire.Operation, opts ...grpc.CallOption) (*rpc.Empty, error) {
+	c.acks.Add(1)
+	return c.GuestClient.Acknowledge(ctx, op, opts...)
+}
+
 type peer struct {
 	wire.UnimplementedGuestServer
 	t                    *testing.T
@@ -34,6 +51,7 @@ type peer struct {
 	home                 string
 	mode                 wire.Mode
 	connection           net.Conn
+	client               observedClient
 	calls, acks, queries atomic.Int32
 
 	apply     func(*wire.Mutation) (*wire.Result, error)
@@ -63,11 +81,14 @@ func connect(t *testing.T, mode wire.Mode, p *peer) (context.Context, *guest.Cli
 	listener := bufconn.Listen(65536)
 	go server.Serve(listener)
 	t.Cleanup(server.Stop)
+	// The Guest handshake covers only this transport, not a gRPC redial.
+	var dialed atomic.Bool
 	conn, err := rpc.NewClient(func(ctx context.Context) (net.Conn, error) {
-		socket, err := listener.DialContext(ctx)
-		if p.connection == nil {
-			p.connection = socket
+		if dialed.Swap(true) {
+			return nil, net.ErrClosed
 		}
+		socket, err := listener.DialContext(ctx)
+		p.connection = socket
 		return socket, err
 	})
 	if err != nil {
@@ -81,7 +102,8 @@ func connect(t *testing.T, mode wire.Mode, p *peer) (context.Context, *guest.Cli
 	if err != nil {
 		t.Fatal(err)
 	}
-	c, err := guest.New(store, client, id)
+	p.client.GuestClient = client
+	c, err := guest.New(store, &p.client, id)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -29,6 +29,49 @@ func TestOnlyHostVsock(t *testing.T) {
 	}
 }
 
+type vsockPeer struct {
+	net.Conn
+	contextID uint32
+	isClosed  bool
+}
+
+func (p *vsockPeer) RemoteAddr() net.Addr { return &vsock.Addr{ContextID: p.contextID} }
+
+func (p *vsockPeer) Close() error {
+	p.isClosed = true
+	return nil
+}
+
+type queuedListener struct {
+	net.Listener
+	peers []net.Conn
+}
+
+func (l *queuedListener) Accept() (net.Conn, error) {
+	if len(l.peers) == 0 {
+		return nil, net.ErrClosed
+	}
+	peer := l.peers[0]
+	l.peers = l.peers[1:]
+	return peer, nil
+}
+
+func TestHostListenerAccept(t *testing.T) {
+	rejected := &vsockPeer{contextID: 3}
+	host := &vsockPeer{contextID: vsock.Host}
+	listener := hostListener{&queuedListener{peers: []net.Conn{rejected, host}}}
+	got, err := listener.Accept()
+	if err != nil || got == nil || host.isClosed {
+		t.Fatalf("expected the open Host connection, got %v, %v", got, err)
+	}
+	if !rejected.isClosed {
+		t.Fatal("non-Host connection left open")
+	}
+	if err := got.Close(); err != nil || !host.isClosed {
+		t.Fatalf("closing the accepted connection did not close the Host peer: %v", err)
+	}
+}
+
 func TestInventoryListeners(t *testing.T) {
 	ports, err := tcpListeners(`  sl local_address rem_address st
  0: 0100007F:0BB8 00000000:0000 0A

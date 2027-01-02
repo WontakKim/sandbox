@@ -94,14 +94,19 @@ func TestInterruptedExecution(t *testing.T) {
 			parent, c := connect(t, wire.Mode_RUNTIME, p)
 			ctx, cancel := context.WithCancel(parent)
 			defer cancel()
-			got, err := c.Execute(ctx, process(), make(chan *rpc.Input), func(*wire.ExecuteEvent) error {
+			var didDisconnect bool
+			got, err := c.Execute(ctx, process(), make(chan *rpc.Input), func(event *wire.ExecuteEvent) error {
 				if reason == "early" || reason == "pending" {
 					t.Error("fabricated an event")
 				}
 				if reason == "disconnect" {
+					if event.GetStarted().GetProcessId() != "process" {
+						t.Errorf("expected Started before disconnect, got %v", event)
+					}
 					if err := p.connection.Close(); err != nil {
 						t.Error(err)
 					}
+					didDisconnect = true
 				}
 				if reason == "cancel" {
 					cancel()
@@ -116,12 +121,20 @@ func TestInterruptedExecution(t *testing.T) {
 			case <-time.After(2 * time.Second):
 				t.Fatal("command stream left open")
 			}
-			if p.calls.Load() != 1 || err != nil && strings.Contains(err.Error(), secret) {
-				t.Fatalf("calls=%d, err=%v", p.calls.Load(), err)
+			if p.client.executions.Load() != 1 || p.calls.Load() != 1 || err != nil && strings.Contains(err.Error(), secret) {
+				t.Fatalf("attempts=%d calls=%d err=%v", p.client.executions.Load(), p.calls.Load(), err)
 			}
-			if reason == "unknown" {
-				if got != nil || !errors.Is(err, state.ErrUnknown) || p.acks.Load() != 0 || p.queries.Load() == 0 {
-					t.Fatalf("not unknown: %v %v", got, err)
+			if reason == "disconnect" {
+				if !didDisconnect || p.queries.Load() != 0 || !errors.Is(err, guest.ErrInterrupted) {
+					t.Fatalf("disconnected=%t queries received=%d err=%v", didDisconnect, p.queries.Load(), err)
+				}
+			} else if reason != "ack" && p.queries.Load() == 0 {
+				t.Fatal("missing result lookup on the verified connection")
+			}
+			if reason == "unknown" || reason == "disconnect" {
+				if got != nil || !errors.Is(err, state.ErrUnknown) || p.client.acks.Load() != 0 || p.acks.Load() != 0 ||
+					errors.Is(err, guest.ErrAck) || errors.Is(err, context.Canceled) {
+					t.Fatalf("exit=%v err=%v ACK attempts=%d ACKs=%d", got, err, p.client.acks.Load(), p.acks.Load())
 				}
 				p.pending(original)
 				return

@@ -4,10 +4,10 @@ import (
 	"context"
 	"io"
 	"os"
-	"slices"
 	"strings"
 	"syscall"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"sbx/proto"
@@ -42,20 +42,34 @@ func TestDrainAfterKill(t *testing.T) {
 	defer r.Close()
 	defer w.Close()
 	cleanup := false
-	c := &Command{Stdout: r, Stderr: strings.NewReader("err"), Input: func(*rpc.Input) error { return nil }, Wait: func() (*rpc.Exit, error) { return Status(syscall.WaitStatus(255 << 8)), nil }, Clean: func() error {
-		cleanup = true
-		if _, err := w.WriteString("last"); err != nil {
-			return err
-		}
-		return w.Close()
-	}}
+	c := &Command{
+		Stdout: r,
+		Stderr: iotest.OneByteReader(strings.NewReader("err")),
+		Input:  func(*rpc.Input) error { return nil },
+		Wait:   func() (*rpc.Exit, error) { return Status(syscall.WaitStatus(255 << 8)), nil },
+		Clean: func() error {
+			cleanup = true
+			if _, err := w.WriteString("last"); err != nil {
+				return err
+			}
+			return w.Close()
+		},
+	}
 	e, err := c.Stream(ctx, "p", s)
-	if err != nil || e.GetCode() != 255 || !cleanup || len(s.events) != 3 || s.events[0].GetStarted().GetProcessId() != "p" {
+	if err != nil || e.GetCode() != 255 || !cleanup || len(s.events) == 0 || s.events[0].GetStarted().GetProcessId() != "p" {
 		t.Fatal(s.events, e, err)
 	}
-	if !slices.ContainsFunc(s.events, func(e *guest.ExecuteEvent) bool { return string(e.GetOutput().GetStdout()) == "last" }) ||
-		!slices.ContainsFunc(s.events, func(e *guest.ExecuteEvent) bool { return string(e.GetOutput().GetStderr()) == "err" }) {
-		t.Fatal(s.events)
+	var stdout, stderr []byte
+	for _, event := range s.events[1:] {
+		output := event.GetOutput()
+		if output.GetData() == nil {
+			t.Fatalf("expected output after Started, got %v", event)
+		}
+		stdout = append(stdout, output.GetStdout()...)
+		stderr = append(stderr, output.GetStderr()...)
+	}
+	if string(stdout) != "last" || string(stderr) != "err" {
+		t.Fatalf("stdout=%q stderr=%q", stdout, stderr)
 	}
 }
 
