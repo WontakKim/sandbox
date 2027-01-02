@@ -51,13 +51,25 @@ type authority struct {
 	rules []trustRule
 }
 
-func readAuthorities(admin bool) ([]authority, error) {
-	domain := C.SecTrustSettingsDomain(C.kSecTrustSettingsDomainUser)
+type (
+	trustDomain      = C.SecTrustSettingsDomain
+	trustCertificate = C.SecCertificateRef
+	trustArray       = C.CFArrayRef
+	trustStatus      = C.OSStatus
+)
+
+type trustStore struct {
+	copyCertificates func(trustDomain, *trustArray) trustStatus
+	copySettings     func(trustCertificate, trustDomain, *trustArray) trustStatus
+}
+
+func (store trustStore) readAuthorities(admin bool) ([]authority, error) {
+	domain := trustDomain(C.kSecTrustSettingsDomainUser)
 	if admin {
 		domain = C.kSecTrustSettingsDomainAdmin
 	}
-	var certs C.CFArrayRef
-	status := C.SecTrustSettingsCopyCertificates(domain, &certs)
+	var certs trustArray
+	status := store.copyCertificates(domain, &certs)
 	if status == C.errSecNoTrustSettings {
 		return nil, nil
 	}
@@ -68,8 +80,8 @@ func readAuthorities(admin bool) ([]authority, error) {
 	var roots []authority
 	for i := C.CFIndex(0); i < C.CFArrayGetCount(certs); i++ {
 		cert := C.certificateAt(certs, i)
-		var settings C.CFArrayRef
-		if status := C.SecTrustSettingsCopyTrustSettings(cert, domain, &settings); status != 0 || settings == 0 {
+		var settings trustArray
+		if status := store.copySettings(cert, domain, &settings); status != 0 || settings == 0 {
 			return nil, fmt.Errorf("cannot read macOS trust settings (status %d)", status)
 		}
 		var root authority
@@ -119,7 +131,18 @@ func bundle(roots []authority) ([]byte, error) {
 	return out.Bytes(), nil
 }
 
-func (c *Plan) HostCAs() ([]byte, error) { return c.hostCAs(readAuthorities) }
+func (c *Plan) HostCAs() ([]byte, error) {
+	store := trustStore{
+		copyCertificates: func(domain trustDomain, certs *trustArray) trustStatus {
+			return C.SecTrustSettingsCopyCertificates(domain, certs)
+		},
+		copySettings: func(cert trustCertificate, domain trustDomain, settings *trustArray) trustStatus {
+			return C.SecTrustSettingsCopyTrustSettings(cert, domain, settings)
+		},
+	}
+	return c.hostCAs(store.readAuthorities)
+}
+
 func (c *Plan) hostCAs(read func(bool) ([]authority, error)) ([]byte, error) {
 	if !c.TrustHostCAs {
 		return nil, nil
