@@ -2,6 +2,7 @@ package share
 
 import (
 	"context"
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
@@ -114,6 +115,9 @@ func TestFileOfferAndRevocation(t *testing.T) {
 			t.Fatal("unexpected file data")
 		}
 	}
+	if !hasOpenDescriptor(t, path) {
+		t.Fatal("approved descriptor missing while serving the file")
+	}
 	check(t, files.Close())
 	select {
 	case <-stream.Context().Done():
@@ -125,17 +129,33 @@ func TestFileOfferAndRevocation(t *testing.T) {
 
 func assertReleased(t *testing.T, path string) {
 	t.Helper()
+	if hasOpenDescriptor(t, path) {
+		t.Fatal("approved descriptor remained open")
+	}
+}
+
+func hasOpenDescriptor(t *testing.T, path string) bool {
+	t.Helper()
 	var want, got unix.Stat_t
 	check(t, unix.Stat(path, &want))
-	entries, err := os.ReadDir("/dev/fd")
+	// ReadDir can stat a /dev/fd entry after its descriptor has closed.
+	dir, err := os.Open("/dev/fd")
 	check(t, err)
-	for _, entry := range entries {
-		fd, err := strconv.Atoi(entry.Name())
+	names, err := dir.Readdirnames(-1)
+	check(t, errors.Join(err, dir.Close()))
+	for _, name := range names {
+		fd, err := strconv.Atoi(name)
 		check(t, err)
-		if unix.Fstat(fd, &got) == nil && want.Dev == got.Dev && want.Ino == got.Ino {
-			t.Fatal("approved descriptor remained open")
+		err = unix.Fstat(fd, &got)
+		if err == unix.EBADF {
+			continue
+		}
+		check(t, err)
+		if want.Dev == got.Dev && want.Ino == got.Ino {
+			return true
 		}
 	}
+	return false
 }
 
 func TestCanceledSetupReleasesFiles(t *testing.T) {
@@ -200,9 +220,9 @@ func TestOpenRequiresApprovedAccessAndRuntime(t *testing.T) {
 		if _, err := Open(ctx, client, id, "ct", a); err == nil || ctx.Err() != nil {
 			t.Fatal("accepted unapproved file access or waited for Guest")
 		}
+		assertReleased(t, path)
 	}
 	if len(streams) != 0 {
 		t.Fatal("exposed invalid grants before checks")
 	}
-	assertReleased(t, path)
 }
