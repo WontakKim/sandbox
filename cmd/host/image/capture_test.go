@@ -20,6 +20,7 @@ func temp(t *testing.T) string {
 	t.Helper()
 	p, err := filepath.EvalSymlinks(t.TempDir())
 	check(t, err)
+	check(t, os.Chmod(p, 0700))
 	return p
 }
 func write(t *testing.T, path, data string) {

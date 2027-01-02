@@ -92,6 +92,31 @@ func TestBuildParent(t *testing.T) {
 	}
 }
 
+func TestStageRequiresPrivateDirectory(t *testing.T) {
+	s, err := Open(temp(t))
+	check(t, err)
+	d, err := Builtin("ubuntu")
+	check(t, err)
+	b, err := s.Select(t.Context(), d)
+	check(t, err)
+	defer b.Close()
+	for _, mode := range []os.FileMode{0750, 0705} {
+		operation := temp(t)
+		check(t, os.Chmod(operation, mode))
+		if _, err := b.Stage(operation, nil); err == nil {
+			t.Fatalf("accepted staging directory mode %04o", mode)
+		}
+		entries, err := os.ReadDir(operation)
+		check(t, err)
+		if len(entries) != 0 {
+			t.Fatalf("wrote inputs before rejecting mode %04o: %v", mode, entries)
+		}
+		check(t, os.Chmod(operation, 0700))
+		_, err = b.Stage(operation, nil)
+		check(t, err)
+	}
+}
+
 func TestBuildInputs(t *testing.T) {
 	root := temp(t)
 	s, err := Open(root)
