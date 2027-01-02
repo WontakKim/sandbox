@@ -22,7 +22,12 @@ func (r *request) decide(review config.Review) (config.Decision, error) {
 				p.Text += fmt.Sprintf(" Use image %q.", r.launch.Image)
 			}
 			if r.launch.NoConfig {
-				p.Text += " This launch skips settings and the project recipe."
+				p.Text += `
+--no-config skips settings from both global and project files, including
+outbound restrictions. This launch also skips automatic Host imports and
+the project recipe. The workspace allows outbound connections by default,
+subject to built-in exclusions.
+The flag does not select a restricted run or bypass trust checks.`
 			}
 		}
 	} else {
@@ -67,11 +72,11 @@ func describeGrant(g config.Grant) string {
 	case "ssh-agent":
 		return "Look up SSH_AUTH_SOCK on your Mac to request SSH agent forwarding."
 	case "ssh-socket":
-		return fmt.Sprintf("Let workspace commands request signatures from the SSH agent at %q on your Mac.", g.Source.Path)
+		return fmt.Sprintf("Let workspace commands list public identities (including comments) and request signatures from the SSH agent at %q on your Mac.", g.Source.Path)
 	case "env":
 		return fmt.Sprintf("Pass the value of %s from your Mac to workspace commands.", g.Name)
 	case "forward":
-		return fmt.Sprintf("Forward TCP 127.0.0.1:%s on your Mac to port %s in the workspace.", g.Name, g.Name)
+		return fmt.Sprintf("Forward TCP 127.0.0.1:%s to port %s in the workspace. Any local client on your Mac can connect.", g.Name, g.Name)
 	case "reverse":
 		return fmt.Sprintf("Let the workspace reach TCP 127.0.0.1:%s on your Mac via host.sbx:%s.", g.Name, g.Name)
 	case "allow":

@@ -24,12 +24,20 @@ func Decide(ctx context.Context, p *host.Prompt, canRestrict bool) (*host.Decisi
 	question := " [y/N] "
 	if p.Kind == host.Prompt_PROJECT_TRUST {
 		question = `
-Trust lets sbx use this project's settings and future changes to build inputs
-without asking again. Commands can edit project files on your Mac, including
-files later used in builds. New host access requires separate approval.
+Review .sbx/config.yaml, .sbx/Containerfile and its COPY inputs before you
+trust this project. Trust lets sbx use project settings and automatically
+rebuild after future changes to build inputs without asking again.
+Builds can use the network even if workspace rules block outbound connections.
+Commands can edit project files on your Mac, including files later used in
+builds. New host access requires separate approval.
 `
 		if canRestrict {
-			question += "A restricted run skips project settings and the project recipe.\n[T]rust project, [R]estricted run or [C]ancel (default): "
+			question += `
+A restricted run skips global and project settings, automatic Host imports
+and the project recipe. Project files stay writable. With no configured
+network rules, sbx allows outbound connections by default, subject to
+built-in exclusions.
+[T]rust project, [R]estricted run or [C]ancel (default): `
 		} else {
 			question += "[T]rust project or [C]ancel (default): "
 		}

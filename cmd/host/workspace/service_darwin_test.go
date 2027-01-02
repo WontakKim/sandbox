@@ -133,8 +133,14 @@ func TestServiceGlobalLaunch(t *testing.T) {
 	l.Image = "not-built"
 	s := c.launch(t, l)
 	launchDecision(t, s, nextReview(t, s, host.Prompt_PROJECT_TRUST), host.Decision_TRUST)
-	if e, err := s.Recv(); err == nil || !strings.Contains(err.Error(), "sbx build") || strings.Contains(err.Error(), h.home) {
+	e, err := s.Recv()
+	if err == nil || strings.Contains(err.Error(), h.home) {
 		t.Fatalf("missing global: %v %v", e, err)
+	}
+	for _, detail := range []string{"~/.sbx/images/global/" + l.Image + "/Containerfile", "sbx build " + l.Image} {
+		if !strings.Contains(err.Error(), detail) {
+			t.Errorf("global recovery missing %q: %v", detail, err)
+		}
 	}
 	c.stopped(t, h)
 	if _, err := os.Stat(h.home + "/.sbx/state/locks/builder.lock"); !errors.Is(err, os.ErrNotExist) {

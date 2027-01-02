@@ -181,7 +181,10 @@ func TestLaunchScope(t *testing.T) {
 	putRequestFile(t, h.owner.Path+"/.sbx/Containerfile", "FROM sbx/ubuntu:latest\n")
 	l.NoConfig, l.Image = true, "pi"
 	s = h.execute(t, l)
-	id = nextReview(t, s, host.Prompt_PROJECT_TRUST, h.owner.Path, "pi")
+	id = nextReview(t, s, host.Prompt_PROJECT_TRUST, h.owner.Path, "pi", "--no-config skips settings",
+		"global and project", "outbound restrictions", "automatic Host imports", "project recipe",
+		"allows outbound connections by default", "built-in exclusions",
+		"does not select a restricted run", "or bypass trust checks")
 	launchDecision(t, s, id, host.Decision_TRUST)
 	_, err = s.Recv()
 	r = h.resolved(t, err)
@@ -207,7 +210,8 @@ network:
 	l.Forward = []uint32{65535, 65535}
 	s := h.execute(t, l)
 	launchDecision(t, s, nextReview(t, s, host.Prompt_PROJECT_TRUST), host.Decision_TRUST)
-	grant := nextReview(t, s, host.Prompt_HOST_ACCESS, "192.0.2.15", "127.0.0.1:65535", "workspace", "host.sbx:1024")
+	grant := nextReview(t, s, host.Prompt_HOST_ACCESS, "192.0.2.15", "127.0.0.1:65535", "port 65535 in the workspace",
+		"Any local client on your Mac can connect", "host.sbx:1024", "future requests")
 	launchDecision(t, s, grant, host.Decision_APPROVE)
 	_, err := s.Recv()
 	r := h.resolved(t, err)

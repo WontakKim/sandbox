@@ -14,6 +14,37 @@ import (
 	"sbx/proto/host"
 )
 
+func requireWarnings(t *testing.T, text string, warnings ...string) {
+	t.Helper()
+	text = strings.Join(strings.Fields(text), " ")
+	for _, warning := range warnings {
+		if !strings.Contains(text, warning) {
+			t.Errorf("missing %q in %q", warning, text)
+		}
+	}
+}
+
+func requireBuildWarnings(t *testing.T, text string) {
+	t.Helper()
+	requireWarnings(t, text, "Review .sbx/config.yaml", ".sbx/Containerfile and its COPY inputs",
+		"future changes", "automatically rebuild", "Builds can use the network",
+		"even if workspace rules block outbound connections")
+}
+
+func TestLaunchHelp(t *testing.T) {
+	out, _ := checkCLI(t, cli(t, "run", "--help"), 0)
+	requireWarnings(t, out, "--no-config Skip global and project settings")
+	_, noConfig, _ := strings.Cut(out, "--no-config")
+	noConfig, _, _ = strings.Cut(noConfig, "\n\n")
+	requireWarnings(t, noConfig, "outbound restrictions", "automatic Host imports", "skip the project recipe",
+		"allow outbound connections by default", "subject to built-in exclusions",
+		"not a restricted run", "does not bypass trust checks")
+	requireWarnings(t, out, "Without --image", ".sbx/Containerfile only for trusted projects with settings enabled",
+		"With settings enabled and no recipe", "project default image, then the global default",
+		"With settings disabled", "Ubuntu unless you specify --image", "before trusting")
+	requireBuildWarnings(t, out)
+}
+
 func TestTrust(t *testing.T) {
 	for _, tc := range []struct {
 		name, answer string
@@ -67,6 +98,16 @@ func TestTrust(t *testing.T) {
 				t.Fatal(err)
 			}
 			text := readUntil(t, master, "ancel (default)")
+			beforeChoice, _, found := strings.Cut(text, "[T]rust")
+			if !found {
+				t.Errorf("missing trust choice: %s", text)
+			}
+			requireBuildWarnings(t, beforeChoice)
+			if !tc.ports {
+				requireWarnings(t, beforeChoice, "restricted run skips global and project settings",
+					"automatic Host imports", "project recipe", "Project files stay writable",
+					"allows outbound connections by default", "built-in exclusions")
+			}
 			for _, required := range []string{"/example", "settings", "future", "build inputs"} {
 				if !strings.Contains(text, required) {
 					t.Errorf("missing %q: %s", required, text)

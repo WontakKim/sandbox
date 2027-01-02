@@ -111,7 +111,8 @@ func (s *service) prepare(job *command) (_ *containerLease, err error) {
 	pin, err := s.resolveImage(ctx, auth)
 	if err != nil {
 		if auth.definition == nil {
-			return nil, failure(err, "Cannot verify the selected global image. Check sbx images and use sbx build to publish it.")
+			name := auth.request.plan.Image
+			return nil, failure(err, "Cannot verify the selected global image. Check sbx images and review ~/.sbx/images/global/"+name+"/Containerfile. Run sbx build "+name+" to publish it.")
 		}
 		return nil, failure(err, "Cannot resolve the selected image. Check sbx images, build inputs and permissions.")
 	}

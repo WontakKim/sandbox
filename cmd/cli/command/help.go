@@ -18,16 +18,25 @@ Run a command in the current directory or select a project with -w.
   -r, --reverse PORT        Let guest processes reach a Mac loopback TCP port
                             via host.sbx. Repeat -f or -r for more ports
                             (1024-65535). Each replaces its own configured list.
-  --no-config               Skip configuration and automatic host settings.
-                            This is not a restricted run.
+  --no-config               Skip global and project settings, including
+                            outbound restrictions, and automatic Host imports.
+                            Launches also skip the project recipe and allow
+                            outbound connections by default, subject to
+                            built-in exclusions. This is not a restricted run
+                            and does not bypass trust checks.
 
-Without --image, sbx automatically builds a trusted project's .sbx/Containerfile
-when needed. If there is no project recipe, sbx uses the project default image,
-then the global default, then Ubuntu. A failed build stops the launch.
+Without --image, sbx selects .sbx/Containerfile only for trusted projects with
+settings enabled. It builds the selected recipe when needed. A failed build
+stops the launch. With settings enabled and no recipe, sbx uses the project
+default image, then the global default, then Ubuntu. With settings disabled,
+sbx uses Ubuntu unless you specify --image.
 
-Review .sbx/config.yaml before trusting a project. It can override settings
-in ~/.sbx/config.yaml. Trust persists across changes to settings and build
-inputs. Review requests to share Mac files, credentials or your SSH agent.
+Review .sbx/config.yaml, .sbx/Containerfile and its COPY inputs before trusting
+a project. Project settings can override ~/.sbx/config.yaml. Trust persists
+across future changes to settings and build inputs. Later launches can
+automatically rebuild the image. Builds can use the network even if workspace
+rules block outbound connections. Review requests to share Mac files,
+credentials or your SSH agent.
 
 Compatible commands using the same image share temporary changes until the
 last of them exits. The workspace stops after its last command. Edits to Mac
