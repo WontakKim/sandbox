@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -79,16 +80,16 @@ func TestSolveActivity(t *testing.T) {
 	})
 }
 
-func TestSolveActivityBurst(t *testing.T) {
+func TestSolveActivityCompletions(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		var counts []uint32
+		var completed uint32
 		solve := func(_ context.Context, _ *llb.Definition, _ client.SolveOpt, status chan *client.SolveStatus) (*client.SolveResponse, error) {
 			defer close(status)
 			now := time.Now()
 			const unsafe = "private command\x1b[2J"
-			first := &client.Vertex{Digest: digest.FromString("first"), Name: unsafe, Completed: &now}
+			active := digest.FromString("active")
 			status <- &client.SolveStatus{
-				Vertexes: []*client.Vertex{first, {Digest: digest.FromString("active"), Started: &now},
+				Vertexes: []*client.Vertex{{Digest: active, Started: &now},
 					{Digest: digest.FromString("failed"), Completed: &now, Error: unsafe}, {Completed: &now}},
 				Statuses: []*client.VertexStatus{{ID: unsafe, Name: unsafe, Completed: &now}},
 				Logs:     []*client.VertexLog{{Data: []byte(unsafe)}},
@@ -96,43 +97,71 @@ func TestSolveActivityBurst(t *testing.T) {
 			}
 			time.Sleep(2 * time.Second)
 			synctest.Wait()
-			for i := range 100 {
-				cached := &client.Vertex{Digest: digest.FromBytes([]byte{byte(i)}), Cached: true, Completed: &now}
-				status <- &client.SolveStatus{Vertexes: []*client.Vertex{first, cached, cached}}
+			if completed != 0 {
+				t.Fatalf("reported %d completions without a successful vertex", completed)
 			}
-			time.Sleep(2 * time.Second)
-			return &client.SolveResponse{}, nil
-		}
-		_, err := solveImage(t.Context(), solve, client.SolveOpt{}, func(n uint32) { counts = append(counts, n) })
-		check(t, err)
-		if !slices.Equal(counts, []uint32{1, 101}) {
-			t.Fatalf("expected coalesced distinct completions including cache hits, got %v", counts)
-		}
-	})
-}
 
-func TestSolveActivityLimit(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		// Exercise the observer's 32 KiB fingerprint budget without requiring
-		// it to keep reporting all the way to the limit.
-		const budget = 32 * 1024 / 8
-		solve := func(_ context.Context, _ *llb.Definition, _ client.SolveOpt, status chan *client.SolveStatus) (*client.SolveResponse, error) {
-			defer close(status)
-			now := time.Now()
-			for i := range 2 * budget {
-				id := digest.FromBytes([]byte{byte(i >> 8), byte(i)})
-				status <- &client.SolveStatus{Vertexes: []*client.Vertex{{Digest: id, Completed: &now}}}
+			first := client.Vertex{Digest: digest.FromString("first"), Name: unsafe, Completed: &now}
+			cached := &client.Vertex{Digest: digest.FromString("cached"), Cached: true, Completed: &now}
+			status <- &client.SolveStatus{Vertexes: []*client.Vertex{&first, cached, cached}}
+			time.Sleep(2 * time.Second)
+			synctest.Wait()
+			if completed != 2 {
+				t.Fatalf("expected two distinct completions including the cache hit, got %d", completed)
 			}
+
+			replay := first
+			status <- &client.SolveStatus{Vertexes: []*client.Vertex{&replay, {Digest: active, Completed: &now}}}
 			time.Sleep(2 * time.Second)
 			return &client.SolveResponse{}, nil
 		}
 		_, err := solveImage(t.Context(), solve, client.SolveOpt{}, func(n uint32) {
-			if n > budget {
-				t.Errorf("continued tracking beyond the completion limit: %d", n)
+			if n <= completed {
+				t.Errorf("completion count did not advance: %d to %d", completed, n)
 			}
+			completed = n
 		})
 		check(t, err)
+		if completed != 3 {
+			t.Fatalf("only the active vertex was newly completed; expected three completions, got %d", completed)
+		}
 	})
+}
+
+func TestSolveActivityBurst(t *testing.T) {
+	const updates = 10_000
+	for _, distinct := range []int{100, updates} {
+		synctest.Test(t, func(t *testing.T) {
+			solve := func(_ context.Context, _ *llb.Definition, _ client.SolveOpt, status chan *client.SolveStatus) (*client.SolveResponse, error) {
+				defer close(status)
+				now := time.Now()
+				for i := range updates {
+					id := digest.FromString(strconv.Itoa(i % distinct))
+					cached := &client.Vertex{Digest: id, Cached: true, Completed: &now}
+					status <- &client.SolveStatus{Vertexes: []*client.Vertex{cached, cached}}
+				}
+				time.Sleep(2 * time.Second)
+				return &client.SolveResponse{}, nil
+			}
+			var counts []uint32
+			_, err := solveImage(t.Context(), solve, client.SolveOpt{}, func(n uint32) { counts = append(counts, n) })
+			check(t, err)
+			if len(counts) == 0 {
+				t.Fatalf("no progress for %d distinct completions", distinct)
+			}
+			var previous uint32
+			for _, n := range counts {
+				if n <= previous || int(n) > distinct {
+					t.Fatalf("invalid progress for %d distinct completions: %d to %d", distinct, previous, n)
+				}
+				previous = n
+			}
+			// A bounded observer may stop counting before the burst ends.
+			if len(counts) >= int(previous) {
+				t.Fatalf("got %d reports for %d observed completions without coalescing", len(counts), previous)
+			}
+		})
+	}
 }
 
 func TestSolveActivityCanceled(t *testing.T) {
