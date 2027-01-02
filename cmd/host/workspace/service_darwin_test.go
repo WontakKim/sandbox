@@ -6,6 +6,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"sbx/cmd/host/image"
@@ -130,21 +131,24 @@ func TestWorkspaceProgressFailure(t *testing.T) {
 	h := requestFixture(t)
 	s := service{home: h.home, peers: Peers{Store: h.store}}
 	auth := launchAuthority(t, h)
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	job := command{admission: &admission{ctx: ctx, cancel: cancel}, authority: auth}
 	var events []*host.ExecuteEvent
-	auth.request.execute = commandStream{ctx: ctx, onEvent: func(e *host.ExecuteEvent) { events = append(events, e) }}
-	for _, terminal := range []*rpc.Window{nil, {Rows: 20, Columns: 80}} {
-		auth.request.launch.Terminal = terminal
-		if err := s.mount(&job, &image.Pin{}); err == nil {
-			t.Fatal("accepted an invalid pin")
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		job := command{admission: &admission{ctx: ctx, cancel: cancel}, authority: auth}
+		auth.request.execute = commandStream{ctx: ctx, onEvent: func(e *host.ExecuteEvent) { events = append(events, e) }}
+		for _, terminal := range []*rpc.Window{nil, {Rows: 20, Columns: 80}} {
+			auth.request.launch.Terminal = terminal
+			time.Sleep(7 * time.Second) // Work before setup must not count toward the filesystem clock.
+			if err := s.mount(&job, &image.Pin{}); err == nil {
+				t.Fatal("accepted an invalid pin")
+			}
+			if terminal == nil && len(events) != 0 {
+				t.Fatalf("progress on pipes: %v", events)
+			}
 		}
-		if terminal == nil && len(events) != 0 {
-			t.Fatalf("progress on pipes: %v", events)
-		}
-	}
-	if len(events) != 1 || events[0].GetWorkspaceProgress().GetPhase() != host.WorkspaceProgress_FILESYSTEM {
+	})
+	if len(events) != 1 || events[0].GetWorkspaceProgress().GetPhase() != host.WorkspaceProgress_FILESYSTEM || events[0].GetWorkspaceProgress().ElapsedNanos != 0 {
 		t.Fatalf("expected only filesystem setup before preparation failed: %v", events)
 	}
 }
@@ -182,33 +186,42 @@ func TestWorkspaceProgressBlocked(t *testing.T) {
 }
 
 func TestWorkspaceProgressStartup(t *testing.T) {
-	for _, reused := range []bool{false, true} {
-		var s service
-		var events []host.WorkspaceProgress_Phase
-		report := func(phase host.WorkspaceProgress_Phase) { events = append(events, phase) }
-		filesystem := host.WorkspaceProgress_PREPARED
-		if reused {
-			filesystem = host.WorkspaceProgress_REUSED
-		}
-		boots := 0
-		boot := func() error {
-			boots++
-			if len(events) != 2 || events[0] != filesystem || events[1] != host.WorkspaceProgress_STARTING {
-				t.Errorf("expected filesystem outcome and start before boot, got %v", events)
+	for _, tc := range []struct {
+		filesystem host.WorkspaceProgress_Phase
+		bootDelay  time.Duration
+	}{{host.WorkspaceProgress_PREPARED, 5 * time.Second}, {host.WorkspaceProgress_REUSED, 2 * time.Second}} {
+		synctest.Test(t, func(t *testing.T) {
+			var s service
+			prepared := &image.Prepared{Reused: tc.filesystem == host.WorkspaceProgress_REUSED}
+			var events []host.WorkspaceProgress_Phase
+			var starting time.Time
+			report := func(phase host.WorkspaceProgress_Phase) {
+				events = append(events, phase)
+				if phase == host.WorkspaceProgress_STARTING {
+					starting = time.Now()
+				}
 			}
-			return nil
-		}
-		phase, err := s.startWorkspace(&image.Prepared{Reused: reused}, boot, report)
-		checkRequest(t, err)
-		if phase != host.WorkspaceProgress_STARTED {
-			t.Fatalf("fresh boot reported %v", phase)
-		}
-		events = nil
-		phase, err = s.startWorkspace(&image.Prepared{Reused: reused}, boot, report)
-		checkRequest(t, err)
-		if boots != 1 || phase != host.WorkspaceProgress_JOINED || len(events) != 1 || events[0] != filesystem {
-			t.Fatalf("new mount on running workspace: boots %d, %v, %v", boots, phase, events)
-		}
+			boots := 0
+			boot := func() error {
+				boots++
+				if len(events) != 2 || events[0] != tc.filesystem || events[1] != host.WorkspaceProgress_STARTING {
+					t.Errorf("expected filesystem outcome and start before boot, got %v", events)
+				}
+				time.Sleep(tc.bootDelay)
+				return nil
+			}
+			phase, err := s.startWorkspace(prepared, boot, report)
+			checkRequest(t, err)
+			if phase != host.WorkspaceProgress_STARTED || time.Since(starting) < tc.bootDelay || len(events) != 2 {
+				t.Fatalf("fresh boot reported %v after %v: %v", phase, time.Since(starting), events)
+			}
+			events = nil
+			phase, err = s.startWorkspace(prepared, boot, report)
+			checkRequest(t, err)
+			if boots != 1 || phase != host.WorkspaceProgress_JOINED || len(events) != 1 || events[0] != tc.filesystem {
+				t.Fatalf("new mount on running workspace: boots %d, %v, %v", boots, phase, events)
+			}
+		})
 	}
 }
 

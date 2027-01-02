@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"reflect"
+	"regexp"
 	"strings"
 	"syscall"
 	"testing"
@@ -14,11 +15,28 @@ import (
 	"golang.org/x/sys/unix"
 	"golang.org/x/term"
 
+	"sbx/cmd/cli/internal/termtest"
 	"sbx/proto"
 	"sbx/proto/host"
 )
 
-const visibleClear = "\x1b[2J\x1b[H"
+// Erase-to-end clears the whole display only if the cursor is already home.
+const cursorHome = `\x1b\[0*1?(?:;0*1?)?[Hf]`
+
+var visibleClear = regexp.MustCompile(`\x1b\[0*2J` + cursorHome + `|` + cursorHome + `\x1b\[0*2?J`)
+var screenControl = regexp.MustCompile(`\x1b\[[0-9;]*[JHf]|\x1b\[\?(?:\d+;)*0*(?:47|1047|1049)[;hl]`)
+
+func splitHandoff(t *testing.T, text string) (string, string) {
+	t.Helper()
+	span := visibleClear.FindStringIndex(text)
+	if span == nil {
+		t.Fatalf("missing visible clear and cursor home in %q", text)
+	}
+	before, after := text[:span[0]], text[span[1]:]
+	requireNoScreenChange(t, before)
+	requireNoScreenChange(t, after)
+	return before, after
+}
 
 func readPTYAfterExit(t *testing.T, master, slave *os.File) string {
 	t.Helper()
@@ -32,10 +50,8 @@ func readPTYAfterExit(t *testing.T, master, slave *os.File) string {
 
 func requireNoScreenChange(t *testing.T, text string) {
 	t.Helper()
-	for _, control := range []string{"\x1b[2J", "\x1b[3J", "\x1b[?47", "\x1b[?1047", "\x1b[?1049"} {
-		if strings.Contains(text, control) {
-			t.Fatalf("unexpected screen control %q in %q", control, text)
-		}
+	if control := screenControl.FindString(text); control != "" {
+		t.Fatalf("unexpected screen control %q in %q", control, text)
 	}
 }
 
@@ -74,14 +90,17 @@ func testTerminalHandoff(t *testing.T, withBuild, withWorkspace bool, others uin
 		{"unset TERM", "run", nil, "", "", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			shouldDelaySession := withWorkspace && tc.name == "run"
+			resume := make(chan struct{})
 			r := &runner{respond: func(s host.Host_ExecuteServer, l *host.Launch) error {
 				if withBuild {
 					phases := []host.BuildProgress_Phase{host.BuildProgress_CHECK, host.BuildProgress_QUEUE, host.BuildProgress_INPUTS, host.BuildProgress_SOLVE, host.BuildProgress_VERIFY, host.BuildProgress_PUBLISH, host.BuildProgress_BUILT}
 					if tc.name == "options only" {
 						phases = []host.BuildProgress_Phase{host.BuildProgress_CHECK, host.BuildProgress_REUSED}
 					}
+					seconds := []time.Duration{0, 1, 3, 6, 10, 15, 21}
 					for i, phase := range phases {
-						p := &host.BuildProgress{Phase: phase, ElapsedNanos: int64(i) * int64(time.Second)}
+						p := &host.BuildProgress{Phase: phase, ElapsedNanos: (seconds[i] * time.Second).Nanoseconds()}
 						if err := s.Send(&host.ExecuteEvent{Frame: &host.ExecuteEvent_BuildProgress{BuildProgress: p}}); err != nil {
 							return err
 						}
@@ -90,6 +109,13 @@ func testTerminalHandoff(t *testing.T, withBuild, withWorkspace bool, others uin
 				if withWorkspace {
 					if err := sendWorkspaceSetup(s, tc.name); err != nil {
 						return err
+					}
+				}
+				if shouldDelaySession {
+					select {
+					case <-resume:
+					case <-s.Context().Done():
+						return s.Context().Err()
 					}
 				}
 				if err := started(s); err != nil {
@@ -121,69 +147,76 @@ func testTerminalHandoff(t *testing.T, withBuild, withWorkspace bool, others uin
 			case "stderr":
 				cmd.Stderr = &stderr
 			}
+			begin := time.Now()
 			if err := cmd.Start(); err != nil {
 				t.Fatal(err)
 			}
 			var diag string
+			if shouldDelaySession {
+				// Only the opening interval is measured locally, after the final Host boundary.
+				diag = readUntil(t, errMaster, "Opening session")
+				time.Sleep(time.Second)
+				close(resume)
+			}
 			if withBuild && tc.wantClear {
 				// Drain progress during execution: a PTY can hold less than the full transcript.
-				diag = readUntil(t, errMaster, guestStderr)
+				diag += readUntil(t, errMaster, guestStderr)
 			}
+			untilGuest := time.Since(begin)
 			err := cmd.Wait()
 			out := readPTYAfterExit(t, outMaster, outSlave) + stdout.String()
 			diag += readPTYAfterExit(t, errMaster, errSlave) + stderr.String()
 			if cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != 37 || out != guestStdout || strings.Count(diag, guestStderr) != 1 {
 				t.Fatalf("%v: stdout=%q stderr=%q", err, out, diag)
 			}
-			if tc.wantClear {
-				var receipt bool
-				diag, receipt = strings.CutSuffix(diag, "\r\n"+wantReceipt+"\r\n")
-				if !receipt || strings.Contains(diag, "Session ended.") || strings.Contains(diag, "Detached.") {
-					t.Fatalf("expected one receipt after the incomplete guest line: %q", diag)
+			if !tc.wantClear {
+				if diag != guestStderr {
+					t.Fatalf("unexpected lifecycle output: %q", diag)
 				}
-			} else if diag != guestStderr {
-				t.Fatalf("unexpected lifecycle output: %q", diag)
+				return
 			}
-			if withBuild && tc.wantClear {
-				before, after, _ := strings.Cut(diag, visibleClear)
-				if after != guestStderr || !strings.Contains(before, "[+]") || !strings.Contains(before, "✔") {
-					t.Fatalf("progress not confined to setup: %q", diag)
-				}
-				if withWorkspace {
-					checkWorkspaceSetup(t, before, tc.name)
-				}
-				if tc.name == "options only" {
-					if !strings.Contains(before, "Reused") || strings.Contains(before, "Building") || strings.Contains(before, "Built") {
-						t.Fatalf("incorrect reuse: %q", before)
-					}
-				} else if !strings.Contains(before, "Built") || !strings.Contains(before, "6.0s") {
-					t.Fatalf("missing measured build result: %q", before)
-				}
+			before, after := splitHandoff(t, diag)
+			if after != guestStderr+"\r\n"+wantReceipt+"\r\n" || strings.Contains(before, "Session ended.") || strings.Contains(before, "Detached.") {
+				t.Fatalf("expected guest bytes then one receipt after the clear: %q", diag)
 			}
-			if tc.wantClear {
-				before, _, _ := strings.Cut(diag, guestStderr)
-				if !strings.Contains(before, visibleClear) {
-					t.Fatalf("missing visible clear before guest stderr: %q", diag)
-				}
-				diag = strings.Replace(diag, visibleClear, "", 1)
+			if !withBuild {
+				return
 			}
-			requireNoScreenChange(t, diag)
+			setup, _ := termtest.Styles(t, before)
+			_, summary, ok := strings.Cut(setup, "[+]")
+			if !ok || !strings.Contains(summary, "✔") {
+				t.Fatalf("missing setup summary: %q", setup)
+			}
+			if tc.name == "options only" {
+				if !strings.Contains(summary, "Reused image") || strings.Contains(setup, "Building") || strings.Contains(setup, "Built") {
+					t.Fatalf("incorrect reuse: %q", setup)
+				}
+			} else if rowElapsed(t, summary, "Built") != 21*time.Second || rowElapsed(t, summary, "Building image") != 4*time.Second {
+				t.Fatalf("incorrect build or solve time: %q", summary)
+			}
+			if withWorkspace {
+				checkWorkspaceSetup(t, setup, tc.name, untilGuest)
+			}
 		})
 	}
 }
 
 func sendWorkspaceSetup(s host.Host_ExecuteServer, name string) error {
-	filesystem := host.WorkspaceProgress_PREPARED
-	if name == "shell" {
-		filesystem = host.WorkspaceProgress_REUSED
+	// A nonzero first boundary and a gap before boot distinguish intervals from offsets.
+	frames := []*host.WorkspaceProgress{
+		{Phase: host.WorkspaceProgress_FILESYSTEM, ElapsedNanos: int64(2 * time.Second)},
+		{Phase: host.WorkspaceProgress_PREPARED, ElapsedNanos: int64(5 * time.Second)},
+		{Phase: host.WorkspaceProgress_STARTING, ElapsedNanos: int64(7 * time.Second)},
+		{Phase: host.WorkspaceProgress_STARTED, ElapsedNanos: int64(15 * time.Second)},
 	}
-	phases := []host.WorkspaceProgress_Phase{host.WorkspaceProgress_FILESYSTEM, filesystem, host.WorkspaceProgress_STARTING, host.WorkspaceProgress_STARTED}
-	if name == "options only" {
-		phases = []host.WorkspaceProgress_Phase{host.WorkspaceProgress_JOINED}
+	switch name {
+	case "shell":
+		frames[1] = &host.WorkspaceProgress{Phase: host.WorkspaceProgress_REUSED, ElapsedNanos: int64(4 * time.Second)}
+	case "options only":
+		frames = []*host.WorkspaceProgress{{Phase: host.WorkspaceProgress_JOINED, ElapsedNanos: int64(9 * time.Second)}}
 	}
-	for i, phase := range phases {
-		p := &host.WorkspaceProgress{Phase: phase, ElapsedNanos: int64(i) * int64(2*time.Second)}
-		if phase == host.WorkspaceProgress_STARTED {
+	for _, p := range frames {
+		if p.Phase == host.WorkspaceProgress_STARTED {
 			p.Isolated = name == "isolated"
 			p.Forward, p.Reverse = []uint32{3000, 3001}, []uint32{4123}
 		}
@@ -194,21 +227,35 @@ func sendWorkspaceSetup(s host.Host_ExecuteServer, name string) error {
 	return nil
 }
 
-func checkWorkspaceSetup(t *testing.T, text, name string) {
+func checkWorkspaceSetup(t *testing.T, text, name string, untilGuest time.Duration) {
 	t.Helper()
-	if !strings.Contains(text, "Network ready") || strings.Contains(strings.ToLower(text), "container") ||
-		strings.Contains(text, "isolated session") != (name == "isolated") {
+	_, summary, _ := strings.Cut(text, "Workspace ready")
+	if !strings.Contains(summary, "Network ready") || strings.Contains(strings.ToLower(text), "container") ||
+		strings.Contains(summary, "isolated session") != (name == "isolated") {
 		t.Fatalf("wrong network or session: %q", text)
 	}
+	opening := rowElapsed(t, summary, "Opening")
+	// Allow the displayed interval to round to whole seconds.
+	if opening < 0 || name == "run" && opening < time.Second || opening > untilGuest+time.Second/2 {
+		t.Fatalf("unexpected opening time %v before guest at %v", opening, untilGuest)
+	}
+	hostTime := rowElapsed(t, text, "Workspace ready") - opening
 	if name == "options only" {
-		if !strings.Contains(text, "Joined running workspace") || strings.Contains(text, "Starting workspace") ||
+		if hostTime != 9*time.Second || !strings.Contains(summary, "Joined running workspace") || strings.Contains(text, "Starting workspace") ||
 			strings.Contains(text, "filesystem") || strings.Contains(text, "Monitoring") || strings.Contains(text, "Allowed") {
 			t.Fatalf("incorrect running join: %q", text)
 		}
 		return
 	}
-	_, summary, _ := strings.Cut(text, "Workspace ready")
-	for _, want := range []string{"Starting workspace", "2.0s", "Monitoring forward ports: 3000, 3001", "Allowed reverse port: 4123"} {
+	filesystem := 3 * time.Second
+	if name == "shell" {
+		filesystem = 2 * time.Second
+	}
+	if hostTime != 15*time.Second || rowElapsed(t, summary, "Setting up filesystem") != filesystem ||
+		rowElapsed(t, summary, "Starting workspace") != 8*time.Second {
+		t.Fatalf("incorrect workspace or stage time: %q", summary)
+	}
+	for _, want := range []string{"Monitoring forward ports: 3000, 3001", "Allowed reverse port: 4123"} {
 		if !strings.Contains(summary, want) {
 			t.Fatalf("missing %q: %q", want, text)
 		}
@@ -285,7 +332,8 @@ func TestWorkspaceInterrupted(t *testing.T) {
 				t.Fatalf("unexpected startup result: %v %q", err, text)
 			}
 			if reason == "late" {
-				if !strings.HasPrefix(text, visibleClear+"guest") || strings.Contains(text, "\x1b[2K") || !strings.Contains(text, "invalid") {
+				before, after := splitHandoff(t, text)
+				if before != "" || !strings.HasPrefix(after, "guest") || eraseLine.MatchString(text) || !strings.Contains(text, "invalid") {
 					t.Fatalf("late progress after handoff: %q", text)
 				}
 				return
@@ -379,8 +427,11 @@ func TestSessionWarning(t *testing.T) {
 		cmd.Stdin, cmd.Stdout, cmd.Stderr = slave, slave, slave
 		cmd.Env = append(cmd.Env, "TERM=xterm", "NO_COLOR=1")
 		err := cmd.Run()
-		text := readPTYAfterExit(t, master, slave)
-		prefix := visibleClear + "guest\r\r\n" + `Warning: output incomplete\x1b[2J` + "\r\n"
+		before, text := splitHandoff(t, readPTYAfterExit(t, master, slave))
+		if before != "" {
+			t.Fatalf("unexpected output before handoff: %q", before)
+		}
+		prefix := "guest\r\r\n" + `Warning: output incomplete\x1b[2J` + "\r\n"
 		if tc.receipt != "" {
 			if cmd.ProcessState.ExitCode() != 42 || text != prefix+tc.receipt+"\r\n" {
 				t.Errorf("want %q after restored warning, got %v %q", tc.receipt, err, text)
@@ -462,8 +513,8 @@ func TestInteractiveTerminal(t *testing.T) {
 			t.Fatal(err)
 		}
 		entry := readUntil(t, master, "ready")
-		beforeGuest, _, _ := strings.Cut(entry, "ready")
-		if !strings.Contains(beforeGuest, visibleClear) {
+		_, afterClear := splitHandoff(t, entry)
+		if afterClear != "ready" {
 			t.Errorf("missing visible clear before guest stdout: %q", entry)
 		}
 		current, err := term.GetState(fd)
@@ -497,7 +548,7 @@ func TestInteractiveTerminal(t *testing.T) {
 		if !disconnect && out != "last\nSession ended.\r\n" || disconnect && strings.Contains(out, "Session ended.") {
 			t.Fatalf("unexpected session receipt: %q", out)
 		}
-		requireNoScreenChange(t, strings.Replace(entry+out, visibleClear, "", 1))
+		requireNoScreenChange(t, out)
 		after, err := term.GetState(fd)
 		if err != nil || !reflect.DeepEqual(before, after) {
 			t.Fatalf("terminal not restored: %v", err)

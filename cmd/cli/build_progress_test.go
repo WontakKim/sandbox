@@ -15,6 +15,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"sbx/cmd/cli/internal/termtest"
 	"sbx/cmd/cli/terminal"
 	"sbx/proto"
 	"sbx/proto/host"
@@ -100,78 +101,97 @@ func timedBuildTerminal(t *testing.T, columns uint16, noColor bool) string {
 	return readPTYAfterExit(t, master, slave)
 }
 
+var elapsedText = regexp.MustCompile(`-?(?:\d+ *m *)?\d*\.?\d+ *[numµμ]?s\b`)
+var eraseLine = regexp.MustCompile(`\x1b\[[02]?K`)
+
+func rowElapsed(t *testing.T, summary, label string) time.Duration {
+	t.Helper()
+	_, rest, ok := strings.Cut(summary, label)
+	row, _, _ := strings.Cut(rest, "\n")
+	value := elapsedText.FindString(row)
+	elapsed, err := time.ParseDuration(strings.Join(strings.Fields(value), ""))
+	if !ok || err != nil {
+		t.Fatalf("missing duration on %q in %q", label, summary)
+	}
+	return elapsed
+}
+
 func TestBuildElapsed(t *testing.T) {
 	text := timedBuildTerminal(t, 36, true)
 	_, summary, ok := strings.Cut(text, "[+]")
-	if !ok || progressSGR.MatchString(text) || strings.Contains(summary, "\x1b") {
+	if !ok || strings.Contains(eraseLine.ReplaceAllString(text, ""), "\x1b") || strings.Contains(summary, "\x1b") {
 		t.Fatalf("expected plain summary: %q", text)
 	}
-	for _, row := range []string{
-		`Built .* 1m ?0?5(\.0)?s`,
-		`Preparing inputs +2\.5s`,
-		`Building image +1m ?0?0(\.0)?s`,
-		`Verifying build stage +0\.5s`,
-		`Publishing image +2\.0s`,
+	for label, want := range map[string]time.Duration{
+		"Built ":                65 * time.Second,
+		"Preparing inputs":      2500 * time.Millisecond,
+		"Building image":        time.Minute,
+		"Verifying build stage": 500 * time.Millisecond,
+		"Publishing image":      2 * time.Second,
 	} {
-		if !regexp.MustCompile(row + "\r\n").MatchString(summary) {
-			t.Errorf("expected %q in measured summary %q", row, summary)
+		if got := rowElapsed(t, summary, label); got != want {
+			t.Errorf("%s took %v, want %v", label, got, want)
 		}
 	}
 }
 
-var progressSGR = regexp.MustCompile(`\x1b\[([0-9;]*)m`)
-var eraseLine = regexp.MustCompile(`\x1b\[[02]?K`)
-
-func requireProgressStyle(t *testing.T, text, token string, want ...string) {
-	t.Helper()
-	before, _, found := strings.Cut(text, token)
-	if !found || token == "" {
-		t.Fatalf("missing %q in %q", token, text)
+func TestBuildMinuteDisplay(t *testing.T) {
+	text := timedBuildTerminal(t, 36, true)
+	active, summary, _ := strings.Cut(text, "[+]")
+	minutes := regexp.MustCompile(`\b0*[1-9]\d* *m *[0-5]?\d(?:\.\d+)? *s\b`)
+	if !minutes.MatchString(active) {
+		t.Errorf("missing minutes and seconds during long build: %q", active)
 	}
-	var intensity, color string
-	for _, seq := range progressSGR.FindAllStringSubmatch(before, -1) {
-		for _, code := range strings.Split(seq[1], ";") {
-			switch code {
-			case "", "0":
-				intensity, color = "", ""
-			case "1", "2", "22":
-				intensity = code
-			default:
-				if strings.HasPrefix(code, "3") {
-					color = code
-				}
-			}
+	for _, label := range []string{"Building image", "Built "} {
+		_, rest, _ := strings.Cut(summary, label)
+		row, _, _ := strings.Cut(rest, "\n")
+		if !minutes.MatchString(row) {
+			t.Errorf("missing minutes and seconds for %s: %q", label, summary)
 		}
 	}
-	for _, code := range want {
-		if code != color && code != intensity {
-			t.Errorf("missing SGR %s on %q in %q", code, token, text)
+}
+
+func requireProgressStyle(t *testing.T, text, token string, want termtest.Style) {
+	t.Helper()
+	plain, styles := termtest.Styles(t, text)
+	start := strings.Index(plain, token)
+	if start < 0 || token == "" {
+		t.Fatalf("missing %q in %q", token, text)
+	}
+	for i := range token {
+		if styles[start+i] != want {
+			t.Errorf("want %+v on %q in %q", want, token, text)
+			return
 		}
 	}
 }
 
 func TestBuildStyles(t *testing.T) {
 	text := timedBuildTerminal(t, 36, false)
-	requireProgressStyle(t, text, "[+]", "1", "36")
-	requireProgressStyle(t, text, "Built ", "1", "36")
-	first, _, _ := strings.Cut(text, "Preparing inputs")
-	spinner := strings.TrimSpace(progressSGR.ReplaceAllString(eraseLine.ReplaceAllString(first, ""), ""))
-	requireProgressStyle(t, first, spinner, "36")
-	requireProgressStyle(t, text, "✔", "32")
-	active, receipt, _ := strings.Cut(text, "[+]")
-	seconds := regexp.MustCompile(`\d+\.\d+s`)
-	minutes := regexp.MustCompile(`\d+m ?\d+(\.\d+)?s`)
-	plain := progressSGR.ReplaceAllString(active, "")
-	requireProgressStyle(t, active, seconds.FindString(plain), "2")
-	requireProgressStyle(t, active, minutes.FindString(plain), "2")
-	requireProgressStyle(t, receipt, minutes.FindString(progressSGR.ReplaceAllString(receipt, "")), "2")
-	requireProgressStyle(t, receipt, "2.5s", "2")
+	plain, styles := termtest.Styles(t, text)
+	first, _, _ := strings.Cut(plain, "Preparing inputs")
+	spinner := strings.TrimSpace(eraseLine.ReplaceAllString(first, ""))
+	requireProgressStyle(t, text, spinner, termtest.Style{Color: 36})
+	requireProgressStyle(t, text, "[+]", termtest.Style{Bold: true, Color: 36})
+	requireProgressStyle(t, text, "Built", termtest.Style{Bold: true, Color: 36})
+	requireProgressStyle(t, text, "✔", termtest.Style{Color: 32})
+	active, receipt, _ := strings.Cut(plain, "[+]")
+	if !elapsedText.MatchString(active) || !elapsedText.MatchString(receipt) {
+		t.Fatalf("expected elapsed times during and after build: %q", text)
+	}
+	for _, span := range elapsedText.FindAllStringIndex(plain, -1) {
+		for i := span[0]; i < span[1]; i++ {
+			if plain[i] != ' ' && !styles[i].Dim {
+				t.Fatalf("expected dim duration %q in %q", plain[span[0]:span[1]], text)
+			}
+		}
+	}
 }
 
 func TestBuildLayout(t *testing.T) {
 	for _, columns := range []uint16{2, 5, 19, 36} {
 		text := timedBuildTerminal(t, columns, false)
-		plain := progressSGR.ReplaceAllString(text, "")
+		plain, _ := termtest.Styles(t, text)
 		plain = eraseLine.ReplaceAllString(plain, "")
 		for _, line := range strings.Split(plain, "\r") {
 			line = strings.TrimPrefix(line, "\n")
@@ -234,7 +254,7 @@ func TestBuildTerminal(t *testing.T) {
 	}
 	first := readUntil(t, master, "Building image")
 	second := readUntil(t, master, "Building image")
-	if strings.ContainsAny(first+second, "\n%") || !strings.Contains(second, "\r") || !regexp.MustCompile(`[0-9]+\.[0-9]+s`).MatchString(second) {
+	if strings.ContainsAny(first+second, "\n%") || !strings.Contains(second, "\r") || !elapsedText.MatchString(second) {
 		t.Fatalf("expected one refreshing line, got %q then %q", first, second)
 	}
 	close(activity)
@@ -256,10 +276,12 @@ func TestBuildTerminal(t *testing.T) {
 		t.Fatalf("expected a completed parent reuse, not a timed task: %q %q", first, summary)
 	}
 	var edge int
-	var durations []string
 	for _, row := range strings.Split(strings.TrimSpace("[+]"+summary), "\r\n") {
 		width := terminal.Width(row)
-		if strings.Contains(row, "Reused parent") && !strings.HasSuffix(row, "s") && width < 19 {
+		if strings.Contains(row, "Reused parent") {
+			if elapsedText.MatchString(row) || width >= 19 {
+				t.Fatalf("timed or overflowing reuse row: %q", row)
+			}
 			continue
 		}
 		if edge == 0 {
@@ -268,10 +290,10 @@ func TestBuildTerminal(t *testing.T) {
 		if width >= 19 || width != edge || !strings.HasPrefix(row, "[+]") && !strings.Contains(row, "✔") {
 			t.Fatalf("misaligned, overflowing or unfinished summary row: %q", summary)
 		}
-		fields := strings.Fields(row)
-		durations = append(durations, fields[len(fields)-1])
 	}
-	if !strings.HasPrefix(strings.Join(durations, ","), "4.0s,1.0s,3.0s,") {
+	// Labels can be truncated after the resize. Activity must not restart the solve timer.
+	if rowElapsed(t, summary, "Built") != 4*time.Second || rowElapsed(t, summary, "Prepar") != time.Second ||
+		rowElapsed(t, summary, "Buildi") != 3*time.Second {
 		t.Fatalf("expected Host total, inputs and solve times: %q", summary)
 	}
 }
@@ -312,8 +334,9 @@ func TestIncompleteBuildHandoff(t *testing.T) {
 	}
 	err := cmd.Wait()
 	text := prompt + readPTYAfterExit(t, master, slave)
-	_, after, _ := strings.Cut(text, "Share files?")
-	if err != nil || strings.Contains(after, "Building image") || strings.Contains(text, "✔") || !strings.HasSuffix(text, visibleClear+"guest\r\nSession ended.\r\n") {
+	before, guest := splitHandoff(t, text)
+	_, after, found := strings.Cut(before, "Share files?")
+	if err != nil || !found || strings.Contains(after, "Building image") || strings.Contains(text, "✔") || guest != "guest\r\nSession ended.\r\n" {
 		t.Fatalf("%v: progress over prompt or guest: %q", err, text)
 	}
 }
@@ -381,10 +404,10 @@ func TestBuildInterrupted(t *testing.T) {
 				cmd := buildCLI(t, respond)
 				cmd.Env = append(cmd.Env, "TERM=xterm")
 				text := terminalDiagnostic(t, cmd, tc.code, "check inputs")
-				requireProgressStyle(t, text, "✘", "31")
+				requireProgressStyle(t, text, "✘", termtest.Style{Color: 31})
 				if tc.outcome == "after parent" {
-					requireProgressStyle(t, text, "Build failed", "1", "36")
-					requireProgressStyle(t, text, "✔", "32")
+					requireProgressStyle(t, text, "Build failed", termtest.Style{Bold: true, Color: 36})
+					requireProgressStyle(t, text, "✔", termtest.Style{Color: 32})
 				}
 			}
 			cmd := buildCLI(t, respond)
@@ -550,8 +573,11 @@ func TestBuildProgress(t *testing.T) {
 			if strings.ContainsAny(diag, "\x1b\r%") || strings.Count(diag, "Built builtin/codex.") != 1 {
 				t.Fatalf("expected plain, confirmed build: %q", diag)
 			}
+			if rowElapsed(t, diag, "Built builtin/codex.") != 4*time.Second {
+				t.Fatalf("expected Host total: %q", diag)
+			}
 			rest := strings.ToLower(diag)
-			for _, detail := range []string{"wait", "reused parent", "inputs", "building", "\nwarning: check\\x1b[2j\n", "verify", "publish", "built builtin/codex.", "4.0s"} {
+			for _, detail := range []string{"wait", "reused parent", "inputs", "building", "\nwarning: check\\x1b[2j\n", "verify", "publish", "built builtin/codex."} {
 				var found bool
 				_, rest, found = strings.Cut(rest, detail)
 				if !found {

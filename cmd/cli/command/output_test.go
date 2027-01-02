@@ -13,6 +13,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"sbx/cmd/cli/command"
+	"sbx/cmd/cli/internal/termtest"
 	"sbx/proto/host"
 )
 
@@ -58,7 +59,6 @@ func TestInspectionOutput(t *testing.T) {
 
 func TestInventoryHeaders(t *testing.T) {
 	enableColor(t)
-	bold := regexp.MustCompile(`\x1b\[1m([^\x1b]*)\x1b\[0m`)
 	for args, want := range map[string]string{
 		"ls":       "ID STATUS PROCESSES FORWARD REVERSE PROJECT",
 		"ps":       "ID WORKSPACE IMAGE ISOLATED STATUS STARTED COMMAND",
@@ -67,14 +67,16 @@ func TestInventoryHeaders(t *testing.T) {
 	} {
 		for _, columns := range []uint16{120, 32} {
 			got := renderTerminal(t, args, &host.InspectReply{}, columns)
-			var labels []string
-			for _, match := range bold.FindAllStringSubmatch(got, -1) {
-				labels = append(labels, strings.Fields(match[1])...)
+			plain, styles := termtest.Styles(t, got)
+			if strings.Join(strings.Fields(plain), " ") != want {
+				t.Errorf("%s: want borderless labels, got %q", args, got)
 			}
-			if strings.Join(labels, " ") != want || strings.TrimSpace(bold.ReplaceAllString(got, "")) != "" {
-				t.Errorf("%s: want bold borderless labels, got %q", args, got)
+			for i, r := range plain {
+				if r != ' ' && r != '\n' && !styles[i].Bold {
+					t.Fatalf("%s: unstyled header at %q", args, plain[i:])
+				}
 			}
-			for line := range strings.Lines(bold.ReplaceAllString(got, "$1")) {
+			for line := range strings.Lines(plain) {
 				if len(strings.TrimSuffix(line, "\n")) > int(columns) {
 					t.Errorf("%s: headers exceed %d columns: %q", args, columns, got)
 				}
@@ -85,35 +87,51 @@ func TestInventoryHeaders(t *testing.T) {
 
 func TestInventoryStatusStyles(t *testing.T) {
 	enableColor(t)
-	normalizeBoldRed := strings.NewReplacer(
-		"\x1b[31;1m", "\x1b[1;31m",
-		"\x1b[31m\x1b[1m", "\x1b[1;31m",
-		"\x1b[1m\x1b[31m", "\x1b[1;31m",
-	)
-	for _, tc := range []struct{ args, status, style string }{
-		{"ls", "starting", "36"}, {"ls", "running", "32"}, {"ls", "stopping", "33"},
-		{"ls", "recovery required", "1;31"}, {"ps", "running", "32"},
-		{"images", "available", "2"}, {"images", "ready", "32"},
-		{"images", "built", "36"}, {"images", "outdated", "33"},
-		{"images", "unavailable; check project trust and .sbx/Containerfile", "31"},
+	for _, tc := range []struct {
+		args, status string
+		style        termtest.Style
+	}{
+		{"ls", "starting", termtest.Style{Color: 36}},
+		{"ls", "running", termtest.Style{Color: 32}},
+		{"ls", "stopping", termtest.Style{Color: 33}},
+		{"ls", "recovery required", termtest.Style{Bold: true, Color: 31}},
+		{"ps", "running", termtest.Style{Color: 32}},
+		{"images", "available", termtest.Style{Dim: true}},
+		{"images", "ready", termtest.Style{Color: 32}},
+		{"images", "built", termtest.Style{Color: 36}},
+		{"images", "outdated", termtest.Style{Color: 33}},
+		{"images", "unavailable; check project trust and .sbx/Containerfile", termtest.Style{Color: 31}},
 	} {
 		reply := &host.InspectReply{
 			Workspaces: []*host.Workspace{{Id: "ws", Status: tc.status, Path: "/ready\x1b[2J\n\u202eend"}},
 			Processes:  []*host.Process{{Id: "job", WorkspaceId: "ws", Image: "ready", Command: "running", Status: tc.status}},
 			Images:     []*host.Image{{Source: "global", Name: "running", Status: tc.status}},
 		}
-		got := renderTerminal(t, tc.args, reply, 160)
-		_, row, _ := strings.Cut(got, "\n")
-		row = normalizeBoldRed.Replace(row)
-		styled := "\x1b[" + tc.style + "m" + tc.status + "\x1b[0m"
-		if !strings.Contains(row, styled) || strings.Count(row, "\x1b") != 2 {
-			t.Errorf("%s: expected only the status styled as %q in %q", tc.args, styled, got)
-		}
-		if tc.args == "ls" && !strings.Contains(row, `/ready\x1b[2J\n\u202eend`) {
-			t.Errorf("unsafe project path: %q", row)
-		}
-		if narrow := renderTerminal(t, tc.args, reply, 32); !strings.Contains(normalizeBoldRed.Replace(narrow), styled) {
-			t.Errorf("narrow %s lost status or advice: %q", tc.args, narrow)
+		for _, columns := range []uint16{160, 32} {
+			got := renderTerminal(t, tc.args, reply, columns)
+			plain, styles := termtest.Styles(t, got)
+			start := strings.Index(plain, tc.status)
+			if start < 0 || strings.Contains(plain, "\x1b") {
+				t.Fatalf("%s: unsafe output or missing %q in %q", tc.args, tc.status, got)
+			}
+			rowStart := strings.IndexByte(plain, '\n') + 1
+			for i, r := range plain {
+				if r == ' ' || r == '\n' {
+					continue
+				}
+				var want termtest.Style
+				if i >= start && i < start+len(tc.status) {
+					want = tc.style
+				} else if columns == 32 || i < rowStart {
+					continue // Stacked records and headers also style their field labels.
+				}
+				if styles[i] != want {
+					t.Fatalf("%s: want %+v at %q in %q", tc.args, want, plain[i:], got)
+				}
+			}
+			if tc.args == "ls" && !strings.Contains(plain, `/ready\x1b[2J\n\u202eend`) {
+				t.Errorf("unsafe project path: %q", plain)
+			}
 		}
 	}
 }

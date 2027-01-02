@@ -2,13 +2,13 @@ package main
 
 import (
 	"os/exec"
-	"regexp"
 	"strings"
 	"testing"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"sbx/cmd/cli/internal/termtest"
 	"sbx/proto"
 	"sbx/proto/host"
 )
@@ -22,6 +22,27 @@ func terminalDiagnostic(t *testing.T, cmd *exec.Cmd, code int, marker string) st
 		t.Fatalf("expected exit %d and empty stdout, got %v, %q", code, err, out)
 	}
 	return strings.ReplaceAll(readUntil(t, master, marker), "\r\n", "\n")
+}
+
+func requireDiagnostic(t *testing.T, text, want string, labelStyle termtest.Style) {
+	t.Helper()
+	plain, styles := termtest.Styles(t, text)
+	if plain != want {
+		t.Fatalf("want %q, got %q", want, text)
+	}
+	labelEnd := strings.IndexByte(want, ':')
+	for i, r := range plain {
+		if r == ' ' || r == '\n' {
+			continue
+		}
+		var expected termtest.Style
+		if i <= labelEnd {
+			expected = labelStyle
+		}
+		if styles[i] != expected {
+			t.Fatalf("unexpected diagnostic style at %q in %q", plain[i:], text)
+		}
+	}
 }
 
 func TestHostWarning(t *testing.T) {
@@ -50,10 +71,12 @@ func TestHostWarning(t *testing.T) {
 	cmd = launchCLI(t, r, "run")
 	cmd.Env = append(cmd.Env, "TERM=xterm")
 	diag = terminalDiagnostic(t, cmd, 37, "from guest")
-	yellow := regexp.MustCompile(`^\x1b\[33mWarning:\x1b\[0?m`)
-	if !yellow.MatchString(diag) || yellow.ReplaceAllString(diag, "Warning:") != plain+guest {
-		t.Fatalf("expected only the Host warning label in yellow, got %q", diag)
+	beforeGuest, ok := strings.CutSuffix(diag, guest)
+	if !ok {
+		t.Fatalf("guest warning changed: %q", diag)
 	}
+	yellow := termtest.Style{Color: 33}
+	requireDiagnostic(t, beforeGuest, plain, yellow)
 
 	m := &manager{change: func(s host.Host_ChangeServer) error {
 		if err := s.Send(&host.ChangeEvent{Frame: &host.ChangeEvent_Progress{Progress: warning}}); err != nil {
@@ -65,9 +88,7 @@ func TestHostWarning(t *testing.T) {
 	sibling(t, cmd, peer(t, m, ""))
 	cmd.Env = append(cmd.Env, "TERM=xterm")
 	diag = terminalDiagnostic(t, cmd, 0, "Removed ruby")
-	if !yellow.MatchString(diag) || yellow.ReplaceAllString(diag, "Warning:") != plain+"Removed ruby\n" {
-		t.Fatalf("expected a yellow warning label before completion, got %q", diag)
-	}
+	requireDiagnostic(t, diag, plain+"Removed ruby\n", yellow)
 }
 
 func TestDiagnosticCancellation(t *testing.T) {
@@ -118,10 +139,7 @@ func TestDiagnostic(t *testing.T) {
 	cmd = launchCLI(t, r, "run")
 	cmd.Env = append(cmd.Env, "TERM=xterm")
 	diag = terminalDiagnostic(t, cmd, 1, "\n")
-	boldRed := regexp.MustCompile(`^\x1b\[(1;31|31;1|1m\x1b\[31|31m\x1b\[1)mError:\x1b\[0?m`)
-	if !boldRed.MatchString(diag) || boldRed.ReplaceAllString(diag, "Error:") != plain {
-		t.Fatalf("expected only the error label in bold red: %q", diag)
-	}
+	requireDiagnostic(t, diag, plain, termtest.Style{Bold: true, Color: 31})
 
 	for _, env := range [][]string{
 		nil, {"TERM="}, {"TERM=dumb"}, {"TERM=xterm", "NO_COLOR="}, {"TERM=xterm", "NO_COLOR=1"},
