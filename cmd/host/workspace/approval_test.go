@@ -147,17 +147,29 @@ func TestDefaultApproval(t *testing.T) {
 	checkRequest(t, err)
 	p := event.GetPrompt()
 	requireTrustScope(t, p, h.owner.Path, true)
-	requireDisclosure(t, p.Text, `T`, `trusts? (this |the )?project|project (is trusted|trust)`, `approve[ds]?|allow(s|ed)?|grant(s|ed)?`,
+	text := strings.ReplaceAll(p.Text, h.owner.Path, "")
+	// T also appears in the general trust notice, which may precede R.
+	trust := regexp.MustCompile(`(?s)\bT\b[^.!?]*?\b(?i:defaults)\b.*?(\bR\b|$)`).FindString(text)
+	requireDisclosure(t, trust, `T`, `trusts? (this |the )?project|project (is trusted|trust)`, `approve[ds]?|allow(s|ed)?|grant(s|ed)?`,
 		`(these|the following|listed|shown) defaults|defaults (listed|shown|below)`, `now|this (and|run|launch)`, `(future|later) (requests|launches|runs)`)
-	requireDisclosure(t, p.Text, `trust(ed)?`, `public Mac CA (certificates|roots)`, `(eligible|supported) build downloads`, `workspace`)
-	requireDisclosure(t, p.Text, `use(d)?|import(ed)?`, `Mac`, `Git`, `name`, `email`, `workspace defaults`)
-	requireDisclosure(t, p.Text, `allow(ed)?`, `outbound IPv4`, `by default`, `built[- ]in exclusions`)
+	requireDisclosure(t, trust, `trust(ed)?`, `public Mac CA (certificates|roots)`, `(eligible|supported) build downloads`, `workspace`)
+	requireDisclosure(t, trust, `use(d)?|import(ed)?`, `Mac`, `Git`, `name`, `email`, `workspace defaults`)
+	requireDisclosure(t, trust, `allow(ed)?`, `outbound IPv4`, `by default`, `built[- ]in exclusions`)
 
-	// The T default must not stand in for R's own network notice.
-	once := regexp.MustCompile(`(?s)\bR\b.*?(\bT\b|$)`).FindString(strings.ReplaceAll(p.Text, h.owner.Path, ""))
-	requireDisclosure(t, once, `R`, `skips?|ignores?`, `global`, `project`, `settings`, `automatic (Mac|Host) imports`, `recipe`)
-	requireDisclosure(t, once, `project`, `writable|read[- ]write`)
-	requireDisclosure(t, once, `outbound`, `allow(ed)?`, `by default`, `built[- ]in exclusions`)
+	// R shares the outbound default, but not the Mac imports.
+	restricted := strings.Join(regexp.MustCompile(`(?s)\bR\b.*?(\bT\b|$)`).FindAllString(text, -1), "\n")
+	requireDisclosure(t, restricted, `R`, `skips?|ignores?`, `global`, `project`, `settings`, `automatic (Mac|Host) imports`, `recipe`)
+	requireDisclosure(t, restricted, `project`, `writable|read[- ]write`)
+	requireDisclosure(t, restricted, `outbound`, `allow(ed)?`, `by default`, `built[- ]in exclusions`)
+	macDefault := regexp.MustCompile(`(?i)\b(public Mac CA|Git (name|email))\b`)
+	granted := regexp.MustCompile(`(?i)\b(trust(s|ed)?|use[ds]?|import(s|ed)?)\b`)
+	excluded := regexp.MustCompile(`(?i)\b(skips?|ignores?|without|never|no|not|cannot|\w+n['’]t)\b`)
+	for _, statement := range regexp.MustCompile(`[.!?]\s+|:\n`).Split(restricted, -1) {
+		statement = strings.Join(strings.Fields(statement), " ")
+		if macDefault.MatchString(statement) && granted.MatchString(statement) && !excluded.MatchString(statement) {
+			t.Errorf("restricted run claims a Mac default: %q", statement)
+		}
+	}
 	launchDecision(t, s, p.Id, host.Decision_TRUST)
 	_, err = s.Recv()
 	r := h.resolved(t, err)

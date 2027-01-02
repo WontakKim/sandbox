@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/shlex"
+
 	"sbx/cmd/cli/command"
 	"sbx/cmd/cli/terminal"
 	"sbx/proto"
@@ -208,7 +210,10 @@ func TestHelpRunExamples(t *testing.T) {
 	}
 	var hasIsolated, hasForward, hasGuestArgs bool
 	for _, example := range examples {
-		args := strings.Fields(example)[1:]
+		args, err := shlex.Split(strings.TrimPrefix(example, "sbx "))
+		if err != nil {
+			t.Fatalf("invalid quoting in example %q: %v", example, err)
+		}
 		request, err := command.Parse(args)
 		if err != nil || request.Launch == nil {
 			t.Fatalf("invalid example %q: %v", example, err)
