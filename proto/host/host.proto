@@ -128,6 +128,8 @@ message BuildProgress {
   Phase phase = 1;
   bool parent = 2;
   int64 elapsed_nanos = 3;
+  // A positive count updates the active SOLVE, not its phase boundary.
+  uint32 completed_vertices = 4;
 }
 
 message Stop {

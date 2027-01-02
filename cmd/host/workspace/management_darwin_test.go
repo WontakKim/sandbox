@@ -3,10 +3,13 @@ package workspace
 import (
 	"context"
 	"os"
+	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"sbx/cmd/host/builder"
 	"sbx/cmd/host/image"
 	"sbx/cmd/host/state"
 	"sbx/cmd/host/storage"
@@ -216,6 +219,92 @@ func TestBuildProgressBlocked(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("a blocked Send trapped the canceled build")
 	}
+}
+
+type buildProgressStream struct {
+	host.Host_ChangeServer
+	send func(*host.BuildProgress) error
+}
+
+func (s buildProgressStream) Send(event *host.ChangeEvent) error {
+	return s.send(event.GetBuildProgress())
+}
+
+func TestBuildProgressBurst(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var milestones []host.BuildProgress_Phase
+		var details int
+		resume := make(chan struct{})
+		stream := buildProgressStream{send: func(p *host.BuildProgress) error {
+			if p.CompletedVertices == 0 {
+				milestones = append(milestones, p.Phase)
+				return nil
+			}
+			if len(milestones) != 1 || milestones[0] != host.BuildProgress_SOLVE {
+				t.Errorf("detail outside its solve: %v after %v", p, milestones)
+			}
+			details++
+			if details == 1 {
+				select {
+				case <-resume:
+				case <-time.After(time.Second):
+					t.Error("blocked Send held the builder")
+				}
+			}
+			return nil
+		}}
+		r := &request{change: stream}
+		// A parent solve may be followed by another parent and the target.
+		want := []host.BuildProgress_Phase{host.BuildProgress_SOLVE, host.BuildProgress_VERIFY, host.BuildProgress_PUBLISH, host.BuildProgress_BUILT}
+		for range 2 {
+			want = append(want, host.BuildProgress_INPUTS, host.BuildProgress_SOLVE, host.BuildProgress_VERIFY, host.BuildProgress_PUBLISH, host.BuildProgress_BUILT)
+		}
+		_, err := r.resolveWithProgress(t.Context(), builder.Request{}, func(_ context.Context, req builder.Request) (*image.Pin, error) {
+			req.Progress(&host.BuildProgress{Phase: want[0], Parent: true})
+			synctest.Wait()
+			for i := uint32(1); i <= 1000; i++ {
+				req.Progress(&host.BuildProgress{Phase: host.BuildProgress_SOLVE, Parent: true, CompletedVertices: i})
+				if i == 1 {
+					synctest.Wait()
+				}
+			}
+			for _, phase := range want[1:] {
+				req.Progress(&host.BuildProgress{Phase: phase})
+			}
+			close(resume)
+			return &image.Pin{}, nil
+		})
+		checkRequest(t, err)
+		if details < 1 || details > 2 || !slices.Equal(milestones, want) {
+			t.Fatalf("expected one in-flight update, at most one pending and all milestones: %d, %v", details, milestones)
+		}
+	})
+}
+
+func TestBuildProgressLostDuringSolve(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		stream := buildProgressStream{send: func(p *host.BuildProgress) error {
+			if p.CompletedVertices > 0 {
+				return context.Canceled
+			}
+			return nil
+		}}
+		r := &request{change: stream}
+		_, err := r.resolveWithProgress(t.Context(), builder.Request{}, func(ctx context.Context, req builder.Request) (*image.Pin, error) {
+			req.Progress(&host.BuildProgress{Phase: host.BuildProgress_SOLVE})
+			synctest.Wait()
+			req.Progress(&host.BuildProgress{Phase: host.BuildProgress_SOLVE, CompletedVertices: 1})
+			select {
+			case <-ctx.Done():
+			case <-time.After(time.Second):
+				t.Fatal("solve still active after losing the progress stream")
+			}
+			return nil, ctx.Err()
+		})
+		if err != context.Canceled {
+			t.Fatalf("expected cancellation on stream failure, got %v", err)
+		}
+	})
 }
 
 func TestManagementBuildScope(t *testing.T) {

@@ -115,7 +115,9 @@ With [host CA trust](../reference/configuration.md#host-ca-trust) enabled, eligi
 
 ## Build progress and interruptions
 
-`sbx build` reports progress on stderr. Builds run one at a time per user, so you may see `Waiting for builder` before work starts. On a capable terminal, one line shows the current stage and elapsed time. The summary shows stage durations and distinguishes a reused parent from a new build. Redirect stderr or set `TERM=dumb` for plain lines instead. Wait for `Built` to confirm publication.
+`sbx build` reports progress on stderr. Builds run one at a time per user, so you may see `Waiting for builder` before work starts. Redirect stderr or set `TERM=dumb` for plain lines.
+
+On a capable terminal, one line shows the current stage and elapsed time. During `Building image`, you may also see a count such as `7 steps done`. It counts completed BuildKit operations observed for that Image, including cache hits, not Containerfile instructions or a percentage. The summary shows stage durations and distinguishes a reused parent from a new build. Wait for `Built` to confirm publication.
 
 `sbx run` and `sbx shell` show automatic build progress only without guest arguments, with all three streams connected to terminals and `TERM` set to a nonempty value other than `dumb` or `unknown`. `sbx exec` skips the display. Skipping progress doesn't skip a required build, a prompt or a warning.
 

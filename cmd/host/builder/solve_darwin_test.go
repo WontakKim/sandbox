@@ -5,17 +5,22 @@ import (
 	"errors"
 	"io"
 	"os"
+	"slices"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/containerd/containerd/v2/core/content"
 	"github.com/containerd/containerd/v2/plugins/content/local"
+	"github.com/moby/buildkit/client"
+	"github.com/moby/buildkit/client/llb"
 	"github.com/moby/buildkit/session/secrets"
 	"github.com/opencontainers/go-digest"
 
 	"sbx/cmd/host/image"
 	"sbx/cmd/host/storage"
+	"sbx/proto/host"
 )
 
 func check(t *testing.T, err error) {
@@ -23,6 +28,137 @@ func check(t *testing.T, err error) {
 	if err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestSolveActivity(t *testing.T) {
+	b := Builder{Home: t.TempDir()}
+	d, err := image.Builtin("codex")
+	check(t, err)
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		var phase host.BuildProgress_Phase
+		var parent bool
+		type sample struct {
+			parent    bool
+			completed uint32
+		}
+		var samples []sample
+		r := Request{Definition: d, Recheck: allow, Progress: func(p *host.BuildProgress) {
+			if p.CompletedVertices == 0 {
+				phase, parent = p.Phase, p.Parent
+				return
+			}
+			if phase != host.BuildProgress_SOLVE || p.Phase != phase || p.Parent != parent || time.Duration(p.ElapsedNanos) != time.Since(start) {
+				t.Errorf("detail outside the current solve: %v", p)
+			}
+			samples = append(samples, sample{p.Parent, p.CompletedVertices})
+		}}
+		pin, err := b.resolve(t.Context(), r, func(ctx context.Context, _ *queue, _ stage, in *image.Inputs, _ func(context.Context) error, report func(uint32)) (digest.Digest, error) {
+			solve := func(_ context.Context, _ *llb.Definition, _ client.SolveOpt, status chan *client.SolveStatus) (*client.SolveResponse, error) {
+				if status == nil {
+					t.Fatal("solve did not request status")
+				}
+				defer close(status)
+				now := time.Now()
+				status <- &client.SolveStatus{Vertexes: []*client.Vertex{{Digest: digest.FromString(in.ParentName), Completed: &now}}}
+				time.Sleep(2 * time.Second)
+				command := "/bin/bash"
+				if in.ParentName != "" {
+					command = "codex"
+				}
+				id := export(t, in, command, "fixture")
+				return &client.SolveResponse{ExporterResponse: map[string]string{"containerimage.digest": id.String()}}, nil
+			}
+			return solveImage(ctx, solve, client.SolveOpt{}, report)
+		})
+		check(t, err)
+		check(t, pin.Close())
+		if !slices.Equal(samples, []sample{{true, 1}, {false, 1}}) {
+			t.Fatalf("expected one completion each for parent and target, got %v", samples)
+		}
+	})
+}
+
+func TestSolveActivityBurst(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var counts []uint32
+		solve := func(_ context.Context, _ *llb.Definition, _ client.SolveOpt, status chan *client.SolveStatus) (*client.SolveResponse, error) {
+			defer close(status)
+			now := time.Now()
+			const unsafe = "private command\x1b[2J"
+			first := &client.Vertex{Digest: digest.FromString("first"), Name: unsafe, Completed: &now}
+			status <- &client.SolveStatus{
+				Vertexes: []*client.Vertex{first, {Digest: digest.FromString("active"), Started: &now},
+					{Digest: digest.FromString("failed"), Completed: &now, Error: unsafe}, {Completed: &now}},
+				Statuses: []*client.VertexStatus{{ID: unsafe, Name: unsafe, Completed: &now}},
+				Logs:     []*client.VertexLog{{Data: []byte(unsafe)}},
+				Warnings: []*client.VertexWarning{{Short: []byte(unsafe)}},
+			}
+			time.Sleep(2 * time.Second)
+			synctest.Wait()
+			for i := range 100 {
+				cached := &client.Vertex{Digest: digest.FromBytes([]byte{byte(i)}), Cached: true, Completed: &now}
+				status <- &client.SolveStatus{Vertexes: []*client.Vertex{first, cached, cached}}
+			}
+			time.Sleep(2 * time.Second)
+			return &client.SolveResponse{}, nil
+		}
+		_, err := solveImage(t.Context(), solve, client.SolveOpt{}, func(n uint32) { counts = append(counts, n) })
+		check(t, err)
+		if !slices.Equal(counts, []uint32{1, 101}) {
+			t.Fatalf("expected coalesced distinct completions including cache hits, got %v", counts)
+		}
+	})
+}
+
+func TestSolveActivityLimit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// Exercise the observer's 32 KiB fingerprint budget without requiring
+		// it to keep reporting all the way to the limit.
+		const budget = 32 * 1024 / 8
+		solve := func(_ context.Context, _ *llb.Definition, _ client.SolveOpt, status chan *client.SolveStatus) (*client.SolveResponse, error) {
+			defer close(status)
+			now := time.Now()
+			for i := range 2 * budget {
+				id := digest.FromBytes([]byte{byte(i >> 8), byte(i)})
+				status <- &client.SolveStatus{Vertexes: []*client.Vertex{{Digest: id, Completed: &now}}}
+			}
+			time.Sleep(2 * time.Second)
+			return &client.SolveResponse{}, nil
+		}
+		_, err := solveImage(t.Context(), solve, client.SolveOpt{}, func(n uint32) {
+			if n > budget {
+				t.Errorf("continued tracking beyond the completion limit: %d", n)
+			}
+		})
+		check(t, err)
+	})
+}
+
+func TestSolveActivityCanceled(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		const private = "private solve diagnostics"
+		solve := func(_ context.Context, _ *llb.Definition, _ client.SolveOpt, status chan *client.SolveStatus) (*client.SolveResponse, error) {
+			defer close(status)
+			cancel()
+			now := time.Now()
+			for range 100 {
+				select {
+				case status <- &client.SolveStatus{Vertexes: []*client.Vertex{{Digest: digest.FromString(private), Completed: &now}}}:
+				case <-time.After(time.Second):
+					t.Fatal("cancellation stopped the status drain")
+				}
+			}
+			time.Sleep(2 * time.Second)
+			return nil, errors.New(private)
+		}
+		_, err := solveImage(ctx, solve, client.SolveOpt{}, func(uint32) { t.Error("reported progress after cancellation") })
+		if !errors.Is(err, context.Canceled) || !errors.Is(err, ErrSolve) || strings.Contains(err.Error(), private) {
+			t.Fatalf("expected sanitized cancellation, got %v", err)
+		}
+	})
 }
 
 func TestPublicSolveInputs(t *testing.T) {
@@ -116,7 +252,7 @@ func TestStalledWriterPreservesImageAndReleasesQueueLock(t *testing.T) {
 	d, err := image.Builtin("ubuntu")
 	check(t, err)
 	r := Request{Definition: d, Explicit: true, Recheck: allow}
-	previous, err := b.resolve(t.Context(), r, func(_ context.Context, _ *queue, _ stage, in *image.Inputs, _ func(context.Context) error) (digest.Digest, error) {
+	previous, err := b.resolve(t.Context(), r, func(_ context.Context, _ *queue, _ stage, in *image.Inputs, _ func(context.Context) error, _ func(uint32)) (digest.Digest, error) {
 		return export(t, in, "/bin/bash", "published"), nil
 	})
 	check(t, err)
@@ -125,7 +261,7 @@ func TestStalledWriterPreservesImageAndReleasesQueueLock(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		// Supply the real Close result at the runner boundary, without a VM or BuildKit.
 		var closeErr error
-		pin, err := b.resolve(t.Context(), r, func(ctx context.Context, _ *queue, _ stage, in *image.Inputs, _ func(context.Context) error) (digest.Digest, error) {
+		pin, err := b.resolve(t.Context(), r, func(ctx context.Context, _ *queue, _ stage, in *image.Inputs, _ func(context.Context) error, _ func(uint32)) (digest.Digest, error) {
 			id := export(t, in, "/bin/bash", "replacement")
 			if id == previous.Manifest.Digest {
 				t.Fatal("replacement must be distinguishable from the published image")

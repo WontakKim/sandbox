@@ -133,16 +133,20 @@ func (s *service) resolveImage(ctx context.Context, a *authority) (*image.Pin, e
 	if l := a.request.launch; l != nil && (l.Terminal == nil || l.Command == host.Launch_EXEC || len(l.Args) != 0) {
 		return b.Resolve(ctx, req)
 	}
+	return a.request.resolveWithProgress(ctx, req, b.Resolve)
+}
 
-	// Buffer the whole resolution (check, queue, recheck, five milestones each for
-	// target, builtin parent and Ubuntu) so flow control cannot hold a lease.
+func (r *request) resolveWithProgress(ctx context.Context, req builder.Request, resolve func(context.Context, builder.Request) (*image.Pin, error)) (*image.Pin, error) {
+	// Reserve check, queue, recheck and five milestones each for the target,
+	// builtin parent and Ubuntu so flow control cannot hold a lease.
+	const milestones = 3 + 3*5
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	updates := make(chan *host.BuildProgress, 3+3*5)
+	updates := make(chan *host.BuildProgress, milestones+1)
 	sent := make(chan error, 1)
 	go func() {
 		for p := range updates {
-			if err := a.request.sendBuildProgress(p); err != nil {
+			if err := r.sendBuildProgress(p); err != nil {
 				cancel()
 				sent <- err
 				return
@@ -150,8 +154,14 @@ func (s *service) resolveImage(ctx context.Context, a *authority) (*image.Pin, e
 		}
 		sent <- nil
 	}()
-	req.Progress = func(p *host.BuildProgress) { updates <- p }
-	pin, err := b.Resolve(ctx, req)
+	req.Progress = func(p *host.BuildProgress) {
+		// The builder reports serially. Allow at most one pending detail.
+		if p.CompletedVertices != 0 && len(updates) != 0 {
+			return
+		}
+		updates <- p
+	}
+	pin, err := resolve(ctx, req)
 	close(updates)
 	// Finish sending before any further conversation. On cancellation the
 	// handler must return to unblock a stalled gRPC Send.

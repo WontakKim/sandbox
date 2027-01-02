@@ -3,12 +3,14 @@ package builder
 import (
 	"context"
 	"errors"
+	"hash/maphash"
 	"os"
 	"sync"
 	"time"
 
 	"github.com/containerd/containerd/v2/core/content"
 	"github.com/moby/buildkit/client"
+	"github.com/moby/buildkit/client/llb"
 	"github.com/moby/buildkit/session"
 	"github.com/moby/buildkit/session/secrets/secretsprovider"
 	"github.com/opencontainers/go-digest"
@@ -16,6 +18,57 @@ import (
 
 	"sbx/cmd/host/image"
 )
+
+type solveFunc func(context.Context, *llb.Definition, client.SolveOpt, chan *client.SolveStatus) (*client.SolveResponse, error)
+
+func solveImage(ctx context.Context, solve solveFunc, opt client.SolveOpt, report func(uint32)) (digest.Digest, error) {
+	var status chan *client.SolveStatus
+	if report != nil {
+		// BuildKit closes status on return. Its synchronous sends must drain
+		// even after cancellation, before the next milestone or stream close.
+		status = make(chan *client.SolveStatus)
+		var drain sync.WaitGroup
+		drain.Go(func() { reportActivity(ctx, status, report) })
+		defer drain.Wait()
+	}
+	result, err := solve(ctx, nil, opt, status)
+	if err != nil {
+		return "", errors.Join(ErrSolve, ctx.Err())
+	}
+	return digest.Digest(result.ExporterResponse["containerimage.digest"]), nil
+}
+
+func reportActivity(ctx context.Context, status <-chan *client.SolveStatus, report func(uint32)) {
+	// BuildKit can repeat vertices. Keep only per-solve fingerprints, never
+	// worker-supplied identifiers, commands or diagnostics.
+	const maxVertices = 4096 // 32 KiB of keys, excluding map overhead.
+	seed := maphash.MakeSeed()
+	completed := make(map[uint64]struct{})
+	reported := 0
+	ticker := time.NewTicker(500 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case update, ok := <-status:
+			if !ok {
+				return
+			}
+			for _, v := range update.Vertexes {
+				if len(completed) == maxVertices {
+					break
+				}
+				if v.Completed != nil && v.Error == "" && v.Digest != "" {
+					completed[maphash.String(seed, string(v.Digest))] = struct{}{}
+				}
+			}
+		case <-ticker.C:
+			if len(completed) != reported && ctx.Err() == nil {
+				reported = len(completed)
+				report(uint32(reported))
+			}
+		}
+	}
+}
 
 type options struct {
 	client.SolveOpt

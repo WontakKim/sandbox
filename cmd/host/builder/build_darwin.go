@@ -27,7 +27,7 @@ type Request struct {
 	Fence   func(context.Context) (release func(), err error)
 }
 
-type runner func(context.Context, *queue, stage, *image.Inputs, func(context.Context) error) (digest.Digest, error)
+type runner func(context.Context, *queue, stage, *image.Inputs, func(context.Context) error, func(uint32)) (digest.Digest, error)
 
 type job struct {
 	Request
@@ -154,7 +154,14 @@ func (j *job) build(ctx context.Context, build *image.Build, parent bool) (err e
 		return err
 	}
 	j.report(host.BuildProgress_SOLVE, parent)
-	id, err := j.run(ctx, q, s, in, j.Recheck)
+	var report func(uint32)
+	if j.Progress != nil {
+		report = func(completed uint32) {
+			j.Progress(&host.BuildProgress{Phase: host.BuildProgress_SOLVE, Parent: parent,
+				ElapsedNanos: time.Since(j.start).Nanoseconds(), CompletedVertices: completed})
+		}
+	}
+	id, err := j.run(ctx, q, s, in, j.Recheck, report)
 	if err != nil {
 		return err
 	}

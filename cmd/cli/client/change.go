@@ -19,6 +19,9 @@ func updateBuild(progress *terminal.Progress, p *host.BuildProgress, explicit bo
 	if p == nil || time.Duration(p.ElapsedNanos) < progress.Elapsed() {
 		return false
 	}
+	if p.CompletedVertices != 0 && p.Phase != host.BuildProgress_SOLVE {
+		return false
+	}
 	elapsed := time.Duration(p.ElapsedNanos)
 	var label string
 	switch p.Phase {
@@ -56,6 +59,12 @@ func updateBuild(progress *terminal.Progress, p *host.BuildProgress, explicit bo
 	}
 	if p.Parent {
 		label = "Parent: " + label
+	}
+	if n := p.CompletedVertices; n != 0 {
+		if n == 1 {
+			return progress.Detail(label, "1 step done", elapsed)
+		}
+		return progress.Detail(label, fmt.Sprintf("%d steps done", n), elapsed)
 	}
 	progress.Step(label, elapsed)
 	return true

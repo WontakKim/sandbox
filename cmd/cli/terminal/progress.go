@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -14,14 +15,25 @@ type Progress struct {
 	rows    []stage
 	elapsed time.Duration
 	started time.Time
+	detail  atomic.Pointer[spinnerDetail]
 	stop    func()
+}
+
+type spinnerDetail struct {
+	text    string
+	elapsed time.Duration
 }
 
 type stage struct {
 	label, duration string
 }
 
-func (p *Progress) Elapsed() time.Duration { return p.elapsed }
+func (p *Progress) Elapsed() time.Duration {
+	if detail := p.detail.Load(); detail != nil {
+		return detail.elapsed
+	}
+	return p.elapsed
+}
 
 func (p *Progress) Step(label string, elapsed time.Duration) {
 	p.Note(label, elapsed)
@@ -38,8 +50,18 @@ func (p *Progress) Note(label string, elapsed time.Duration) {
 	}
 }
 
+// Detail updates the active spinner without starting a new timed stage.
+func (p *Progress) Detail(label, text string, elapsed time.Duration) bool {
+	if p.started.IsZero() || p.rows[len(p.rows)-1].label != label {
+		return false
+	}
+	p.detail.Store(&spinnerDetail{text: text, elapsed: elapsed})
+	return true
+}
+
 func (p *Progress) End(elapsed time.Duration) {
 	p.Pause()
+	p.detail.Store(nil)
 	if !p.started.IsZero() {
 		p.rows[len(p.rows)-1].duration = seconds(elapsed - p.elapsed)
 		p.started = time.Time{}
@@ -73,7 +95,11 @@ func (p *Progress) resume() {
 	frames := []rune("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏")
 	label := p.rows[len(p.rows)-1].label
 	draw := func(index int) error {
-		line := p.line(string(frames[index])+" "+label, seconds(p.elapsed+time.Since(p.started)))
+		title := string(frames[index]) + " " + label
+		if detail := p.detail.Load(); detail != nil {
+			title += " · " + detail.text
+		}
+		line := p.line(title, seconds(p.elapsed+time.Since(p.started)))
 		_, err := p.Out.WriteString("\r\x1b[2K" + line)
 		return err
 	}

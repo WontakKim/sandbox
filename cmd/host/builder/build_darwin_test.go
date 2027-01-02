@@ -66,7 +66,7 @@ func TestBuildMilestones(t *testing.T) {
 				}
 				phases = append(phases, p.Phase)
 			}}
-			pin, err := b.resolve(t.Context(), r, func(_ context.Context, _ *queue, _ stage, in *image.Inputs, _ func(context.Context) error) (digest.Digest, error) {
+			pin, err := b.resolve(t.Context(), r, func(_ context.Context, _ *queue, _ stage, in *image.Inputs, _ func(context.Context) error, _ func(uint32)) (digest.Digest, error) {
 				if len(phases) == 0 || phases[len(phases)-1] != host.BuildProgress_SOLVE {
 					t.Fatalf("no active solve while worker running: %v", phases)
 				}
@@ -126,7 +126,7 @@ func TestRevalidateAfterWaiting(t *testing.T) {
 							return nil
 						}
 					}}
-					pin, err := b.resolve(t.Context(), r, func(context.Context, *queue, stage, *image.Inputs, func(context.Context) error) (digest.Digest, error) {
+					pin, err := b.resolve(t.Context(), r, func(context.Context, *queue, stage, *image.Inputs, func(context.Context) error, func(uint32)) (digest.Digest, error) {
 						return "", errors.New("started a stale automatic build")
 					})
 					if err == nil {
@@ -186,7 +186,7 @@ func TestGlobalRequiresExplicitBuild(t *testing.T) {
 		}
 	}}
 	solves := 0
-	run := func(_ context.Context, _ *queue, _ stage, in *image.Inputs, _ func(context.Context) error) (digest.Digest, error) {
+	run := func(_ context.Context, _ *queue, _ stage, in *image.Inputs, _ func(context.Context) error, _ func(uint32)) (digest.Digest, error) {
 		solves++
 		return export(t, in, "/bin/bash", "parent"), nil
 	}
@@ -237,7 +237,7 @@ func TestPublicationAuthority(t *testing.T) {
 	mode := "initial"
 	r := Request{Definition: d, Explicit: true, DownloadCA: []byte("not allowed")}
 	attempts := 0
-	run := func(ctx context.Context, q *queue, s stage, in *image.Inputs, recheck func(context.Context) error) (digest.Digest, error) {
+	run := func(ctx context.Context, q *queue, s stage, in *image.Inputs, recheck func(context.Context) error, _ func(uint32)) (digest.Digest, error) {
 		attempts++
 		if fenced || len(in.DownloadCA) > 0 {
 			t.Fatal("unexpected fence or CA during solve")
@@ -324,7 +324,7 @@ func TestAutomaticAndExplicit(t *testing.T) {
 	r := Request{Definition: d, Recheck: allow, DownloadCA: []byte("approved")}
 	var order []string
 	marker := "base"
-	run := func(ctx context.Context, q *queue, s stage, in *image.Inputs, recheck func(context.Context) error) (digest.Digest, error) {
+	run := func(ctx context.Context, q *queue, s stage, in *image.Inputs, recheck func(context.Context) error, _ func(uint32)) (digest.Digest, error) {
 		check(t, recheck(ctx))
 		if in.ParentName == "" {
 			if len(in.DownloadCA) != 0 {

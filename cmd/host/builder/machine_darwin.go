@@ -31,7 +31,7 @@ func (b Builder) Resolve(ctx context.Context, r Request) (*image.Pin, error) {
 	return b.resolve(ctx, r, b.run)
 }
 
-func (b Builder) run(ctx context.Context, q *queue, s stage, in *image.Inputs, recheck func(context.Context) error) (id digest.Digest, err error) {
+func (b Builder) run(ctx context.Context, q *queue, s stage, in *image.Inputs, recheck func(context.Context) error, report func(uint32)) (id digest.Digest, err error) {
 	if err := q.verify(s); err != nil {
 		return "", err
 	}
@@ -76,7 +76,7 @@ func (b Builder) run(ctx context.Context, q *queue, s stage, in *image.Inputs, r
 			return err
 		}
 		return q.lock.Check()
-	})
+	}, report)
 }
 
 func (s stage) recordBoot(id string) error {
@@ -88,7 +88,7 @@ func (s stage) recordBoot(id string) error {
 	return errors.Join(err, f.Sync(), f.Close())
 }
 
-func solve(ctx context.Context, m *vm.Machine, in *image.Inputs, recheck func(context.Context) error) (id digest.Digest, err error) {
+func solve(ctx context.Context, m *vm.Machine, in *image.Inputs, recheck func(context.Context) error, report func(uint32)) (id digest.Digest, err error) {
 	opt, err := solveOptions(in)
 	if err != nil {
 		return "", err
@@ -114,9 +114,5 @@ func solve(ctx context.Context, m *vm.Machine, in *image.Inputs, recheck func(co
 	if err := recheck(ctx); err != nil {
 		return "", err
 	}
-	result, err := c.Solve(ctx, nil, opt.SolveOpt, nil)
-	if err != nil {
-		return "", errors.Join(ErrSolve, ctx.Err())
-	}
-	return digest.Digest(result.ExporterResponse["containerimage.digest"]), nil
+	return solveImage(ctx, c.Solve, opt.SolveOpt, report)
 }

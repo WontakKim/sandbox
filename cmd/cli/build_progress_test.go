@@ -44,8 +44,20 @@ func sendBuild(s host.Host_ChangeServer, phase host.BuildProgress_Phase, elapsed
 	return s.Send(&host.ChangeEvent{Frame: &host.ChangeEvent_BuildProgress{BuildProgress: p}})
 }
 
+func sendBuildActivity(s host.Host_ChangeServer) error {
+	p := &host.BuildProgress{Phase: host.BuildProgress_SOLVE, CompletedVertices: 7, ElapsedNanos: int64(2 * time.Second)}
+	return s.Send(&host.ChangeEvent{Frame: &host.ChangeEvent_BuildProgress{BuildProgress: p}})
+}
+
 func completeBuild(s host.Host_ChangeServer) error {
-	for _, p := range []host.BuildProgress_Phase{host.BuildProgress_VERIFY, host.BuildProgress_PUBLISH, host.BuildProgress_BUILT} {
+	if err := sendBuild(s, host.BuildProgress_VERIFY, 4*time.Second); err != nil {
+		return err
+	}
+	return publishBuild(s)
+}
+
+func publishBuild(s host.Host_ChangeServer) error {
+	for _, p := range []host.BuildProgress_Phase{host.BuildProgress_PUBLISH, host.BuildProgress_BUILT} {
 		if err := sendBuild(s, p, 4*time.Second); err != nil {
 			return err
 		}
@@ -54,7 +66,7 @@ func completeBuild(s host.Host_ChangeServer) error {
 }
 
 func TestBuildTerminal(t *testing.T) {
-	resume := make(chan struct{})
+	activity, resume := make(chan struct{}), make(chan struct{})
 	cmd := buildCLI(t, func(s host.Host_ChangeServer) error {
 		parent := &host.BuildProgress{Phase: host.BuildProgress_REUSED, Parent: true}
 		if err := s.Send(&host.ChangeEvent{Frame: &host.ChangeEvent_BuildProgress{BuildProgress: parent}}); err != nil {
@@ -64,6 +76,14 @@ func TestBuildTerminal(t *testing.T) {
 			return err
 		}
 		if err := sendBuild(s, host.BuildProgress_SOLVE, time.Second); err != nil {
+			return err
+		}
+		select {
+		case <-activity:
+		case <-s.Context().Done():
+			return s.Context().Err()
+		}
+		if err := sendBuildActivity(s); err != nil {
 			return err
 		}
 		select {
@@ -92,6 +112,11 @@ func TestBuildTerminal(t *testing.T) {
 	second := readUntil(t, master, "Building image")
 	if strings.ContainsAny(first+second, "\n%") || !strings.Contains(second, "\r") || !regexp.MustCompile(`[0-9]+\.[0-9]+s`).MatchString(second) {
 		t.Fatalf("expected one refreshing line, got %q then %q", first, second)
+	}
+	close(activity)
+	detail := readUntil(t, master, "7 steps")
+	if !strings.Contains(detail, "Building image") || strings.ContainsAny(detail, "\n%/") {
+		t.Fatalf("expected an in-place completion count without a total: %q", detail)
 	}
 	size(19)
 	close(resume)
@@ -178,6 +203,8 @@ func TestBuildInterrupted(t *testing.T) {
 		{"solve failure", "failed", 1},
 		{"unknown phase", "not confirmed", 1},
 		{"backwards clock", "not confirmed", 1},
+		{"detail after solve", "not confirmed", 1},
+		{"backwards after detail", "not confirmed", 1},
 		{"missing completion", "not confirmed", 1},
 		{"after parent", "failed", 1},
 	} {
@@ -204,6 +231,22 @@ func TestBuildInterrupted(t *testing.T) {
 						return err
 					}
 					return completeBuild(s)
+				case "detail after solve":
+					if err := sendBuild(s, host.BuildProgress_VERIFY, time.Second); err != nil {
+						return err
+					}
+					if err := sendBuildActivity(s); err != nil {
+						return err
+					}
+					return publishBuild(s)
+				case "backwards after detail":
+					if err := sendBuildActivity(s); err != nil {
+						return err
+					}
+					if err := sendBuild(s, host.BuildProgress_VERIFY, time.Second); err != nil {
+						return err
+					}
+					return publishBuild(s)
 				case "missing completion":
 					return sendBuild(s, host.BuildProgress_BUILT, time.Second)
 				default:
@@ -250,6 +293,9 @@ func TestBuildProgress(t *testing.T) {
 		if err := sendBuild(s, host.BuildProgress_SOLVE, time.Second); err != nil {
 			return err
 		}
+		if err := sendBuildActivity(s); err != nil {
+			return err
+		}
 		if err := s.Send(&host.ChangeEvent{Frame: &host.ChangeEvent_Progress{Progress: "Warning: check\x1b[2J"}}); err != nil {
 			return err
 		}
@@ -287,6 +333,9 @@ func TestBuildProgress(t *testing.T) {
 					t.Fatalf("broken stderr changed build result: %v %q", err, out)
 				}
 				return
+			}
+			if strings.Count(diag, "Building image") != 1 || strings.Contains(diag, "7 steps") {
+				t.Fatalf("unexpected transient detail in plain output: %q", diag)
 			}
 			if strings.ContainsAny(diag, "\x1b\r%") || strings.Count(diag, "Built builtin/codex.") != 1 {
 				t.Fatalf("expected plain, confirmed build: %q", diag)
