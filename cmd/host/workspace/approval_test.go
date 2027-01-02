@@ -1,14 +1,20 @@
 package workspace
 
 import (
+	"context"
 	"io"
 	"os"
+	"os/exec"
+	"regexp"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/creack/pty"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"sbx/cmd/cli/terminal"
 	"sbx/proto/host"
 )
 
@@ -45,17 +51,105 @@ func buildDecision(t *testing.T, s host.Host_ChangeClient, id string, choice hos
 	checkRequest(t, s.Send(&host.ChangeRequest{Frame: &host.ChangeRequest_Decision{Decision: d}}))
 }
 
+func requireCompactRows(t *testing.T, text string) {
+	t.Helper()
+	for line := range strings.SplitSeq(text, "\n") {
+		if terminal.Width(line) > 80 {
+			t.Errorf("line wraps at 80 columns: %q", line)
+		}
+	}
+}
+
+func TestFreshTrustPrompt(t *testing.T) {
+	const project = "/Users/dev/example"
+	if os.Args[len(os.Args)-1] == "fresh-trust" {
+		h := requestFixture(t)
+		event, err := h.execute(t, h.launch()).Recv()
+		checkRequest(t, err)
+		prompt := event.GetPrompt()
+		requireReview(t, prompt, host.Prompt_PROJECT_TRUST, h.owner.Path)
+		// A test runner's temporary path can itself wrap several rows.
+		prompt.Text = strings.ReplaceAll(prompt.Text, h.owner.Path, project)
+		decision, err := terminal.Decide(t.Context(), prompt, true)
+		checkRequest(t, err)
+		if decision.Choice != host.Decision_CANCEL {
+			t.Fatal("Enter did not cancel")
+		}
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	bin, err := os.Executable()
+	checkRequest(t, err)
+	cmd := exec.CommandContext(ctx, bin, "-test.run=^TestFreshTrustPrompt$", "--", "fresh-trust")
+	cmd.Env = []string{"HOME=" + t.TempDir(), "TMPDIR=" + os.TempDir(), "TERM=dumb"}
+	master, slave, err := pty.Open()
+	checkRequest(t, err)
+	defer master.Close()
+	defer slave.Close()
+	cmd.Stdin, cmd.Stderr = slave, slave
+	checkRequest(t, pty.Setsize(master, &pty.Winsize{Rows: 24, Cols: 80}))
+	_, err = master.WriteString("\n")
+	checkRequest(t, err)
+	var report strings.Builder
+	cmd.Stdout = &report
+	checkRequest(t, cmd.Start())
+	checkRequest(t, slave.Close())
+	data, err := io.ReadAll(master)
+	if waitErr := cmd.Wait(); waitErr != nil {
+		t.Fatalf("rendering prompt: %v\n%s", waitErr, report.String())
+	}
+	checkRequest(t, err)
+	text := strings.TrimPrefix(string(data), "\r\n")
+	t.Logf("fresh consent:\n%s", text)
+	if rows := 1 + strings.Count(text, "\n"); rows > 13 {
+		t.Errorf("fresh prompt uses %d lines; want at most 13", rows)
+	}
+	requireCompactRows(t, strings.ReplaceAll(text, "\r\n", "\n"))
+	before, choices, found := strings.Cut(text, "[T]rust")
+	if !found || !strings.Contains(choices, "[R]") || !strings.Contains(choices, "[C]") || !strings.Contains(choices, "Enter") {
+		t.Error("missing trust choices or Enter default")
+	}
+	for _, detail := range []string{project, ".sbx/config.yaml", ".sbx/Containerfile", "COPY", "CA", "Git", "IPv4"} {
+		if !strings.Contains(before, detail) {
+			t.Errorf("missing %q before decision", detail)
+		}
+	}
+}
+
+func requireTrustScope(t *testing.T, p *host.Prompt, project string, canRestrict bool) {
+	t.Helper()
+	requireReview(t, p, host.Prompt_PROJECT_TRUST, project, "/workspace", ".sbx/config.yaml", ".sbx/Containerfile", "COPY")
+	requireNotices(t, p,
+		`Mac project (at )?workspace read write (even |including )?build inputs`, `(top level|root) sbx (is )?read only`,
+		`review sbx config yaml sbx Containerfile and (its )?COPY inputs before (you )?trust(ing)?`,
+		`trust (covers|includes|persists across) future changes to project settings`,
+		`automatic rebuilds (on|after) build input changes without (asking|another approval)`,
+		`(other|new) (Mac |host )?access (needs|requires) separate approval`,
+		`builds (can|may) use the network even if workspace rules block outbound (connections|traffic)`)
+	if regexp.MustCompile(`\bR\b`).MatchString(strings.ReplaceAll(p.Text, project, "")) != canRestrict {
+		t.Errorf("wrong restricted option: %q", p.Text)
+	}
+}
+
 func TestDefaultApproval(t *testing.T) {
 	h := requestFixture(t)
 	l := h.launch()
 	s := h.execute(t, l)
-	id := nextReviewWithNotice(t, s, host.Prompt_PROJECT_TRUST, []string{h.owner.Path, "/workspace"},
-		`T (trusts?|to trust) (this |the )?project and (allows?|approves?|grants?) (only )?(these|the following|listed) defaults now and for future (requests|launches) (from|for) this project`,
-		`trust (eligible )?public CA (certificates|roots) from (your |the )?Mac for (eligible |supported )?build downloads and in the workspace`,
-		`use (your )?Mac( s)? Git (user )?name and email as (workspace )?defaults`,
-		`allow outbound IPv4 (connections|traffic) (from the workspace )?by default subject to built in exclusions`)
-	launchDecision(t, s, id, host.Decision_TRUST)
-	_, err := s.Recv()
+	event, err := s.Recv()
+	checkRequest(t, err)
+	p := event.GetPrompt()
+	requireTrustScope(t, p, h.owner.Path, true)
+	requireNotices(t, p,
+		`T trusts (this |the )?project and (allows|approves|grants) (only )?(these|the following|listed) defaults now and for future (requests|launches|runs)`,
+		`trust public Mac CA (certificates|roots) for (eligible|supported) build downloads and (in the workspace|workspace use)`,
+		`use (your )?Mac( s)? Git (user )?name and email as workspace defaults`,
+		`allow outbound IPv4 (connections |traffic )?by default subject to built in exclusions`,
+		`R (once )?skips global and project settings automatic (Mac|Host) imports and the (project )?recipe`,
+		`project (files )?(stay|stays|remain|remains) writable outbound (traffic )?allowed by default (subject to )?built in exclusions`)
+	launchDecision(t, s, p.Id, host.Decision_TRUST)
+	_, err = s.Recv()
 	r := h.resolved(t, err)
 	if r.plan.Restricted || !r.plan.TrustHostCAs || !r.plan.WantsGit(nil) || r.plan.Network.Default != "allow" {
 		t.Fatal("combined decision did not enable the disclosed defaults")
@@ -141,7 +235,10 @@ func TestLaunchApproval(t *testing.T) {
 				launchDecision(t, s, id, host.Decision_RESTRICT)
 			} else {
 				launchDecision(t, s, id, host.Decision_TRUST)
-				grant := nextReview(t, s, host.Prompt_HOST_ACCESS, h.owner.Path, "Git", "TOKEN", "SSH_AUTH_SOCK", "host.sbx:8020", "127.0.0.1:8020", "except 192.0.2.19")
+				grant := nextReviewWithNotice(t, s, host.Prompt_HOST_ACCESS,
+					[]string{h.owner.Path, "Git", "TOKEN", "SSH_AUTH_SOCK", "host.sbx:8020", "127.0.0.1:8020", "except 192.0.2.19"},
+					`pass (the )?Mac (variable|environment variable) TOKEN to workspace commands`,
+					`allow outbound IPv4 (by default )?except 192 0 2 19 .*built in exclusions`)
 				if id == grant {
 					t.Fatal("repeated approval identity")
 				}
@@ -185,7 +282,8 @@ func TestProjectBuild(t *testing.T) {
 	s := h.build(t, &host.Build{Workspace: path})
 	first, err := s.Recv()
 	checkRequest(t, err)
-	requireReview(t, first.GetPrompt(), host.Prompt_PROJECT_TRUST, path, "Containerfile")
+	requireTrustScope(t, first.GetPrompt(), path, false)
+	requireNotices(t, first.GetPrompt(), `build (its )?sbx Containerfile`)
 	buildDecision(t, s, first.GetPrompt().Id, host.Decision_TRUST)
 	second, err := s.Recv()
 	checkRequest(t, err)

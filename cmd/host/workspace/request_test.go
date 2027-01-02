@@ -158,13 +158,18 @@ func nextReviewWithNotice(t *testing.T, s host.Host_ExecuteClient, kind host.Pro
 	checkRequest(t, err)
 	prompt := event.GetPrompt()
 	requireReview(t, prompt, kind, exact...)
+	requireNotices(t, prompt, notices...)
+	return prompt.Id
+}
+
+func requireNotices(t *testing.T, prompt *host.Prompt, notices ...string) {
+	t.Helper()
 	words := regexp.MustCompile(`[^a-zA-Z0-9]+`).ReplaceAllString(prompt.Text, " ")
 	for _, notice := range notices {
 		if !regexp.MustCompile(`(?i)\b` + notice + `\b`).MatchString(words) {
 			t.Errorf("review missing %q: %q", notice, prompt.Text)
 		}
 	}
-	return prompt.Id
 }
 
 func launchDecision(t *testing.T, s host.Host_ExecuteClient, id string, choice host.Decision_Choice) {
@@ -195,9 +200,11 @@ func TestLaunchScope(t *testing.T) {
 	l.NoConfig, l.Image = true, "pi"
 	s = h.execute(t, l)
 	id = nextReviewWithNotice(t, s, host.Prompt_PROJECT_TRUST, []string{h.owner.Path, "pi", "--no-config"},
-		"no config skips settings", "global and project", "including outbound restrictions",
-		"skips automatic host imports", "project recipe", "allows outbound connections by default",
-		"subject to built in exclusions", "does not select a restricted run or bypass trust checks")
+		`no config skips (settings from both )?global and project (settings|files) including outbound (restrictions|limits)`,
+		`automatic (host|Mac) imports and the project recipe`,
+		`outbound (connections|IPv4|traffic) (is |are )?allowed by default (subject to|with) built in exclusions`,
+		`not a restricted run`, `trust checks still apply`, `T (also )?trusts future configured (requests|launches|runs)`,
+		`R skips the same (items|settings) without (saving )?trust`)
 	launchDecision(t, s, id, host.Decision_TRUST)
 	_, err = s.Recv()
 	r = h.resolved(t, err)
@@ -207,6 +214,23 @@ func TestLaunchScope(t *testing.T) {
 	s = h.execute(t, l)
 	_, err = s.Recv()
 	h.resolved(t, err)
+}
+
+func TestNoConfigReview(t *testing.T) {
+	for _, ports := range [][]uint32{nil, {8080}} {
+		h := requestFixture(t)
+		l := h.launch()
+		l.NoConfig, l.Forward = true, ports
+		event, err := h.execute(t, l).Recv()
+		checkRequest(t, err)
+		p := event.GetPrompt()
+		requireTrustScope(t, p, h.owner.Path, len(ports) == 0)
+		requireReview(t, p, host.Prompt_PROJECT_TRUST, "--no-config", "future configured")
+		requireCompactRows(t, strings.ReplaceAll(p.Text, h.owner.Path, "/example"))
+		if strings.Count(p.Text, "built-in exclusions") != 1 || strings.Count(p.Text, "global and project") != 1 {
+			t.Errorf("expected a single explanation of skipped settings and network defaults: %q", p.Text)
+		}
+	}
 }
 
 func TestLaunchPolicy(t *testing.T) {
@@ -223,10 +247,17 @@ network:
 	l.Forward = []uint32{65535, 65535}
 	s := h.execute(t, l)
 	launchDecision(t, s, nextReview(t, s, host.Prompt_PROJECT_TRUST), host.Decision_TRUST)
-	grant := nextReviewWithNotice(t, s, host.Prompt_HOST_ACCESS, []string{"192.0.2.15", "127.0.0.1:65535", "host.sbx:1024"},
-		"to port 65535 in the workspace", "any local client on your Mac (can|may) connect", "now and for future requests")
-	launchDecision(t, s, grant, host.Decision_APPROVE)
-	_, err := s.Recv()
+	event, err := s.Recv()
+	checkRequest(t, err)
+	grant := event.GetPrompt()
+	requireReview(t, grant, host.Prompt_HOST_ACCESS, h.owner.Path, "192.0.2.15", "127.0.0.1:65535", "host.sbx:1024", "127.0.0.1:1024")
+	requireNotices(t, grant,
+		`TCP (Mac )?127 0 0 1 65535 (to )?workspace port 65535`, `any local Mac client`,
+		`TCP workspace host sbx 1024 (to )?Mac 127 0 0 1 1024`,
+		`allow outbound IPv4 (to )?192 0 2 15 .*built in exclusions`, `now and for future requests`)
+	requireCompactRows(t, strings.ReplaceAll(grant.Text, h.owner.Path, "/example"))
+	launchDecision(t, s, grant.Id, host.Decision_APPROVE)
+	_, err = s.Recv()
 	r := h.resolved(t, err)
 	policy := r.policy()
 	rules := []network.Rule{{Action: "allow", Address: "192.0.2.15"}, {Action: "deny", Address: "192.0.2.10"}}
@@ -242,8 +273,8 @@ network:
 	l.Image = "ubuntu"
 	l.Reverse = []uint32{5000}
 	s = h.execute(t, l)
-	grant = nextReview(t, s, host.Prompt_HOST_ACCESS, "host.sbx:5000")
-	launchDecision(t, s, grant, host.Decision_APPROVE)
+	reverse := nextReview(t, s, host.Prompt_HOST_ACCESS, "host.sbx:5000")
+	launchDecision(t, s, reverse, host.Decision_APPROVE)
 	_, err = s.Recv()
 	r = h.resolved(t, err)
 	if r.plan.WorkspaceImage || r.plan.Image != "ubuntu" || !slices.Equal(r.policy().Reverse, []uint16{5000}) {

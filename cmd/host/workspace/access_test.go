@@ -4,6 +4,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -27,15 +28,22 @@ git: {user: {name: private-marker, email: test@example.invalid}}`)
 			t.Cleanup(func() { listener.Close() })
 			s := h.execute(t, h.launch())
 			launchDecision(t, s, nextReview(t, s, host.Prompt_PROJECT_TRUST), host.Decision_TRUST)
-			lookup := nextReview(t, s, host.Prompt_HOST_ACCESS, "SSH_AUTH_SOCK")
+			lookup := nextReviewWithNotice(t, s, host.Prompt_HOST_ACCESS, []string{"SSH_AUTH_SOCK"},
+				`look up SSH AUTH SOCK on (your )?Mac`, `SSH agent forwarding`)
 			launchDecision(t, s, lookup, host.Decision_APPROVE)
 			expectNames(t, s, "SSH_AUTH_SOCK")
 			if test == "missing" {
 				sendValues(t, s, nil)
 			} else {
 				sendValues(t, s, map[string]string{"SSH_AUTH_SOCK": path})
-				id := nextReviewWithNotice(t, s, host.Prompt_HOST_ACCESS, []string{path},
-					"list public identities", "comments", "request signatures from the SSH agent", "now and for future requests")
+				event, err := s.Recv()
+				checkRequest(t, err)
+				p := event.GetPrompt()
+				requireReview(t, p, host.Prompt_HOST_ACCESS, h.owner.Path, path)
+				requireNotices(t, p, `Mac SSH agent`, `workspace commands (can|may) list public identities`,
+					`comments`, `request signatures`, `now and for future requests`)
+				requireCompactRows(t, strings.NewReplacer(h.owner.Path, "/example", path, "/tmp/agent.sock").Replace(p.Text))
+				id := p.Id
 				choice := host.Decision_APPROVE
 				if test == "wrong-id" {
 					id = lookup
@@ -100,7 +108,22 @@ func TestFileAccessReview(t *testing.T) {
 			l.Command, l.Args = host.Launch_EXEC, []string{"git", "status"}
 			s := h.execute(t, l)
 			approveSettings(t, s)
-			id := nextReview(t, s, host.Prompt_HOST_ACCESS, instruction, "/home/sandbox/.codex/AGENTS.md", h.home+"/guide", h.home+"/alias", "/references", h.home+"/data", "/datasets", "read-only file", "read-write directory")
+			event, err := s.Recv()
+			checkRequest(t, err)
+			p := event.GetPrompt()
+			requireReview(t, p, host.Prompt_HOST_ACCESS, h.owner.Path, instruction, "/home/sandbox/.codex/AGENTS.md", h.home+"/guide", h.home+"/alias", h.home+"/data")
+			text := strings.NewReplacer(h.owner.Path, "/example", h.home, "/user").Replace(p.Text)
+			requireCompactRows(t, text)
+			for _, row := range []string{
+				`Mac.*read-only file.*/user/guide.*via.*/user/alias.*→.*/references`,
+				`Mac.*read-write directory.*/user/data.*→.*/datasets`,
+			} {
+				if !regexp.MustCompile(row).MatchString(text) {
+					t.Errorf("file review missing route %q: %q", row, text)
+				}
+			}
+			requireNotices(t, p, `changes persist on (your )?Mac`)
+			id := p.Id
 			if test == "changed" {
 				checkRequest(t, os.Rename(h.home+"/guide", h.home+"/old"))
 				putRequestFile(t, h.home+"/guide", "new")
@@ -110,7 +133,7 @@ func TestFileAccessReview(t *testing.T) {
 				choice = host.Decision_CANCEL
 			}
 			launchDecision(t, s, id, choice)
-			_, err := s.Recv()
+			_, err = s.Recv()
 			if test != "approved" {
 				requireRejected(t, err)
 				return

@@ -67,14 +67,15 @@ func TestTrust(t *testing.T) {
 		{"port access requires trust", "r\n", host.Decision_CANCEL, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			project := "Review /example"
+			project := `"/example"`
+			access := `"/data/` + strings.Repeat("long name/", 10) + `file\"with\\quotes"`
 			if tc.want == host.Decision_TRUST {
 				project += "\nT also allows these defaults: public Mac CA roots, Git name and email, outbound IPv4 subject to built-in exclusions."
 			}
 			r := &runner{respond: func(s host.Host_ExecuteServer, l *host.Launch) error {
 				for _, prompt := range []*host.Prompt{
 					{Id: "project", Kind: host.Prompt_PROJECT_TRUST, Text: project},
-					{Id: "access", Kind: host.Prompt_HOST_ACCESS, Text: "Grant read access to /data?"},
+					{Id: "access", Kind: host.Prompt_HOST_ACCESS, Text: access + "\x1b[2J\r\u202e"},
 				} {
 					want := tc.want
 					if prompt.Id == "access" {
@@ -101,6 +102,10 @@ func TestTrust(t *testing.T) {
 				return exited(s, &rpc.Exit{Status: &rpc.Exit_Code{}})
 			}}
 			cmd := launchCLI(t, r, "run")
+			cmd.Env = append(cmd.Env, "TERM=xterm")
+			if tc.want != host.Decision_TRUST {
+				cmd.Env = append(cmd.Env, "NO_COLOR=")
+			}
 			if tc.ports {
 				cmd.Args = append(cmd.Args, "-r", "8080")
 			}
@@ -109,36 +114,45 @@ func TestTrust(t *testing.T) {
 			if err := cmd.Start(); err != nil {
 				t.Fatal(err)
 			}
-			text := readUntil(t, master, "(default):")
+			sgr := regexp.MustCompile(`\x1b\[[0-9;]*m`)
+			text := readUntil(t, master, "(Enter):")
+			heading := regexp.MustCompile(`\x1b\[(1;33|33;1)m◆ [^\x1b\r\n]+\x1b\[0?m`)
+			if tc.want == host.Decision_TRUST {
+				if !heading.MatchString(text) {
+					t.Errorf("missing bold yellow heading: %q", text)
+				}
+				for _, token := range []string{"[T]", "[R]", "[C]"} {
+					if !regexp.MustCompile(`\x1b\[[0-9;]+m` + regexp.QuoteMeta(token)).MatchString(text) {
+						t.Errorf("missing emphasis on %q: %q", token, text)
+					}
+				}
+				text = sgr.ReplaceAllString(text, "")
+			}
 			beforeChoice, choices, found := strings.Cut(text, "[T]rust")
-			if !found || !strings.Contains(beforeChoice, "/example") || !strings.Contains(choices, "[C]ancel") {
+			if !found || !strings.Contains(beforeChoice, `"/example"`) || strings.Contains(text, "\x1b") || !strings.Contains(choices, "[C]ancel") {
 				t.Errorf("missing project or trust choices: %s", text)
 			}
-			requireBuildWarnings(t, beforeChoice)
-			requireStatement(t, beforeChoice, "trust (lets|allows)", "use project settings", "and automatically rebuild",
-				"future changes to build inputs", "without (asking again|another approval)")
-			requireStatement(t, beforeChoice, "new host access requires separate approval")
+			for line := range strings.SplitSeq(project, "\n") {
+				if !strings.Contains(beforeChoice, line) {
+					t.Errorf("missing disclosure %q before decision: %q", line, text)
+				}
+			}
 			if tc.want == host.Decision_TRUST {
-				requireStatement(t, beforeChoice, "T also allows these defaults", "public Mac CA roots",
-					"Git name and email", "outbound IPv4 subject to built[- ]in exclusions")
 				trustChoice, _, _ := strings.Cut(choices, "[R]")
 				requireStatement(t, trustChoice, "(allow|approve|grant)", `((listed|shown|displayed) (access|defaults|grants)|(access|defaults|grants) (listed|shown|displayed))`)
 			}
-			if !tc.ports {
-				requireStatement(t, beforeChoice, "restricted run skips global and project settings", "automatic host imports", "project recipe")
-				requireStatement(t, beforeChoice, "project files (stay|remain) writable")
-				requireStatement(t, beforeChoice, "allows outbound connections by default", "subject to built[- ]in exclusions")
-			}
-			if strings.Contains(choices, "[R]estricted") == tc.ports ||
-				strings.Contains(strings.ToLower(text), "restricted") == tc.ports {
+			if strings.Contains(choices, "[R]estricted once") == tc.ports ||
+				tc.ports && (strings.Contains(text, "[R]") || strings.Contains(strings.ToLower(text), "restricted")) {
 				t.Errorf("wrong choices: %q", text)
 			}
 			if _, err := master.WriteString(tc.answer); err != nil {
 				t.Fatal(err)
 			}
 			if tc.want == host.Decision_TRUST {
-				if msg := readUntil(t, master, "[y/N]"); !strings.Contains(msg, "/data") {
-					t.Fatal(msg)
+				prompt := readUntil(t, master, "[y/N]")
+				msg := strings.ReplaceAll(sgr.ReplaceAllString(prompt, ""), "\r\n", "\n")
+				if !heading.MatchString(prompt) || !strings.Contains(msg, access) || strings.ContainsAny(msg, "\x1b\r\u202e") {
+					t.Errorf("unsafe or incomplete review: %q", msg)
 				}
 				if _, err := master.WriteString("y\n"); err != nil {
 					t.Fatal(err)
