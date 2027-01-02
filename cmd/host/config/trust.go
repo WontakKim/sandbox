@@ -217,7 +217,7 @@ func (p Project) Resolve(o Options, decide Decide) (*Plan, error) {
 		return nil, err
 	}
 	c.trust = saved
-	if err = c.approve(c.requested(), decide, c.recheckInputs); err != nil {
+	if err = c.approve(c.requested(), decide, func([]Grant) error { return c.recheckInputs() }); err != nil {
 		return nil, err
 	}
 	if err = c.Recheck(); err != nil {
@@ -253,6 +253,10 @@ func (c *Plan) recheckInputs() error {
 }
 
 func (c *Plan) Recheck() error {
+	return c.recheck(nil)
+}
+
+func (c *Plan) recheck(access []Grant) error {
 	if err := c.recheckInputs(); err != nil {
 		return err
 	}
@@ -260,7 +264,7 @@ func (c *Plan) Recheck() error {
 		return nil
 	}
 	return c.project.withTrust(func(_ int, r record) error {
-		if !r.Trusted || !r.matches(c.trust) {
+		if !r.Trusted || !r.matches(c.trust) || !r.covers(c.requested()) || !r.covers(access) {
 			return denied
 		}
 		return nil

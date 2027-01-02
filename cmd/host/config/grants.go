@@ -72,10 +72,21 @@ func (g Grant) key() string {
 	return hex.EncodeToString(digest[:])
 }
 
-func (c *Plan) approve(grants []Grant, decide Decide, recheck func() error) error {
-	var added []Grant
+func (r record) covers(grants []Grant) bool {
 	for _, g := range grants {
-		if !c.trust.Grants[g.key()] {
+		if !r.Grants[g.key()] {
+			return false
+		}
+	}
+	return true
+}
+
+func (c *Plan) approve(grants []Grant, decide Decide, recheck func([]Grant) error) error {
+	var added, inherited []Grant
+	for _, g := range grants {
+		if c.trust.Grants[g.key()] {
+			inherited = append(inherited, g)
+		} else {
 			added = append(added, g)
 		}
 	}
@@ -84,14 +95,15 @@ func (c *Plan) approve(grants []Grant, decide Decide, recheck func() error) erro
 			return err
 		}
 	}
-	if err := recheck(); err != nil {
+	if err := recheck(inherited); err != nil {
 		return err
 	}
 	if c.trust.Trusted && len(added) == 0 {
 		return nil
 	}
 	return c.project.withTrust(func(fd int, current record) error {
-		if !current.matches(c.trust) {
+		// The prompt covered only the additions, not any permissions withdrawn during review.
+		if !current.matches(c.trust) || !current.covers(inherited) {
 			return changed
 		}
 		if !current.Trusted {

@@ -84,11 +84,11 @@ func (c *Plan) checkEnvironment(command string, env map[string]string) error {
 	return nil
 }
 
-func (c *Plan) captureAccess(image Image) (*Access, error) {
+func (c *Plan) captureAccess(image Image, required []Grant) (*Access, error) {
 	if c.options.Build || image.Command == "" {
 		return nil, errors.New("host mounts require a verified runtime image command")
 	}
-	if err := c.Recheck(); err != nil {
+	if err := c.recheck(required); err != nil {
 		return nil, err
 	}
 	a := &Access{plan: c, image: image}
@@ -135,21 +135,19 @@ func (c *Plan) captureAccess(image Image) (*Access, error) {
 }
 
 func (c *Plan) Authorize(image Image, agent string, decide Decide) (*Access, error) {
-	a, err := c.captureAccess(image)
+	a, err := c.captureAccess(image, nil)
 	if err != nil {
 		return nil, err
 	}
-	grants := a.Mounts
 	if c.WantsAgent() {
 		socket, err := c.project.source(agent, agentSocket)
 		if err != nil {
 			return nil, invalidAgent
 		}
 		a.Agent = &socket
-		grants = append(grants, Grant{Kind: "ssh-socket", Source: socket})
 	}
-	if len(grants) > 0 {
-		if err := c.approve(grants, decide, a.Recheck); err != nil {
+	if grants := a.grants(); len(grants) > 0 {
+		if err := c.approve(grants, decide, a.recheck); err != nil {
 			return nil, err
 		}
 		copy(a.Mounts, grants)
@@ -157,8 +155,19 @@ func (c *Plan) Authorize(image Image, agent string, decide Decide) (*Access, err
 	return a, nil
 }
 
+func (a *Access) grants() []Grant {
+	if a.Agent == nil {
+		return a.Mounts
+	}
+	return append(slices.Clip(a.Mounts), Grant{Kind: "ssh-socket", Source: *a.Agent})
+}
+
 func (a *Access) Recheck() error {
-	current, err := a.plan.captureAccess(a.image)
+	return a.recheck(a.grants())
+}
+
+func (a *Access) recheck(required []Grant) error {
+	current, err := a.plan.captureAccess(a.image, required)
 	if err != nil {
 		return err
 	}

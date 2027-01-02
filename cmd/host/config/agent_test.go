@@ -57,6 +57,7 @@ func TestAgentOptInAndReplacement(t *testing.T) {
 		conn.Close()
 		t.Fatal("connected before approval")
 	}
+	beforeSocket := saveTrust(t, p)
 	a, err = plan.Authorize(image, path, allow)
 	must(t, err)
 	if a.Agent == nil || a.Agent.Path != path || len(a.Mounts) != 0 {
@@ -70,6 +71,13 @@ func TestAgentOptInAndReplacement(t *testing.T) {
 	if _, err := conn.Read(make([]byte, 1)); err != io.EOF {
 		t.Fatal("agent probe sent data or was left open", err)
 	}
+	must(t, a.Recheck())
+	withSocket := saveTrust(t, p)
+	beforeSocket()
+	if a.Recheck() == nil {
+		t.Fatal("live socket retained its withdrawn permission")
+	}
+	withSocket()
 	must(t, a.Recheck())
 	must(t, ln.Close())
 	if a.Recheck() == nil {
