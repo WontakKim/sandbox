@@ -129,7 +129,7 @@ func Execute(ctx context.Context, peer host.HostClient, launch *host.Launch, sig
 				return 1, err
 			}
 		case *host.ExecuteEvent_Progress:
-			fmt.Fprintln(os.Stderr, terminal.Text(frame.Progress))
+			terminal.Notice(os.Stderr, frame.Progress)
 		case *host.ExecuteEvent_Exit:
 			if !frame.Exit.IsValid() {
 				return 1, invalidEvent

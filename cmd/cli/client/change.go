@@ -35,7 +35,7 @@ func Change(ctx context.Context, peer host.HostClient, change *host.Change) erro
 		}
 		switch frame := event.Frame.(type) {
 		case *host.ChangeEvent_Progress:
-			fmt.Fprintln(os.Stderr, terminal.Text(frame.Progress))
+			terminal.Notice(os.Stderr, frame.Progress)
 		case *host.ChangeEvent_Completed:
 			if frame.Completed != "" {
 				fmt.Fprintln(os.Stderr, terminal.Text(frame.Completed))

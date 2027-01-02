@@ -28,8 +28,10 @@ func main() {
 	if sig, ok := context.Cause(ctx).(terminal.Interrupted); ok {
 		code, err = 128+int(sig), sig
 	}
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "sbx:", terminal.Text(status.Convert(err).Message()))
+	if err == client.ErrUserCanceled {
+		fmt.Fprintln(os.Stderr, "Canceled.")
+	} else if err != nil {
+		fmt.Fprintln(os.Stderr, terminal.Style(os.Stderr, "1;31", "Error:"), terminal.Text(status.Convert(err).Message()))
 	}
 	os.Exit(code)
 }
