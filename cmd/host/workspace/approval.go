@@ -24,11 +24,11 @@ func (r *request) decide(review config.Review) (config.Decision, error) {
 			fmt.Fprintf(&text, "\n  Image: %q", r.launch.Image)
 		}
 		text.WriteString(`
-  Mac project → /workspace: read-write, even build inputs; root .sbx read-only.
-  Review .sbx/config.yaml, .sbx/Containerfile and COPY inputs before trusting.
-  Trust covers future changes to project settings and automatic rebuilds
-  on build input changes without asking. Other access needs separate approval.
-  Builds can use the network even if workspace rules block outbound traffic.`)
+  Mac project → /workspace: read-write. Root .sbx (build context): read-only.
+  Changes to files or .git can affect future builds. Review .sbx/config.yaml,
+  .sbx/Containerfile and COPY inputs before trusting. T covers future changes
+  to project settings and automatic rebuilds on input changes without asking.
+  Builds can go online despite workspace rules. Other access: separate approval.`)
 		if len(review.Grants) > 0 {
 			text.WriteString("\n  T trusts this project and approves these defaults now and for future runs:")
 			indent = "\n    "

@@ -26,7 +26,9 @@ The Host asks separately for **other new access**, including permissions request
 - Once the Image is known, check the actual files and directories, resolved targets, access modes and SSH socket. Even a shell or `exec` command can receive tool shares selected by the Image's default command. An automatic build can already have completed before this review.
 - An import approval covers the variable **name**, not one value. File grants cover particular sources and targets, not fixed contents. New targets, replacement files or links, a different agent socket or an upgrade to writes can need fresh approval. A write grant also covers matching read-only use.
 
-The Host stores trust and approved permissions under `~/.sbx/state/trust`. Disabling access in YAML doesn't erase a saved permission. Omitting a setting can restore an inherited default. A later refusal, failed build or incompatible join doesn't undo earlier approvals. If inputs change during review, inspect them again rather than assuming the same decision applies.
+If you choose **T** but decline a separate request for initial access, the Host doesn't save your trust decision. Declining a later request for files, directories or an SSH socket doesn't undo trust or permissions the Host already saved. Neither does a failed build or an incompatible join.
+
+The Host stores trust and approved permissions under `~/.sbx/state/trust`. Disabling access in YAML doesn't erase a saved permission. Omitting a setting can restore an inherited default. If inputs change during review, inspect them again rather than assuming the same decision applies.
 
 ### Revoke trust
 

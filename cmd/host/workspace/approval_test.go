@@ -122,12 +122,14 @@ func requireTrustScope(t *testing.T, p *host.Prompt, project string, canRestrict
 	t.Helper()
 	requireReview(t, p, host.Prompt_PROJECT_TRUST, project, "/workspace", ".sbx/config.yaml", ".sbx/Containerfile", "COPY")
 	requireNotices(t, p,
-		`Mac project (at )?workspace read write (even |including )?build inputs`, `(top level|root) sbx (is )?read only`,
+		`Mac project (at )?workspace (is )?read write`,
+		`(top level|root) sbx (build context|recipe and COPY inputs) (is )?read only`,
+		`(file and Git (changes|edits)|changes to files or Git) (can|may) (affect|influence) (later|future) builds`,
 		`review sbx config yaml sbx Containerfile and (its )?COPY inputs before (you )?trust(ing)?`,
-		`trust (covers|includes|persists across) future changes to project settings`,
-		`automatic rebuilds (on|after) build input changes without (asking|another approval)`,
-		`(other|new) (Mac |host )?access (needs|requires) separate approval`,
-		`builds (can|may) use the network even if workspace rules block outbound (connections|traffic)`)
+		`(T|trust) (covers|includes|persists across) future changes to project settings`,
+		`automatic rebuilds (on|after) (build )?input changes without (asking|another approval)`,
+		`(other|new) (Mac |host )?access ((needs|requires) )?separate approval`,
+		`builds (can|may) (use the network|go online) (despite workspace (network )?rules|even if workspace rules block outbound (connections|traffic))`)
 	if regexp.MustCompile(`\bR\b`).MatchString(strings.ReplaceAll(p.Text, project, "")) != canRestrict {
 		t.Errorf("wrong restricted option: %q", p.Text)
 	}
@@ -210,15 +212,20 @@ func TestDefaultFileReview(t *testing.T) {
 	putRequestFile(t, h.owner.Path+"/.sbx/Containerfile", "ignored by --image")
 	l := h.launch()
 	l.Image = "ubuntu"
-	s := h.execute(t, l)
-	id := nextReview(t, s, host.Prompt_PROJECT_TRUST, h.owner.Path, "ubuntu", "Git", "IPv4")
-	launchDecision(t, s, id, host.Decision_TRUST)
-	expectNames(t, s, "XDG_CONFIG_HOME")
-	sendValues(t, s, nil)
-	grant := nextReview(t, s, host.Prompt_HOST_ACCESS, file, "/home/sandbox/.ssh/known_hosts", "read-only")
-	launchDecision(t, s, grant, host.Decision_CANCEL)
-	_, err := s.Recv()
-	requireRejected(t, err)
+	// A retry keeps the trusted defaults but still needs approval for the file.
+	for attempt := range 2 {
+		s := h.execute(t, l)
+		if attempt == 0 {
+			id := nextReview(t, s, host.Prompt_PROJECT_TRUST, h.owner.Path, "ubuntu", "Git", "IPv4")
+			launchDecision(t, s, id, host.Decision_TRUST)
+		}
+		expectNames(t, s, "XDG_CONFIG_HOME")
+		sendValues(t, s, nil)
+		grant := nextReview(t, s, host.Prompt_HOST_ACCESS, file, "/home/sandbox/.ssh/known_hosts", "read-only")
+		launchDecision(t, s, grant, host.Decision_CANCEL)
+		_, err := s.Recv()
+		requireRejected(t, err)
+	}
 }
 
 func TestLaunchApproval(t *testing.T) {
