@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
@@ -148,10 +149,22 @@ func (h *requestHost) execute(t *testing.T, l *host.Launch) host.Host_ExecuteCli
 
 func nextReview(t *testing.T, s host.Host_ExecuteClient, kind host.Prompt_Kind, details ...string) string {
 	t.Helper()
+	return nextReviewWithNotice(t, s, kind, details)
+}
+
+func nextReviewWithNotice(t *testing.T, s host.Host_ExecuteClient, kind host.Prompt_Kind, exact []string, notices ...string) string {
+	t.Helper()
 	event, err := s.Recv()
 	checkRequest(t, err)
-	requireReview(t, event.GetPrompt(), kind, details...)
-	return event.GetPrompt().Id
+	prompt := event.GetPrompt()
+	requireReview(t, prompt, kind, exact...)
+	words := regexp.MustCompile(`[^a-zA-Z0-9]+`).ReplaceAllString(prompt.Text, " ")
+	for _, notice := range notices {
+		if !regexp.MustCompile(`(?i)\b` + notice + `\b`).MatchString(words) {
+			t.Errorf("review missing %q: %q", notice, prompt.Text)
+		}
+	}
+	return prompt.Id
 }
 
 func launchDecision(t *testing.T, s host.Host_ExecuteClient, id string, choice host.Decision_Choice) {
@@ -181,10 +194,10 @@ func TestLaunchScope(t *testing.T) {
 	putRequestFile(t, h.owner.Path+"/.sbx/Containerfile", "FROM sbx/ubuntu:latest\n")
 	l.NoConfig, l.Image = true, "pi"
 	s = h.execute(t, l)
-	id = nextReview(t, s, host.Prompt_PROJECT_TRUST, h.owner.Path, "pi", "--no-config skips settings",
-		"global and project", "outbound restrictions", "automatic Host imports", "project recipe",
-		"allows outbound connections by default", "built-in exclusions",
-		"does not select a restricted run", "or bypass trust checks")
+	id = nextReviewWithNotice(t, s, host.Prompt_PROJECT_TRUST, []string{h.owner.Path, "pi", "--no-config"},
+		"no config skips settings", "global and project", "including outbound restrictions",
+		"skips automatic host imports", "project recipe", "allows outbound connections by default",
+		"subject to built in exclusions", "does not select a restricted run or bypass trust checks")
 	launchDecision(t, s, id, host.Decision_TRUST)
 	_, err = s.Recv()
 	r = h.resolved(t, err)
@@ -210,8 +223,8 @@ network:
 	l.Forward = []uint32{65535, 65535}
 	s := h.execute(t, l)
 	launchDecision(t, s, nextReview(t, s, host.Prompt_PROJECT_TRUST), host.Decision_TRUST)
-	grant := nextReview(t, s, host.Prompt_HOST_ACCESS, "192.0.2.15", "127.0.0.1:65535", "port 65535 in the workspace",
-		"Any local client on your Mac can connect", "host.sbx:1024", "future requests")
+	grant := nextReviewWithNotice(t, s, host.Prompt_HOST_ACCESS, []string{"192.0.2.15", "127.0.0.1:65535", "host.sbx:1024"},
+		"to port 65535 in the workspace", "any local client on your Mac (can|may) connect", "now and for future requests")
 	launchDecision(t, s, grant, host.Decision_APPROVE)
 	_, err := s.Recv()
 	r := h.resolved(t, err)

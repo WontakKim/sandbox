@@ -34,8 +34,8 @@ git: {user: {name: private-marker, email: test@example.invalid}}`)
 				sendValues(t, s, nil)
 			} else {
 				sendValues(t, s, map[string]string{"SSH_AUTH_SOCK": path})
-				id := nextReview(t, s, host.Prompt_HOST_ACCESS, "SSH agent", path,
-					"list public identities", "comments", "request signatures", "future requests")
+				id := nextReviewWithNotice(t, s, host.Prompt_HOST_ACCESS, []string{path},
+					"list public identities", "comments", "request signatures from the SSH agent", "now and for future requests")
 				choice := host.Decision_APPROVE
 				if test == "wrong-id" {
 					id = lookup

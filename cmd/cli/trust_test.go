@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"os"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -14,34 +15,41 @@ import (
 	"sbx/proto/host"
 )
 
-func requireWarnings(t *testing.T, text string, warnings ...string) {
+// Keep each consequence with its condition, not just somewhere in the output.
+func requireStatement(t *testing.T, text string, claims ...string) {
 	t.Helper()
+	text = regexp.MustCompile(`[,;:()]+`).ReplaceAllString(text, " ")
 	text = strings.Join(strings.Fields(text), " ")
-	for _, warning := range warnings {
-		if !strings.Contains(text, warning) {
-			t.Errorf("missing %q in %q", warning, text)
-		}
+	text = strings.ReplaceAll(text, ". ", "\n")
+	pattern := `(?im)(^| )` + strings.Join(claims, `\b.* `) + `\b`
+	if !regexp.MustCompile(pattern).MatchString(text) {
+		t.Errorf("missing statement about %q in %q", claims, text)
 	}
 }
 
 func requireBuildWarnings(t *testing.T, text string) {
 	t.Helper()
-	requireWarnings(t, text, "Review .sbx/config.yaml", ".sbx/Containerfile and its COPY inputs",
-		"future changes", "automatically rebuild", "Builds can use the network",
-		"even if workspace rules block outbound connections")
+	requireStatement(t, text, "review", `(?-i:\.sbx/config\.yaml)`, `(?-i:\.sbx/Containerfile)`,
+		"COPY inputs", "before", "trust(ing)?")
+	requireStatement(t, text, "builds (can|may) use the network", "even if workspace rules block outbound connections")
 }
 
 func TestLaunchHelp(t *testing.T) {
 	out, _ := checkCLI(t, cli(t, "run", "--help"), 0)
-	requireWarnings(t, out, "--no-config Skip global and project settings")
-	_, noConfig, _ := strings.Cut(out, "--no-config")
+	_, noConfig, found := strings.Cut(out, "--no-config")
+	if !found {
+		t.Fatal("missing --no-config help")
+	}
 	noConfig, _, _ = strings.Cut(noConfig, "\n\n")
-	requireWarnings(t, noConfig, "outbound restrictions", "automatic Host imports", "skip the project recipe",
-		"allow outbound connections by default", "subject to built-in exclusions",
-		"not a restricted run", "does not bypass trust checks")
-	requireWarnings(t, out, "Without --image", ".sbx/Containerfile only for trusted projects with settings enabled",
-		"With settings enabled and no recipe", "project default image, then the global default",
-		"With settings disabled", "Ubuntu unless you specify --image", "before trusting")
+	requireStatement(t, noConfig, "skip global and project settings", "outbound restrictions", "automatic host imports")
+	requireStatement(t, noConfig, "skip the project recipe")
+	requireStatement(t, noConfig, "allow outbound connections by default", "subject to built[- ]in exclusions")
+	requireStatement(t, noConfig, "not a restricted run", "does not bypass trust checks")
+	requireStatement(t, out, "without --image", `\.sbx/Containerfile`, "only for trusted projects", "settings enabled")
+	requireStatement(t, out, "settings enabled", "no recipe", "project default image", "global default", "Ubuntu")
+	requireStatement(t, out, "settings disabled", "Ubuntu unless you specify --image")
+	requireStatement(t, out, "trust persists", "future changes", "settings and build inputs")
+	requireStatement(t, out, "later launches (can|may) automatically rebuild")
 	requireBuildWarnings(t, out)
 }
 
@@ -97,23 +105,22 @@ func TestTrust(t *testing.T) {
 			if err := cmd.Start(); err != nil {
 				t.Fatal(err)
 			}
-			text := readUntil(t, master, "ancel (default)")
-			beforeChoice, _, found := strings.Cut(text, "[T]rust")
-			if !found {
-				t.Errorf("missing trust choice: %s", text)
+			text := readUntil(t, master, "(default):")
+			beforeChoice, choices, found := strings.Cut(text, "[T]rust")
+			if !found || !strings.Contains(beforeChoice, "/example") || !strings.Contains(choices, "[C]ancel") {
+				t.Errorf("missing project or trust choices: %s", text)
 			}
 			requireBuildWarnings(t, beforeChoice)
+			requireStatement(t, beforeChoice, "trust (lets|allows)", "use project settings", "and automatically rebuild",
+				"future changes to build inputs", "without (asking again|another approval)")
+			requireStatement(t, beforeChoice, "new host access requires separate approval")
 			if !tc.ports {
-				requireWarnings(t, beforeChoice, "restricted run skips global and project settings",
-					"automatic Host imports", "project recipe", "Project files stay writable",
-					"allows outbound connections by default", "built-in exclusions")
+				requireStatement(t, beforeChoice, "restricted run skips global and project settings", "automatic host imports", "project recipe")
+				requireStatement(t, beforeChoice, "project files (stay|remain) writable")
+				requireStatement(t, beforeChoice, "allows outbound connections by default", "subject to built[- ]in exclusions")
 			}
-			for _, required := range []string{"/example", "settings", "future", "build inputs"} {
-				if !strings.Contains(text, required) {
-					t.Errorf("missing %q: %s", required, text)
-				}
-			}
-			if strings.Contains(strings.ToLower(text), "restricted") == tc.ports {
+			if strings.Contains(choices, "[R]estricted") == tc.ports ||
+				strings.Contains(strings.ToLower(text), "restricted") == tc.ports {
 				t.Errorf("wrong choices: %q", text)
 			}
 			if _, err := master.WriteString(tc.answer); err != nil {
