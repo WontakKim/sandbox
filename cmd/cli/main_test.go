@@ -82,19 +82,18 @@ func TestHelpAndVersion(t *testing.T) {
 	}
 
 	cache := strings.ToLower(help("cache", "remove", "-h"))
-	_, usage, _ := strings.Cut(cache, "sbx cache remove ")
-	usage, _, _ = strings.Cut(usage, "\n")
-	if args := strings.Fields(usage); len(args) == 0 || strings.HasPrefix(args[0], "-") {
-		t.Error("cache remove help must show the image argument")
+	_, entry, _ := strings.Cut(strings.Join(strings.Fields(cache), " "), "sbx cache remove ")
+	entry, _, _ = strings.Cut(entry, " sbx ")
+	image, description, _ := strings.Cut(entry, " ")
+	action, _, hasPreparedCache := strings.Cut(description, "prepared cache")
+	if image == "" || strings.HasPrefix(image, "-") || !hasPreparedCache ||
+		!(strings.Contains(action, "remove") || strings.Contains(action, "delete")) {
+		t.Errorf("cache remove help must show an image argument followed by removal of its prepared cache: %q", entry)
 	}
-	cache = strings.Join(strings.Fields(cache), " ")
-	if !strings.Contains(cache, "prepared cache") {
-		t.Error("cache remove help must identify the prepared cache as the target")
-	}
-	hasImageRetentionNotice := strings.Contains(cache, "images remain") || strings.Contains(cache, "image remains") ||
-		strings.Contains(cache, "keeps packed image") || strings.Contains(cache, "not remove packed image")
+	hasImageRetentionNotice := strings.Contains(description, "images remain") || strings.Contains(description, "image remains") ||
+		strings.Contains(description, "keeps packed image") || strings.Contains(description, "not remove packed image")
 	if !hasImageRetentionNotice {
-		t.Error("cache remove help must explain that packed images are kept")
+		t.Errorf("cache remove help must explain that packed images are kept: %q", entry)
 	}
 }
 

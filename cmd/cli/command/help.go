@@ -63,6 +63,7 @@ Images and prepared caches:
   sbx cache ls                        List allocated and exclusive space.
                                       Allocated includes shared blocks; ? means unknown.
   sbx cache remove IMAGE              Remove one prepared cache. Use . for this project.
+                                      The packed image remains.
   sbx cache prune [--all]             Remove obsolete caches and unfinished data.
                                       --all includes valid caches. Images remain.
 
