@@ -61,16 +61,40 @@ func TestHelpAndVersion(t *testing.T) {
 			t.Fatalf("%q %q", out, diag)
 		}
 	}
-	for _, args := range [][]string{{"--help"}, {"shell", "--help"}, {"cache", "remove", "-h"}} {
+	help := func(args ...string) string {
+		t.Helper()
 		out, diag := checkCLI(t, cli(t, args...), 0)
 		if diag != "" {
-			t.Fatal(diag)
+			t.Fatalf("%v: unexpected stderr: %q", args, diag)
 		}
-		for _, term := range []string{"sbx run", "sbx shell", "sbx exec", "--image", "--isolated", "--no-config", "--workspace", "--forward", "--reverse", ".sbx/Containerfile", "localhost", "sbx cache remove", "sbx trust revoke", "--force", "unsaved"} {
-			if !strings.Contains(out, term) {
-				t.Errorf("help missing %q", term)
-			}
+		return out
+	}
+	global := help("--help")
+	for _, term := range []string{"sbx run", "sbx shell", "sbx exec", "--image", "--isolated", "--no-config", "--workspace", "--forward", "--reverse", ".sbx/Containerfile", "localhost", "sbx cache remove", "sbx trust revoke", "--force", "unsaved"} {
+		if !strings.Contains(global, term) {
+			t.Errorf("global help missing %q", term)
 		}
+	}
+
+	shell := strings.ToLower(help("shell", "--help"))
+	if !strings.Contains(shell, "sbx shell") || !strings.Contains(shell, "bash") {
+		t.Error("shell help must show how to start Bash with sbx shell")
+	}
+
+	cache := strings.ToLower(help("cache", "remove", "-h"))
+	_, usage, _ := strings.Cut(cache, "sbx cache remove ")
+	usage, _, _ = strings.Cut(usage, "\n")
+	if args := strings.Fields(usage); len(args) == 0 || strings.HasPrefix(args[0], "-") {
+		t.Error("cache remove help must show the image argument")
+	}
+	cache = strings.Join(strings.Fields(cache), " ")
+	if !strings.Contains(cache, "prepared cache") {
+		t.Error("cache remove help must identify the prepared cache as the target")
+	}
+	hasImageRetentionNotice := strings.Contains(cache, "images remain") || strings.Contains(cache, "image remains") ||
+		strings.Contains(cache, "keeps packed image") || strings.Contains(cache, "not remove packed image")
+	if !hasImageRetentionNotice {
+		t.Error("cache remove help must explain that packed images are kept")
 	}
 }
 
