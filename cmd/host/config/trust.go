@@ -226,6 +226,19 @@ func (p Project) Resolve(o Options, decide Decide) (*Plan, error) {
 	return c, nil
 }
 
+// SameTrust compares the project trust lifetime and mode of two resolved launches.
+// Callers must still compare effective permissions and recheck the current plan and access.
+func (p *Plan) SameTrust(other *Plan) bool {
+	if p == nil || other == nil || p.options.Build || other.options.Build {
+		return false
+	}
+	if p.project.WorkspaceID == "" || p.project != other.project ||
+		p.Restricted != other.Restricted || p.options.NoConfig != other.options.NoConfig {
+		return false
+	}
+	return p.Restricted || p.trust.Trusted && other.trust.Trusted && p.trust.matches(other.trust)
+}
+
 func (c *Plan) recheckInputs() error {
 	current, err := c.project.capture(c.options, c.Restricted)
 	if err != nil {

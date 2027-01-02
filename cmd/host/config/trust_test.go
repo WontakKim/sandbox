@@ -15,6 +15,88 @@ func resolved(t *testing.T, p Project) *Plan {
 	return plan
 }
 
+func TestSameTrustAcrossProcessSettings(t *testing.T) {
+	p := fixture(t)
+	file := p.Path + "/.sbx/config.yaml"
+	put(t, file, "env: [MODE=first]")
+	first := resolved(t, p)
+	image := Image{Command: "bash"}
+	access, err := first.Authorize(image, "", allow)
+	must(t, err)
+	must(t, access.Recheck())
+
+	put(t, file, "env: [MODE=second]")
+	next, err := p.Resolve(Options{}, nil)
+	must(t, err)
+	if !first.SameTrust(next) || !next.SameTrust(first) {
+		t.Fatal("process-only settings changed project trust")
+	}
+	if first.Recheck() == nil || access.Recheck() == nil {
+		t.Fatal("trust match reauthorized stale inputs")
+	}
+	must(t, next.Recheck())
+	current, err := next.Authorize(image, "", nil)
+	must(t, err)
+	must(t, current.Recheck())
+}
+
+func TestSameTrustLifetime(t *testing.T) {
+	p := fixture(t)
+	first := resolved(t, p)
+	must(t, p.Revoke())
+	second := resolved(t, p)
+	if first.SameTrust(second) || second.SameTrust(first) {
+		t.Fatal("reapproval inherited revoked trust")
+	}
+
+	dir := p.Home + "/.sbx/state/trust"
+	must(t, os.Rename(dir, dir+"-previous"))
+	must(t, os.Mkdir(dir, 0700))
+	name := "/" + p.WorkspaceID + ".json"
+	must(t, os.Rename(dir+"-previous"+name, dir+name))
+	if second.SameTrust(resolved(t, p)) {
+		t.Fatal("replacement trust directory inherited the previous lifetime")
+	}
+}
+
+func TestSameTrustLaunchModes(t *testing.T) {
+	p := fixture(t)
+	put(t, p.Path+"/.sbx/Containerfile", "FROM scratch")
+	resolve := func(project Project, options Options, decide Decide) *Plan {
+		t.Helper()
+		plan, err := project.Resolve(options, decide)
+		must(t, err)
+		return plan
+	}
+	bypass := Options{NoConfig: true}
+	limited := resolve(p, Options{}, restricted)
+	if !limited.SameTrust(resolve(p, Options{}, restricted)) ||
+		limited.SameTrust(resolve(p, bypass, restricted)) ||
+		limited.SameTrust(resolve(fixture(t), Options{}, restricted)) {
+		t.Fatal("restricted trust must match the same project and mode only")
+	}
+	trusted := resolved(t, p)
+	bare := resolve(p, bypass, nil)
+	if !bare.SameTrust(resolve(p, bypass, nil)) || bare.SameTrust(limited) {
+		t.Fatal("--no-config trust must match only the same launch mode")
+	}
+	for name, other := range map[string]*Plan{
+		"restricted":        limited,
+		"no config":         bare,
+		"different project": resolved(t, fixture(t)),
+		"workspace build":   resolve(p, Options{Build: true}, allow),
+		"named build":       resolve(p, Options{Build: true, Image: "ubuntu"}, nil),
+		"missing":           nil,
+	} {
+		if trusted.SameTrust(other) || other.SameTrust(trusted) {
+			t.Error("trusted launch matched", name)
+		}
+	}
+	if new(Plan).SameTrust(new(Plan)) {
+		t.Fatal("unresolved plans have no project trust")
+	}
+}
+
 func TestFirstChoiceAndRevoke(t *testing.T) {
 	p := fixture(t)
 	local := p.Path + "/.sbx/config.yaml"
