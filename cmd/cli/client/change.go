@@ -74,7 +74,8 @@ func interruptBuild(ctx context.Context, progress *terminal.Progress, err error)
 	title := "Build not confirmed"
 	switch {
 	case ctx.Err() != nil || err == ErrUserCanceled || status.Code(err) == codes.Canceled:
-		title = "Build canceled"
+		progress.Cancel("Build canceled")
+		return
 	case status.Code(err) == codes.FailedPrecondition:
 		title = "Build failed"
 	}

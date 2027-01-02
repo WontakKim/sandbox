@@ -34,11 +34,11 @@ func (p *launchProgress) interrupt(ctx context.Context, err error) {
 		interruptBuild(ctx, &p.Progress, err)
 		return
 	}
-	title := "Workspace setup not confirmed"
 	if ctx.Err() != nil {
-		title = "Workspace setup canceled"
+		p.Cancel("Workspace setup canceled")
+		return
 	}
-	p.Finish(title, false)
+	p.Finish("Workspace setup not confirmed", false)
 }
 
 func (p *launchProgress) updateWorkspace(w *host.WorkspaceProgress, isolated bool) bool {

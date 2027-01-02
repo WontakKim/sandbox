@@ -63,23 +63,36 @@ func (p *Progress) End(elapsed time.Duration) {
 	p.Pause()
 	p.detail.Store(nil)
 	if !p.started.IsZero() {
-		p.rows[len(p.rows)-1].duration = seconds(elapsed - p.elapsed)
+		p.rows[len(p.rows)-1].duration = formatElapsed(elapsed - p.elapsed)
 		p.started = time.Time{}
 	}
 	p.elapsed = elapsed
 }
 
-func seconds(d time.Duration) string { return fmt.Sprintf("%.1fs", d.Seconds()) }
+func formatElapsed(d time.Duration) string {
+	if d >= time.Minute {
+		return fmt.Sprintf("%dm%02ds", d/time.Minute, d/time.Second%60)
+	}
+	return fmt.Sprintf("%.1fs", d.Seconds())
+}
 
-func (p *Progress) line(label, duration string) string {
+func (p *Progress) line(label, duration string) (string, string) {
 	// Leave the last cell empty to avoid wrapping into the next line.
 	columns := min(72, Columns(p.Out)-1)
 	space := columns - Width(duration)
 	if duration == "" || space < 5 {
-		return Fit(label, columns)
+		return Fit(label, columns), ""
 	}
 	label = Fit(label, space-1)
-	return label + strings.Repeat(" ", space-Width(label)) + duration
+	return label, strings.Repeat(" ", space-Width(label)) + Style(p.Out, "2", duration)
+}
+
+func (p *Progress) markedLine(mark, color, label, duration string) string {
+	left, right := p.line(mark+" "+label, duration)
+	if rest, ok := strings.CutPrefix(left, mark); ok {
+		left = Style(p.Out, color, mark) + rest
+	}
+	return left + right
 }
 
 func (p *Progress) Notice(message string) {
@@ -95,11 +108,11 @@ func (p *Progress) resume() {
 	frames := []rune("⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏")
 	label := p.rows[len(p.rows)-1].label
 	draw := func(index int) error {
-		title := string(frames[index]) + " " + label
+		title := label
 		if detail := p.detail.Load(); detail != nil {
 			title += " · " + detail.text
 		}
-		line := p.line(title, seconds(p.elapsed+time.Since(p.started)))
+		line := p.markedLine(string(frames[index]), "36", title, formatElapsed(p.elapsed+time.Since(p.started)))
 		_, err := p.Out.WriteString("\r\x1b[2K" + line)
 		return err
 	}
@@ -138,6 +151,18 @@ func (p *Progress) Pause() {
 }
 
 func (p *Progress) Finish(title string, success bool) {
+	if success {
+		p.finish(title, "", "")
+		return
+	}
+	p.finish(title, "✘", "31")
+}
+
+func (p *Progress) Cancel(title string) {
+	p.finish(title, "–", "33")
+}
+
+func (p *Progress) finish(title, mark, color string) {
 	if len(p.rows) == 0 {
 		return
 	}
@@ -146,18 +171,24 @@ func (p *Progress) Finish(title string, success bool) {
 		p.End(p.elapsed + time.Since(p.started))
 	}
 	if !canAnimate(p.Out) {
-		fmt.Fprintf(p.Out, "%s (%s)\n", title, seconds(p.elapsed))
+		fmt.Fprintf(p.Out, "%s (%s)\n", title, formatElapsed(p.elapsed))
 	} else {
-		if !success && !active {
-			title = "✘ " + title
+		if mark != "" && !active {
+			title = mark + " " + title
 		}
-		fmt.Fprintln(p.Out, Style(p.Out, "1", p.line("[+] "+title, seconds(p.elapsed))))
+		header, elapsed := p.line("[+] "+title, formatElapsed(p.elapsed))
+		if rest, ok := strings.CutPrefix(header, "[+] "+mark); mark != "" && !active && ok {
+			header = Style(p.Out, "1;36", "[+] ") + Style(p.Out, color, mark) + Style(p.Out, "1;36", rest)
+		} else {
+			header = Style(p.Out, "1;36", header)
+		}
+		fmt.Fprintln(p.Out, header+elapsed)
 		for i, row := range p.rows {
-			mark := " ✔ "
-			if !success && active && i == len(p.rows)-1 {
-				mark = " ✘ "
+			symbol, style := "✔", "32"
+			if mark != "" && active && i == len(p.rows)-1 {
+				symbol, style = mark, color
 			}
-			fmt.Fprintln(p.Out, p.line(mark+row.label, row.duration))
+			fmt.Fprintln(p.Out, p.markedLine(" "+symbol, style, row.label, row.duration))
 		}
 	}
 	*p = Progress{Out: p.Out}

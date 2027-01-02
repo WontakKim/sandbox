@@ -286,6 +286,12 @@ func TestWorkspaceInterrupted(t *testing.T) {
 				return
 			}
 			requireNoScreenChange(t, text)
+			if reason == "interrupt" {
+				_, receipt, _ := strings.Cut(text, "[+]")
+				if strings.ContainsAny(receipt, "✘✔") || !strings.Contains(receipt, "Setting up filesystem") {
+					t.Fatalf("unexpected result for canceled setup: %q", receipt)
+				}
+			}
 			_, after, _ := strings.Cut(text, "Share files?")
 			if !strings.Contains(text, "Warning: check settings\r\n") || strings.Contains(after, "filesystem") || !strings.Contains(text, "Workspace") ||
 				reason == "backwards" && !strings.Contains(text, "invalid") || reason == "interrupt" && !strings.Contains(text, "canceled") {

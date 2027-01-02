@@ -9,6 +9,7 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/creack/pty"
 	"google.golang.org/grpc/codes"
@@ -63,6 +64,129 @@ func publishBuild(s host.Host_ChangeServer) error {
 		}
 	}
 	return s.Send(&host.ChangeEvent{Frame: &host.ChangeEvent_Completed{Completed: "Built builtin/codex."}})
+}
+
+func timedBuildTerminal(t *testing.T, columns uint16, noColor bool) string {
+	t.Helper()
+	cmd := buildCLI(t, func(s host.Host_ChangeServer) error {
+		for _, frame := range []struct {
+			phase   host.BuildProgress_Phase
+			elapsed time.Duration
+		}{
+			{host.BuildProgress_INPUTS, 0},
+			{host.BuildProgress_SOLVE, 2500 * time.Millisecond},
+			{host.BuildProgress_VERIFY, 62500 * time.Millisecond},
+			{host.BuildProgress_PUBLISH, 63 * time.Second},
+			{host.BuildProgress_BUILT, 65 * time.Second},
+		} {
+			if err := sendBuild(s, frame.phase, frame.elapsed); err != nil {
+				return err
+			}
+		}
+		return s.Send(&host.ChangeEvent{Frame: &host.ChangeEvent_Completed{Completed: "Built 界界\x1b[2J" + strings.Repeat("界", 12)}})
+	})
+	master, slave := openPTY(t)
+	if err := pty.Setsize(master, &pty.Winsize{Rows: 20, Cols: columns}); err != nil {
+		t.Fatal(err)
+	}
+	cmd.Env = append(cmd.Env, "TERM=xterm")
+	if noColor {
+		cmd.Env = append(cmd.Env, "NO_COLOR=1")
+	}
+	cmd.Stderr = slave
+	if out, err := cmd.Output(); err != nil || len(out) != 0 {
+		t.Fatalf("build: %v, stdout %q", err, out)
+	}
+	return readPTYAfterExit(t, master, slave)
+}
+
+func TestBuildElapsed(t *testing.T) {
+	text := timedBuildTerminal(t, 36, true)
+	_, summary, ok := strings.Cut(text, "[+]")
+	if !ok || progressSGR.MatchString(text) || strings.Contains(summary, "\x1b") {
+		t.Fatalf("expected plain summary: %q", text)
+	}
+	for _, row := range []string{
+		`Built .* 1m ?0?5(\.0)?s`,
+		`Preparing inputs +2\.5s`,
+		`Building image +1m ?0?0(\.0)?s`,
+		`Verifying build stage +0\.5s`,
+		`Publishing image +2\.0s`,
+	} {
+		if !regexp.MustCompile(row + "\r\n").MatchString(summary) {
+			t.Errorf("expected %q in measured summary %q", row, summary)
+		}
+	}
+}
+
+var progressSGR = regexp.MustCompile(`\x1b\[([0-9;]*)m`)
+var eraseLine = regexp.MustCompile(`\x1b\[[02]?K`)
+
+func requireProgressStyle(t *testing.T, text, token string, want ...string) {
+	t.Helper()
+	before, _, found := strings.Cut(text, token)
+	if !found || token == "" {
+		t.Fatalf("missing %q in %q", token, text)
+	}
+	var intensity, color string
+	for _, seq := range progressSGR.FindAllStringSubmatch(before, -1) {
+		for _, code := range strings.Split(seq[1], ";") {
+			switch code {
+			case "", "0":
+				intensity, color = "", ""
+			case "1", "2", "22":
+				intensity = code
+			default:
+				if strings.HasPrefix(code, "3") {
+					color = code
+				}
+			}
+		}
+	}
+	for _, code := range want {
+		if code != color && code != intensity {
+			t.Errorf("missing SGR %s on %q in %q", code, token, text)
+		}
+	}
+}
+
+func TestBuildStyles(t *testing.T) {
+	text := timedBuildTerminal(t, 36, false)
+	requireProgressStyle(t, text, "[+]", "1", "36")
+	requireProgressStyle(t, text, "Built ", "1", "36")
+	first, _, _ := strings.Cut(text, "Preparing inputs")
+	spinner := strings.TrimSpace(progressSGR.ReplaceAllString(eraseLine.ReplaceAllString(first, ""), ""))
+	requireProgressStyle(t, first, spinner, "36")
+	requireProgressStyle(t, text, "✔", "32")
+	active, receipt, _ := strings.Cut(text, "[+]")
+	seconds := regexp.MustCompile(`\d+\.\d+s`)
+	minutes := regexp.MustCompile(`\d+m ?\d+(\.\d+)?s`)
+	plain := progressSGR.ReplaceAllString(active, "")
+	requireProgressStyle(t, active, seconds.FindString(plain), "2")
+	requireProgressStyle(t, active, minutes.FindString(plain), "2")
+	requireProgressStyle(t, receipt, minutes.FindString(progressSGR.ReplaceAllString(receipt, "")), "2")
+	requireProgressStyle(t, receipt, "2.5s", "2")
+}
+
+func TestBuildLayout(t *testing.T) {
+	for _, columns := range []uint16{2, 5, 19, 36} {
+		text := timedBuildTerminal(t, columns, false)
+		plain := progressSGR.ReplaceAllString(text, "")
+		plain = eraseLine.ReplaceAllString(plain, "")
+		for _, line := range strings.Split(plain, "\r") {
+			line = strings.TrimPrefix(line, "\n")
+			if !utf8.ValidString(line) || strings.ContainsAny(line, "\x1b\n") || terminal.Width(line) >= int(columns) {
+				t.Fatalf("broken or wrapping line at %d columns: %q", columns, text)
+			}
+		}
+		if columns >= 19 {
+			_, receipt, ok := strings.Cut(plain, "[+]")
+			_, unstyled, _ := strings.Cut(timedBuildTerminal(t, columns, true), "[+]")
+			if !ok || receipt != unstyled || columns == 36 && !strings.Contains(receipt, `Built 界界\x1b[2J`) {
+				t.Fatalf("colored receipt changed visible text at %d columns: %q vs %q", columns, receipt, unstyled)
+			}
+		}
+	}
 }
 
 func TestBuildTerminal(t *testing.T) {
@@ -209,7 +333,7 @@ func TestBuildInterrupted(t *testing.T) {
 		{"after parent", "failed", 1},
 	} {
 		t.Run(tc.outcome, func(t *testing.T) {
-			cmd := buildCLI(t, func(s host.Host_ChangeServer) error {
+			respond := func(s host.Host_ChangeServer) error {
 				if tc.outcome == "after parent" {
 					p := &host.BuildProgress{Phase: host.BuildProgress_REUSED, Parent: true}
 					if err := s.Send(&host.ChangeEvent{Frame: &host.ChangeEvent_BuildProgress{BuildProgress: p}}); err != nil {
@@ -252,7 +376,18 @@ func TestBuildInterrupted(t *testing.T) {
 				default:
 					return status.Error(codes.FailedPrecondition, "check inputs")
 				}
-			})
+			}
+			if tc.outcome == "solve failure" || tc.outcome == "after parent" {
+				cmd := buildCLI(t, respond)
+				cmd.Env = append(cmd.Env, "TERM=xterm")
+				text := terminalDiagnostic(t, cmd, tc.code, "check inputs")
+				requireProgressStyle(t, text, "✘", "31")
+				if tc.outcome == "after parent" {
+					requireProgressStyle(t, text, "Build failed", "1", "36")
+					requireProgressStyle(t, text, "✔", "32")
+				}
+			}
+			cmd := buildCLI(t, respond)
 			master, slave := openPTY(t)
 			cmd.Stderr = slave
 			cmd.Env = append(cmd.Env, "TERM=xterm", "NO_COLOR=1")
@@ -271,8 +406,15 @@ func TestBuildInterrupted(t *testing.T) {
 			if (tc.outcome == "after parent" || tc.outcome == "missing completion") && !strings.Contains(strings.Split(summary, "\n")[0], "✘") {
 				t.Errorf("marked a confirmed step as failed: %q", summary)
 			}
-			if cmd.ProcessState.ExitCode() != tc.code || !ok || !strings.Contains(summary, "✘") || !strings.Contains(strings.Split(summary, "\n")[0], tc.summary) || strings.Contains(summary, "Built ") {
+			if cmd.ProcessState.ExitCode() != tc.code || !ok || !strings.Contains(strings.Split(summary, "\n")[0], tc.summary) || strings.Contains(summary, "Built ") {
 				t.Fatalf("%v: %q", err, text)
+			}
+			if tc.outcome == "interrupt" {
+				if strings.ContainsAny(summary, "✘✔") || !strings.Contains(summary, "Building image") {
+					t.Fatalf("canceled stage marked as failed or completed: %q", summary)
+				}
+			} else if !strings.Contains(summary, "✘") {
+				t.Fatalf("missing failure indicator: %q", summary)
 			}
 		})
 	}
