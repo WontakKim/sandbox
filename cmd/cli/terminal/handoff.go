@@ -17,8 +17,7 @@ func canAnimate(out *os.File) bool {
 }
 
 func IsInteractive(launch *host.Launch) bool {
-	return launch.Terminal != nil && len(launch.Args) == 0 &&
-		(launch.Command == host.Launch_RUN || launch.Command == host.Launch_SHELL) && canAnimate(os.Stderr)
+	return launch.CanShowSessionUI() && canAnimate(os.Stderr)
 }
 
 func ClearForGuest(launch *host.Launch) {

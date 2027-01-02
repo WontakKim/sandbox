@@ -123,7 +123,7 @@ func TestManagementWithoutBoot(t *testing.T) {
 }
 
 func TestBuildProgress(t *testing.T) {
-	for _, operation := range []string{"build", "run"} {
+	for _, operation := range []string{"build", "run", "run with args"} {
 		t.Run(operation, func(t *testing.T) {
 			h := requestFixture(t)
 			dir := installedFixture(t, h)
@@ -159,6 +159,9 @@ func TestBuildProgress(t *testing.T) {
 			c := startWorkspaceService(t, h, dir)
 			l := h.launch()
 			l.Image, l.NoConfig, l.Terminal = "ubuntu", true, &rpc.Window{Rows: 24, Columns: 80}
+			if operation == "run with args" {
+				l.Args = []string{"--resume"}
+			}
 			s, err := c.Execute(ctx)
 			checkRequest(t, err)
 			checkRequest(t, s.Send(&host.ExecuteRequest{Frame: &host.ExecuteRequest_Launch{Launch: l}}))

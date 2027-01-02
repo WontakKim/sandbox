@@ -39,6 +39,9 @@ func TestCommandLease(t *testing.T) {
 			checkRequest(t, err)
 			l := f.launch()
 			l.NoConfig = true
+			if tc == "args" {
+				l.Args = []string{"--version"}
+			}
 			r := trustedRequest(t, f, l)
 			auth, err := r.captureAuthority(f.home)
 			checkRequest(t, err)
@@ -52,10 +55,6 @@ func TestCommandLease(t *testing.T) {
 			peer, err := local.begin(ctx, "peer")
 			checkRequest(t, err)
 			defer peer.finish()
-			if tc == "args" {
-				r.launch.Args = []string{"--version"}
-				r.process.Args = append(r.process.Args, r.launch.Args...)
-			}
 			hasTerminal := tc == "peers" || tc == "late peer" || tc == "lost with peer" || tc == "args"
 			if hasTerminal {
 				r.launch.Terminal = &rpc.Window{Rows: 24, Columns: 80}
@@ -119,8 +118,13 @@ func TestCommandLease(t *testing.T) {
 					peer.started("ubuntu", "server", false)
 				}
 				var want uint32
-				if (tc == "peers" || tc == "late peer") && e.GetExit() != nil {
-					want = 2
+				if e.GetExit() != nil {
+					switch tc {
+					case "peers", "late peer":
+						want = 2
+					case "args":
+						want = 1
+					}
 				}
 				if e.GetOtherProcessCount() != want {
 					t.Errorf("other processes = %d, want %d on %T", e.GetOtherProcessCount(), want, e.Frame)

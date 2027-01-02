@@ -12,6 +12,13 @@ import (
 	"sbx/proto"
 )
 
+// CanShowSessionUI identifies launches eligible for progress and session notices.
+// The CLI also checks its stderr and TERM before displaying them.
+func (l *Launch) CanShowSessionUI() bool {
+	return l.GetTerminal() != nil &&
+		(l.Command == Launch_RUN || l.Command == Launch_SHELL && len(l.Args) == 0)
+}
+
 // IsValidReply checks correlation and choice, not consent. Cancellation is valid.
 func (p *Prompt) IsValidReply(d *Decision) bool {
 	if p.GetId() == "" || p.Id != d.GetPromptId() {
