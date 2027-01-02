@@ -8,6 +8,8 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/moby/buildkit/frontend/dockerfile/command"
+
 	"sbx/images/container/builtin"
 )
 
@@ -83,11 +85,25 @@ var (
 	plainText    = regexp.MustCompile(`^[\t\n -~]*$`)
 	directive    = regexp.MustCompile(`^#\s*[\w.-]+\s*=`)
 	continuation = regexp.MustCompile(`^[ \t]+&& [a-zA-Z0-9_/]`)
+	nextCommand  = regexp.MustCompile(`^[ \t]+([a-zA-Z0-9_/][a-zA-Z0-9_./-]*)(?:[ \t]|$)`)
 	copyLine     = regexp.MustCompile(`^COPY (` + filename + `(?:/` + filename + `)*) (?:/` + filename + `)+/?$`)
 	runLine      = regexp.MustCompile(`^RUN [a-zA-Z0-9_/]`)
 	envLine      = regexp.MustCompile(`^ENV [a-zA-Z_][a-zA-Z0-9_]*=[a-zA-Z0-9_./:-]+$`)
 	cmdLine      = regexp.MustCompile(`^CMD \["[a-zA-Z0-9_./-]+"(?:, *"[a-zA-Z0-9_./-]+")*\]$`)
 )
+
+func validContinuation(raw string, afterAnd bool) bool {
+	if !afterAnd {
+		return continuation.MatchString(raw)
+	}
+	match := nextCommand.FindStringSubmatch(raw)
+	if match == nil {
+		return false
+	}
+	// An indented shell command must not look like a separate build instruction.
+	_, isInstruction := command.Commands[strings.ToLower(match[1])]
+	return !isInstruction
+}
 
 // The approved context must not depend on expansion, a different frontend,
 // extra stages, or Dockerfile options interpreted only by the builder.
@@ -97,14 +113,15 @@ func parseRecipe(ref string, recipe []byte) (*Definition, error) {
 		return nil, errors.New("use plain ASCII Containerfile instructions")
 	}
 	d := &Definition{ref: ref, recipe: recipe}
-	var hasBase, pending bool
+	var hasBase, pending, afterAnd bool
 	for raw := range strings.SplitSeq(text, "\n") {
 		line := strings.TrimLeft(raw, " \t")
-		if pending && !continuation.MatchString(raw) {
-			return nil, errors.New("expected an indented && command after RUN continuation")
+		if pending && !validContinuation(raw, afterAnd) {
+			return nil, errors.New("indent the next RUN command and put && before or after the line break")
 		}
 		isContinuation := pending
 		pending = (pending || strings.HasPrefix(line, "RUN ")) && strings.HasSuffix(line, ` \`)
+		afterAnd = pending && strings.HasSuffix(line, ` && \`)
 		if pending {
 			line = line[:len(line)-1]
 		}

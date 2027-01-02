@@ -22,6 +22,61 @@ func TestRecipe(t *testing.T) {
 	}
 }
 
+func TestRecipeCaptureRunContinuation(t *testing.T) {
+	t.Run("global", func(t *testing.T) {
+		const recipe = `FROM sbx/ubuntu:latest
+
+USER root
+
+RUN apt-get update && \
+    apt-get install -y ruby-full
+
+USER sandbox
+`
+		root := temp(t)
+		write(t, root+"/images/global/ruby/Containerfile", recipe)
+		d, err := CaptureNamed(root, "ruby")
+		check(t, err)
+		if string(d.recipe) != recipe || d.Parent() != "builtin/ubuntu" || len(d.files) != 0 || d.downloadCA {
+			t.Fatal("unexpected global recipe or build inputs")
+		}
+	})
+	t.Run("workspace", func(t *testing.T) {
+		const recipe = `FROM sbx/ubuntu:latest
+
+USER root
+
+RUN apt-get update && \
+    apt-get install -y build-essential
+
+USER sandbox
+`
+		project := temp(t)
+		write(t, project+"/.sbx/Containerfile", recipe)
+		d, err := CaptureWorkspace(project, stat(t, project), strings.Repeat("a", 64))
+		check(t, err)
+		if d == nil || string(d.recipe) != recipe || d.Parent() != "builtin/ubuntu" || len(d.files) != 0 || d.downloadCA {
+			t.Fatal("unexpected workspace recipe or build inputs")
+		}
+	})
+}
+
+func TestRecipeMixedRunContinuations(t *testing.T) {
+	const recipe = `FROM alpine
+RUN true && \
+    printf ok \
+    && true && \
+    test -d /tmp
+COPY input /dest
+CMD ["sh"]
+`
+	d, err := parseRecipe("global/dev", []byte(recipe))
+	check(t, err)
+	if !slices.Equal(d.sources, []string{"input"}) || !slices.Equal(d.command, []string{"sh"}) {
+		t.Fatal("continuation consumed a separate instruction")
+	}
+}
+
 func TestRecipeRejectsAmbiguity(t *testing.T) {
 	reject := func(recipe string) {
 		t.Helper()
@@ -56,6 +111,16 @@ func TestRecipeRejectsAmbiguity(t *testing.T) {
 		"USER $ACTOR", "CMD $EXEC", "ENV FOO", "NOTANINSTRUCTION x",
 	} {
 		reject(base + instruction)
+	}
+	for _, next := range []string{
+		"", "true", "    # comment\nFROM other", "    <<EOF", "    cat <<EOF", "    $COMMAND", "    tr\\ue",
+		"    FROM other", "    fRoM other", "    COPY input /dest", "    copy --from=x /a /b",
+		"    ADD https://example.org/file /dest", "    ONBUILD COPY file /dest", "    ARG BASE",
+		"    USER root", "    ENV VALUE=1", `    CMD ["sh"]`, "    RUN --mount=type=ssh true",
+		"    --mount=type=secret,id=sbx-download-ca true", "    --network=host true",
+		"    true \\\n    COPY input /dest",
+	} {
+		reject(base + "RUN true && \\\n" + next)
 	}
 	for _, args := range []string{
 		"../outside /dest", "sub/../../foo /dest", "/etc/passwd /dest", "* /dest", "$VAR /dest",
