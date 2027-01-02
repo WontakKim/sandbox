@@ -39,7 +39,11 @@ func requireNoScreenChange(t *testing.T, text string) {
 	}
 }
 
-func TestTerminalHandoff(t *testing.T) {
+func TestTerminalHandoff(t *testing.T) { testTerminalHandoff(t, false) }
+
+func TestBuildHandoff(t *testing.T) { testTerminalHandoff(t, true) }
+
+func testTerminalHandoff(t *testing.T, withBuild bool) {
 	const guestStderr, guestStdout = "first\x00\xff", "second\x1b[0m"
 	const xterm = "TERM=xterm-256color"
 	for _, tc := range []struct {
@@ -64,6 +68,18 @@ func TestTerminalHandoff(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := &runner{respond: func(s host.Host_ExecuteServer, l *host.Launch) error {
+				if withBuild {
+					phases := []host.BuildProgress_Phase{host.BuildProgress_CHECK, host.BuildProgress_QUEUE, host.BuildProgress_INPUTS, host.BuildProgress_SOLVE, host.BuildProgress_VERIFY, host.BuildProgress_PUBLISH, host.BuildProgress_BUILT}
+					if tc.name == "options only" {
+						phases = []host.BuildProgress_Phase{host.BuildProgress_CHECK, host.BuildProgress_REUSED}
+					}
+					for i, phase := range phases {
+						p := &host.BuildProgress{Phase: phase, ElapsedNanos: int64(i) * int64(time.Second)}
+						if err := s.Send(&host.ExecuteEvent{Frame: &host.ExecuteEvent_BuildProgress{BuildProgress: p}}); err != nil {
+							return err
+						}
+					}
+				}
 				if err := started(s); err != nil {
 					return err
 				}
@@ -92,11 +108,37 @@ func TestTerminalHandoff(t *testing.T) {
 			case "stderr":
 				cmd.Stderr = &stderr
 			}
-			err := cmd.Run()
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
+			var diag string
+			if withBuild && tc.wantClear {
+				// Drain progress during execution: a PTY can hold less than the full transcript.
+				diag = readUntil(t, errMaster, guestStderr)
+			}
+			err := cmd.Wait()
 			out := readPTYAfterExit(t, outMaster, outSlave) + stdout.String()
-			diag := readPTYAfterExit(t, errMaster, errSlave) + stderr.String()
+			diag += readPTYAfterExit(t, errMaster, errSlave) + stderr.String()
 			if cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != 37 || out != guestStdout || strings.Count(diag, guestStderr) != 1 {
 				t.Fatalf("%v: stdout=%q stderr=%q", err, out, diag)
+			}
+			if withBuild {
+				if !tc.wantClear && diag != guestStderr {
+					t.Fatalf("unexpected automatic progress: %q", diag)
+				}
+				if tc.wantClear {
+					before, after, _ := strings.Cut(diag, visibleClear)
+					if after != guestStderr || !strings.Contains(before, "[+]") || !strings.Contains(before, "✔") {
+						t.Fatalf("progress not confined to setup: %q", diag)
+					}
+					if tc.name == "options only" {
+						if !strings.Contains(before, "Reused") || strings.Contains(before, "Building") || strings.Contains(before, "Built") {
+							t.Fatalf("incorrect reuse: %q", before)
+						}
+					} else if !strings.Contains(before, "Built") || !strings.Contains(before, "6.0s") {
+						t.Fatalf("missing measured build result: %q", before)
+					}
+				}
 			}
 			if tc.wantClear {
 				before, _, _ := strings.Cut(diag, guestStderr)

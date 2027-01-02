@@ -12,12 +12,15 @@ import (
 	"sbx/cmd/host/image"
 	"sbx/cmd/host/storage"
 	"sbx/cmd/host/vm"
+	"sbx/proto/host"
 )
 
 type Request struct {
 	Definition *image.Definition
 	Explicit   bool
 	DownloadCA []byte
+	// Progress runs under the queue and publication locks and must not block.
+	Progress func(*host.BuildProgress)
 	// Recheck verifies that the original definition and grants still apply
 	// without prompting. Fence excludes trust revocation during publication.
 	Recheck func(context.Context) error
@@ -31,6 +34,13 @@ type job struct {
 	store *image.Store
 	queue *queue
 	run   runner
+	start time.Time
+}
+
+func (j *job) report(phase host.BuildProgress_Phase, parent bool) {
+	if j.Progress != nil {
+		j.Progress(&host.BuildProgress{Phase: phase, Parent: parent, ElapsedNanos: time.Since(j.start).Nanoseconds()})
+	}
 }
 
 func (b Builder) resolve(ctx context.Context, r Request, run runner) (*image.Pin, error) {
@@ -48,21 +58,28 @@ func (b Builder) resolve(ctx context.Context, r Request, run runner) (*image.Pin
 	if err != nil {
 		return nil, err
 	}
-	j := job{Request: r, store: store, run: run}
+	j := job{Request: r, store: store, run: run, start: time.Now()}
 	if !r.Explicit {
+		j.report(host.BuildProgress_CHECK, false)
 		if strings.HasPrefix(r.Definition.Reference(), "global/") {
-			return store.Pin(ctx, r.Definition.Reference())
+			pin, err := store.Pin(ctx, r.Definition.Reference())
+			if err == nil {
+				j.report(host.BuildProgress_REUSED, false)
+			}
+			return pin, err
 		}
 		pin, err := j.selectImage(ctx, r.Definition, false)
 		if pin != nil || err != nil {
 			return pin, err
 		}
 	}
+	j.report(host.BuildProgress_QUEUE, false)
 	j.queue, err = acquire(ctx, b.Home)
 	if err != nil {
 		return nil, err
 	}
 	defer j.queue.lock.Close()
+	j.report(host.BuildProgress_CHECK, false)
 	if err := j.queue.recover(ctx); err != nil {
 		return nil, err
 	}
@@ -91,7 +108,15 @@ func (j *job) selectImage(ctx context.Context, d *image.Definition, explicit boo
 		return nil, err
 	}
 	defer build.Close()
+	if j.queue != nil && strings.HasPrefix(d.Parent(), "global/") {
+		j.report(host.BuildProgress_REUSED, true)
+	}
+	parent := d != j.Definition
 	if !explicit && build.Current != nil {
+		// The unlocked parent selection is provisional until the queue recheck.
+		if !parent || j.queue != nil {
+			j.report(host.BuildProgress_REUSED, parent)
+		}
 		pin := build.Current
 		build.Current = nil
 		return pin, nil
@@ -99,13 +124,18 @@ func (j *job) selectImage(ctx context.Context, d *image.Definition, explicit boo
 	if j.queue == nil {
 		return nil, nil
 	}
-	if err := j.build(ctx, build); err != nil {
+	if err := j.build(ctx, build, parent); err != nil {
 		return nil, err
 	}
-	return j.store.Pin(ctx, d.Reference())
+	pin, err := j.store.Pin(ctx, d.Reference())
+	if err == nil {
+		j.report(host.BuildProgress_BUILT, parent)
+	}
+	return pin, err
 }
 
-func (j *job) build(ctx context.Context, build *image.Build) (err error) {
+func (j *job) build(ctx context.Context, build *image.Build, parent bool) (err error) {
+	j.report(host.BuildProgress_INPUTS, parent)
 	q := j.queue
 	s, err := q.createStage()
 	if err != nil {
@@ -123,10 +153,12 @@ func (j *job) build(ctx context.Context, build *image.Build) (err error) {
 	if err != nil {
 		return err
 	}
+	j.report(host.BuildProgress_SOLVE, parent)
 	id, err := j.run(ctx, q, s, in, j.Recheck)
 	if err != nil {
 		return err
 	}
+	j.report(host.BuildProgress_VERIFY, parent)
 	if err := vm.CheckDetached(s.Disk); err != nil {
 		return errors.Join(errRecovery, err)
 	}
@@ -146,5 +178,6 @@ func (j *job) build(ctx context.Context, build *image.Build) (err error) {
 	if err := q.verify(s); err != nil {
 		return err
 	}
+	j.report(host.BuildProgress_PUBLISH, parent)
 	return in.Publish(ctx, id)
 }

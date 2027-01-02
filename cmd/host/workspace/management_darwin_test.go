@@ -9,7 +9,9 @@ import (
 
 	"sbx/cmd/host/image"
 	"sbx/cmd/host/state"
+	"sbx/cmd/host/storage"
 	"sbx/cmd/host/vm"
+	"sbx/proto"
 	"sbx/proto/host"
 )
 
@@ -114,6 +116,105 @@ func TestManagementWithoutBoot(t *testing.T) {
 	checkRequest(t, err)
 	if e.GetCompleted() == "" || a.recheck(t.Context()) == nil {
 		t.Fatal("trust not revoked")
+	}
+}
+
+func TestBuildProgress(t *testing.T) {
+	for _, operation := range []string{"build", "run"} {
+		t.Run(operation, func(t *testing.T) {
+			h := requestFixture(t)
+			dir := installedFixture(t, h)
+			lock, err := storage.TryLock(h.home + "/.sbx/state/locks/builder.lock")
+			checkRequest(t, err)
+			t.Cleanup(func() { checkRequest(t, lock.Close()) })
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			if operation == "build" {
+				checkRequest(t, os.Mkdir(h.owner.Path+"/.sbx", 0700))
+				putRequestFile(t, h.owner.Path+"/.sbx/Containerfile", "FROM sbx/ubuntu:latest\n")
+				peers := Peers{Store: h.store, Detached: vm.Detached}
+				path, id, done := startEndpoint(t, ctx, Startup{Home: h.home, Peers: peers, Handler: func(*state.Owner) host.HostServer {
+					return &service{home: h.home, dir: dir, peers: peers}
+				}})
+				t.Cleanup(func() { awaitEndpoint(t, done) })
+				s, err := connectEndpoint(t, path, id).Change(ctx)
+				checkRequest(t, err)
+				b := &host.Build{Workspace: h.owner.Path, NoConfig: true}
+				change := &host.Change{OperationId: "build", Action: &host.Change_Build{Build: b}}
+				checkRequest(t, s.Send(&host.ChangeRequest{Frame: &host.ChangeRequest_Change{Change: change}}))
+				e, err := s.Recv()
+				checkRequest(t, err)
+				requireReview(t, e.GetPrompt(), host.Prompt_PROJECT_TRUST, h.owner.Path)
+				buildDecision(t, s, e.GetPrompt().Id, host.Decision_TRUST)
+				e, err = s.Recv()
+				checkRequest(t, err)
+				if e.GetBuildProgress().GetPhase() != host.BuildProgress_QUEUE {
+					t.Fatalf("while queued: %v", e)
+				}
+				return
+			}
+			c := startWorkspaceService(t, h, dir)
+			l := h.launch()
+			l.Image, l.NoConfig, l.Terminal = "ubuntu", true, &rpc.Window{Rows: 24, Columns: 80}
+			s, err := c.Execute(ctx)
+			checkRequest(t, err)
+			checkRequest(t, s.Send(&host.ExecuteRequest{Frame: &host.ExecuteRequest_Launch{Launch: l}}))
+			launchDecision(t, s, nextReview(t, s, host.Prompt_PROJECT_TRUST), host.Decision_TRUST)
+			for _, phase := range []host.BuildProgress_Phase{host.BuildProgress_CHECK, host.BuildProgress_QUEUE} {
+				e, err := s.Recv()
+				checkRequest(t, err)
+				if e.GetBuildProgress().GetPhase() != phase {
+					t.Fatalf("want %v, got %v", phase, e)
+				}
+			}
+			cancel()
+			c.stopped(t, h)
+		})
+	}
+}
+
+type stalledBuildStream struct {
+	host.Host_ChangeServer
+	started, resume chan struct{}
+}
+
+func (s *stalledBuildStream) Send(*host.ChangeEvent) error {
+	close(s.started)
+	<-s.resume
+	return context.Canceled
+}
+
+func TestBuildProgressBlocked(t *testing.T) {
+	h := requestFixture(t)
+	s := &stalledBuildStream{started: make(chan struct{}), resume: make(chan struct{})}
+	defer close(s.resume)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	lock, err := storage.TryLock(h.home + "/.sbx/state/locks/builder.lock")
+	checkRequest(t, err)
+	defer lock.Close()
+	r, err := resolveBuild(h.home, h.store, &host.Build{Image: "ubuntu", NoConfig: true}, s)
+	checkRequest(t, err)
+	a, err := r.captureAuthority(h.home)
+	checkRequest(t, err)
+	done := make(chan error, 1)
+	go func() {
+		_, err := (&service{home: h.home}).resolveImage(ctx, a)
+		done <- err
+	}()
+	select {
+	case <-s.started:
+		cancel()
+	case <-ctx.Done():
+		t.Fatal("no queue update")
+	}
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("lost cancellation")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("a blocked Send trapped the canceled build")
 	}
 }
 

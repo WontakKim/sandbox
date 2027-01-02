@@ -90,6 +90,7 @@ message ChangeEvent {
     Prompt prompt = 1;
     string progress = 2;
     string completed = 3;
+    BuildProgress build_progress = 4;
   }
 }
 
@@ -108,6 +109,25 @@ message Build {
   string workspace = 1;
   string image = 2; // Empty selects the project's Containerfile.
   bool no_config = 3;
+}
+
+// Phase boundaries use elapsed Host time, independent of stream buffering.
+// BUILT confirms a verified pin; explicit builds still require Completed.
+message BuildProgress {
+  enum Phase {
+    PHASE_UNSPECIFIED = 0;
+    QUEUE = 1;
+    INPUTS = 2;
+    SOLVE = 3;
+    VERIFY = 4;
+    PUBLISH = 5;
+    BUILT = 6;
+    CHECK = 7;
+    REUSED = 8;
+  }
+  Phase phase = 1;
+  bool parent = 2;
+  int64 elapsed_nanos = 3;
 }
 
 message Stop {
@@ -200,5 +220,6 @@ message ExecuteEvent {
     sbx.v1.Started started = 4;
     sbx.v1.Output output = 5;
     sbx.v1.Exit exit = 6;
+    BuildProgress build_progress = 7; // Only before Started.
   }
 }

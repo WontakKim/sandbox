@@ -50,6 +50,9 @@ func Execute(ctx context.Context, peer host.HostClient, launch *host.Launch, sig
 	if err != nil && err != io.EOF {
 		return 1, err
 	}
+	progress := terminal.Progress{Out: os.Stderr}
+	defer func() { interruptBuild(ctx, &progress, result) }()
+	endBuild := func() { progress.Finish("Build not confirmed", false) }
 	started := false
 	reply := func(d *host.Decision) error {
 		return stream.Send(&host.ExecuteRequest{Frame: &host.ExecuteRequest_Decision{Decision: d}})
@@ -59,7 +62,7 @@ func Execute(ctx context.Context, peer host.HostClient, launch *host.Launch, sig
 		if started {
 			event, err = stream.Recv()
 		} else {
-			event, err = receive(ctx, stream.Recv, reply, len(launch.Forward) == 0 && len(launch.Reverse) == 0)
+			event, err = receive(ctx, stream.Recv, reply, len(launch.Forward) == 0 && len(launch.Reverse) == 0, endBuild)
 		}
 		if err != nil {
 			if cause := context.Cause(ctx); cause != nil {
@@ -86,6 +89,7 @@ func Execute(ctx context.Context, peer host.HostClient, launch *host.Launch, sig
 			if started || frame.Started.ProcessId == "" {
 				return 1, invalidEvent
 			}
+			endBuild()
 			restore, err := signals.Start(window)
 			if err != nil {
 				return 1, err
@@ -131,8 +135,12 @@ func Execute(ctx context.Context, peer host.HostClient, launch *host.Launch, sig
 			if err != nil {
 				return 1, err
 			}
+		case *host.ExecuteEvent_BuildProgress:
+			if started || terminal.IsInteractive(launch) && !updateBuild(&progress, frame.BuildProgress, false) {
+				return 1, invalidEvent
+			}
 		case *host.ExecuteEvent_Progress:
-			terminal.Notice(os.Stderr, frame.Progress)
+			progress.Notice(frame.Progress)
 		case *host.ExecuteEvent_Exit:
 			if !frame.Exit.IsValid() {
 				return 1, invalidEvent

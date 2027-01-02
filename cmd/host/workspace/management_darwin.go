@@ -128,6 +128,52 @@ func (s *service) resolveImage(ctx context.Context, a *authority) (*image.Pin, e
 		return images.Pin(ctx, ref)
 	}
 	b := builder.Builder{Home: s.home, SystemDir: filepath.Join(s.dir, "system")}
-	return b.Resolve(ctx, builder.Request{Definition: a.definition, Explicit: a.request.launch == nil,
-		DownloadCA: a.hostCAs, Recheck: a.recheck, Fence: a.fence})
+	req := builder.Request{Definition: a.definition, Explicit: a.request.launch == nil,
+		DownloadCA: a.hostCAs, Recheck: a.recheck, Fence: a.fence}
+	if l := a.request.launch; l != nil && (l.Terminal == nil || l.Command == host.Launch_EXEC || len(l.Args) != 0) {
+		return b.Resolve(ctx, req)
+	}
+
+	// Buffer the whole resolution (check, queue, recheck, five milestones each for
+	// target, builtin parent and Ubuntu) so flow control cannot hold a lease.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	updates := make(chan *host.BuildProgress, 3+3*5)
+	sent := make(chan error, 1)
+	go func() {
+		for p := range updates {
+			if err := a.request.sendBuildProgress(p); err != nil {
+				cancel()
+				sent <- err
+				return
+			}
+		}
+		sent <- nil
+	}()
+	req.Progress = func(p *host.BuildProgress) { updates <- p }
+	pin, err := b.Resolve(ctx, req)
+	close(updates)
+	// Finish sending before any further conversation. On cancellation the
+	// handler must return to unblock a stalled gRPC Send.
+	var sendErr error
+	select {
+	case sendErr = <-sent:
+	case <-ctx.Done():
+		sendErr = ctx.Err()
+	}
+	if err != nil {
+		return nil, err
+	}
+	if sendErr != nil {
+		pin.Close()
+		return nil, sendErr
+	}
+	return pin, nil
+}
+
+func (r *request) sendBuildProgress(p *host.BuildProgress) error {
+	if r.launch == nil {
+		return r.change.Send(&host.ChangeEvent{Frame: &host.ChangeEvent_BuildProgress{BuildProgress: p}})
+	}
+	return r.execute.Send(&host.ExecuteEvent{Frame: &host.ExecuteEvent_BuildProgress{BuildProgress: p}})
 }
