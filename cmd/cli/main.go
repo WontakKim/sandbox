@@ -17,6 +17,8 @@ import (
 	"sbx/proto/host"
 )
 
+const usageError = 2
+
 //go:embed VERSION
 var version string
 
@@ -28,8 +30,13 @@ func main() {
 	if sig, ok := context.Cause(ctx).(terminal.Interrupted); ok {
 		code, err = 128+int(sig), sig
 	}
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "sbx:", terminal.Text(status.Convert(err).Message()))
+	if err == client.ErrUserCanceled {
+		fmt.Fprintln(os.Stderr, "Canceled.")
+	} else if err != nil {
+		fmt.Fprintln(os.Stderr, terminal.Style(os.Stderr, "1;31", "Error:"), terminal.Text(status.Convert(err).Message()))
+		if code == usageError {
+			command.PrintUsage(os.Stderr, os.Args[1:])
+		}
 	}
 	os.Exit(code)
 }
@@ -39,18 +46,12 @@ func run(ctx context.Context, signals *terminal.Signals, args []string) (int, er
 		fmt.Println("sbx", strings.TrimSpace(version))
 		return 0, nil
 	}
-	for _, arg := range args {
-		if arg == "--" {
-			break
-		}
-		if arg == "-h" || arg == "--help" {
-			fmt.Print(command.Help)
-			return 0, nil
-		}
+	if command.ShowHelp(os.Stdout, args) {
+		return 0, nil
 	}
 	req, err := command.Parse(args)
 	if err != nil {
-		return 2, fmt.Errorf("%w. See sbx --help", err)
+		return usageError, err
 	}
 	conn, err := client.Connect(ctx, req.Launch.GetWorkspace())
 	if err != nil {

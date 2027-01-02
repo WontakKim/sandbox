@@ -6,7 +6,6 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"strings"
 	"testing"
 	"time"
 
@@ -124,10 +123,10 @@ func TestRevokeProject(t *testing.T) {
 	defer cancel()
 	s := &revokeStream{ctx: ctx, decide: func(p *host.Prompt) *host.Decision {
 		requireReview(t, p, host.Prompt_CONFIRM, h.owner.Path)
-		text := strings.ToLower(p.Text)
-		if !strings.Contains(text, "future") || !strings.Contains(text, "running") {
-			t.Errorf("missing effects: %q", p.Text)
-		}
+		requireNotices(t, p,
+			`future (launches|runs) (will )?(need|require) a new trust decision`,
+			`running commands (keep|retain) (their )?access`, `(will not|won t|do not|don t) stop`,
+			`save (everyone s |your )?work`, `stop (the |this )?workspace`, `end (their |that )?access`)
 		unlock, err := approved.fence(ctx)
 		checkRequest(t, err)
 		defer unlock()

@@ -104,6 +104,22 @@ func (a *admission) started(image, executable string, isolated bool) {
 	}
 }
 
+func (a *admission) countOtherProcesses() uint32 {
+	l := a.local
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.stopping || l.launches[a] == nil {
+		return 0
+	}
+	var count uint32
+	for peer, process := range l.launches {
+		if peer != a && process != nil {
+			count++
+		}
+	}
+	return count
+}
+
 func (a *admission) finish() {
 	l := a.local
 	l.mu.Lock()

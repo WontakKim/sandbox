@@ -115,6 +115,12 @@ With [host CA trust](../reference/configuration.md#host-ca-trust) enabled, eligi
 
 ## Build progress and interruptions
 
-Builds are serialized per user. `image build failed; check the Containerfile and access to its dependencies` indicates a failed solve. Check package and registry availability and the recipe. A failed solve doesn't replace a good published Image. If `sbx` reports an index replacement with unconfirmed disk sync or a cleanup failure, check `sbx images` before trying again: the new Image may already be present.
+`sbx build` reports progress on stderr. Builds run one at a time per user, so you may see `Waiting for builder` before work starts. Redirect stderr or set `TERM=dumb` for plain lines.
+
+On a capable terminal, one line shows the current stage and elapsed time. During `Building image`, you may also see a count such as `7 steps done`. It counts completed BuildKit operations observed for that Image, including cache hits, not Containerfile instructions or a percentage. The summary shows stage durations and distinguishes a reused parent from a new build. Wait for `Built` to confirm publication.
+
+`sbx run` and `sbx shell` show automatic build progress only without guest arguments, with all three streams connected to terminals and `TERM` set to a nonempty value other than `dumb` or `unknown`. `sbx exec` skips the display. Skipping progress doesn't skip a required build, a prompt or a warning.
+
+`image build failed; check the Containerfile and access to its dependencies` indicates a failed solve. Check package and registry availability and the recipe. A failed solve doesn't replace a good published Image. If `sbx` reports an index replacement with unconfirmed disk sync or a cleanup failure, check `sbx images` before trying again: the new Image may already be present.
 
 Preparation can fail independently. Check [space and cache status](manage-disks.md#inspect-and-prune-prepared-caches) before retrying a launch. Don't edit the store, remove disks by hand or assume a repeated explicit build will only unpack the previous result.

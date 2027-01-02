@@ -7,7 +7,9 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -19,6 +21,7 @@ import (
 
 	"sbx/cmd/host/image"
 	"sbx/cmd/host/storage"
+	"sbx/proto/host"
 )
 
 // A tiny worker export with an empty tar layer. Production Host verification,
@@ -44,6 +47,52 @@ func export(t *testing.T, in *image.Inputs, command, marker string) digest.Diges
 
 func allow(context.Context) error { return nil }
 
+func TestBuildMilestones(t *testing.T) {
+	b := Builder{Home: t.TempDir()}
+	d, err := image.Builtin("ubuntu")
+	check(t, err)
+	for _, interrupt := range []bool{true, false} {
+		synctest.Test(t, func(t *testing.T) {
+			var phases []host.BuildProgress_Phase
+			start := time.Now()
+			r := Request{Definition: d, Explicit: true, Recheck: func(context.Context) error {
+				if len(phases) > 0 && phases[len(phases)-1] == host.BuildProgress_QUEUE {
+					t.Error("still waiting for the builder during admission checks")
+				}
+				return nil
+			}, Progress: func(p *host.BuildProgress) {
+				if p.Parent || time.Duration(p.ElapsedNanos) != time.Since(start) {
+					t.Errorf("wrong role or time at %v: %v", time.Since(start), p)
+				}
+				phases = append(phases, p.Phase)
+			}}
+			pin, err := b.resolve(t.Context(), r, func(_ context.Context, _ *queue, _ stage, in *image.Inputs, _ func(context.Context) error, _ func(uint32)) (digest.Digest, error) {
+				if len(phases) == 0 || phases[len(phases)-1] != host.BuildProgress_SOLVE {
+					t.Fatalf("no active solve while worker running: %v", phases)
+				}
+				time.Sleep(3 * time.Second)
+				if interrupt {
+					return "", context.Canceled
+				}
+				return export(t, in, "/bin/bash", "private"), nil
+			})
+			want := []host.BuildProgress_Phase{host.BuildProgress_QUEUE, host.BuildProgress_CHECK, host.BuildProgress_INPUTS, host.BuildProgress_SOLVE}
+			if interrupt {
+				if !errors.Is(err, context.Canceled) {
+					t.Fatal(err)
+				}
+			} else {
+				check(t, err)
+				check(t, pin.Close())
+				want = append(want, host.BuildProgress_VERIFY, host.BuildProgress_PUBLISH, host.BuildProgress_BUILT)
+			}
+			if !slices.Equal(phases, want) {
+				t.Fatalf("build phases %v, want %v", phases, want)
+			}
+		})
+	}
+}
+
 func TestRevalidateAfterWaiting(t *testing.T) {
 	for _, mode := range []string{"published", "revoked"} {
 		t.Run(mode, func(t *testing.T) {
@@ -67,8 +116,9 @@ func TestRevalidateAfterWaiting(t *testing.T) {
 				var grant error
 				revoked := errors.New("approval withdrawn while queued")
 				result := make(chan error, 1)
+				var latest atomic.Pointer[host.BuildProgress]
 				go func() {
-					r := Request{Definition: d, Recheck: func(context.Context) error {
+					r := Request{Definition: d, Progress: latest.Store, Recheck: func(context.Context) error {
 						select {
 						case <-withdraw:
 							return revoked
@@ -76,7 +126,7 @@ func TestRevalidateAfterWaiting(t *testing.T) {
 							return nil
 						}
 					}}
-					pin, err := b.resolve(t.Context(), r, func(context.Context, *queue, stage, *image.Inputs, func(context.Context) error) (digest.Digest, error) {
+					pin, err := b.resolve(t.Context(), r, func(context.Context, *queue, stage, *image.Inputs, func(context.Context) error, func(uint32)) (digest.Digest, error) {
 						return "", errors.New("started a stale automatic build")
 					})
 					if err == nil {
@@ -93,6 +143,9 @@ func TestRevalidateAfterWaiting(t *testing.T) {
 					t.Fatalf("did not wait for owner: %v", err)
 				default:
 				}
+				if phase := latest.Load().GetPhase(); phase != host.BuildProgress_QUEUE {
+					t.Errorf("waiting for builder: %v", phase)
+				}
 				check(t, in.Publish(t.Context(), id))
 				check(t, q.discard(t.Context(), s))
 				if mode == "revoked" {
@@ -102,6 +155,10 @@ func TestRevalidateAfterWaiting(t *testing.T) {
 				check(t, q.lock.Close())
 				if err := <-result; !errors.Is(err, grant) {
 					t.Fatalf("queued result: %v, want %v", err, grant)
+				}
+				phase := latest.Load().GetPhase()
+				if (phase == host.BuildProgress_REUSED) != (mode == "published") || phase == host.BuildProgress_BUILT {
+					t.Errorf("%s reported %v", mode, phase)
 				}
 			})
 		})
@@ -122,9 +179,14 @@ func TestGlobalRequiresExplicitBuild(t *testing.T) {
 	}
 	d := capture("base", "FROM ubuntu:24.04\n")
 	child := capture("child", "FROM sbx/base:latest\n")
-	r := Request{Definition: child, Explicit: true, Recheck: allow}
+	var reused []bool
+	r := Request{Definition: child, Explicit: true, Recheck: allow, Progress: func(p *host.BuildProgress) {
+		if p.Phase == host.BuildProgress_REUSED {
+			reused = append(reused, p.Parent)
+		}
+	}}
 	solves := 0
-	run := func(_ context.Context, _ *queue, _ stage, in *image.Inputs, _ func(context.Context) error) (digest.Digest, error) {
+	run := func(_ context.Context, _ *queue, _ stage, in *image.Inputs, _ func(context.Context) error, _ func(uint32)) (digest.Digest, error) {
 		solves++
 		return export(t, in, "/bin/bash", "parent"), nil
 	}
@@ -151,6 +213,9 @@ func TestGlobalRequiresExplicitBuild(t *testing.T) {
 	if solves != 2 || c.ParentDigest != p.Manifest.Digest {
 		t.Fatal("did not consume published global parent")
 	}
+	if !slices.Equal(reused, []bool{false, true}) {
+		t.Errorf("expected reuse of published target then verified parent, got parent flags %v", reused)
+	}
 }
 
 func TestPublicationAuthority(t *testing.T) {
@@ -172,7 +237,7 @@ func TestPublicationAuthority(t *testing.T) {
 	mode := "initial"
 	r := Request{Definition: d, Explicit: true, DownloadCA: []byte("not allowed")}
 	attempts := 0
-	run := func(ctx context.Context, q *queue, s stage, in *image.Inputs, recheck func(context.Context) error) (digest.Digest, error) {
+	run := func(ctx context.Context, q *queue, s stage, in *image.Inputs, recheck func(context.Context) error, _ func(uint32)) (digest.Digest, error) {
 		attempts++
 		if fenced || len(in.DownloadCA) > 0 {
 			t.Fatal("unexpected fence or CA during solve")
@@ -259,7 +324,7 @@ func TestAutomaticAndExplicit(t *testing.T) {
 	r := Request{Definition: d, Recheck: allow, DownloadCA: []byte("approved")}
 	var order []string
 	marker := "base"
-	run := func(ctx context.Context, q *queue, s stage, in *image.Inputs, recheck func(context.Context) error) (digest.Digest, error) {
+	run := func(ctx context.Context, q *queue, s stage, in *image.Inputs, recheck func(context.Context) error, _ func(uint32)) (digest.Digest, error) {
 		check(t, recheck(ctx))
 		if in.ParentName == "" {
 			if len(in.DownloadCA) != 0 {
@@ -277,10 +342,26 @@ func TestAutomaticAndExplicit(t *testing.T) {
 		order = append(order, "codex")
 		return export(t, in, "codex", "agent"), nil
 	}
-	for _, explicit := range []bool{false, false, true} {
+	for i, explicit := range []bool{false, false, true} {
 		r.Explicit = explicit
+		var parent, target host.BuildProgress_Phase
+		r.Progress = func(p *host.BuildProgress) {
+			if p.Parent {
+				parent = p.Phase
+			} else {
+				target = p.Phase
+			}
+			if i == 1 && p.Phase != host.BuildProgress_CHECK && p.Phase != host.BuildProgress_REUSED {
+				t.Errorf("reported build on reuse: %v", p)
+			}
+		}
 		pin, err := b.resolve(t.Context(), r, run)
 		check(t, err)
+		if i == 0 && (parent != host.BuildProgress_BUILT || target != host.BuildProgress_BUILT) ||
+			i == 1 && target != host.BuildProgress_REUSED ||
+			i == 2 && (parent != host.BuildProgress_REUSED || target != host.BuildProgress_BUILT) {
+			t.Errorf("resolution %d: parent %v, target %v", i, parent, target)
+		}
 		if pin.Reference != "builtin/codex" || pin.Parent != "builtin/ubuntu" {
 			t.Fatal("wrong pin", pin.Reference, pin.Parent)
 		}

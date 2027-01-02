@@ -56,7 +56,8 @@ func TestBounds(t *testing.T) {
 
 func TestHostHandshake(t *testing.T) {
 	ctx, client := connect(t, host.UnimplementedHostServer{})
-	for _, version := range []uint32{0, rpc.Version + 1} {
+	// Version 1 clients cannot interpret build progress frames.
+	for _, version := range []uint32{0, 1, rpc.Version + 1} {
 		if _, err := client.Handshake(ctx, &rpc.Hello{Version: version}); status.Code(err) != codes.FailedPrecondition {
 			t.Fatalf("version %d: %v", version, err)
 		}

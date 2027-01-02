@@ -128,6 +128,62 @@ func (s *service) resolveImage(ctx context.Context, a *authority) (*image.Pin, e
 		return images.Pin(ctx, ref)
 	}
 	b := builder.Builder{Home: s.home, SystemDir: filepath.Join(s.dir, "system")}
-	return b.Resolve(ctx, builder.Request{Definition: a.definition, Explicit: a.request.launch == nil,
-		DownloadCA: a.hostCAs, Recheck: a.recheck, Fence: a.fence})
+	req := builder.Request{Definition: a.definition, Explicit: a.request.launch == nil,
+		DownloadCA: a.hostCAs, Recheck: a.recheck, Fence: a.fence}
+	if l := a.request.launch; l != nil && (l.Terminal == nil || l.Command == host.Launch_EXEC || len(l.Args) != 0) {
+		return b.Resolve(ctx, req)
+	}
+	return a.request.resolveWithProgress(ctx, req, b.Resolve)
+}
+
+func (r *request) resolveWithProgress(ctx context.Context, req builder.Request, resolve func(context.Context, builder.Request) (*image.Pin, error)) (*image.Pin, error) {
+	// Reserve check, queue, recheck and five milestones each for the target,
+	// builtin parent and Ubuntu so flow control cannot hold a lease.
+	const milestones = 3 + 3*5
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	updates := make(chan *host.BuildProgress, milestones+1)
+	sent := make(chan error, 1)
+	go func() {
+		for p := range updates {
+			if err := r.sendBuildProgress(p); err != nil {
+				cancel()
+				sent <- err
+				return
+			}
+		}
+		sent <- nil
+	}()
+	req.Progress = func(p *host.BuildProgress) {
+		// The builder reports serially. Allow at most one pending detail.
+		if p.CompletedVertices != 0 && len(updates) != 0 {
+			return
+		}
+		updates <- p
+	}
+	pin, err := resolve(ctx, req)
+	close(updates)
+	// Finish sending before any further conversation. On cancellation the
+	// handler must return to unblock a stalled gRPC Send.
+	var sendErr error
+	select {
+	case sendErr = <-sent:
+	case <-ctx.Done():
+		sendErr = ctx.Err()
+	}
+	if err != nil {
+		return nil, err
+	}
+	if sendErr != nil {
+		pin.Close()
+		return nil, sendErr
+	}
+	return pin, nil
+}
+
+func (r *request) sendBuildProgress(p *host.BuildProgress) error {
+	if r.launch == nil {
+		return r.change.Send(&host.ChangeEvent{Frame: &host.ChangeEvent_BuildProgress{BuildProgress: p}})
+	}
+	return r.execute.Send(&host.ExecuteEvent{Frame: &host.ExecuteEvent_BuildProgress{BuildProgress: p}})
 }

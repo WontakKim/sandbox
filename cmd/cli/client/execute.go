@@ -50,7 +50,14 @@ func Execute(ctx context.Context, peer host.HostClient, launch *host.Launch, sig
 	if err != nil && err != io.EOF {
 		return 1, err
 	}
-	started := false
+	interactive := terminal.IsInteractive(launch)
+	var progress launchProgress
+	progress.Out = os.Stderr
+	interrupt := func() { progress.interrupt(ctx, result) }
+	defer interrupt()
+	var started, partialLine bool
+	var notices []string
+	var otherProcessCount uint32
 	reply := func(d *host.Decision) error {
 		return stream.Send(&host.ExecuteRequest{Frame: &host.ExecuteRequest_Decision{Decision: d}})
 	}
@@ -59,7 +66,7 @@ func Execute(ctx context.Context, peer host.HostClient, launch *host.Launch, sig
 		if started {
 			event, err = stream.Recv()
 		} else {
-			event, err = receive(ctx, stream.Recv, reply, len(launch.Forward) == 0 && len(launch.Reverse) == 0)
+			event, err = receive(ctx, stream.Recv, reply, len(launch.Forward) == 0 && len(launch.Reverse) == 0, interrupt)
 		}
 		if err != nil {
 			if cause := context.Cause(ctx); cause != nil {
@@ -86,6 +93,11 @@ func Execute(ctx context.Context, peer host.HostClient, launch *host.Launch, sig
 			if started || frame.Started.ProcessId == "" {
 				return 1, invalidEvent
 			}
+			if progress.ready && ctx.Err() == nil {
+				progress.Finish("Workspace ready", true)
+			} else {
+				interrupt()
+			}
 			restore, err := signals.Start(window)
 			if err != nil {
 				return 1, err
@@ -98,7 +110,13 @@ func Execute(ctx context.Context, peer host.HostClient, launch *host.Launch, sig
 						}
 						result = errors.Join(result, fmt.Errorf("cannot restore terminal: %w", err))
 					}
+					if interactive {
+						finishSession(partialLine, notices, result == nil, otherProcessCount)
+					}
 				}()
+			}
+			if ctx.Err() == nil {
+				terminal.ClearForGuest(launch)
 			}
 			started = true
 			done := make(chan struct{})
@@ -117,19 +135,38 @@ func Execute(ctx context.Context, peer host.HostClient, launch *host.Launch, sig
 			if !started {
 				return 1, invalidEvent
 			}
-			switch data := frame.Output.Data.(type) {
+			var out *os.File
+			var data []byte
+			switch output := frame.Output.Data.(type) {
 			case *rpc.Output_Stdout:
-				_, err = os.Stdout.Write(data.Stdout)
+				out, data = os.Stdout, output.Stdout
 			case *rpc.Output_Stderr:
-				_, err = os.Stderr.Write(data.Stderr)
+				out, data = os.Stderr, output.Stderr
 			default:
 				return 1, invalidEvent
 			}
-			if err != nil {
+			if _, err := out.Write(data); err != nil {
 				return 1, err
 			}
+			if len(data) > 0 {
+				partialLine = data[len(data)-1] != '\n'
+			}
+		case *host.ExecuteEvent_BuildProgress:
+			if started || progress.workspace || interactive && !progress.updateBuild(frame.BuildProgress, false) {
+				return 1, invalidEvent
+			}
+		case *host.ExecuteEvent_WorkspaceProgress:
+			if started || interactive && !progress.updateWorkspace(frame.WorkspaceProgress, launch.Isolated) {
+				return 1, invalidEvent
+			}
 		case *host.ExecuteEvent_Progress:
-			fmt.Fprintln(os.Stderr, terminal.Text(frame.Progress))
+			if started && interactive {
+				// The Host sends cleanup and result warnings before Exit, while
+				// the Guest still owns the terminal.
+				notices = append(notices, frame.Progress)
+			} else {
+				progress.Notice(frame.Progress)
+			}
 		case *host.ExecuteEvent_Exit:
 			if !frame.Exit.IsValid() {
 				return 1, invalidEvent
@@ -140,6 +177,7 @@ func Execute(ctx context.Context, peer host.HostClient, launch *host.Launch, sig
 			if !started {
 				return 1, invalidEvent
 			}
+			otherProcessCount = event.OtherProcessCount
 			if sig := frame.Exit.GetSignal(); sig != 0 {
 				return 128 + int(sig), nil
 			}

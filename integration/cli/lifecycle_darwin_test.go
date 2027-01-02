@@ -80,14 +80,14 @@ func (s sandbox) build() {
 	t := s.t
 	s.reject("approval requires", "exec", "--", "touch", "unapproved")
 	deny := s.start("exec", "--", "touch", "unapproved")
-	deny.expect("(default):", s.project, "[R]estricted")
+	deny.expect("(Enter):", s.project, "[R]estricted")
 	deny.send("c")
 	deny.finish(1)
 	s.stopped()
 	absent(t, s.project+"/unapproved", s.home+"/.sbx/images/store/index.json")
 	start := time.Now()
 	build := s.start("build", "--no-config")
-	build.expect("(default):", s.project, "Containerfile", "future changes")
+	build.expect("(Enter):", s.project, "Containerfile", "future changes")
 	build.send("t")
 	build.finish(0)
 	t.Logf("explicit build including public Ubuntu: %v", time.Since(start))
@@ -314,7 +314,7 @@ cmp project-boot /proc/sys/kernel/random/boot_id
 	first.expect("ready: first")
 	id := s.workspace(1).Id
 	second := s.start("run", "-w", other, "--image", "ubuntu", "--", "-ec", hold, "probe", "second")
-	second.expect("(default):", other)
+	second.expect("(Enter):", other)
 	second.send("t")
 	second.expect("ready: second")
 

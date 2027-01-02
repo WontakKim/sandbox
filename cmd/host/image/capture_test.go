@@ -141,13 +141,16 @@ func TestCaptureUnsafePath(t *testing.T) {
 				check(t, os.Remove(p))
 				check(t, os.Rename(p+"-moved", p))
 			}
+			peer := root + "/peer"
+			for _, p := range []string{file, input} {
+				check(t, os.Link(p, peer))
+				reject("hardlinked " + p)
+				check(t, os.Remove(peer))
+			}
 			check(t, os.Rename(input, dir+"/data/Input"))
 			reject("wrong case")
 			check(t, os.Remove(dir+"/data/Input"))
 			reject("missing")
-			check(t, os.Link(file, input))
-			reject("hardlink")
-			check(t, os.Remove(input))
 			check(t, unix.Mkfifo(input, 0600))
 			reject("fifo")
 		})

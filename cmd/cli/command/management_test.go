@@ -71,6 +71,23 @@ func TestChanges(t *testing.T) {
 	}
 }
 
+func TestMissingOptionValue(t *testing.T) {
+	for _, tc := range []struct {
+		command, option string
+		supported       bool
+	}{
+		{"ps", "--image", true}, {"stop", "--image", false},
+		{"stop", "-w", true}, {"ls", "-w", false},
+		{"images", "--format", true}, {"build", "--format", false},
+		{"run", "--forward", true}, {"ps", "--forward", false},
+	} {
+		_, err := command.Parse([]string{tc.command, tc.option})
+		if err == nil || strings.Contains(err.Error(), "requires a value") != tc.supported {
+			t.Errorf("%s %s: only a supported option should ask for a value, got %v", tc.command, tc.option, err)
+		}
+	}
+}
+
 func TestManagementBoundaries(t *testing.T) {
 	reject(t, []string{"cache prune", "--all"})
 	reject(t, []string{"trust revoke"})

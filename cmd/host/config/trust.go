@@ -7,7 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"slices"
+	"reflect"
 	"strings"
 
 	"golang.org/x/sys/unix"
@@ -19,6 +19,8 @@ const (
 	Cancel Decision = iota
 	Approve
 	Restrict
+	// ApproveDefaults explicitly accepts the grants shown with initial trust.
+	ApproveDefaults
 )
 
 type Review struct {
@@ -39,10 +41,10 @@ func (d Decide) ask(r Review) (Decision, error) {
 	if err != nil {
 		return Cancel, err
 	}
-	if choice != Approve && !(r.Initial && choice == Restrict) {
-		return Cancel, denied
+	if choice == Approve || r.Initial && (choice == Restrict || choice == ApproveDefaults && len(r.Grants) > 0) {
+		return choice, nil
 	}
-	return choice, nil
+	return Cancel, denied
 }
 
 type record struct {
@@ -146,18 +148,22 @@ func (p Project) Revoke() error {
 }
 
 // Snapshot names and versions without parsing project inputs before consent.
-func (p Project) preview(o Options) ([]unix.Stat_t, error) {
-	var snapshot []unix.Stat_t
+func (p Project) preview(o Options) (inputSnapshot, error) {
+	var snapshot inputSnapshot
 	for _, root := range []string{p.Home, p.Path} {
 		dir, info, err := directory(root+"/.sbx", root == p.Home)
 		if err == unix.ENOENT {
 			continue
 		}
 		if err != nil {
-			return nil, changed
+			return snapshot, changed
 		}
 		defer unix.Close(dir)
-		snapshot = append(snapshot, unix.Stat_t{Dev: info.Dev, Ino: info.Ino})
+		if root == p.Home {
+			snapshot.globalDir = id(info)
+		} else {
+			snapshot.projectDir = id(info)
+		}
 		for _, name := range []string{"config.yaml", "Containerfile"} {
 			if name == "Containerfile" && (root == p.Home || o.Image != "" || o.NoConfig && !o.Build) {
 				continue
@@ -166,14 +172,33 @@ func (p Project) preview(o Options) ([]unix.Stat_t, error) {
 				continue
 			}
 			file, err := entry(dir, name)
-			if err != nil && err != unix.ENOENT {
-				return nil, changed
+			if err == unix.ENOENT {
+				continue
+			}
+			if err != nil {
+				return snapshot, changed
 			}
 			file.Atim = unix.Timespec{}
-			snapshot = append(snapshot, file)
+			switch {
+			case root == p.Home:
+				snapshot.globalFile = file
+			case name == "config.yaml":
+				snapshot.projectFile = file
+			default:
+				snapshot.recipe = file
+			}
 		}
 	}
 	return snapshot, nil
+}
+
+func (s inputSnapshot) defaultGrants(o Options) []Grant {
+	if o.NoConfig || o.Build || len(o.Forward) > 0 || len(o.Reverse) > 0 ||
+		s.globalFile != (unix.Stat_t{}) || s.projectFile != (unix.Stat_t{}) || s.recipe != (unix.Stat_t{}) {
+		return nil
+	}
+	// Keep this list independent of settings so new defaults require their own review.
+	return []Grant{{Kind: "host-cas"}, {Kind: "git"}, {Kind: "allow", Name: "*"}}
 }
 
 func (p Project) Resolve(o Options, decide Decide) (*Plan, error) {
@@ -184,12 +209,15 @@ func (p Project) Resolve(o Options, decide Decide) (*Plan, error) {
 	if err := p.withTrust(func(_ int, r record) error { saved = r; return nil }); err != nil {
 		return nil, err
 	}
+	var reviewed inputSnapshot
+	var approvedDefaults []Grant
 	if !saved.Trusted {
 		before, err := p.preview(o)
 		if err != nil {
 			return nil, err
 		}
-		choice, err := decide.ask(Review{Path: p.Path, Initial: true})
+		review := Review{Path: p.Path, Initial: true, Grants: before.defaultGrants(o)}
+		choice, err := decide.ask(review)
 		if err != nil {
 			return nil, err
 		}
@@ -199,8 +227,11 @@ func (p Project) Resolve(o Options, decide Decide) (*Plan, error) {
 			}
 			return p.capture(o, true)
 		}
+		if choice == ApproveDefaults {
+			reviewed, approvedDefaults = before, review.Grants
+		}
 		after, err := p.preview(o)
-		if err != nil || !slices.Equal(before, after) {
+		if err != nil || before != after {
 			return nil, changed
 		}
 		if err = p.withTrust(func(_ int, current record) error {
@@ -217,7 +248,20 @@ func (p Project) Resolve(o Options, decide Decide) (*Plan, error) {
 		return nil, err
 	}
 	c.trust = saved
-	if err = c.approve(c.requested(), decide, func([]Grant) error { return c.recheckInputs() }); err != nil {
+	grants := c.requested()
+	if approvedDefaults != nil {
+		if reviewed != c.inputSnapshot || !reflect.DeepEqual(grants, approvedDefaults) ||
+			!reflect.DeepEqual(grants, reviewed.defaultGrants(o)) {
+			return nil, changed
+		}
+		if err := c.recheckInputs(); err != nil {
+			return nil, err
+		}
+		err = c.saveGrants(grants, nil)
+	} else {
+		err = c.approve(grants, decide, func([]Grant) error { return c.recheckInputs() })
+	}
+	if err != nil {
 		return nil, err
 	}
 	if err = c.Recheck(); err != nil {

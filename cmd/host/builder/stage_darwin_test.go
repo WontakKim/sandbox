@@ -36,7 +36,7 @@ func TestRecoverInterruptedStage(t *testing.T) {
 	b := Builder{Home: home}
 	d, err := image.Builtin("ubuntu")
 	check(t, err)
-	p, err := b.resolve(t.Context(), Request{Definition: d, Recheck: allow}, func(_ context.Context, _ *queue, _ stage, in *image.Inputs, _ func(context.Context) error) (digest.Digest, error) {
+	p, err := b.resolve(t.Context(), Request{Definition: d, Recheck: allow}, func(_ context.Context, _ *queue, _ stage, in *image.Inputs, _ func(context.Context) error, _ func(uint32)) (digest.Digest, error) {
 		return export(t, in, "/bin/bash", "published"), nil
 	})
 	check(t, err)

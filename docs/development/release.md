@@ -2,7 +2,7 @@
 
 Maintainers use the [Release workflow](../../.github/workflows/release.yml) to publish a source archive URL and SHA-256 and update Homebrew stable. Homebrew compiles the programs, signs the Host and assembles the VM system images on the user's Mac. The workflow doesn't distribute prebuilt `sbx` binaries or bottles.
 
-**This checkout doesn't establish a Go release.** [The CLI version](../../cmd/cli/VERSION) is `0.10.0` and the [formula](../../Formula/sbx.rb) has an empty stable section. Its HEAD source follows the tap's `main`. Don't infer that this revision is on `main` or that its version is an available tag.
+**This checkout doesn't establish a Go release.** [The CLI version](../../cmd/cli/VERSION) is `0.11.0` and the [formula](../../Formula/sbx.rb) has an empty stable section. Its HEAD source follows the tap's `main`. Don't infer that this revision is on `main` or that its version is an available tag.
 
 ## Before you release
 

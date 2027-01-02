@@ -21,32 +21,28 @@ func Decide(ctx context.Context, p *host.Prompt, canRestrict bool) (*host.Decisi
 	if !term.IsTerminal(int(os.Stdin.Fd())) || !term.IsTerminal(int(os.Stderr.Fd())) {
 		return nil, errors.New("approval requires input and stderr on a terminal; run sbx interactively")
 	}
-	question := " [y/N] "
-	if p.Kind == host.Prompt_PROJECT_TRUST {
-		question = `
-Review .sbx/config.yaml, .sbx/Containerfile and its COPY inputs before you
-trust this project. Trust lets sbx use project settings and automatically
-rebuild after future changes to build inputs without asking again.
-Builds can use the network even if workspace rules block outbound connections.
-Commands can edit project files on your Mac, including files later used in
-builds. New host access requires separate approval.
-`
+	key := func(label string) string { return Style(os.Stderr, "1;36", label) }
+	heading := ""
+	question := " " + key("[y/N]") + " "
+	switch p.Kind {
+	case host.Prompt_HOST_ACCESS:
+		heading = Style(os.Stderr, "1;33", "◆ Additional access") + "  "
+	case host.Prompt_PROJECT_TRUST:
+		heading = Style(os.Stderr, "1;33", "◆ Trust this project?") + "  "
+		question = "\n  " + key("[T]") + "rust"
 		if canRestrict {
-			question += `
-A restricted run skips global and project settings, automatic Host imports
-and the project recipe. Project files stay writable. With no configured
-network rules, sbx allows outbound connections by default, subject to
-built-in exclusions.
-[T]rust project, [R]estricted run or [C]ancel (default): `
-		} else {
-			question += "[T]rust project or [C]ancel (default): "
+			question += " + approve any listed defaults  " + key("[R]") + "estricted once"
 		}
+		question += "  " + key("[C]") + "ancel (Enter): "
 	}
+	// Host prompts already quote individual paths. Keep those delimiters and
+	// literal backslashes while escaping any terminal controls in the message.
+	literal := strings.NewReplacer(`\\`, `\`, `\"`, `"`)
 	lines := strings.Split(p.Text, "\n")
 	for i, line := range lines {
-		lines[i] = Text(line)
+		lines[i] = literal.Replace(Text(line))
 	}
-	if _, err := fmt.Fprint(os.Stderr, strings.Join(lines, "\n"), question); err != nil {
+	if _, err := fmt.Fprint(os.Stderr, heading, strings.Join(lines, "\n"), question); err != nil {
 		return nil, fmt.Errorf("cannot display approval request: %w", err)
 	}
 	// Read at most one canonical line. Never buffer input intended for the guest.

@@ -38,7 +38,7 @@ func TestBypassNoAutomaticGrants(t *testing.T) {
 	calls := 0
 	plan, err := p.Resolve(Options{NoConfig: true}, func(r Review) (Decision, error) {
 		calls++
-		if !r.Initial {
+		if !r.Initial || len(r.Grants) != 0 {
 			return Cancel, nil
 		}
 		return Approve, nil

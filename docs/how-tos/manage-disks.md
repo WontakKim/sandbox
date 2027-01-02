@@ -9,9 +9,11 @@ sbx ls
 sbx ps
 ```
 
-Match the `PROJECT` path in `sbx ls`. Each row shows the Workspace `ID`, `STATUS`, `PROCESSES`, `FORWARD` and `REVERSE` ports. Port lists describe permissions, not listening services. `-` means no ports shown. `PROCESSES` counts reported foreground commands, not pending launches or descendants. Zero isn't proof of inactivity.
+Match the `PROJECT` path in `sbx ls`. In a terminal, `~` stands for your home directory. If the columns don't fit, `sbx` stacks labeled fields for each row.
 
-Use a full Workspace ID or a unique prefix of at least 12 lowercase hexadecimal digits. Replace `ID` below. A new run of the same physical project can reuse the Workspace ID; always check current activity before stopping it.
+Each row shows the Workspace `ID`, `STATUS`, `PROCESSES`, `FORWARD` and `REVERSE` ports. Port lists describe permissions, not listening services. `-` means no ports shown. `PROCESSES` counts reported foreground commands, not pending launches or descendants. Zero isn't proof of inactivity.
+
+Replace `ID` below with a full Workspace ID or a unique prefix of at least 12 lowercase hexadecimal digits. Terminal tables can shorten Workspace IDs. If a prefix is ambiguous, run `sbx ls --format json` and match the full ID to the project path. A new run of the same physical project can reuse the Workspace ID; always check current activity before stopping it.
 
 ### Find the commands using a Workspace
 
@@ -25,7 +27,7 @@ sbx ps ID --image ubuntu
 
 ### Read inventory in scripts
 
-Use `-q` or `--quiet` with `ls` or `ps` for just the corresponding IDs. `ls`, `ps` and `images` accept `--format table` (default) or `--format json`. JSON returns an array even for a single Workspace. Zero values, false flags and empty fields may be omitted. Check the exit status, diagnostics and any [image inventory warning](build-an-image.md#check-the-image-inventory). Don't rely on `sbx ls --running` for recovery: it hides every other status.
+Use `-q` or `--quiet` with `ls` or `ps` for just the full Workspace or Process IDs, respectively. `ls`, `ps` and `images` accept `--format table` (default) or `--format json`. JSON and redirected tables preserve full IDs and paths. JSON returns an array even for a single Workspace. Zero values, false flags and empty fields may be omitted. Check the exit status, diagnostics and any [image inventory warning](build-an-image.md#check-the-image-inventory). Don't rely on `sbx ls --running` for recovery: it hides every other status.
 
 ## Decide what to do
 
@@ -73,7 +75,7 @@ Leave room for staging, downloads, prepared disks and writes as they grow. The H
 
 ## Inspect and prune prepared caches
 
-Run `sbx cache ls`. Each row represents a prepared Image root under `~/.sbx/cache/prepared`, not a running VM or an unfinished preparation. For workspace Images, `NAME` is the Workspace ID.
+Run `sbx cache ls`. Each row represents a prepared Image root under `~/.sbx/cache/prepared`, not a running VM or an unfinished preparation. For workspace Images, `NAME` shows the Workspace ID, which may be shortened in a terminal. Don't pass that ID to `sbx cache remove`.
 
 - `ALLOCATED` includes shared blocks. Don't add rows to estimate physical usage.
 - `EXCLUSIVE` estimates unshared bytes reported by APFS. Neither size predicts exactly how much deletion frees, especially with active clones.

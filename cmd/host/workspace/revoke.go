@@ -24,8 +24,11 @@ func revokeTrust(home string, store *state.Store, change *host.Change, stream ho
 		return status.Error(codes.InvalidArgument, "cannot verify the current project directory")
 	}
 	r := &request{store: store, path: path, workspace: w, change: stream}
-	p := &host.Prompt{Id: rand.Text(), Kind: host.Prompt_CONFIRM, Text: fmt.Sprintf(
-		"Revoke trust and saved permissions for project %q? Future launches will require a new trust decision. Running commands will not stop.", w.Path)}
+	p := &host.Prompt{Id: rand.Text(), Kind: host.Prompt_CONFIRM, Text: fmt.Sprintf(`Project %q
+  Future launches will require a new trust decision.
+  Running commands keep their access. Revoking trust won't stop them.
+  To end access, save everyone's work and stop the Workspace.
+Revoke trust and saved permissions?`, w.Path)}
 	d, err := r.prompt(p)
 	if err != nil || !p.IsValidReply(d) || d.Choice != host.Decision_APPROVE {
 		return status.Error(codes.Canceled, "trust revocation canceled")

@@ -51,7 +51,7 @@ Use a new, empty test directory outside the checkout and installation. Never use
 
 ### Choose a command
 
-Launch from the project root or select it with `-w DIRECTORY` (`--workspace`). `sbx` doesn't search for a Git root. Before choosing **T** to trust a project, review `.sbx/config.yaml`, `.sbx/Containerfile`, its `COPY` inputs and your Mac defaults. Trust covers future changes, including branch switches. Check separate requests for Mac access before answering `y`: approvals persist. Press Enter to cancel. See [trust and revocation](docs/explanations/host-access.md#project-trust).
+Launch from the project root or select it with `-w DIRECTORY` (`--workspace`). `sbx` doesn't search for a Git root. Before choosing **T** to trust a project, review `.sbx/config.yaml`, `.sbx/Containerfile`, its `COPY` inputs and your Mac defaults. Trust covers future changes, including branch switches. **T also approves any defaults listed for T**, now and for future requests from this project. Review other access requests before answering `y`: those approvals persist too. Press Enter to cancel. See [trust and revocation](docs/explanations/host-access.md#project-trust).
 
 ```text
 sbx run [OPTIONS] [-- ARGS...]
@@ -79,6 +79,8 @@ Put options before `--`. Quote for your Mac shell. **Don't pass secrets in argum
 - `sbx exec --image ubuntu -- git --version` supplies the entire command after the required separator. For shell syntax, invoke a shell explicitly.
 
 With terminal input and output, the guest command gets a terminal. With redirected streams you can pipe input and capture output. If approval is needed, run interactively first: standard input and stderr must be terminals.
+
+Without guest arguments, `sbx run` and `sbx shell` show setup progress on stderr and clear the screen (not scrollback) before guest output. This requires all three streams to be terminals and your Mac's `TERM` to be nonempty and neither `dumb` nor `unknown`. You can see when sbx reuses a cached filesystem or joins a running Workspace. `Monitoring` for forward ports and `Allowed` for reverse ports describe the network policy. Neither confirms that a service is listening. `Detached.` counts other foreground Processes listed in the Workspace at exit, not pending launches. If the Host can't confirm any others, `Session ended.` means your command ended, not that the Workspace stopped.
 
 The CLI needs both a start notification and a confirmed result to return the guest exit code or 128 plus the terminating signal number. If the Host recovers the result without the start notification, the CLI returns `1` and reports the guest code or signal on stderr. Check the command's effects before retrying.
 

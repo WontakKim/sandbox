@@ -9,12 +9,16 @@ import (
 	"sbx/proto/host"
 )
 
+// ErrUserCanceled distinguishes a declined prompt from a canceled RPC.
+var ErrUserCanceled = errors.New("user canceled")
+
 // Keep one Recv in flight while the CLI waits for approval. If the Host
 // withdraws the request, the wait ends without requiring user input.
 // Cancellation can still race with a terminal read.
-func receive[T interface{ GetPrompt() *host.Prompt }](ctx context.Context, recv func() (T, error), send func(*host.Decision) error, canRestrict bool) (T, error) {
+func receive[T interface{ GetPrompt() *host.Prompt }](ctx context.Context, recv func() (T, error), send func(*host.Decision) error, canRestrict bool, beforePrompt func()) (T, error) {
 	event, err := recv()
 	for err == nil && event.GetPrompt() != nil {
+		beforePrompt()
 		prompt := event.GetPrompt()
 		waiting, stop := context.WithCancel(ctx)
 		done := make(chan struct{})
@@ -35,7 +39,7 @@ func receive[T interface{ GetPrompt() *host.Prompt }](ctx context.Context, recv 
 		}
 		<-done
 		if decision.GetChoice() == host.Decision_CANCEL {
-			return zero, errors.New("cancelled")
+			return zero, ErrUserCanceled
 		}
 		if promptErr != nil && err == nil {
 			return zero, errors.New("approval withdrawn by sbx-host")

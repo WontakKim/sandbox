@@ -101,6 +101,10 @@ func (c *Plan) approve(grants []Grant, decide Decide, recheck func([]Grant) erro
 	if c.trust.Trusted && len(added) == 0 {
 		return nil
 	}
+	return c.saveGrants(grants, inherited)
+}
+
+func (c *Plan) saveGrants(grants, inherited []Grant) error {
 	return c.project.withTrust(func(fd int, current record) error {
 		// The prompt covered only the additions, not any permissions withdrawn during review.
 		if !current.matches(c.trust) || !current.covers(inherited) {

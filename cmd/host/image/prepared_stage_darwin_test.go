@@ -107,6 +107,9 @@ func TestPreparedMissAndHit(t *testing.T) {
 	hit, err := c.prepare(ctx, pin, c.journal, nil, run)
 	check(t, err)
 	check(t, hit.Close())
+	if p.Reused || !hit.Reused {
+		t.Fatalf("cache reuse: first preparation %t, verified hit %t", p.Reused, hit.Reused)
+	}
 	if started != 1 || !os.SameFile(root, stat(t, c.dir+"/rootfs.ext4")) {
 		t.Fatal("re-prepared a valid hit")
 	}

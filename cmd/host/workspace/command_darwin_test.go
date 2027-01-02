@@ -27,7 +27,7 @@ func (s commandStream) Recv() (*host.ExecuteRequest, error) { return nil, io.EOF
 func (s commandStream) Send(e *host.ExecuteEvent) error     { s.onEvent(e); return nil }
 
 func TestCommandLease(t *testing.T) {
-	for _, tc := range []string{"exit", "lost", "revoked", "stale", "unhealthy", "oversize", "owner"} {
+	for _, tc := range []string{"exit", "peers", "late peer", "pipe", "args", "lost", "lost with peer", "revoked", "stale", "unhealthy", "oversize", "owner"} {
 		t.Run(tc, func(t *testing.T) {
 			f := processFixture(t)
 			owner, err := f.store.Start(t.Context(), f.owner)
@@ -43,12 +43,34 @@ func TestCommandLease(t *testing.T) {
 			auth, err := r.captureAuthority(f.home)
 			checkRequest(t, err)
 			g := &relayGuest{}
+			if tc == "late peer" {
+				g.ackError = errors.New("SECRET")
+			}
 			h := &relayHost{}
 			ctx, _ := connectRelay(t, h, g)
 			local := newLocalWorkspace(f.store, owner, func() {})
 			peer, err := local.begin(ctx, "peer")
 			checkRequest(t, err)
 			defer peer.finish()
+			if tc == "args" {
+				r.launch.Args = []string{"--version"}
+				r.process.Args = append(r.process.Args, r.launch.Args...)
+			}
+			hasTerminal := tc == "peers" || tc == "late peer" || tc == "lost with peer" || tc == "args"
+			if hasTerminal {
+				r.launch.Terminal = &rpc.Window{Rows: 24, Columns: 80}
+				r.process.Terminal = r.launch.Terminal
+			}
+			if hasTerminal || tc == "pipe" {
+				local.running(r.policy())
+				isolated, err := local.begin(ctx, "isolated")
+				checkRequest(t, err)
+				defer isolated.finish()
+				isolated.started("ubuntu", "shell", true)
+				pending, err := local.begin(ctx, "pending")
+				checkRequest(t, err)
+				defer pending.finish()
+			}
 			a, err := local.begin(ctx, l.OperationId)
 			checkRequest(t, err)
 			defer a.finish()
@@ -56,6 +78,9 @@ func TestCommandLease(t *testing.T) {
 			var retired, released atomic.Int32
 			lease := &containerLease{id: "confirmed", lost: lost, retire: func() { retired.Add(1) }, release: func() error {
 				released.Add(1)
+				if tc == "peers" {
+					peer.started("ubuntu", "server", false)
+				}
 				if tc == "exit" {
 					close(lost)
 					return errors.New("SECRET")
@@ -69,7 +94,7 @@ func TestCommandLease(t *testing.T) {
 				if err := stream.Send(relayStarted(p)); err != nil {
 					return err
 				}
-				if tc == "lost" {
+				if tc == "lost" || tc == "lost with peer" {
 					<-stream.Context().Done()
 					return stream.Context().Err()
 				}
@@ -85,11 +110,21 @@ func TestCommandLease(t *testing.T) {
 					if process == nil || process.Command != "tool" || process.Image != "ubuntu" {
 						t.Errorf("missing process at Started: %v", process)
 					}
-					if tc == "lost" {
+					if tc == "lost" || tc == "lost with peer" {
 						close(lost)
 					}
 				}
 				warnings += e.GetProgress()
+				if tc == "late peer" && e.GetProgress() != "" {
+					peer.started("ubuntu", "server", false)
+				}
+				var want uint32
+				if (tc == "peers" || tc == "late peer") && e.GetExit() != nil {
+					want = 2
+				}
+				if e.GetOtherProcessCount() != want {
+					t.Errorf("other processes = %d, want %d on %T", e.GetOtherProcessCount(), want, e.Frame)
+				}
 				if e.GetExit() != nil {
 					if exit != nil || released.Load() != 1 {
 						t.Error("duplicate or early exit")
@@ -123,11 +158,19 @@ func TestCommandLease(t *testing.T) {
 				t.Fatal("release, cancellation or disclosure failure")
 			}
 			switch tc {
+			case "late peer":
+				if err != nil || exit.GetCode() != 71 || !strings.Contains(warnings, "acknowledg") {
+					t.Fatalf("%v %v %s", err, exit, warnings)
+				}
+			case "peers", "pipe", "args":
+				if err != nil || exit.GetCode() != 71 || warnings != "" {
+					t.Fatalf("%v %v %s", err, exit, warnings)
+				}
 			case "exit":
 				if err != nil || exit.GetCode() != 71 || !strings.Contains(warnings, "cleanup") || retired.Load() != 0 {
 					t.Fatalf("%v %v %s", err, exit, warnings)
 				}
-			case "lost":
+			case "lost", "lost with peer":
 				if err != nil || exit.GetFailure() == "" || retired.Load() != 1 || g.calls.Load() != 1 {
 					t.Fatalf("%v %v %d", err, exit, retired.Load())
 				}

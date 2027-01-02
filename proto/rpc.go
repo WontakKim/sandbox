@@ -8,7 +8,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 )
 
-const Version = 1
+const Version = 2
 
 // MaxMessageBytes bounds each serialized control message or stream frame.
 const MaxMessageBytes = 1 << 20

@@ -96,9 +96,11 @@ func (o *options) parse(verb string, args []string) error {
 		case list && (arg == "-q" || arg == "--quiet") && o.format == "":
 			o.format = "quiet"
 		default:
-			switch flag {
-			case "--image", "-w", "--workspace", "--format", "-f", "--forward", "-r", "--reverse":
-			default:
+			isImage := (launch || verb == "ps") && flag == "--image" && o.image == ""
+			isWorkspace := (launch || verb == "build" || verb == "stop") && (flag == "-w" || flag == "--workspace") && o.workspace == ""
+			isFormat := (list || verb == "images") && flag == "--format" && o.format == ""
+			isPort := launch && (flag == "-f" || flag == "--forward" || flag == "-r" || flag == "--reverse")
+			if !isImage && !isWorkspace && !isFormat && !isPort {
 				return errUnexpected
 			}
 			if !inline && len(args) > 0 && !strings.HasPrefix(args[0], "-") {
@@ -108,13 +110,13 @@ func (o *options) parse(verb string, args []string) error {
 				return fmt.Errorf("%s requires a value", flag)
 			}
 			switch {
-			case (launch || verb == "ps") && flag == "--image" && o.image == "":
+			case isImage:
 				o.image = v
-			case (launch || verb == "build" || verb == "stop") && (flag == "-w" || flag == "--workspace") && o.workspace == "":
+			case isWorkspace:
 				o.workspace = v
-			case (list || verb == "images") && flag == "--format" && o.format == "" && (v == "json" || v == "table"):
+			case isFormat && (v == "json" || v == "table"):
 				o.format = v
-			case launch && (flag == "-f" || flag == "--forward" || flag == "-r" || flag == "--reverse"):
+			case isPort:
 				port, err := strconv.ParseUint(v, 10, 16)
 				if err != nil || port < 1024 {
 					return errors.New("expected a TCP port from 1024 to 65535")
@@ -145,14 +147,17 @@ func Parse(args []string) (Request, error) {
 	if strings.Contains(verb, " ") {
 		return Request{}, errors.New("pass each command word as a separate argument")
 	}
-	if (verb == "cache" || verb == "trust") && len(args) > 0 {
+	if verb == "cache" || verb == "trust" {
+		if len(args) == 0 {
+			return Request{}, errors.New("specify a subcommand")
+		}
 		verb, args = verb+" "+args[0], args[1:]
 	}
 	kind, launch := launchKinds[verb]
 	var o options
 	if err := o.parse(verb, args); err != nil {
 		if launch && err == errUnexpected {
-			return Request{}, fmt.Errorf("%w; use -w for a directory, --image for an image and -- before guest arguments", err)
+			return Request{}, fmt.Errorf("%w; put guest arguments after --", err)
 		}
 		return Request{}, err
 	}
@@ -165,7 +170,7 @@ func Parse(args []string) (Request, error) {
 		case "ls", "ps", "stop":
 			id = o.args[0]
 			if !workspaceID.MatchString(id) {
-				return Request{}, errors.New("use a workspace ID from sbx ls or at least 12 lowercase hexadecimal digits of it")
+				return Request{}, errors.New("use an ID from sbx ls or a unique prefix (12+ lowercase hex digits)")
 			}
 		case "build", "cache remove":
 			o.image = o.args[0]
@@ -174,7 +179,7 @@ func Parse(args []string) (Request, error) {
 		}
 	}
 	if o.image != "" && !imageName.MatchString(o.image) && !(verb == "cache remove" && o.image == ".") {
-		return Request{}, errors.New("use up to 63 lowercase letters, digits or internal hyphens for the image name")
+		return Request{}, errors.New("use 1-63 lowercase letters, digits or internal hyphens for image names")
 	}
 	if verb == "stop" && (o.all && id != "" || o.workspace != "" && (o.all || id != "")) {
 		return Request{}, errors.New("specify at most one of ID, --workspace or --all")
@@ -188,7 +193,7 @@ func Parse(args []string) (Request, error) {
 	}
 	if launch {
 		if kind == host.Launch_EXEC && (len(o.args) == 0 || o.args[0] == "") {
-			return Request{}, errors.New("use sbx exec -- COMMAND [ARGS...]")
+			return Request{}, errors.New("specify a guest command after --")
 		}
 		return Request{Launch: &host.Launch{
 			Command: kind, OperationId: operationID(), Workspace: o.workspace,
@@ -221,7 +226,7 @@ func Parse(args []string) (Request, error) {
 	case "trust revoke":
 		change.Action = &host.Change_Revoke{Revoke: &host.RevokeTrust{Workspace: o.workspace}}
 	default:
-		return Request{}, errors.New("unknown command; use sbx run --image IMAGE to select an image")
+		return Request{}, errors.New("unknown command")
 	}
 	return Request{Change: change}, nil
 }

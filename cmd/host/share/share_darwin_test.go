@@ -8,10 +8,12 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"golang.org/x/sys/unix"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/test/bufconn"
 
 	"sbx/cmd/host/config"
@@ -209,8 +211,20 @@ func TestMalformedFileHandshakeReleasesFiles(t *testing.T) {
 	assertReleased(t, path)
 }
 
+// A canceled stream may never reach the Guest.
+type observedClient struct {
+	guest.GuestClient
+	hasCalledShareFiles atomic.Bool
+}
+
+func (c *observedClient) ShareFiles(ctx context.Context, opts ...grpc.CallOption) (guest.Guest_ShareFilesClient, error) {
+	c.hasCalledShareFiles.Store(true)
+	return c.GuestClient.ShareFiles(ctx, opts...)
+}
+
 func TestOpenRequiresApprovedAccessAndRuntime(t *testing.T) {
-	ctx, client, id, streams := connect(t)
+	ctx, guestClient, id, _ := connect(t)
+	client := &observedClient{GuestClient: guestClient}
 	a, path := approved(t)
 	for _, mode := range []guest.Mode{guest.Mode_PREPARATION, guest.Mode_BUILDER, guest.Mode_RUNTIME} {
 		id.Mode = mode
@@ -221,8 +235,8 @@ func TestOpenRequiresApprovedAccessAndRuntime(t *testing.T) {
 			t.Fatal("accepted unapproved file access or waited for Guest")
 		}
 		assertReleased(t, path)
-	}
-	if len(streams) != 0 {
-		t.Fatal("exposed invalid grants before checks")
+		if client.hasCalledShareFiles.Load() {
+			t.Fatalf("Open called ShareFiles for a rejected %v request", mode)
+		}
 	}
 }

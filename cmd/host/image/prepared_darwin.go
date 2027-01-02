@@ -22,10 +22,11 @@ import (
 // Prepared holds the reference lock through cloning. Close it before waiting
 // for another preparation or interactive confirmation.
 type Prepared struct {
-	store *Store
-	lock  *storage.Lock
-	dir   string
-	root  preparedRoot
+	Reused bool
+	store  *Store
+	lock   *storage.Lock
+	dir    string
+	root   preparedRoot
 }
 
 func (p *Prepared) Close() error { return p.lock.Close() }
@@ -143,6 +144,7 @@ func (p *Prepared) ensure(ctx context.Context, pin *Pin, journal *state.Store, f
 			return err
 		}
 		if p.root.Manifest == pin.Manifest.Digest {
+			p.Reused = true
 			return p.store.checkPin(pin)
 		}
 		if err := vm.CheckDetached(p.root.disk(p.dir)); err != nil {

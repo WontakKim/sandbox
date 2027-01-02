@@ -6,8 +6,10 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"sbx/cmd/host/image"
 	"sbx/proto"
 	"sbx/proto/host"
 )
@@ -123,6 +125,104 @@ func TestServiceStopPending(t *testing.T) {
 		t.Fatal("pending approval survived confirmed stop")
 	}
 	c.stopped(t, h)
+}
+
+func TestWorkspaceProgressFailure(t *testing.T) {
+	h := requestFixture(t)
+	s := service{home: h.home, peers: Peers{Store: h.store}}
+	auth := launchAuthority(t, h)
+	var events []*host.ExecuteEvent
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		job := command{admission: &admission{ctx: ctx, cancel: cancel}, authority: auth}
+		auth.request.execute = commandStream{ctx: ctx, onEvent: func(e *host.ExecuteEvent) { events = append(events, e) }}
+		for _, terminal := range []*rpc.Window{nil, {Rows: 20, Columns: 80}} {
+			auth.request.launch.Terminal = terminal
+			time.Sleep(7 * time.Second) // Work before setup must not count toward the filesystem clock.
+			if err := s.mount(&job, &image.Pin{}); err == nil {
+				t.Fatal("accepted an invalid pin")
+			}
+			if terminal == nil && len(events) != 0 {
+				t.Fatalf("progress on pipes: %v", events)
+			}
+		}
+	})
+	if len(events) != 1 || events[0].GetWorkspaceProgress().GetPhase() != host.WorkspaceProgress_FILESYSTEM || events[0].GetWorkspaceProgress().ElapsedNanos != 0 {
+		t.Fatalf("expected only filesystem setup before preparation failed: %v", events)
+	}
+}
+
+func TestWorkspaceProgressBlocked(t *testing.T) {
+	h := requestFixture(t)
+	s := service{home: h.home, peers: Peers{Store: h.store}}
+	auth := launchAuthority(t, h)
+	auth.request.launch.Terminal = &rpc.Window{Rows: 20, Columns: 80}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	job := command{admission: &admission{ctx: ctx, cancel: cancel}, authority: auth}
+	sending, release := make(chan struct{}), make(chan struct{})
+	defer close(release)
+	auth.request.execute = commandStream{ctx: t.Context(), onEvent: func(*host.ExecuteEvent) {
+		close(sending)
+		<-release
+	}}
+	done := make(chan error, 1)
+	go func() { done <- s.mount(&job, &image.Pin{}) }()
+	select {
+	case <-sending:
+		cancel()
+	case <-time.After(3 * time.Second):
+		t.Fatal("no startup update")
+	}
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("lost startup failure")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("blocked progress trapped canceled setup")
+	}
+}
+
+func TestWorkspaceProgressStartup(t *testing.T) {
+	for _, tc := range []struct {
+		filesystem host.WorkspaceProgress_Phase
+		bootDelay  time.Duration
+	}{{host.WorkspaceProgress_PREPARED, 5 * time.Second}, {host.WorkspaceProgress_REUSED, 2 * time.Second}} {
+		synctest.Test(t, func(t *testing.T) {
+			var s service
+			prepared := &image.Prepared{Reused: tc.filesystem == host.WorkspaceProgress_REUSED}
+			var events []host.WorkspaceProgress_Phase
+			var starting time.Time
+			report := func(phase host.WorkspaceProgress_Phase) {
+				events = append(events, phase)
+				if phase == host.WorkspaceProgress_STARTING {
+					starting = time.Now()
+				}
+			}
+			boots := 0
+			boot := func() error {
+				boots++
+				if len(events) != 2 || events[0] != tc.filesystem || events[1] != host.WorkspaceProgress_STARTING {
+					t.Errorf("expected filesystem outcome and start before boot, got %v", events)
+				}
+				time.Sleep(tc.bootDelay)
+				return nil
+			}
+			phase, err := s.startWorkspace(prepared, boot, report)
+			checkRequest(t, err)
+			if phase != host.WorkspaceProgress_STARTED || time.Since(starting) < tc.bootDelay || len(events) != 2 {
+				t.Fatalf("fresh boot reported %v after %v: %v", phase, time.Since(starting), events)
+			}
+			events = nil
+			phase, err = s.startWorkspace(prepared, boot, report)
+			checkRequest(t, err)
+			if boots != 1 || phase != host.WorkspaceProgress_JOINED || len(events) != 1 || events[0] != tc.filesystem {
+				t.Fatalf("new mount on running workspace: boots %d, %v, %v", boots, phase, events)
+			}
+		})
+	}
 }
 
 func TestServiceGlobalLaunch(t *testing.T) {

@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"sbx/cmd/host/network"
 	"sbx/proto/host"
 )
 
@@ -64,6 +65,32 @@ func TestAdmissionShutdown(t *testing.T) {
 		if h.shutdowns.Load() != 1 {
 			t.Fatal("repeated shutdown")
 		}
+	}
+}
+
+func TestAdmissionOtherProcesses(t *testing.T) {
+	h := newAdmissionHost(t, newPeers(t))
+	h.running(network.Policy{})
+	a, err := h.begin(t.Context(), "self")
+	checkPeer(t, err)
+	defer a.finish()
+	a.started("ubuntu", "shell", false)
+	peer, err := h.begin(t.Context(), "peer")
+	checkPeer(t, err)
+	defer peer.finish()
+	if got := a.countOtherProcesses(); got != 0 {
+		t.Fatalf("counted self or a pending launch: %d", got)
+	}
+	if got := peer.countOtherProcesses(); got != 0 {
+		t.Fatalf("reported %d peers without a confirmed start", got)
+	}
+	peer.started("ubuntu", "server", false)
+	if got := a.countOtherProcesses(); got != 1 {
+		t.Fatalf("expected one listed peer, got %d", got)
+	}
+	h.shutdown()
+	if got := a.countOtherProcesses(); got != 0 {
+		t.Fatalf("reported %d peers during shutdown", got)
 	}
 }
 

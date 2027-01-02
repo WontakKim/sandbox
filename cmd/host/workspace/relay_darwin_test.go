@@ -101,7 +101,7 @@ func (h *relayHost) Execute(s host.Host_ExecuteServer) error {
 	if h.finished != nil {
 		h.finished <- result
 	}
-	return result.reply(ctx)
+	return result.reply(ctx, nil)
 }
 
 func connectRelay(t *testing.T, h *relayHost, g *relayGuest) (context.Context, host.HostClient) {
