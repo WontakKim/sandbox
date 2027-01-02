@@ -130,7 +130,7 @@ func (s *service) resolveImage(ctx context.Context, a *authority) (*image.Pin, e
 	b := builder.Builder{Home: s.home, SystemDir: filepath.Join(s.dir, "system")}
 	req := builder.Request{Definition: a.definition, Explicit: a.request.launch == nil,
 		DownloadCA: a.hostCAs, Recheck: a.recheck, Fence: a.fence}
-	if l := a.request.launch; l != nil && (l.Terminal == nil || l.Command == host.Launch_EXEC || len(l.Args) != 0) {
+	if l := a.request.launch; l != nil && !l.CanShowSessionUI() {
 		return b.Resolve(ctx, req)
 	}
 	return a.request.resolveWithProgress(ctx, req, b.Resolve)

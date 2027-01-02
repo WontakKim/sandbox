@@ -155,7 +155,7 @@ func (s *service) checkJoin(r *request) error {
 func (s *service) mount(job *command, pin *image.Pin) error {
 	a, r := job.admission, job.authority.request
 	l := r.launch
-	if l.Terminal == nil || l.Command == host.Launch_EXEC || len(l.Args) != 0 {
+	if !l.CanShowSessionUI() {
 		return s.mountImage(job, pin, func(host.WorkspaceProgress_Phase) {})
 	}
 	// Buffer every boundary (filesystem, outcome, boot, ready). Stream

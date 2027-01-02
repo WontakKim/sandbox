@@ -137,20 +137,38 @@ func TestWorkspaceProgressFailure(t *testing.T) {
 		defer cancel()
 		job := command{admission: &admission{ctx: ctx, cancel: cancel}, authority: auth}
 		auth.request.execute = commandStream{ctx: ctx, onEvent: func(e *host.ExecuteEvent) { events = append(events, e) }}
-		for _, terminal := range []*rpc.Window{nil, {Rows: 20, Columns: 80}} {
-			auth.request.launch.Terminal = terminal
+		terminal := &rpc.Window{Rows: 20, Columns: 80}
+		for _, tc := range []struct {
+			command      host.Launch_Command
+			terminal     *rpc.Window
+			args         []string
+			wantProgress bool
+		}{
+			{host.Launch_RUN, nil, nil, false},
+			{host.Launch_RUN, terminal, nil, true},
+			{host.Launch_RUN, terminal, []string{"--resume"}, true},
+			{host.Launch_SHELL, terminal, nil, true},
+			{host.Launch_SHELL, terminal, []string{"-c", "pwd"}, false},
+			{host.Launch_EXEC, terminal, []string{"pwd"}, false},
+		} {
+			events = nil
+			l := auth.request.launch
+			l.Command, l.Terminal, l.Args = tc.command, tc.terminal, tc.args
 			time.Sleep(7 * time.Second) // Work before setup must not count toward the filesystem clock.
 			if err := s.mount(&job, &image.Pin{}); err == nil {
 				t.Fatal("accepted an invalid pin")
 			}
-			if terminal == nil && len(events) != 0 {
-				t.Fatalf("progress on pipes: %v", events)
+			if !tc.wantProgress {
+				if len(events) != 0 {
+					t.Fatalf("unexpected progress for %v %q: %v", tc.command, tc.args, events)
+				}
+				continue
+			}
+			if len(events) != 1 || events[0].GetWorkspaceProgress().GetPhase() != host.WorkspaceProgress_FILESYSTEM || events[0].GetWorkspaceProgress().ElapsedNanos != 0 {
+				t.Fatalf("expected only filesystem setup for %v %q before preparation failed: %v", tc.command, tc.args, events)
 			}
 		}
 	})
-	if len(events) != 1 || events[0].GetWorkspaceProgress().GetPhase() != host.WorkspaceProgress_FILESYSTEM || events[0].GetWorkspaceProgress().ElapsedNanos != 0 {
-		t.Fatalf("expected only filesystem setup before preparation failed: %v", events)
-	}
 }
 
 func TestWorkspaceProgressBlocked(t *testing.T) {

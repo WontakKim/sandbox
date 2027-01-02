@@ -119,7 +119,7 @@ With [host CA trust](../reference/configuration.md#host-ca-trust) enabled, eligi
 
 On a capable terminal, one line shows the current stage and elapsed time. During `Building image`, you may also see a count such as `7 steps done`. It counts completed BuildKit operations observed for that Image, including cache hits, not Containerfile instructions or a percentage. The summary shows stage durations and distinguishes a reused parent from a new build. Wait for `Built` to confirm publication.
 
-`sbx run` and `sbx shell` show automatic build progress only without guest arguments, with all three streams connected to terminals and `TERM` set to a nonempty value other than `dumb` or `unknown`. `sbx exec` skips the display. Skipping progress doesn't skip a required build, a prompt or a warning.
+`sbx run` shows automatic build progress with or without guest arguments. `sbx shell` shows it only without guest arguments. Both require all three streams to be terminals and `TERM` to be nonempty and neither `dumb` nor `unknown`. `sbx exec` skips the display. Skipping progress doesn't skip a required build, a prompt or a warning.
 
 `image build failed; check the Containerfile and access to its dependencies` indicates a failed solve. Check package and registry availability and the recipe. A failed solve doesn't replace a good published Image. If `sbx` reports an index replacement with unconfirmed disk sync or a cleanup failure, check `sbx images` before trying again: the new Image may already be present.
 

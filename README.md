@@ -80,7 +80,9 @@ Put options before `--`. Quote for your Mac shell. **Don't pass secrets in argum
 
 With terminal input and output, the guest command gets a terminal. With redirected streams you can pipe input and capture output. If approval is needed, run interactively first: standard input and stderr must be terminals.
 
-Without guest arguments, `sbx run` and `sbx shell` show setup progress on stderr and clear the screen (not scrollback) before guest output. This requires all three streams to be terminals and your Mac's `TERM` to be nonempty and neither `dumb` nor `unknown`. You can see when sbx reuses a cached filesystem or joins a running Workspace. `Monitoring` for forward ports and `Allowed` for reverse ports describe the network policy. Neither confirms that a service is listening. `Detached.` counts other foreground Processes listed in the Workspace at exit, not pending launches. If the Host can't confirm any others, `Session ended.` means your command ended, not that the Workspace stopped.
+`sbx run` shows setup progress on stderr and clears the screen (not scrollback) before guest output, even with arguments such as `--version` after `--`. `sbx shell` does this only without guest arguments. `sbx exec` skips both. This display requires all three streams to be terminals and your Mac's `TERM` to be nonempty and neither `dumb` nor `unknown`.
+
+You can see when sbx reuses a cached filesystem or joins a running Workspace. `Monitoring` for forward ports and `Allowed` for reverse ports describe the network policy. Neither confirms that a service is listening. `Detached.` counts other foreground Processes listed in the Workspace at exit, not pending launches. If the Host can't confirm any others, `Session ended.` means your command ended, not that the Workspace stopped.
 
 The CLI needs both a start notification and a confirmed result to return the guest exit code or 128 plus the terminating signal number. If the Host recovers the result without the start notification, the CLI returns `1` and reports the guest code or signal on stderr. Check the command's effects before retrying.
 
