@@ -51,7 +51,7 @@ Use a new, empty test directory outside the checkout and installation. Never use
 
 ### Choose a command
 
-Launch from the project root or select it with `-w DIRECTORY` (`--workspace`). `sbx` doesn't search for a Git root. Before choosing **T** to trust a project, review `.sbx/config.yaml`, `.sbx/Containerfile`, its `COPY` inputs and your Mac defaults. Trust covers future changes, including branch switches. Check separate requests for Mac access before answering `y`: approvals persist. Press Enter to cancel. See [trust and revocation](docs/explanations/host-access.md#project-trust).
+Launch from the project root or select it with `-w DIRECTORY` (`--workspace`). `sbx` doesn't search for a Git root. Before choosing **T** to trust a project, review `.sbx/config.yaml`, `.sbx/Containerfile`, its `COPY` inputs and your Mac defaults. Trust covers future changes, including branch switches. **T also approves any defaults listed for T**, now and for future requests from this project. Review other access requests before answering `y`: those approvals persist too. Press Enter to cancel. See [trust and revocation](docs/explanations/host-access.md#project-trust).
 
 ```text
 sbx run [OPTIONS] [-- ARGS...]

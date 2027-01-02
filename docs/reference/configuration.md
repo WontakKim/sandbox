@@ -2,7 +2,7 @@
 
 Set Mac defaults in `~/.sbx/config.yaml` and project overrides in `.sbx/config.yaml` in the selected directory. Both files are optional and accept the same keys. The Host doesn't search parents or locate a Git root.
 
-**Mac defaults aren't limits.** Before [trusting a project](../explanations/host-access.md#project-trust), review its settings, recipe and copied inputs. Trust covers future changes. The Host separately requests new effective permissions, including defaults, and saves approvals for the project. A setting can reuse a permission you granted earlier. See [when changes take effect](setting-lifetimes.md).
+**Mac defaults aren't limits.** Before [trusting a project](../explanations/host-access.md#project-trust), review its settings, recipe and copied inputs. Trust covers future changes. The trust prompt can include specific defaults. The Host asks separately for other new permissions and saves approvals for the project. A setting can reuse a permission you granted earlier. See [when changes take effect](setting-lifetimes.md).
 
 | Key | Configured launch default |
 | --- | --- |

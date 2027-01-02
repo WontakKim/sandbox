@@ -23,8 +23,12 @@ type Plan struct {
 	options                                  Options
 	settings                                 settings
 	projectEnv                               []string
-	globalDir, projectDir                    Identity
-	globalFile, projectFile, recipe          unix.Stat_t
+	inputSnapshot
+}
+
+type inputSnapshot struct {
+	globalDir, projectDir           Identity
+	globalFile, projectFile, recipe unix.Stat_t
 }
 
 func (p Project) verify() error {

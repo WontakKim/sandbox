@@ -12,37 +12,44 @@ import (
 
 func (r *request) decide(review config.Review) (config.Decision, error) {
 	p := &host.Prompt{Id: rand.Text(), Kind: host.Prompt_HOST_ACCESS}
+	approval := config.Approve
+	var text strings.Builder
 	if review.Initial {
 		p.Kind = host.Prompt_PROJECT_TRUST
 		if r.change != nil {
-			p.Text = fmt.Sprintf("Trust project %q and build its .sbx/Containerfile?", review.Path)
+			fmt.Fprintf(&text, "Trust project %q and build its .sbx/Containerfile?", review.Path)
 		} else {
-			p.Text = fmt.Sprintf("Open project %q read-write at /workspace, with .sbx read-only.", review.Path)
+			fmt.Fprintf(&text, "Open project %q read-write at /workspace, with .sbx read-only.", review.Path)
 			if r.launch.Image != "" {
-				p.Text += fmt.Sprintf(" Use image %q.", r.launch.Image)
+				fmt.Fprintf(&text, " Use image %q.", r.launch.Image)
 			}
 			if r.launch.NoConfig {
-				p.Text += `
+				text.WriteString(`
 --no-config skips settings from both global and project files, including
 outbound restrictions. This launch also skips automatic Host imports and
 the project recipe. The workspace allows outbound connections by default,
 subject to built-in exclusions.
-The flag does not select a restricted run or bypass trust checks.`
+The flag does not select a restricted run or bypass trust checks.`)
 			}
+		}
+		if len(review.Grants) > 0 {
+			text.WriteString("\nT trusts this project and allows only these defaults now and for future requests from this project:")
+			approval = config.ApproveDefaults
 		}
 	} else {
-		var text strings.Builder
-		fmt.Fprintf(&text, "Project %q requests additional access:\n", review.Path)
-		for _, grant := range review.Grants {
-			detail := describeGrant(grant)
-			if detail == "" {
-				return config.Cancel, errors.New("unrecognized host access request")
-			}
-			fmt.Fprintf(&text, "- %s\n", detail)
-		}
-		text.WriteString("Allow this access now and for future requests from this project?")
-		p.Text = text.String()
+		fmt.Fprintf(&text, "Project %q requests additional access:", review.Path)
 	}
+	for _, grant := range review.Grants {
+		detail := describeGrant(grant)
+		if detail == "" {
+			return config.Cancel, errors.New("unrecognized host access request")
+		}
+		fmt.Fprintf(&text, "\n- %s", detail)
+	}
+	if !review.Initial {
+		text.WriteString("\nAllow this access now and for future requests from this project?")
+	}
+	p.Text = text.String()
 	d, err := r.prompt(p)
 	if err != nil {
 		return config.Cancel, fmt.Errorf("approval was not received: %w", err)
@@ -55,7 +62,7 @@ The flag does not select a restricted run or bypass trust checks.`
 	}
 	switch d.Choice {
 	case host.Decision_TRUST, host.Decision_APPROVE:
-		return config.Approve, nil
+		return approval, nil
 	case host.Decision_RESTRICT:
 		return config.Restrict, nil
 	default:
@@ -80,6 +87,9 @@ func describeGrant(g config.Grant) string {
 	case "reverse":
 		return fmt.Sprintf("Let the workspace reach TCP 127.0.0.1:%s on your Mac via host.sbx:%s.", g.Name, g.Name)
 	case "allow":
+		if g.Name == "*" {
+			return "Allow outbound IPv4 connections from the workspace by default, subject to built-in exclusions."
+		}
 		return fmt.Sprintf("Allow outbound IPv4 traffic from the workspace to %s, subject to network safety limits.", g.Name)
 	}
 	if g.Target == "" || g.Source.Path == "" {

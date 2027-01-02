@@ -45,6 +45,88 @@ func buildDecision(t *testing.T, s host.Host_ChangeClient, id string, choice hos
 	checkRequest(t, s.Send(&host.ChangeRequest{Frame: &host.ChangeRequest_Decision{Decision: d}}))
 }
 
+func TestDefaultApproval(t *testing.T) {
+	h := requestFixture(t)
+	l := h.launch()
+	s := h.execute(t, l)
+	id := nextReviewWithNotice(t, s, host.Prompt_PROJECT_TRUST, []string{h.owner.Path, "/workspace"},
+		`T (trusts?|to trust) (this |the )?project and (allows?|approves?|grants?) (only )?(these|the following|listed) defaults now and for future (requests|launches) (from|for) this project`,
+		`trust (eligible )?public CA (certificates|roots) from (your |the )?Mac for (eligible |supported )?build downloads and in the workspace`,
+		`use (your )?Mac( s)? Git (user )?name and email as (workspace )?defaults`,
+		`allow outbound IPv4 (connections|traffic) (from the workspace )?by default subject to built in exclusions`)
+	launchDecision(t, s, id, host.Decision_TRUST)
+	_, err := s.Recv()
+	r := h.resolved(t, err)
+	if r.plan.Restricted || !r.plan.TrustHostCAs || !r.plan.WantsGit(nil) || r.plan.Network.Default != "allow" {
+		t.Fatal("combined decision did not enable the disclosed defaults")
+	}
+	_, err = h.execute(t, l).Recv()
+	h.resolved(t, err)
+
+	putRequestFile(t, h.owner.Path+"/.sbx/config.yaml", "env: [TOKEN]\nssh: {forward_agent: true}")
+	l.Forward, l.Reverse = []uint32{8080}, []uint32{8020}
+	s = h.execute(t, l)
+	grant := nextReview(t, s, host.Prompt_HOST_ACCESS, "TOKEN", "SSH_AUTH_SOCK", "127.0.0.1:8080", "host.sbx:8020")
+	launchDecision(t, s, grant, host.Decision_CANCEL)
+	_, err = s.Recv()
+	requireRejected(t, err)
+}
+
+func TestDefaultRefusal(t *testing.T) {
+	for _, test := range []string{"restrict", "cancel", "wrong-id", "wrong-choice", "lost"} {
+		t.Run(test, func(t *testing.T) {
+			h := requestFixture(t)
+			s := h.execute(t, h.launch())
+			id := nextReview(t, s, host.Prompt_PROJECT_TRUST, "Git", "IPv4")
+			switch test {
+			case "restrict":
+				launchDecision(t, s, id, host.Decision_RESTRICT)
+			case "cancel":
+				launchDecision(t, s, id, host.Decision_CANCEL)
+			case "wrong-id":
+				launchDecision(t, s, id+"stale", host.Decision_TRUST)
+			case "wrong-choice":
+				launchDecision(t, s, id, host.Decision_APPROVE)
+			case "lost":
+				checkRequest(t, s.CloseSend())
+			}
+			_, err := s.Recv()
+			if test == "restrict" {
+				plan := h.resolved(t, err).plan
+				if !plan.Restricted || plan.TrustHostCAs || plan.WantsGit(nil) {
+					t.Fatal("restricted run inherited Mac defaults")
+				}
+			} else {
+				requireRejected(t, err)
+			}
+			s = h.execute(t, h.launch())
+			launchDecision(t, s, nextReview(t, s, host.Prompt_PROJECT_TRUST), host.Decision_CANCEL)
+			_, err = s.Recv()
+			requireRejected(t, err)
+		})
+	}
+}
+
+func TestDefaultFileReview(t *testing.T) {
+	h := processFixture(t)
+	checkRequest(t, os.Mkdir(h.home+"/.ssh", 0700))
+	file := h.home + "/.ssh/known_hosts"
+	putRequestFile(t, file, "private-marker")
+	checkRequest(t, os.Mkdir(h.owner.Path+"/.sbx", 0700))
+	putRequestFile(t, h.owner.Path+"/.sbx/Containerfile", "ignored by --image")
+	l := h.launch()
+	l.Image = "ubuntu"
+	s := h.execute(t, l)
+	id := nextReview(t, s, host.Prompt_PROJECT_TRUST, h.owner.Path, "ubuntu", "Git", "IPv4")
+	launchDecision(t, s, id, host.Decision_TRUST)
+	expectNames(t, s, "XDG_CONFIG_HOME")
+	sendValues(t, s, nil)
+	grant := nextReview(t, s, host.Prompt_HOST_ACCESS, file, "/home/sandbox/.ssh/known_hosts", "read-only")
+	launchDecision(t, s, grant, host.Decision_CANCEL)
+	_, err := s.Recv()
+	requireRejected(t, err)
+}
+
 func TestLaunchApproval(t *testing.T) {
 	for _, test := range []string{"approved", "cancel", "wrong-id", "wrong-choice", "wrong-frame", "restrict", "lost", "changed"} {
 		t.Run(test, func(t *testing.T) {

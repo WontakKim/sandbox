@@ -6,15 +6,21 @@ The VM separates Linux commands from macOS. It doesn't protect the project you g
 
 Review the physical directory, `.sbx/config.yaml`, `.sbx/Containerfile`, every `COPY` source and [Mac defaults](../reference/configuration.md) before launching. When you launch an untrusted project, the Mac terminal asks how to open it:
 
-- **T — Trust project.** The Host can use project settings and automatically build the selected recipe, including future changes. Trust follows the real path and directory identity, not a branch, file digest or author. Switching branches doesn't revoke it.
+- **T — Trust project and approve any defaults listed for T.** The Host can use project settings and automatically build the selected recipe, including future changes. Trust follows the real path and directory identity, not a branch, file digest or author. Switching branches doesn't revoke it.
 - **R — Restricted run**, offered without explicit port flags. Skip **both** YAML files, the project recipe and automatic Mac imports. Use Ubuntu or your explicit Image. No additional shares or ports, no saved trust. The guest can still read and change the project and use the default outbound network. A missing builtin may still need a build.
 - **C or Enter — Cancel.** Nothing runs. Launch setup can already have created the project's `.sbx` directory.
+
+With settings enabled, the trust prompt can list defaults if neither `~/.sbx/config.yaml` nor `.sbx/config.yaml` exists, no project recipe applies and you didn't specify ports. An explicit `--image` bypasses the project recipe. When listed, **T** approves these permissions for this project now and in the future:
+
+- Trust eligible public Mac CA certificates for supported build downloads and in the Workspace.
+- Use your Mac's Git name and email as Workspace defaults.
+- Allow outbound IPv4 by default, subject to [built-in exclusions](../reference/configuration.md#built-in-exclusions).
 
 **`--no-config` isn't a request for restricted access.** It skips configuration on this launch but still goes through project trust. Choosing T here trusts future configured requests too. Explicit port flags still apply and can need approval. Both modes omit configured outbound restrictions. [Explicit builds follow different rules](../how-tos/build-an-image.md#choose-a-parent).
 
 ### Separate access decisions
 
-Trust doesn't grant every Mac permission. The Host asks separately for **new effective access**, including defaults and explicit flags. Review every `[y/N]` prompt. `y` saves the displayed access for this project, not just this command; Enter declines. Prompts require standard input and stderr on a terminal.
+The Host asks separately for **other new access**, including permissions requested by YAML or explicit port flags. Review every `[y/N]` prompt. `y` saves the displayed access for this project, not just this command; Enter declines. Prompts require standard input and stderr on a terminal.
 
 - Initial requests can include public Mac CA roots, Git identity, named variable imports, looking up your SSH agent, outbound policy and TCP ports. Overridden settings don't themselves grant access.
 - Once the Image is known, check the actual files and directories, resolved targets, access modes and SSH socket. Even a shell or `exec` command can receive tool shares selected by the Image's default command. An automatic build can already have completed before this review.

@@ -3,6 +3,8 @@ package config
 import (
 	"errors"
 	"os"
+	"reflect"
+	"slices"
 	"testing"
 )
 
@@ -94,6 +96,138 @@ func TestSameTrustLaunchModes(t *testing.T) {
 	}
 	if new(Plan).SameTrust(new(Plan)) {
 		t.Fatal("unresolved plans have no project trust")
+	}
+}
+
+func TestDefaultApprovalScope(t *testing.T) {
+	p := fixture(t)
+	want := []Grant{{Kind: "host-cas"}, {Kind: "git"}, {Kind: "allow", Name: "*"}}
+	calls := 0
+	_, err := p.Resolve(Options{}, func(r Review) (Decision, error) {
+		calls++
+		if !r.Initial || r.Path != p.Path || len(r.Grants) != len(want) {
+			t.Fatalf("unexpected review: %+v", r)
+		}
+		for _, grant := range want {
+			if !slices.ContainsFunc(r.Grants, func(g Grant) bool { return reflect.DeepEqual(g, grant) }) {
+				t.Fatalf("missing %+v in %+v", grant, r)
+			}
+		}
+		return ApproveDefaults, nil
+	})
+	must(t, err)
+	if calls != 1 {
+		t.Fatalf("got %d reviews, want one", calls)
+	}
+	next, err := p.Resolve(Options{}, nil)
+	must(t, err)
+	if !next.trust.covers(want) || len(next.trust.Grants) != len(want) {
+		t.Fatal("saved permissions do not match the review")
+	}
+}
+
+func TestDefaultApprovalChanged(t *testing.T) {
+	for _, change := range []string{"global", "local", "recipe", "settings directory", "project", "revoked", "reviewed grant"} {
+		t.Run(change, func(t *testing.T) {
+			p := fixture(t)
+			dir := p.Path + "/.sbx"
+			must(t, os.Mkdir(dir, 0700))
+			reviewed := false
+			_, err := p.Resolve(Options{}, func(r Review) (Decision, error) {
+				if !r.Initial || len(r.Grants) == 0 || reviewed {
+					t.Fatal("expected one combined review")
+				}
+				reviewed = true
+				switch change {
+				case "global":
+					put(t, p.Home+"/.sbx/config.yaml", "{}")
+				case "local":
+					put(t, dir+"/config.yaml", "env: [TOKEN]")
+				case "recipe":
+					put(t, dir+"/Containerfile", "FROM sbx/ubuntu:latest")
+				case "settings directory":
+					must(t, os.Rename(dir, dir+"-old"))
+					must(t, os.Mkdir(dir, 0700))
+				case "project":
+					must(t, os.Rename(p.Path, p.Path+"-old"))
+					must(t, os.Mkdir(p.Path, 0700))
+					must(t, os.Rename(p.Path+"-old/.sbx", dir))
+				case "revoked":
+					must(t, p.Revoke())
+				case "reviewed grant":
+					r.Grants[0] = Grant{Kind: "env", Name: "TOKEN"}
+				}
+				return ApproveDefaults, nil
+			})
+			if !reviewed || err == nil {
+				t.Fatalf("expected rejection after review, reviewed=%v, err=%v", reviewed, err)
+			}
+			if change == "project" {
+				must(t, os.Rename(p.Path, p.Path+"-new"))
+				must(t, os.Rename(p.Path+"-old", p.Path))
+			}
+			if _, err := p.Resolve(Options{NoConfig: true}, nil); !errors.Is(err, denied) {
+				t.Fatalf("expected untrusted project after rejection, got %v", err)
+			}
+		})
+	}
+}
+
+func TestTrustAloneDoesNotGrantDefaults(t *testing.T) {
+	p := fixture(t)
+	_, err := p.Resolve(Options{}, func(r Review) (Decision, error) {
+		if r.Initial {
+			return Approve, nil
+		}
+		return Cancel, nil
+	})
+	if !errors.Is(err, denied) {
+		t.Fatalf("trust alone authorized defaults: %v", err)
+	}
+	if _, err := p.Resolve(Options{NoConfig: true}, nil); err == nil {
+		t.Fatal("saved trust despite refusal")
+	}
+}
+
+func TestSeparateTrust(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		options Options
+	}{
+		{"global YAML", Options{}},
+		{"project YAML", Options{}},
+		{"recipe", Options{}},
+		{"build", Options{Build: true}},
+		{"forward", Options{Forward: []int{8080}}},
+		{"reverse", Options{Reverse: []int{8080}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := fixture(t)
+			switch tc.name {
+			case "global YAML":
+				put(t, p.Home+"/.sbx/config.yaml", "")
+			case "project YAML":
+				put(t, p.Path+"/.sbx/config.yaml", "{}")
+			case "recipe", "build":
+				put(t, p.Path+"/.sbx/Containerfile", "FROM sbx/ubuntu:latest")
+			}
+			var reviews []Review
+			_, err := p.Resolve(tc.options, func(r Review) (Decision, error) {
+				reviews = append(reviews, r)
+				if r.Initial {
+					return Approve, nil
+				}
+				return Cancel, nil
+			})
+			if !errors.Is(err, denied) || len(reviews) != 2 ||
+				!reviews[0].Initial || len(reviews[0].Grants) != 0 ||
+				reviews[1].Initial || len(reviews[1].Grants) == 0 {
+				t.Fatalf("expected trust then separate access review: %+v, %v", reviews, err)
+			}
+			if _, err := p.Resolve(Options{NoConfig: true}, nil); err == nil {
+				t.Fatal("declined access saved project trust")
+			}
+		})
 	}
 }
 

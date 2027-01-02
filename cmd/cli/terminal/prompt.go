@@ -37,7 +37,7 @@ A restricted run skips global and project settings, automatic Host imports
 and the project recipe. Project files stay writable. With no configured
 network rules, sbx allows outbound connections by default, subject to
 built-in exclusions.
-[T]rust project, [R]estricted run or [C]ancel (default): `
+[T]rust project and allow any access listed for T, [R]estricted run or [C]ancel (default): `
 		} else {
 			question += "[T]rust project or [C]ancel (default): "
 		}
