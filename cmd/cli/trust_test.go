@@ -8,10 +8,12 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"sbx/cmd/cli/internal/termtest"
 	"sbx/proto"
 	"sbx/proto/host"
 )
@@ -80,6 +82,32 @@ func TestLaunchHelp(t *testing.T) {
 	}
 }
 
+func requireConsentStyles(t *testing.T, prompt, path string, choices ...string) string {
+	t.Helper()
+	text, styles := termtest.Styles(t, prompt)
+	beforePath, _, _ := strings.Cut(text, path)
+	const marker = "◆ "
+	start := strings.Index(beforePath, marker)
+	if start < 0 || strings.TrimSpace(beforePath[start+len(marker):]) == "" {
+		t.Fatalf("missing heading before %q: %q", path, prompt)
+	}
+	for i, r := range beforePath[start:] {
+		if !unicode.IsSpace(r) && styles[start+i] != (termtest.Style{Bold: true, Color: 33}) {
+			t.Errorf("expected bold yellow heading: %q", prompt)
+			break
+		}
+	}
+	for _, choice := range choices {
+		at := strings.Index(text, choice)
+		if at < 0 || slices.ContainsFunc(styles[at:at+len(choice)], func(style termtest.Style) bool {
+			return style.Color != 36 || style.Dim
+		}) {
+			t.Errorf("missing cyan emphasis on %q: %q", choice, prompt)
+		}
+	}
+	return text
+}
+
 func TestTrust(t *testing.T) {
 	for _, tc := range []struct {
 		name, answer string
@@ -94,7 +122,8 @@ func TestTrust(t *testing.T) {
 		{"port access requires trust", "r\n", host.Decision_CANCEL, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			project := `"/example"`
+			const projectPath = `"/example"`
+			project := projectPath
 			access := `"/data/` + strings.Repeat("long name/", 10) + `file\"with\\quotes"`
 			if tc.want == host.Decision_TRUST {
 				project += "\nT also allows these defaults: public Mac CA roots, Git name and email, outbound IPv4 subject to built-in exclusions."
@@ -141,26 +170,16 @@ func TestTrust(t *testing.T) {
 			if err := cmd.Start(); err != nil {
 				t.Fatal(err)
 			}
-			sgr := regexp.MustCompile(`\x1b\[[0-9;]*m`)
 			text := readUntil(t, master, "(Enter):")
-			heading := regexp.MustCompile(`\x1b\[(1;33|33;1)m◆ [^\x1b\r\n]+\x1b\[0?m`)
 			if tc.want == host.Decision_TRUST {
-				if !heading.MatchString(text) {
-					t.Errorf("missing bold yellow heading: %q", text)
-				}
-				for _, token := range []string{"[T]", "[R]", "[C]"} {
-					if !regexp.MustCompile(`\x1b\[[0-9;]+m` + regexp.QuoteMeta(token)).MatchString(text) {
-						t.Errorf("missing emphasis on %q: %q", token, text)
-					}
-				}
-				text = sgr.ReplaceAllString(text, "")
+				text = requireConsentStyles(t, text, projectPath, "[T]", "[R]", "[C]")
 			}
 			first := regexp.MustCompile(`\[[TRC]\]`).FindStringIndex(text)
 			if first == nil {
 				t.Fatalf("missing trust choices: %q", text)
 			}
 			beforeChoice, choices := text[:first[0]], text[first[0]:]
-			if !strings.Contains(beforeChoice, `"/example"`) || strings.Contains(text, "\x1b") ||
+			if !strings.Contains(beforeChoice, projectPath) || strings.Contains(text, "\x1b") ||
 				!strings.Contains(choices, "[T]rust") || !strings.Contains(choices, "[C]ancel") {
 				t.Errorf("missing project or trust choices: %s", text)
 			}
@@ -182,9 +201,15 @@ func TestTrust(t *testing.T) {
 				t.Fatal(err)
 			}
 			if tc.want == host.Decision_TRUST {
-				prompt := readUntil(t, master, "[y/N]")
-				msg := strings.ReplaceAll(sgr.ReplaceAllString(prompt, ""), "\r\n", "\n")
-				if !heading.MatchString(prompt) || !strings.Contains(msg, access) || strings.ContainsAny(msg, "\x1b\r\u202e") {
+				// The PTY can split the reset after [y/N] into a later read.
+				// Read through the input space before checking the final style.
+				prompt := readUntil(t, master, "]")
+				if !strings.HasSuffix(prompt, " ") {
+					prompt += readUntil(t, master, " ")
+				}
+				msg := requireConsentStyles(t, prompt, access, "[y/N]")
+				msg = strings.ReplaceAll(msg, "\r\n", "\n")
+				if !strings.Contains(msg, access) || strings.ContainsAny(msg, "\x1b\r\u202e") {
 					t.Errorf("unsafe or incomplete review: %q", msg)
 				}
 				if _, err := master.WriteString("y\n"); err != nil {
