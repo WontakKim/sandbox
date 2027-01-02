@@ -15,13 +15,19 @@ import (
 	"sbx/proto/host"
 )
 
-func updateBuild(progress *terminal.Progress, p *host.BuildProgress, explicit bool) bool {
+type buildProgress struct {
+	terminal.Progress
+	last *host.BuildProgress
+}
+
+func (progress *buildProgress) updateBuild(p *host.BuildProgress, explicit bool) bool {
 	if p == nil || time.Duration(p.ElapsedNanos) < progress.Elapsed() {
 		return false
 	}
 	if p.CompletedVertices != 0 && p.Phase != host.BuildProgress_SOLVE {
 		return false
 	}
+	progress.last = p
 	elapsed := time.Duration(p.ElapsedNanos)
 	var label string
 	switch p.Phase {
@@ -70,14 +76,19 @@ func updateBuild(progress *terminal.Progress, p *host.BuildProgress, explicit bo
 	return true
 }
 
-func interruptBuild(ctx context.Context, progress *terminal.Progress, err error) {
-	title := "Build not confirmed"
-	switch {
-	case ctx.Err() != nil || err == ErrUserCanceled || status.Code(err) == codes.Canceled:
+func (progress *buildProgress) interruptBuild(ctx context.Context, err error) {
+	if ctx.Err() != nil || err == ErrUserCanceled || status.Code(err) == codes.Canceled {
 		progress.Cancel("Build canceled")
 		return
-	case status.Code(err) == codes.FailedPrecondition:
-		title = "Build failed"
+	}
+	title := "Build not confirmed"
+	if last := progress.last; last != nil && status.Code(err) == codes.FailedPrecondition {
+		switch {
+		case last.Phase == host.BuildProgress_BUILT && !last.Parent:
+			title = "Build command error"
+		case last.Phase != host.BuildProgress_PUBLISH:
+			title = "Build failed"
+		}
 	}
 	progress.Finish(title, false)
 }
@@ -96,8 +107,9 @@ func Change(ctx context.Context, peer host.HostClient, change *host.Change) (res
 	reply := func(d *host.Decision) error {
 		return stream.Send(&host.ChangeRequest{Frame: &host.ChangeRequest_Decision{Decision: d}})
 	}
-	progress := terminal.Progress{Out: os.Stderr}
-	defer func() { interruptBuild(ctx, &progress, result) }()
+	var progress buildProgress
+	progress.Out = os.Stderr
+	defer func() { progress.interruptBuild(ctx, result) }()
 	for {
 		event, err := receive(ctx, stream.Recv, reply, false, progress.Pause)
 		if isUnconfirmed(err) {
@@ -108,7 +120,7 @@ func Change(ctx context.Context, peer host.HostClient, change *host.Change) (res
 		}
 		switch frame := event.Frame.(type) {
 		case *host.ChangeEvent_BuildProgress:
-			if change.GetBuild() == nil || !updateBuild(&progress, frame.BuildProgress, true) {
+			if change.GetBuild() == nil || !progress.updateBuild(frame.BuildProgress, true) {
 				return errors.New("invalid build reply from sbx-host")
 			}
 		case *host.ChangeEvent_Progress:

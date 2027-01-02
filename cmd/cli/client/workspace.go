@@ -32,14 +32,14 @@ func finishSession(partialLine bool, notices []string, confirmed bool, otherProc
 }
 
 type launchProgress struct {
-	terminal.Progress
+	buildProgress
 	workspace bool
 	ready     bool
 }
 
 func (p *launchProgress) interrupt(ctx context.Context, err error) {
 	if !p.workspace {
-		interruptBuild(ctx, &p.Progress, err)
+		p.interruptBuild(ctx, err)
 		return
 	}
 	if ctx.Err() != nil {

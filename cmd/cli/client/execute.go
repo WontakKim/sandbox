@@ -51,7 +51,8 @@ func Execute(ctx context.Context, peer host.HostClient, launch *host.Launch, sig
 		return 1, err
 	}
 	interactive := terminal.IsInteractive(launch)
-	progress := launchProgress{Progress: terminal.Progress{Out: os.Stderr}}
+	var progress launchProgress
+	progress.Out = os.Stderr
 	interrupt := func() { progress.interrupt(ctx, result) }
 	defer interrupt()
 	var started, partialLine bool
@@ -151,7 +152,7 @@ func Execute(ctx context.Context, peer host.HostClient, launch *host.Launch, sig
 				partialLine = data[len(data)-1] != '\n'
 			}
 		case *host.ExecuteEvent_BuildProgress:
-			if started || progress.workspace || interactive && !updateBuild(&progress.Progress, frame.BuildProgress, false) {
+			if started || progress.workspace || interactive && !progress.updateBuild(frame.BuildProgress, false) {
 				return 1, invalidEvent
 			}
 		case *host.ExecuteEvent_WorkspaceProgress:

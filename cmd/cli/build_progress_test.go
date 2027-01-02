@@ -420,6 +420,74 @@ func TestBuildInterrupted(t *testing.T) {
 	}
 }
 
+func TestBuildPublicationError(t *testing.T) {
+	const uncertain = "Image index replaced, but disk sync was not confirmed. Check sbx images before trying again."
+	for _, command := range []string{"build", "shell"} {
+		t.Run(command, func(t *testing.T) {
+			failure := status.Error(codes.FailedPrecondition, uncertain)
+			var cmd *exec.Cmd
+			if command == "build" {
+				cmd = buildCLI(t, func(s host.Host_ChangeServer) error {
+					if err := sendBuild(s, host.BuildProgress_PUBLISH, time.Second); err != nil {
+						return err
+					}
+					return failure
+				})
+			} else {
+				cmd = launchCLI(t, &runner{respond: func(s host.Host_ExecuteServer, _ *host.Launch) error {
+					p := &host.BuildProgress{Phase: host.BuildProgress_PUBLISH}
+					if err := s.Send(&host.ExecuteEvent{Frame: &host.ExecuteEvent_BuildProgress{BuildProgress: p}}); err != nil {
+						return err
+					}
+					return failure
+				}}, command)
+			}
+			master, slave := openPTY(t)
+			cmd.Stdin, cmd.Stdout, cmd.Stderr = slave, slave, slave
+			cmd.Env = append(cmd.Env, "TERM=xterm", "NO_COLOR=1")
+			err := cmd.Run()
+			text := readPTYAfterExit(t, master, slave)
+			_, summary, ok := strings.Cut(text, "[+]")
+			header, _, _ := strings.Cut(summary, "\n")
+			if cmd.ProcessState == nil || cmd.ProcessState.ExitCode() != 1 || !strings.Contains(text, uncertain) {
+				t.Fatalf("expected Host diagnostic and exit 1, got %v: %q", err, text)
+			}
+			if !ok || !strings.Contains(header, "not confirmed") || !strings.Contains(summary, "✘") || strings.Contains(summary, "Build failed") || strings.Contains(summary, "Built ") {
+				t.Fatalf("expected an unconfirmed publication: %q", text)
+			}
+		})
+	}
+	for _, tc := range []struct {
+		name, diagnostic, receipt string
+		parent                    bool
+	}{
+		{"cleanup", "Image built but storage cleanup failed. Check sbx images.", "error", false},
+		{"after parent", "check inputs", "Build failed", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := buildCLI(t, func(s host.Host_ChangeServer) error {
+				for _, phase := range []host.BuildProgress_Phase{host.BuildProgress_PUBLISH, host.BuildProgress_BUILT} {
+					p := &host.BuildProgress{Phase: phase, Parent: tc.parent, ElapsedNanos: int64(time.Second)}
+					if err := s.Send(&host.ChangeEvent{Frame: &host.ChangeEvent_BuildProgress{BuildProgress: p}}); err != nil {
+						return err
+					}
+				}
+				return status.Error(codes.FailedPrecondition, tc.diagnostic)
+			})
+			cmd.Env = append(cmd.Env, "TERM=xterm", "NO_COLOR=1")
+			text := terminalDiagnostic(t, cmd, 1, tc.diagnostic)
+			_, summary, ok := strings.Cut(text, "[+]")
+			header, _, _ := strings.Cut(summary, "\n")
+			if !ok || !strings.Contains(header, tc.receipt) || strings.Contains(summary, "Build failed") != tc.parent || strings.Contains(summary, "Built ") {
+				t.Fatalf("expected %q after confirmed publication: %q", tc.receipt, text)
+			}
+			if !strings.Contains(header, "✘") || !strings.Contains(summary, "✔") {
+				t.Fatalf("marked a confirmed stage as failed: %q", text)
+			}
+		})
+	}
+}
+
 func TestBuildProgress(t *testing.T) {
 	respond := func(s host.Host_ChangeServer) error {
 		if err := sendBuild(s, host.BuildProgress_QUEUE, 0); err != nil {
