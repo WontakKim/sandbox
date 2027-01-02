@@ -1,52 +1,37 @@
 # Recover after losing a terminal
 
-If a terminal or launcher disappears, first check whether `sbx` has already cleaned up its foreground Process. A verified loss can end that Process and its descendants while other Processes keep running. A quiet terminal or broken connection alone [doesn’t prove that the owner is gone](../explanations/workspace-lifecycle.md#why-an-exit-can-be-uncertain).
+First determine whether the command is still running or has already changed your project. **Don't repeat a command just because the connection broke.** A lost reply doesn't prove failure. `sbx` doesn't automatically replay an uncertain execution.
 
-**Recovery is for finishing cleanup, not retrieving a guest home or resuming a command.** In a running Workspace, `sbx stop --force ID` can end all Processes, their descendants and unseen jobs in every Environment. Save everyone’s work first. Stopping discards guest-only changes, not edits already made to mounted Mac files.
-
-If a launcher says it’s waiting for the disk lock to check Process status, let it retry. A busy lock doesn’t mean the command ended or the launcher was lost. Interrupting can end your Process and its background jobs. If you leave the wait, check the Workspace in another Mac terminal. Don’t remove the lock.
+Losing a launcher can end its Process and descendants while other commands keep running. Recovery finishes verified cleanup; it doesn't reconnect a terminal, restore a guest home or undo Mac writes.
 
 ## 1. Identify the Workspace
 
-Run `sbx ls` on your Mac. From a [source checkout](install.md#run-from-a-checkout), replace `sbx` with `uv run --locked sbx` and run commands from the trusted checkout root. Match the [Workspace path and ID](manage-disks.md#identify-the-workspace). Don’t filter to running Workspaces. Check the exit status: a busy lock or invalid state can leave partial output.
-
-If the command succeeds and the original ID is gone, there’s no listed run to recover. Otherwise, substitute that Workspace `ID` below:
+On the Mac, use the same account and home directory as the original launch. Run `sbx ls` without `--running`. Match the [project path and Workspace ID](manage-disks.md#identify-the-workspace). If a row remains, replace `ID` below with that Workspace ID, not a Process ID:
 
 ```sh
 sbx ls ID
 sbx ps ID
 ```
 
-Read `STATE`, `PROCESSES` and diagnostics. Check [Mac terminals](manage-disks.md#find-the-terminals-using-a-workspace) for live peers. `lost` confirms launcher loss, not guest exit. A `?` count or `unknown` Process isn’t proof of an idle VM.
+Check exit status and diagnostics. Inspection can itself finish recovery after the Host exits. A successful unfiltered listing without the project means there's no listed run to recover. It doesn't tell you whether a command completed. Check resulting files and any external effects independently.
 
-| Workspace state | Next step |
+| What you see | Next step |
 | --- | --- |
-| `running` | Let live commands finish normally. Recheck after their launchers exit. |
-| `recovery` | Check whether cleanup is still in progress. With `0` Processes and no work to preserve, try `sbx stop ID`. With uncertain activity, verify launcher loss before attempting a forced stop. |
-| `stale` | The recorded VM is stopped or absent. After all launchers exit, a confirmed forced stop can clear verified stale state. |
-| `unresolved-create`, `unresolved-start`, `unresolved-admit`, `unresolved-stop`, `unresolved-delete` | A VM operation is incomplete. After the launcher exits, recovery can check the recorded run. `delete` concerns the VM. |
-| `unresolved-bootstrap`, `unresolved-ensure`, `unresolved-prepare`, `unresolved-release`, `unresolved-clean`, `unresolved-retire`, `unresolved-shutdown` | A guest request may still take effect. Recovery needs the original operation’s verified result. Timeout or an apparently empty VM isn’t enough. |
-| `unresolved-remove` | Runtime disk cleanup was interrupted. Try `sbx stop ID` to finish verified cleanup. |
-| `unresolved-provision`, `unknown` or `missing` | Don’t assume the disk was never created or the VM is gone. Preserve state and seek operator assistance if the diagnostic can’t be resolved. |
+| `starting` or `stopping` | Check other terminals for pending launches or prompts. Allow setup or cleanup to finish, then recheck. |
+| `running` | Identify live peers. Let them exit normally if possible. Even a zero count can omit pending work. |
+| `recovery required` | Normal status or cleanup couldn't be confirmed. Preserve state and verify whether any work is still active. Don't infer that the disk is detached. |
+| `cannot verify processes` or `workspace inventory incomplete` | Treat activity as unknown. Check unfiltered `sbx ls`, paths, ownership and permissions. Don't use a missing Process row as proof of exit. |
 
-If the error concerns trust, shares or network policy and no operation is pending, [check when settings take effect](../reference/setting-lifetimes.md). Recovery doesn’t change those settings.
+For `command result not confirmed`, check `sbx ps` and the operation's effects. For an unconfirmed operation or acknowledgement, also check `sbx ls` and `sbx images`. The Host can query and record Guest results, but a saved result and its acknowledgement are distinct. Don't assume it's safe to retry a non-repeatable operation.
 
 ## 2. Confirm the stop
 
-A recovery attempt may start Apple Container services or install a missing kernel. `sbx` must verify disk identity, attachment and the VM or its absence. For example, `unresolved-create` requires the recorded VM to exist and be stopped. An absent VM can’t rule out a pending create, even after you restore a missing [init image](install.md#check-the-vm-init-image).
+**Save everyone's work first.** A stop can discard temporary homes and unshared files. If no active work remains but cleanup is pending, try `sbx stop ID`. An active Host refuses a normal stop. If the owner can't be reached, `sbx` checks ownership and shutdown before recovering resources. A timeout or socket failure alone isn't enough.
 
-To recover lost launchers, `sbx` must verify that **every** remaining Process has lost its launcher lease. Unknown ownership or a mix of live and lost launchers blocks recovery. If every launcher is live, the same command can [stop the entire active Workspace](manage-disks.md#stop-an-active-workspace).
-
-Only if you accept ending all remaining work, run the following with stdin and stderr attached to a Mac terminal:
-
-```sh
-sbx stop --force ID
-```
-
-Check the Workspace, Images, trust modes and Process count. A recorded count doesn’t prove those jobs are running. For a stopped or absent VM the prompt can ask to clear stale state instead. Press Enter to cancel or `y` to confirm the displayed action. `sbx` rechecks the target and ownership before proceeding.
+[Confirm a forced stop](manage-disks.md#stop-an-active-workspace) only if you accept ending all commands, descendants and pending launches. Read each ID, project path and proposed action. Press Enter to cancel. Force doesn't authorize deletion of an unidentified disk.
 
 ## 3. Verify the result
 
-Run `sbx ls` again. After successful cleanup the original ID should be absent. A fresh launch starts new Environments with fresh access checks.
+Run `sbx ls` again. After cleanup the row should disappear. A later run of the same directory can have the same Workspace ID. If work remains, recheck `sbx ps` and other terminals before taking further action.
 
-If uncertainty persists, keep `~/.sbx/state` and `~/.sbx/runtime` intact and seek operator assistance. Don’t delete locks, edit records, repeat the guest request by hand or try to release the disk with cache pruning.
+If recovery still can't verify the owner, disk identity or detachment, keep `~/.sbx/state` and `~/.sbx/runtime` intact. Preserve diagnostics privately and seek operator assistance. Don't kill a process based on a PID alone, remove locks, edit records, attach disks or use cache pruning for Workspace recovery.

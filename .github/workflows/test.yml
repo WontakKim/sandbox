@@ -7,46 +7,43 @@ permissions:
   contents: read
 
 jobs:
-  test:
-    runs-on: ubuntu-24.04
+  macos:
+    runs-on: macos-26
     steps:
       - uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-
-      - uses: astral-sh/setup-uv@v10.4.2
-        with:
-          version: '0.10.7'
-          enable-cache: false
-      - name: Test the CLI
-        run: |
-          # The CLI rejects group-writable host files and guest tools.
-          umask 022
-          uv run --locked --python 3.14 python -m unittest discover -s tests -v
-
       - uses: actions/setup-go@v7
         with:
-          go-version: '1.26.x'
+          go-version-file: go.mod
           cache: false
-      - name: Check the network helper
-        working-directory: src/network
+      - name: Test and build on Apple silicon
         run: |
-          go test -mod=readonly ./...
+          test "$(uname -m)" = arm64
+          umask 022
+          make test-go build
           go vet -mod=readonly ./...
-          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go vet -mod=readonly ./...
-          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go vet -mod=readonly ./...
-
-      - name: Check the workspace guest
-        working-directory: src/guest
-        run: |
-          go test -mod=readonly ./...
-          go vet -mod=readonly ./...
-          CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go vet -mod=readonly ./...
-          bash build.sh "$RUNNER_TEMP/guest"
-          for helper in sbx-guest containerd containerd-shim-runc-v2 runc; do
-            test -x "$RUNNER_TEMP/guest/$helper"
-          done
-
+          go mod verify
+          go mod tidy -diff
       - name: Check the Homebrew formula syntax
         run: ruby -c Formula/sbx.rb
+
+  guest:
+    runs-on: ubuntu-24.04-arm
+    env:
+      CGO_ENABLED: '0'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Build and test the Linux ARM64 Guest
+        run: |
+          make guest
+          go test -mod=readonly ./cmd/guest/... ./proto/... ./scripts/release
+          go vet -mod=readonly ./cmd/guest/... ./proto/... ./scripts/release

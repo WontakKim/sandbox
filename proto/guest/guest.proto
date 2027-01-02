@@ -1,0 +1,234 @@
+syntax = "proto3";
+
+package sbx.guest.v1;
+option go_package = "sbx/proto/guest";
+
+import "proto/common.proto";
+
+// Host CID only. BuildKit has its own protocol and transport.
+service Guest {
+  rpc Handshake(sbx.v1.Hello) returns (Identity);
+  rpc Inventory(sbx.v1.Empty) returns (InventoryReply);
+  rpc Apply(Mutation) returns (Result);
+  // Query a lost reply instead of replaying Apply or Execute. Retain terminal
+  // results until the Host records the result and acknowledges this operation.
+  rpc GetOperation(Operation) returns (Result);
+  rpc Acknowledge(Operation) returns (sbx.v1.Empty);
+  // One Process per stream. Disconnection cancels only that Process.
+  rpc Execute(stream ExecuteRequest) returns (stream ExecuteEvent);
+  // Host opens one stream per approved TCP connection to Guest 127.0.0.1.
+  rpc Forward(stream ForwardRequest) returns (stream ForwardReply);
+  // Host offers one Container's regular files. After READY the Guest issues
+  // one request at a time; disconnection revokes all IDs without replay.
+  rpc ShareFiles(stream FileReply) returns (stream FileRequest);
+}
+
+message FileOffer {
+  Identity identity = 1;
+  string container_id = 2;
+  repeated Mount files = 3; // FILE only, matching CreateContainer exactly.
+}
+
+message FileRequest {
+  enum Kind {
+    KIND_UNSPECIFIED = 0;
+    READY = 1;
+    STAT = 2;
+    READ = 3;
+    WRITE = 4;
+    TRUNCATE = 5;
+    SYNC = 6;
+  }
+  Kind kind = 1;
+  string file_id = 2;
+  int64 offset = 3; // Read/write offset or new size for TRUNCATE.
+  uint32 length = 4; // READ only.
+  bytes data = 5; // WRITE only.
+}
+
+message FileReply {
+  enum Status {
+    STATUS_UNSPECIFIED = 0;
+    OK = 1;
+    DENIED = 2;
+    IO_ERROR = 3;
+  }
+  FileOffer offer = 1; // Opening frame only.
+  Status status = 2;
+  bytes data = 3; // READ only.
+  int64 size = 4;
+  int64 modified_ns = 5;
+  bool executable = 6;
+}
+
+enum Mode {
+  MODE_UNSPECIFIED = 0;
+  RUNTIME = 1;
+  PREPARATION = 2;
+  BUILDER = 3;
+}
+
+message Identity {
+  uint32 version = 1;
+  Mode mode = 2;
+  string run_id = 3;
+  string boot_id = 4;
+}
+
+message InventoryReply {
+  repeated string container_ids = 1;
+  repeated RunningProcess processes = 2;
+  repeated uint32 listening_forward = 3; // Only configured ports currently listening.
+}
+
+message RunningProcess {
+  string container_id = 1;
+  string process_id = 2;
+}
+
+message Operation {
+  string run_id = 1;
+  string boot_id = 2;
+  string id = 3;
+}
+
+message Mutation {
+  Operation operation = 1;
+  oneof action {
+    Configure configure = 2;
+    Prepare prepare = 3;
+    MountImage mount_image = 4;
+    CreateContainer create_container = 5;
+    StopProcess stop_process = 6;
+    StopContainer stop_container = 7;
+    sbx.v1.Empty shutdown = 8;
+  }
+}
+
+message Result {
+  Operation operation = 1;
+  oneof outcome {
+    sbx.v1.Empty done = 2;
+    sbx.v1.Exit exit = 3;
+    Failure failure = 4;
+    sbx.v1.Empty pending = 5;
+    sbx.v1.Empty unknown = 6; // Not evidence that the operation never ran.
+  }
+}
+
+message Failure {
+  string message = 1;
+  bool no_space = 2; // Preparation may need a larger unpublished disk.
+}
+
+message Process {
+  Operation operation = 1;
+  string container_id = 2;
+  string process_id = 3;
+  repeated string args = 4;
+  map<string, string> environment = 5;
+  string working_directory = 6;
+  sbx.v1.Window terminal = 7; // Absent for separate pipes.
+  bytes git_config = 8; // Temporary UTF-8 system file, only without GIT_CONFIG_SYSTEM.
+}
+
+message ExecuteRequest {
+  oneof frame {
+    Process process = 1;
+    sbx.v1.Input input = 2;
+  }
+}
+
+message ExecuteEvent {
+  oneof frame {
+    sbx.v1.Started started = 1;
+    sbx.v1.Output output = 2;
+    Result result = 3; // Final after cleanup and drain, including start failure.
+  }
+}
+
+message Configure {
+  Disk disk = 1;
+  Network network = 2; // Absent during offline preparation.
+}
+
+message Disk {
+  enum Kind {
+    KIND_UNSPECIFIED = 0;
+    NEW = 1;
+    PARENT = 2;
+  }
+  string id = 1; // Attached device identity, never a Guest path.
+  uint64 size_bytes = 2;
+  Kind kind = 3; // Only NEW is eligible for formatting after identity checks.
+}
+
+message Network {
+  string address_cidr = 1;
+  string gateway = 2;
+  string dns = 3;
+  repeated uint32 forward = 4;
+}
+
+message ForwardRequest {
+  oneof frame {
+    uint32 port = 1; // First frame only. CloseSend half-closes the TCP writer.
+    bytes data = 2;
+  }
+}
+
+message ForwardReply {
+  bytes data = 1;
+}
+
+message Prepare {
+  string tag = 1;
+  string manifest_digest = 2;
+  repeated Layer layers = 3; // Ordered suffix after any cloned parent layers.
+}
+
+message Layer {
+  string digest = 1;
+  uint64 size_bytes = 2;
+  string diff_id = 3;
+  string media_type = 4;
+}
+
+message MountImage {
+  string tag = 1;
+  string manifest_digest = 2;
+}
+
+message CreateContainer {
+  string container_id = 1;
+  string manifest_digest = 2;
+  string user = 3;
+  repeated Mount mounts = 4;
+  // Nonzero only for an approved, dedicated SSH agent vsock proxy. The
+  // proxy carries the agent protocol only, never Host RPC or arbitrary dials.
+  uint32 agent_port = 5;
+  bytes host_ca_pem = 6; // Approved public CAs for this Container, not the image.
+}
+
+message Mount {
+  enum Kind {
+    KIND_UNSPECIFIED = 0;
+    PROJECT = 1; // Keep .sbx read-only even when the project is writable.
+    DIRECTORY = 2;
+    FILE = 3;
+  }
+  string tag = 1;
+  string relative_path = 2; // Relative to the VirtioFS tag, never a Host path.
+  string target = 3;
+  Kind kind = 4;
+  bool writable = 5;
+  string file_id = 6; // FILE only. Replaces both tag and relative_path.
+}
+
+message StopProcess {
+  string process_id = 1;
+}
+
+message StopContainer {
+  string container_id = 1;
+}

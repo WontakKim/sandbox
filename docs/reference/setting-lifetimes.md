@@ -1,65 +1,45 @@
 # When settings take effect
 
-Use this reference to see whether a change affects your next Process or requires a new Workspace run. For YAML keys, defaults and examples, see [Local configuration](configuration.md).
+Use this reference to decide whether a change affects a new Process, needs a separate Container or blocks a join. For defaults and allowed values, see [Local configuration](configuration.md).
 
 ## Workspace and Image selection
 
-Review the project’s `.sbx/Containerfile`, its inputs and `.sbx/config.yaml` before launching or joining. Project settings can [override Mac defaults](configuration.md#defaults-and-precedence), including host access, without separate approval. `/workspace` stays writable except for the [read-only `/workspace/.sbx` directory](configuration.md#configuration-file).
-
-| Input | Effect on the next launch |
+| Choice | What the next launch uses |
 | --- | --- |
-| `-w`, `--workspace` | Select the resolved Mac directory. Each active Workspace has its own VM. |
-| `IMAGE`, `.sbx/Containerfile`, [`default_image`](configuration.md#defaults-and-precedence) | An explicit Image wins, then the project recipe, then the workspace and Mac defaults, then Ubuntu. A different Image uses its own Environment in the same Workspace. |
-| `shell` | Run Bash as the same non-root user. This changes the Process command, not Image selection or eligible tool shares. |
-| `-i`, `--isolated` | Start a fresh Environment without joining the shared one. The project, applicable mounts, guest localhost and network remain shared. |
-| `--no-config` | Skip both YAML files, automatic workspace Image selection, host shares outside the project, SSH forwarding, Git defaults, host CA import and **configured network restrictions**. Explicit Image and port flags and [built-in exclusions](configuration.md#built-in-exclusions) still apply. Switching modes on a running Workspace requires a confirmed restart, even with empty files. |
+| Current directory or `-w DIRECTORY` | The physical project directory, not the nearest Git repository. A different project gets its own Workspace. |
+| Configured `run`, `shell` or `exec` | `--image NAME`, then `.sbx/Containerfile`, project `default_image`, Mac `default_image`, then Ubuntu. The Image's verified default command selects tool shares even if you run Bash or another executable. |
+| `-i`, `--isolated` | A new Container, never reused by later launches. Same VM, project, applicable host mounts and network. |
+| `--no-config` | Explicit Image or Ubuntu. No YAML, automatic project build, extra Mac shares, Git defaults, SSH forwarding or CA import. Explicit ports can still require approval. Project trust still applies. |
+| Restricted run | A one-launch choice for an untrusted project without port flags. No saved trust, project recipe, YAML, automatic imports or ports. An explicit Image still applies. |
 
-See [what Processes share](../explanations/workspace-lifecycle.md#choose-what-to-share) before choosing an isolated Environment.
+**Both configuration bypasses skip configured outbound restrictions.** Neither makes `/workspace` read-only. The top-level `.sbx` stays read-only. [Explicit builds](../how-tos/build-an-image.md#choose-a-parent) have separate rules.
 
 ## New Process
 
-These inputs apply to each new Process, including when you join a running Workspace or continue with its current mounts and network settings.
-
-| Input | Effect without restarting the Workspace |
-| --- | --- |
-| Arguments after `--` | `sbx` appends them to the Image’s full command for this Process only. With `sbx shell`, they go to Bash instead. |
-| [`env`](configuration.md#process-variables) | Overrides matching image `ENV` values for the new command. Existing Processes keep their values. |
-| [`git.user`](configuration.md#git-identity) | Supplies Git defaults unless `GIT_CONFIG_SYSTEM` is set in `env` or the image. Guest global and repository settings can override these defaults. |
-
-For example, adding `MODE=debug` to `env` applies to a second shell you open in the same Environment without changing the first shell. Pass only values you're willing to share with the guest. Guest processes can read, print, or save them.
+- Arguments after `--` append to the full Image command for `run` and to `/bin/bash` for `shell`. They supply the complete command for `exec`.
+- [`env`](configuration.md#process-variables) and [Git identity](configuration.md#git-identity) apply per invocation. An approved variable import reads from the invoking Mac shell, not the first terminal to start the Workspace.
+- Adding `MODE=debug` to the project `env` can change the next shell without changing the first. It doesn't require a separate Container. Treat values as visible to other commands with sufficient access.
 
 ## Running Workspace
 
-All Environments in a Workspace share guest `localhost`, one gateway and the same [forward and reverse ports](configuration.md#tcp-ports). The grants last until the Workspace stops, even if the requesting Process exits. A server started by that Process ends with its other descendants. Network settings don't apply to image builds.
-
-**Joining and restarting use different defaults.** When you join, omitting `-f` or `-r` inherits the running ports for that direction. Joining doesn't require another port approval. When you restart, `sbx` uses the current flags, [project port requests](configuration.md#project-port-requests), and Mac defaults, in that order for each direction. Repeat every command-line port you still need.
-
-For example, with no configured ports, `sbx -f 3000` followed by `sbx` in a second terminal shares port `3000`. If you then run `sbx -r 8080`, a restart adds reverse access to `8080` but drops forwarding for `3000`. To request both on restart, use `sbx -f 3000 -r 8080`.
-
 ### Review a network change
 
-When you request different ports or change configured ports or [outbound rules](configuration.md#outbound-network-rules), `sbx` shows the total active Process count and compares the running settings (`-`) with a fresh start (`+`). It also reports changes to Mac settings overridden by the workspace or flags, and to workspace settings overridden by flags. For example, clearing the workspace rules with `rules: []` instead of inheriting an empty list triggers review even though access stays the same. Reordering rules also counts as a change.
+All Containers share one network. The effective outbound default, ordered rules and both port lists must match. `sbx` sorts and deduplicates ports. It checks current approval for the running grants. A port remains available to the Workspace after the requesting Process exits, though that Process's own server ends.
+
+For each direction, flags replace YAML. A configured join can inherit the original launch's **command-line** ports only when the new request omits that direction entirely, including in both YAML files. An explicit `[]` is a request for no ports. Omitting a list previously supplied by YAML doesn't preserve it. With `--no-config`, repeat the port flags to match.
+
+For example, with no configured ports, `sbx shell -f 3000` followed by `sbx shell` in a second terminal can share port 3000. But setting `network: {forward: []}` in the project or adding `-r 8080` to the second request conflicts with that run. A fresh start uses only current settings and flags.
 
 ### Review changes to a running Workspace
 
-`sbx` reviews configuration mode, [built-in shares](configuration.md#ssh-and-tool-sharing), project history, additional shares, and SSH agent forwarding together with any network changes. Check which mounts would disappear (`-`) or appear (`+`), including their resolved Mac paths, guest targets, and access modes. A replaced file or link can trigger review even when the path looks the same. Repeat any port flags you need on restart, even for a mount-only change.
+Incompatible trust, launch mode or network settings can produce `Workspace permissions or network settings differ.` This includes switching to `--no-config`, joining a configured run in restricted mode, or trying to reuse a trusted run after revocation and reapproval. **`-i` doesn't bypass the conflict.** `sbx` doesn't restart the Workspace or silently use the old policy.
 
-Each Environment gets only the running mounts that apply to its Image’s default command. A Claude settings mount applies to `sbx shell claude` but not automatically to `sbx shell ubuntu`. Starting Claude with settings sharing enabled can prompt for a restart if the Workspace lacks that mount. Continuing without a restart doesn’t add it.
+A different Image manifest, host CA selection or set of approved mounts and agent access can instead start a **different Container in the same Workspace**. A matching healthy shared Container can be reused. New access can still be refused: source identity, active path reservations, Guest targets and approvals must pass their own checks. A changed share doesn't redirect an existing Container to the new source.
 
-**Current access remains in effect until the Workspace stops**, even if the new settings would restrict it. **Restarting ends all Processes and their descendants across every Environment and discards guest changes.** Save everyone’s work first.
-
-With standard input and standard error on a terminal, choose:
-
-- **Cancel** (default): Leave the Workspace alone and exit without starting a Process.
-- **Continue with current settings**, when offered: Join in the same configuration mode with only the applicable running mounts, agent access, ports and outbound rules. This doesn’t approve or queue additions. `sbx` must still verify existing access, including current Mac grants or [project share approvals](configuration.md#project-share-approval) from this Workspace run. Changing modes, removing or replacing an existing mount, or losing authorization prevents continuation.
-- **Restart Workspace and apply changes**: Check the Workspace ID, path, Images, total Process count and any [replacement sources](../how-tos/manage-disks.md#reapprove-a-replaced-file), extra project ports and shares. At the separate `[y/N]` prompt, `y` also accepts replacements and grants the displayed project access for the new Workspace run. A successful restart opens only the requested Process in a fresh Environment. Press Enter to cancel instead.
-
-Without a terminal, a mismatch fails instead of choosing for you. Checks can fail after shutdown. `sbx` won’t restore previous Processes or guest files. Check `sbx ls` before retrying.
-
-To avoid interrupting anyone, let the Processes finish normally. Check [the Workspace’s state and Process count](../how-tos/manage-disks.md#decide-what-to-do) on your Mac. Once the original row disappears, launch with the desired settings and repeat any required approvals.
+1. Check `sbx ls`, `sbx ps`, both YAML files and explicit flags. Review [permissions](../explanations/host-access.md#separate-access-decisions) even when a previous launch failed.
+2. To keep the current run, request compatible settings. Existing commands keep their effective access, even if a file now requests less.
+3. For a fresh start, let all commands finish. If necessary, [save work and confirm shutdown](../how-tos/manage-disks.md#stop-an-active-workspace) before retrying. Repeat any desired port flags.
 
 ## Between runs
 
-**Host mounts and SSH agent forwarding last for one Workspace run.** An additional share requires a current Mac grant or explicit approval for that run. Approval doesn’t carry over. `sbx` keeps source fingerprints for the same resolved project path and directory identity, not the grants or guest home. [Review replacements](../how-tos/manage-disks.md#reapprove-a-replaced-file), including links, built-in sources and forwarded sockets. In-place edits may reach a running guest.
-
-A new run uses a fresh runtime disk and checks current Image and trust settings. Within a run, changing [`trust_host_cas`](configuration.md#host-ca-trust), changing eligible roots or failing to verify them can block another launch of that Image. Enabled with no eligible roots is distinct from disabled. A [new build](../explanations/image-generations.md) doesn’t update running filesystems. Finish the existing work and retry after shutdown.
+[Project trust and grants](../explanations/host-access.md#project-trust) persist until revoked. Access is checked again against each request. A replaced source can need new approval, while changes to already approved build inputs can trigger [an automatic rebuild](../explanations/image-generations.md). Neither the temporary home nor running services survive shutdown.
