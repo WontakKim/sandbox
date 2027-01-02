@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -82,18 +83,22 @@ func TestHelpAndVersion(t *testing.T) {
 	}
 
 	cache := strings.ToLower(help("cache", "remove", "-h"))
-	_, entry, _ := strings.Cut(strings.Join(strings.Fields(cache), " "), "sbx cache remove ")
-	entry, _, _ = strings.Cut(entry, " sbx ")
-	image, description, _ := strings.Cut(entry, " ")
+	// The next line may start with prose such as "sbx removes its prepared cache".
+	const imageOperand = `(\.|[a-z0-9][a-z0-9-]*|<[a-z][a-z0-9_-]*>)`
+	usage := regexp.MustCompile(`\bsbx\s+cache\s+remove[ \t]+` + imageOperand + `\s`).FindStringIndex(cache)
+	if usage == nil {
+		t.Fatal("cache remove help must show a required image argument or .")
+	}
+	description := strings.Join(strings.Fields(cache[usage[1]:]), " ")
+	description, _, _ = strings.Cut(description, "sbx cache ")
 	action, _, hasPreparedCache := strings.Cut(description, "prepared cache")
-	if image == "" || strings.HasPrefix(image, "-") || !hasPreparedCache ||
-		!(strings.Contains(action, "remove") || strings.Contains(action, "delete")) {
-		t.Errorf("cache remove help must show an image argument followed by removal of its prepared cache: %q", entry)
+	if !hasPreparedCache || !(strings.Contains(action, "remove") || strings.Contains(action, "delete")) {
+		t.Errorf("cache remove help must describe removal of the prepared cache: %q", description)
 	}
 	hasImageRetentionNotice := strings.Contains(description, "images remain") || strings.Contains(description, "image remains") ||
 		strings.Contains(description, "keeps packed image") || strings.Contains(description, "not remove packed image")
 	if !hasImageRetentionNotice {
-		t.Errorf("cache remove help must explain that packed images are kept: %q", entry)
+		t.Errorf("cache remove help must explain that packed images are kept: %q", description)
 	}
 }
 
