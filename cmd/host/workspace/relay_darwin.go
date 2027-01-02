@@ -25,8 +25,9 @@ type relayResult struct {
 	send       func(context.Context, *host.ExecuteEvent) error
 }
 
-// relayCommand owns the approved stream from admission through reply. Pass a
-// cancellable child of stream.Context and keep it live through result.reply.
+// relayCommand and its result own the approved stream through the final reply.
+// Pass a child of the admission context as ctx. The caller may cancel that child
+// when relayCommand returns, so use the admission context for result.reply.
 // onStarted runs before the CLI can observe the start. Only exit and errors.Is
 // on err are for lifecycle decisions; err may contain private storage details.
 func relayCommand(ctx context.Context, client *guest.Client, process *wire.Process, stream host.Host_ExecuteServer, onStarted func()) relayResult {

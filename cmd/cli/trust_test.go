@@ -60,6 +60,8 @@ func TestLaunchHelp(t *testing.T) {
 			requireStatement(t, out, "--workspace", "default", "current directory")
 			requireStatement(t, out, "--isolated", "fresh home")
 			requireStatement(t, out, "project files", "approved shares", "kernel", "network", "localhost", "shared")
+			requireStatement(t, out, "without (-i|--isolated)", "compatible commands", "same image", "share temporary changes")
+			requireStatement(t, out, "automatic workspace shutdown (begins|starts) only (when|once)", "no commands or pending launches remain")
 			requireStatement(t, out, "--forward", "guest TCP port", `127\.0\.0\.1`)
 			requireStatement(t, out, "--reverse", "guest processes", "Mac loopback", `host\.sbx`)
 			requireStatement(t, out, "edits to Mac files remain")

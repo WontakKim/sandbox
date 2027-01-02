@@ -276,6 +276,7 @@ credentials or your SSH agent.
 
 Sharing:
 Even with -i, project files, approved shares, the kernel, network and guest
-localhost stay shared. Compatible commands using the same image share temporary
-changes until the last exits. The workspace stops after its last command.
-Edits to Mac files remain. No secrets in arguments: other processes can see them.`
+localhost stay shared. Without -i, compatible commands using the same image
+share temporary changes until their container stops. Edits to Mac files remain.
+Automatic workspace shutdown begins only when no commands or
+pending launches remain. No secrets in arguments: other processes can see them.`
