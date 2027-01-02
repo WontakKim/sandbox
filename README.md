@@ -22,7 +22,7 @@ make system-image
 export PATH="$PWD/build:$PATH"
 ```
 
-Keep the binaries and `system` directory together. [Check the installation](docs/how-tos/install.md#check-the-installation) from a separate directory. The [Homebrew formula](Formula/sbx.rb) builds from source; `--HEAD` follows the tap's committed `main`, not this working tree. Its stable section is empty. The CLI version alone doesn't identify a release of this code.
+Keep the binaries and `system` directory together. [Check the installation](docs/how-tos/install.md#check-the-installation) from a separate directory. The [Homebrew formula](Formula/sbx.rb) builds from source. A stable install uses the release pinned in the formula. `--HEAD` follows the tap's committed `main`, not this working tree.
 
 ## Quick start
 
