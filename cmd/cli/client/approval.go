@@ -9,9 +9,9 @@ import (
 	"sbx/proto/host"
 )
 
-// The Host can abort a pending approval (for example, if the project changed).
-// Keep one Recv in flight while reading the terminal so a stale prompt cannot
-// capture input after the request is gone.
+// Keep one Recv in flight while the CLI waits for approval. If the Host
+// withdraws the request, the wait ends without requiring user input.
+// Cancellation can still race with a terminal read.
 func receive[T interface{ GetPrompt() *host.Prompt }](ctx context.Context, recv func() (T, error), send func(*host.Decision) error, canRestrict bool) (T, error) {
 	event, err := recv()
 	for err == nil && event.GetPrompt() != nil {

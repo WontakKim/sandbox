@@ -90,15 +90,22 @@ Use `FROM sbx/ubuntu:latest` for the builtin development user and tools. `sbx/NA
 
 Global names use 1–63 lowercase ASCII letters, digits or internal hyphens. Avoid builtin names, command names (`images`, `build`, `cache`, `ls`, `ps`, `shell`, `stop`, `run`, `exec`, `trust`) and the reserved `sbx-` prefix.
 
-Use plain ASCII, uppercase instructions and one literal `FROM` first. The recipe limit is **1 MiB**. The entire captured context, including the recipe and distinct copied files, is limited to **64 MiB**. No parser directives, additional stages, `ADD`, build mounts or heredocs in custom recipes.
+Use plain ASCII and uppercase instructions with one space after each instruction name. Start with one literal `FROM`. The recipe limit is **1 MiB**. The entire captured context, including the recipe and distinct copied files, is limited to **64 MiB**. No parser directives, additional stages, `ADD`, build mounts or heredocs in custom recipes.
 
 | Instruction | Accepted form |
 | --- | --- |
-| `RUN` | A shell command. For multiline commands, end the line with a space and `\`, indent the next line and put `&&` either before the break (Ruby example) or at the start of the continuation (Java example). Don't start a continued command with a build instruction. |
+| `RUN` | A shell command starting with a letter, digit, `_` or `/`. Don't use `<<`. Backslashes are allowed only for line continuations as described below. |
 | `USER` | `root` or `sandbox`. Finish as `sandbox`. |
-| `ENV` | One simple assignment such as `ENV MODE=dev`. |
-| `CMD` | A JSON list of simple arguments such as `CMD ["/bin/bash"]`. Omit to inherit the parent command. |
+| `ENV` | One assignment such as `ENV MODE=dev`. Start the name with a letter or `_`, followed by zero or more letters, digits or `_`. The unquoted value must be nonempty and contain only letters, digits or characters from `_./:-`. |
+| `CMD` | A nonempty JSON array such as `CMD ["/bin/bash"]`. Each argument must be a nonempty double-quoted string containing only letters, digits or characters from `_./-`. Inside the array, spaces are allowed only after commas. Omit `CMD` to inherit the parent command. |
 | `COPY` | One relative regular file to an absolute destination. Use simple path components without hidden names, `..`, spaces, globs, directories as sources or external references. Don't copy `Containerfile` or `Containerfile.dockerignore`. The Host stages copied files as `0644`. |
+
+To continue a `RUN` on another line, end the line with a space followed by `\` and no trailing whitespace. Indent the next line with spaces or tabs. The command after the break must also start with a letter, digit, `_` or `/`. Put `&&` on one side of each break:
+
+- **Before the break (Ruby example):** End with a space followed by `&& \`. The next command's first word may contain only letters, digits or characters from `_./-`. It must not match a build instruction, regardless of case.
+- **After the break (Java example):** Start the indented line with `&&`, one space and the next command.
+
+In the finished Image, the first `CMD` argument must be a bare executable name or an absolute path to one. The filename must start with a letter, digit or `_`. Don't use a leading `//`, a `..` path component or a trailing `/` in the executable path.
 
 The Linux ARM64 Image must have no `ENTRYPOINT`, a nonempty command, `HOME=/home/sandbox`, an absolute search path and a unique `sandbox` account in `/etc/passwd` with nonzero UID and GID and home `/home/sandbox`. Keep the default executable and `PATH` directories outside `/workspace`. Supply `/bin/bash` for `sbx shell`. Verification doesn't prove the command will work.
 

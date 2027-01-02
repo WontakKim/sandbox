@@ -78,7 +78,9 @@ Put options before `--`. Quote for your Mac shell. **Don't pass secrets in argum
 - `sbx shell --image claude -- -c 'command -v claude'` passes two arguments to Bash.
 - `sbx exec --image ubuntu -- git --version` supplies the entire command after the required separator. For shell syntax, invoke a shell explicitly.
 
-With terminal input and output, the guest command gets a terminal. With redirected streams you can pipe input and capture output. If approval is needed, run interactively first: standard input and stderr must be terminals. A confirmed guest exit code passes through to the CLI.
+With terminal input and output, the guest command gets a terminal. With redirected streams you can pipe input and capture output. If approval is needed, run interactively first: standard input and stderr must be terminals.
+
+The CLI needs both a start notification and a confirmed result to return the guest exit code or 128 plus the terminating signal number. If the Host recovers the result without the start notification, the CLI returns `1` and reports the guest code or signal on stderr. Check the command's effects before retrying.
 
 ### Share a Workspace
 
@@ -90,7 +92,9 @@ Use `sbx ls` to find Workspaces and `sbx ps` to see commands. To stop an active 
 
 ### Reach a development server from your Mac
 
-**Any local Mac client can connect, and any process in the Workspace can serve the port.** Start with a free port. Run `sbx shell --image ubuntu -f 3000` and start your server on guest loopback or a wildcard address on TCP port 3000. The Host watches for a listener and tries to bind `127.0.0.1:3000` on the Mac. It retries a busy port. `sbx ls` shows the grant, not who owns the listener.
+**Any local Mac client can connect, and any process in the Workspace can serve the port.** Start with a free port. Run `sbx shell --image ubuntu -f 3000`. In the guest, start your server on TCP port 3000. It must accept IPv4 connections to `127.0.0.1`, for example by listening on `127.0.0.1` or `0.0.0.0`. An IPv6-only listener won't work.
+
+The Host watches for a listener and tries to bind `127.0.0.1:3000` on the Mac. It retries a busy port. `sbx ls` shows the grant, not who owns the listener.
 
 Before sending cookies or credentials, check the listener with `lsof -nP -iTCP:3000 -sTCP:LISTEN` and verify the service independently. A process name or response alone doesn't authenticate it. Don't connect if ownership is unclear.
 

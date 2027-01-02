@@ -34,6 +34,8 @@ Mac writes, trust, packed Images and reusable caches outlive the run. Save inten
 
 ## Why an exit can be uncertain
 
-The CLI returns a confirmed guest exit code, or 128 plus the signal number for signal termination. A launch or transport error isn't necessarily a guest exit. Losing the CLI can trigger cleanup of its command while a peer keeps running. A timeout doesn't prove the command never started or that a disk detached. The Host checks recorded outcomes rather than replaying uncertain commands. [Inspect the Workspace before retrying](../how-tos/recover-a-workspace.md).
+Once the CLI receives both the start notification and a confirmed result, it normally returns the guest exit code or 128 plus the terminating signal number. The Host can recover the result even if it missed the start notification. In that case the CLI reports `start notification lost` with the guest code or signal on stderr. It returns `1` even if the guest command succeeded.
+
+A launch or transport error isn't necessarily a guest exit. Losing the CLI can trigger cleanup of its command while a peer keeps running. A timeout doesn't prove the command never started or that a disk detached. The Host checks recorded outcomes rather than replaying uncertain commands. [Inspect the Workspace before retrying](../how-tos/recover-a-workspace.md) and check for changes the command already made.
 
 [Try the two-terminal walkthrough](../tutorials/two-terminals.md).

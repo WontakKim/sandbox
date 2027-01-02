@@ -168,8 +168,8 @@ func inspectDisk() (Device, error) {
 		return d, err
 	}
 	defer f.Close()
-	// The single-use device serial is the ownership proof. Refuse a NEW disk
-	// with partition or filesystem data even if the Host marked it as fresh.
+	// The serial ties the device to the request. For NEW, the Host must supply a newly created
+	// disk it owns exclusively. A zeroed first MiB can't prove ownership or rule out data elsewhere.
 	header := make([]byte, 1<<20)
 	if _, err := io.ReadFull(f, header); err != nil {
 		return d, err

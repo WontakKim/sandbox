@@ -23,8 +23,8 @@ type Signals struct {
 	forward chan syscall.Signal
 }
 
-// Until Started there is no guest process to signal. Interrupt the pending
-// RPC instead, including when the CLI is still reading an approval.
+// Until Started, the CLI has no confirmed command to signal. Interrupt the
+// pending RPC instead, even though the guest command may already be running.
 func Watch(parent context.Context) (context.Context, *Signals) {
 	ctx, cancel := context.WithCancelCause(parent)
 	incoming := make(chan os.Signal, 8)

@@ -20,7 +20,7 @@ ruby -c Formula/sbx.rb
 
 Expect passing tests, no vet diagnostics or module diff, verified dependencies and `Syntax OK`. `make test-go` regenerates bindings before testing. To bypass Go's test cache, run `make test-go GO_TEST_FLAGS=-count=1`. `make build` doesn't assemble system disks.
 
-On **Linux ARM64** with Go, Make, curl and `shasum`, the `ubuntu-24.04-arm` job builds the Guest and exercises Linux-specific code natively:
+On **Linux ARM64** with Go, Make, Git, curl and `shasum`, the `ubuntu-24.04-arm` job builds the Guest and exercises Linux-specific code natively:
 
 ```sh
 export CGO_ENABLED=0
